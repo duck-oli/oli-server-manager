@@ -1000,7 +1000,9 @@ fn pack_version_noted(trial: &Trial) -> Option<String> {
 fn called(source: &Source) -> String {
     match source {
         Source::Modrinth { version, .. } => version.id.clone(),
-        Source::File(file) => file.file_stem().unwrap().to_string_lossy().into_owned(),
+        Source::File(file) | Source::Looked { file, .. } => {
+            file.file_stem().unwrap().to_string_lossy().into_owned()
+        }
     }
 }
 

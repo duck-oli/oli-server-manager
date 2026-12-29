@@ -68,8 +68,5 @@ pub(super) fn items(
             }));
         }
     }
-    if items.is_empty() {
-        items.push(Item::Said("찾는 설정이 없습니다".to_string()));
-    }
     items
 }

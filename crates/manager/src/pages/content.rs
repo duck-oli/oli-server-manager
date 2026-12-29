@@ -34,8 +34,11 @@ use mcsm_core::{
     web_files,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, TabItem, ToastId, button, card, close_toast, context_menu, dialog,
-    focus_mark, icon_button, keyed_focus, layer_open, menu_entry, switch, tabs as tab_row, toast,
+    BtnStyle, IconName, Reveal, Rise as _, TabItem, ToastId, arriving_in, button, card,
+    close_toast, context_menu,
+    controls::Btn,
+    dialog, focus_mark, icon_button, keyed_focus, layer_open, menu_entry, reveal, switch,
+    tabs as tab_row, toast, toast_room,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
     turning, with_scrollbar,
@@ -45,7 +48,8 @@ use crate::{
     app::{AppModel, ContentDemo, Page, Press, WAITS, Wanted},
     backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
-    pages::{files::pointer_is_back, object, toward},
+    pages::{files::pointer_is_back, nothing_yet, object, toward},
+    put_off,
     shell::line,
 };
 
@@ -125,6 +129,8 @@ pub struct ContentPage {
     putting: Option<put::Putting>,
     /// The number of the latest putting.
     puts: u64,
+    /// What is about to be changed was looked at twice already.
+    looked_again: bool,
     /// The window for own files, if it may be open.
     put_window: Option<(DialogId, WeakEntity<put_window::PutWindow>)>,
     /// The tabs of the server, when it was last looked.
@@ -159,6 +165,125 @@ fn taken_from(edits: &[Edit]) -> Vec<PathBuf> {
             _ => None,
         })
         .collect()
+}
+
+/// The files of this PC that a change takes, to be looked at anew.
+fn to_look_at(edits: &[Edit]) -> Vec<Source> {
+    edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::PutFile { from, name, .. } => {
+                // What was downloaded is in the cache under another name.
+                let is_its_own = from.file_name().is_some_and(|file| file == name.as_str());
+                Some(match is_its_own {
+                    true => Source::Path(from.clone()),
+                    false => Source::Downloaded {
+                        file: from.clone(),
+                        name: name.clone(),
+                    },
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether this is one of what was left.
+fn is_left(edit: &Edit, left: &[ItemId]) -> bool {
+    // What comes new is known by the name it was to have.
+    let new = |name: &str| {
+        left.iter().any(|at| {
+            let file = at.as_str().rsplit('/').next().unwrap_or_default();
+            file.eq_ignore_ascii_case(name)
+        })
+    };
+    let there = |at: &ItemId| left.contains(at);
+    match edit {
+        Edit::On(at) | Edit::Off(at) | Edit::Out(at) | Edit::Back(at) => there(at),
+        Edit::Put(put) => {
+            let name = put.version.main_file().map(|file| file.name.as_str());
+            put.over.as_ref().is_some_and(there) || name.is_some_and(new)
+        }
+        Edit::PutFile { name, over, .. } => over.as_ref().is_some_and(there) || new(name),
+    }
+}
+
+/// Of what is to be said of these edits, only what was done: what was left is
+/// told apart, with its reason.
+fn done_only(said: Said, edits: &[Edit], left: &[ItemId]) -> Said {
+    if left.is_empty() {
+        return said;
+    }
+    let puts = edits.iter().filter_map(|edit| match edit {
+        Edit::Put(put) => Some((put, is_left(edit, left))),
+        _ => None,
+    });
+    let left_of: Vec<&str> = puts
+        .clone()
+        .filter_map(|(put, gone)| gone.then_some(put.title.as_str()))
+        .collect();
+    let done = |titles: Vec<String>| {
+        let titles = titles.into_iter();
+        titles
+            .filter(|title| !left_of.contains(&title.as_str()))
+            .collect::<Vec<_>>()
+    };
+    match said {
+        Said::Added {
+            names,
+            along,
+            found: Some(project),
+        } => {
+            let mut puts = puts.clone();
+            match puts.any(|(put, gone)| gone && put.version.project == project) {
+                true => Said::Nothing,
+                false => Said::Added {
+                    names,
+                    along: done(along),
+                    found: Some(project),
+                },
+            }
+        }
+        // Of own files, whose names are in the order of the edits.
+        Said::Added {
+            names,
+            along,
+            found: None,
+        } => {
+            let names = names.into_iter().zip(edits);
+            let names: Vec<String> = names
+                .filter(|(_, edit)| !is_left(edit, left))
+                .map(|(name, _)| name)
+                .collect();
+            match names.is_empty() {
+                true => Said::Nothing,
+                false => Said::Added {
+                    names,
+                    along,
+                    found: None,
+                },
+            }
+        }
+        Said::Updated(updated, along) => {
+            let updated: Vec<(String, String)> = updated
+                .into_iter()
+                .filter(|(title, _)| !left_of.contains(&title.as_str()))
+                .collect();
+            match updated.is_empty() {
+                true => Said::Nothing,
+                false => Said::Updated(updated, done(along)),
+            }
+        }
+        Said::Changed(name, number) => {
+            let mut puts = puts.clone();
+            match puts.any(|(put, gone)| gone && put.over.is_some()) {
+                true => Said::Nothing,
+                false => Said::Changed(name, number),
+            }
+        }
+        Said::TakenOut { .. } if edits.iter().any(|edit| is_left(edit, left)) => Said::Nothing,
+        said => said,
+    }
 }
 
 /// What a change is about.
@@ -212,6 +337,7 @@ impl ContentPage {
             worlds: worlds::Worlds::default(),
             putting: None,
             puts: 0,
+            looked_again: false,
             put_window: None,
             tabs_seen: &[],
             finding: None,
@@ -319,7 +445,7 @@ impl ContentPage {
         self.tab(cx).and_then(text::kind_of_tab)
     }
 
-    fn on_worlds(&self, cx: &App) -> bool {
+    pub(super) fn on_worlds(&self, cx: &App) -> bool {
         self.shown && self.tab(cx) == Some(Tab::Worlds)
     }
 
@@ -510,11 +636,7 @@ impl ContentPage {
             self.change(vec![Edit::On(at)], Said::Nothing, window, cx);
             return;
         }
-        // What is off and only waits to be turned on loses nothing by this.
-        let reasons = match item.on {
-            true => text::reasons(item),
-            false => Vec::new(),
-        };
+        let reasons = text::reasons(item);
         let title = format!("{}{} 끌까요?", item.name, object(&item.name));
         self.ask(
             title,
@@ -532,7 +654,8 @@ impl ContentPage {
         let Some(item) = self.item(&at, cx) else {
             return;
         };
-        let reasons = match item.on {
+        // Also one that is off and waits to be turned on can be needed.
+        let reasons = match item.on || wished_on(item) {
             true => text::reasons(item),
             false => Vec::new(),
         };
@@ -610,7 +733,8 @@ impl ContentPage {
             close_toast(shown, window, cx);
         }
         self.busy.insert(server.clone(), about(&edits));
-        let from = taken_from(&edits);
+        let again = std::mem::take(&mut self.looked_again);
+        let asked = edits.clone();
         self.working_on(match &said {
             Said::Added { found, .. } => found.clone(),
             _ => None,
@@ -625,8 +749,25 @@ impl ContentPage {
                 page.busy.remove(&server);
                 match made {
                     Ok(done) => {
+                        // What was left is still to be had as it was.
+                        let taken: Vec<Edit> = asked
+                            .iter()
+                            .filter(|edit| !is_left(edit, &done.left_at))
+                            .cloned()
+                            .collect();
+                        let said = done_only(said, &asked, &done.left_at);
+                        let from = taken_from(&taken);
                         page.put_from_web(&from, cx);
                         page.done(server, done, said, from, window, cx);
+                    }
+                    // One of the files is another than was looked at.
+                    Err(mcsm_core::Error::Changed { .. })
+                        if !again
+                            && !to_look_at(&asked).is_empty()
+                            && page.server.as_ref() == Some(&server)
+                            && page.shown =>
+                    {
+                        page.put_these(to_look_at(&asked), true, window, cx);
                     }
                     // Pressed while Windows was asked about something else.
                     Err(mcsm_core::Error::Cancelled) => {}
@@ -655,9 +796,8 @@ impl ContentPage {
         cx: &mut Context<Self>,
         work: impl Fn() -> Fut<mcsm_core::Result<T>> + 'static,
     ) -> Task<(mcsm_core::Result<T>, Press)> {
-        let wanted = Wanted::Content(server.to_string());
         self.model
-            .update(cx, |model, cx| model.with_rights(wanted, work, cx))
+            .update(cx, |model, cx| model.change_contents(server, work, cx))
     }
 
     /// Tells what did not work, by the name of its server if another one is in
@@ -1116,62 +1256,78 @@ impl ContentPage {
             .py(size::CONTENT_CARD_PAD)
             .pr(size::CONTENT_CARD_PAD)
             .pl(size::CONTENT_CARD_PAD_LEFT)
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .min_h(size::CONTROL_COMPACT + size::CONTENT_CARD_PAD * 2.)
             .child(div().text(style::HEADING).child(line(id, words)))
             .children(action)
             .into_any_element()
     }
 
-    fn waiting_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let count = self.waiting;
-        let view = self.model.read(cx).current()?;
-        if count == 0 {
-            return None;
-        }
-        let off = view.state.is_off();
-        let words = match off {
-            true => format!("바뀐 것 {count}개는 켜면 적용됩니다"),
-            false => format!("바뀐 것 {count}개는 다시 시작하면 적용됩니다"),
-        };
-        let running = matches!(view.state, RunState::Running { .. });
-        let restart = running.then(|| {
-            let (model, server) = (self.model.clone(), self.server.clone());
-            let asked = Wanted::Restart(server.clone().unwrap_or_default());
-            let waits = self.model.read(cx).asks_rights(&asked);
-            button("content-restart", "다시 시작", BtnStyle::Secondary)
-                .turns(waits, WAITS)
-                .name("다시 시작해 적용")
-                .icon(IconName::RotateCw)
-                .compact()
-                .on_click(move |_, _, cx| {
-                    if let Some(server) = &server {
-                        model.update(cx, |model, cx| model.restart(server, cx));
-                    }
-                })
-                .into_any_element()
-        });
-        Some(self.notice_card("content-waiting", words, restart))
+    /// [`Self::notice_card`], which is there while there are `words` for it.
+    /// `action` is what can be done about them now.
+    fn noticed(
+        &self,
+        id: &'static str,
+        words: Option<String>,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&Self, &mut Context<Self>) -> Option<Btn> + 'static,
+    ) -> Reveal<String> {
+        let page = cx.entity();
+        let of = self.server.clone().unwrap_or_default();
+        reveal(format!("{id}-{of}"), words, move |words, _, cx| {
+            page.update(cx, |page, cx| {
+                let action = action(page, cx).map(IntoElement::into_any_element);
+                page.notice_card(id, words, action)
+            })
+        })
+        .came_by_itself()
     }
 
-    fn updates_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn waiting_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
+        let count = self.waiting;
+        let view = self.model.read(cx).current().filter(|_| count > 0);
+        let words = view.map(|view| match view.state.is_off() {
+            true => format!("바뀐 것 {count}개는 켜면 적용됩니다"),
+            false => format!("바뀐 것 {count}개는 다시 시작하면 적용됩니다"),
+        });
+        self.noticed("content-waiting", words, cx, |page, cx| {
+            let view = page.model.read(cx).current()?;
+            let (model, server) = (page.model.clone(), page.server.clone());
+            matches!(view.state, RunState::Running { .. }).then(|| {
+                let asked = Wanted::Restart(server.clone().unwrap_or_default());
+                let waits = page.model.read(cx).asks_rights(&asked);
+                button("content-restart", "다시 시작", BtnStyle::Secondary)
+                    .turns(waits, WAITS)
+                    .name("다시 시작해 적용")
+                    .icon(IconName::RotateCw)
+                    .compact()
+                    .on_click(move |_, window, cx| {
+                        if let Some(server) = &server {
+                            put_off::restart(&model, server, window, cx);
+                        }
+                    })
+            })
+        })
+    }
+
+    fn updates_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
         let items = self.items(cx).iter();
         let count = items.filter(|item| can_update(item)).count();
-        if count == 0 {
-            return None;
-        }
-        let words = format!("업데이트 {count}개");
-        let page = cx.entity().downgrade();
-        let all = button("content-update-all", "모두 업데이트", BtnStyle::Secondary)
-            .compact()
-            .disabled(self.busy().is_some())
-            .on_click(move |_, window, cx| {
-                let _ = page.update(cx, |page, cx| {
-                    let items = page.updatable(cx);
-                    page.update(items, window, cx);
+        let words = (count > 0).then(|| format!("업데이트 {count}개"));
+        self.noticed("content-updates", words, cx, |page, cx| {
+            let busy = page.busy().is_some();
+            let page = cx.entity().downgrade();
+            let all = button("content-update-all", "모두 업데이트", BtnStyle::Secondary)
+                .compact()
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        let items = page.updatable(cx);
+                        page.update(items, window, cx);
+                    });
                 });
-            });
-        Some(self.notice_card("content-updates", words, Some(all.into_any_element())))
+            Some(all)
+        })
     }
 
     fn tab_bar(&self, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1249,14 +1405,15 @@ impl ContentPage {
     }
 
     /// Says how far the look at what is being put in is, with the way out.
-    fn putting_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let putting = self.putting.as_ref()?;
-        let stop = button("content-stop", "취소", BtnStyle::Secondary)
-            .name("파일 확인 취소")
-            .compact()
-            .on_click(cx.listener(|page, _, window, cx| page.abandon_putting(window, cx)));
-        let stop = Some(stop.into_any_element());
-        Some(self.notice_card("content-looking", putting.words(), stop))
+    fn putting_card(&self, cx: &mut Context<Self>) -> Reveal<String> {
+        let words = self.putting.as_ref().map(|putting| putting.words());
+        self.noticed("content-looking", words, cx, |_, cx| {
+            let stop = button("content-stop", "취소", BtnStyle::Secondary)
+                .name("파일 확인 취소")
+                .compact()
+                .on_click(cx.listener(|page, _, window, cx| page.abandon_putting(window, cx)));
+            Some(stop)
+        })
     }
 
     /// What is shown where a list could not be read.
@@ -1513,14 +1670,7 @@ impl ContentPage {
             }
             let name = text::kind_name(kind);
             let none = format!("{name}{} 없습니다", crate::pages::subject(name));
-            return div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .py(size::CONTENT_CARD_PAD_LEFT)
-                .text_color(color::DIM)
-                .child(line("content-none", none))
-                .into_any_element();
+            return nothing_yet("content-none", none, []).into_any_element();
         }
         let rows = uniform_list(
             "content-rows",
@@ -1550,10 +1700,13 @@ impl ContentPage {
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen(items);
         let area = card()
+            .id("content-card")
+            .test_support()
             .relative()
             .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
+            .pr(size::BAR_ROOM)
             .child(list)
             .when(marked, |this| {
                 let mark = focus_mark(&self.focus, radius::CARD, window);
@@ -1589,7 +1742,9 @@ impl ContentPage {
     /// The tabs and the list of the one in front.
     fn lists_view(&self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let kind = text::kind_of_tab(tab);
-        let updates = kind.and_then(|_| self.updates_card(cx));
+        let (server, name) = (self.server.clone(), text::tab_name(tab));
+        let arrived = arriving_in("content-tab", server, name, window, cx);
+        let updates = kind.map(|_| self.updates_card(cx));
         let list = match kind {
             Some(kind) => self.list(kind, window, cx),
             None => self.world_list(window, cx),
@@ -1601,11 +1756,19 @@ impl ContentPage {
             .flex()
             .flex_col()
             .child(self.tab_bar(tab, cx))
-            .children(self.putting_card(cx))
-            .children(self.waiting_card(cx))
-            .children(updates)
-            .children(pack)
-            .child(list)
+            .child(self.putting_card(cx))
+            .child(self.waiting_card(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .children(updates)
+                    .children(pack)
+                    .child(list),
+            )
             .into_any_element()
     }
 }
@@ -1615,21 +1778,37 @@ impl Render for ContentPage {
         let Some(tab) = self.tab(cx) else {
             return div().into_any_element();
         };
+        let (server, finds) = (self.server.clone(), self.finding.is_some());
+        let arrived = arriving_in("content-finds", server, finds, window, cx);
         let shown = match self.finding_view(window, cx) {
             Some(finding) => finding,
             None => self.lists_view(tab, window, cx),
         };
+        // What a notice would lie over ends above it.
+        let under_notice = toast_room(window, cx);
+        let room = reveal("content-notice-room", under_notice, |room, _, _| {
+            div().flex_none().h(room)
+        });
         div()
             .track_focus(&self.root)
             .size_full()
             .min_h_0()
+            .flex()
+            .flex_col()
             // A press beside everything leaves the focus where it is.
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             // Files can be let go of anywhere on the page.
             .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
             .on_drop(cx.listener(Self::dropped))
-            .child(shown)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .risen(arrived, size::ARRIVE)
+                    .child(shown),
+            )
+            .child(room)
             .into_any_element()
     }
 }

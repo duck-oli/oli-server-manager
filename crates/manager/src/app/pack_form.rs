@@ -7,7 +7,7 @@ use gpui_kit::{AppContext as _, Context, Entity, Task};
 use mcsm_core::{
     Error,
     content::modrinth::{Channel, Found, Version},
-    jobs::JobView,
+    jobs::{JobState, JobView},
     model::{ArclightLoader, JavaChoice, ServerKind},
     packs::{Pack, PackRequest, Read, Source, memory_for},
 };
@@ -47,6 +47,9 @@ pub(crate) struct Chosen {
     /// Which of them is chosen.
     pub(crate) version: Option<usize>,
     pub(crate) look: Look,
+    /// What the version before was, while another one is read: the form keeps
+    /// its rows until then.
+    before: Option<(Box<Pack>, bool)>,
     /// `None` until the user typed one: then the pack's own name.
     name: Option<String>,
     memory: Option<u32>,
@@ -60,6 +63,15 @@ impl Chosen {
     /// `None` for a file of the user's own.
     pub(crate) fn project(&self) -> Option<&str> {
         self.project.as_deref()
+    }
+
+    /// The pack that the rows of the form are about, as in [`Look::Read`].
+    pub(crate) fn pack(&self) -> Option<(&Pack, bool)> {
+        match (&self.look, &self.before) {
+            (Look::Read(pack, asked), _) => Some((pack, *asked)),
+            (Look::Looking, Some((pack, asked))) => Some((pack, *asked)),
+            _ => None,
+        }
     }
 }
 
@@ -249,10 +261,30 @@ impl PackForm {
         cx.notify();
     }
 
-    /// The job ended: what it asked for may be asked for anew.
-    pub(super) fn ended(&mut self, id: u64) {
-        if let Some(record) = self.records.get_mut(&id) {
-            record.over = true;
+    /// The job ended: what it asked for may be asked for anew. A pack file
+    /// that was another than the one looked at is looked at anew: what was
+    /// shown of it holds no longer.
+    pub(super) fn ended(&mut self, job: &JobView, cx: &mut Context<Self>) {
+        let Some(record) = self.records.get_mut(&job.id) else {
+            return;
+        };
+        // Said with every list of the jobs: the first time counts.
+        if std::mem::replace(&mut record.over, true) {
+            return;
+        }
+        let Source::Looked { file, .. } = &record.asked.source else {
+            return;
+        };
+        if !matches!(&job.state, JobState::Failed(error) if matches!(**error, Error::Changed { .. }))
+        {
+            return;
+        }
+        let file = file.clone();
+        record.draft.look = Look::Looking;
+        let chosen = self.chosen.as_mut();
+        if let Some(chosen) = chosen.filter(|chosen| chosen.file.as_ref() == Some(&file)) {
+            chosen.look = Look::Looking;
+            self.look(Source::File(file), cx);
         }
     }
 
@@ -296,10 +328,26 @@ impl PackForm {
         let Some(record) = self.records.get(&id) else {
             return;
         };
-        self.chosen = Some(record.draft.clone());
+        let mut chosen = record.draft.clone();
+        if matches!(chosen.look, Look::Looking)
+            && let Some(now) = self.chosen.as_ref().filter(|now| now.file == chosen.file)
+        {
+            // Looked at anew since: what the file is now, with what was typed.
+            chosen = Chosen {
+                name: chosen.name,
+                memory: chosen.memory,
+                ..now.clone()
+            };
+        }
+        let file = chosen.file.clone();
+        let unread = file.filter(|_| matches!(chosen.look, Look::Looking));
+        self.chosen = Some(chosen);
         self.asked += 1;
         self.looking = None;
         self.front = true;
+        if let Some(file) = unread {
+            self.look(Source::File(file), cx);
+        }
         cx.notify();
     }
 
@@ -314,6 +362,7 @@ impl PackForm {
             versions: Vec::new(),
             version: None,
             look: Look::Looking,
+            before: None,
             name: None,
             memory: None,
             kind: None,
@@ -372,7 +421,9 @@ impl PackForm {
         };
         let version = version.clone();
         chosen.version = Some(at);
-        chosen.look = Look::Looking;
+        if let Look::Read(pack, asked) = std::mem::replace(&mut chosen.look, Look::Looking) {
+            chosen.before = Some((pack, asked));
+        }
         self.asked += 1;
         self.look(Source::Modrinth { project, version }, cx);
     }
@@ -406,6 +457,7 @@ impl PackForm {
         let Some(chosen) = &mut self.chosen else {
             return;
         };
+        chosen.before = None;
         chosen.look = match found {
             Ok(Read::Pack(pack)) => Look::Read(Box::new(pack), false),
             Ok(Read::AskKind(pack)) => {
@@ -474,10 +526,9 @@ impl PackForm {
     /// The kind of the server that would be made.
     pub(crate) fn kind(&self) -> Option<ServerKind> {
         let chosen = self.chosen.as_ref()?;
-        match &chosen.look {
-            Look::Read(pack, false) => Some(pack.kind),
-            Look::Read(_, true) => chosen.kind,
-            _ => None,
+        match chosen.pack()? {
+            (pack, false) => Some(pack.kind),
+            (_, true) => chosen.kind,
         }
     }
 
@@ -537,9 +588,7 @@ impl PackForm {
     pub(crate) fn memory(&self) -> Option<u32> {
         let chosen = self.chosen.as_ref()?;
         let total = self.memory_total?;
-        let Look::Read(pack, _) = &chosen.look else {
-            return None;
-        };
+        let (pack, _) = chosen.pack()?;
         let proposed = || {
             let kind = self.kind().unwrap_or(ServerKind::Fabric);
             let half = total / 2 / MEMORY_STEP * MEMORY_STEP;
@@ -564,14 +613,21 @@ impl PackForm {
     /// only the user says yes to that.
     pub(crate) fn request(&self) -> Option<PackRequest> {
         let chosen = self.chosen.as_ref()?;
-        let Look::Read(_, asked) = &chosen.look else {
+        let Look::Read(pack, asked) = &chosen.look else {
             return None;
         };
         if self.name_error().is_some() {
             return None;
         }
         let source = match (&chosen.file, &chosen.project) {
-            (Some(file), _) => Source::File(file.clone()),
+            // The very file that was looked at, and no other.
+            (Some(file), _) => match pack.seen {
+                Some(sha512) => Source::Looked {
+                    file: file.clone(),
+                    sha512,
+                },
+                None => Source::File(file.clone()),
+            },
             (None, Some(project)) => Source::Modrinth {
                 project: project.clone(),
                 version: chosen.versions.get(chosen.version?)?.clone(),

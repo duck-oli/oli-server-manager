@@ -24,8 +24,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, Chip, IconName, Surface, button, choice_chips, dialog, moving_bar, progress_bar,
-    select, toast,
+    BtnStyle, Chip, IconName, Reveal, Surface, button, choice_chips, dialog, moving_bar,
+    progress_bar, reveal, select, toast,
     tokens::{StyledText as _, color, size, text},
 };
 
@@ -38,11 +38,12 @@ use crate::{
     pages::{
         add_server::{
             AddForm, BUILDS_LOADING, KINDS, LOADERS, NO_BUILDS, NO_VERSIONS, build_name,
-            builds_unread, description, forge_support, loader_name,
+            builds_unread, description, forge_support, loader_choice,
         },
         backup::text::format_backup_time,
         subject, toward,
     },
+    put_off::players_line,
     server_menu::{CHECKING, LEFT},
     shell::{kind_name, line},
 };
@@ -133,7 +134,7 @@ fn players_on(model: &AppModel, id: &str) -> Option<String> {
     }
     let item = model.servers().iter().find(|item| item.id == id)?;
     let online = item.view()?.overview.players.online;
-    (online > 0).then(|| format!("{online}명이 접속해 있습니다"))
+    players_line(online)
 }
 
 /// The button that goes on, which stops a server that is on.
@@ -432,24 +433,30 @@ impl SettingsPage {
         let title = format!("{core}{} 되돌릴까요?", toward(&undo.game));
         let said = format!("{core}{} 되돌렸습니다", toward(&undo.game));
         let when = format_backup_time(undo.at, SystemTime::now());
-        let back = format!(
-            "서버 전체가 {when}, 코어를 바꾸기 전으로 돌아갑니다. 그 뒤에 플레이한 내용은 사라집니다."
-        );
+        let back = format!("서버 전체가 {when}, 코어를 바꾸기 전으로 돌아갑니다.");
         let button_ = stops(&self.model, &server, "끄고 되돌리기", "되돌리기");
         let (model, of) = (self.model.clone(), server.clone());
         let done_model = self.model.clone();
         dialog(title)
             .body(move |_, cx| {
-                let mut said = vec![
-                    ("core-undo-back", back.clone()),
-                    ("core-undo-first", BACKUP_NOW.to_string()),
-                ];
+                let mut rest = vec![("core-undo-first", BACKUP_NOW.to_string())];
                 let model = model.read(cx);
                 let players = players_on(model, &of);
-                said.extend(players.map(|players| ("core-undo-players", players)));
+                // Among other sentences it ends as they do.
+                rest.extend(players.map(|players| ("core-undo-players", format!("{players}."))));
                 let why = unheld(model, &of);
-                said.extend(why.map(|why| ("core-unheld", why.to_string())));
-                lines(said)
+                rest.extend(why.map(|why| ("core-unheld", why.to_string())));
+                // What is lost stands apart from what is only so.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .child(lines(vec![("core-undo-back", back.clone())]))
+                    .child(warning(
+                        "core-undo-lost",
+                        "그 뒤에 플레이한 내용은 사라집니다.",
+                    ))
+                    .child(lines(rest))
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
                 let done = done_model.update(cx, |model, cx| {
@@ -866,8 +873,11 @@ impl CoreWindow {
             .on_select(move |ix, _, cx| {
                 form.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
             });
-        let support =
-            (chosen == ServerKind::Forge).then(|| forge_support("core-forge").justify_start());
+        let is_forge = chosen == ServerKind::Forge;
+        let support = reveal("core-forge-row", is_forge.then_some(()), |(), _, _| {
+            forge_support("core-forge").justify_start()
+        })
+        .gap(size::FORM_GAP);
         field(
             "종류",
             div()
@@ -875,29 +885,21 @@ impl CoreWindow {
                 .flex_col()
                 .gap(size::FORM_GAP)
                 .child(kinds)
-                .children(support),
+                .child(support),
         )
     }
 
-    fn loaders(&self, cx: &App) -> Option<Div> {
-        let form = self.form.read(cx);
-        let chosen = form.loader()?;
-        let chips = LOADERS
-            .iter()
-            .map(|loader| {
-                let name = format!("{} 로더", loader_name(*loader));
-                Chip::new(loader_name(*loader)).name(name)
-            })
-            .collect();
-        let selected = LOADERS.iter().position(|loader| *loader == chosen);
+    fn loaders(&self, cx: &App) -> Reveal<Option<usize>> {
+        let chosen = self.form.read(cx).loader();
+        let chosen = chosen.map(|chosen| LOADERS.iter().position(|loader| *loader == chosen));
         let to = self.form.clone();
-        let loaders = choice_chips("core-loaders", chips, selected)
-            .name("모드 로더")
-            .at_start()
-            .on_select(move |ix, _, cx| {
+        reveal("core-loaders-row", chosen, move |selected, _, _| {
+            let loaders = loader_choice("core-loaders", selected, move |ix, cx| {
                 to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
             });
-        Some(field("로더", loaders))
+            field("로더", loaders.at_start())
+        })
+        .gap(size::DIALOG_GAP)
     }
 
     fn versions(&self, cx: &App) -> Div {
@@ -1122,7 +1124,7 @@ impl Render for CoreWindow {
             .flex_col()
             .gap(size::DIALOG_GAP)
             .child(self.kinds(cx))
-            .children(self.loaders(cx))
+            .child(self.loaders(cx))
             .child(self.versions(cx))
             .child(self.builds(cx))
             .when(!warnings.is_empty(), |this| {

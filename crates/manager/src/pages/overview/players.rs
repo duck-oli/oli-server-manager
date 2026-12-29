@@ -132,6 +132,7 @@ impl Roster {
 
     pub(super) fn view(
         &self,
+        server: &str,
         state: &RunState,
         players: &Players,
         // What goes on with each of those who are named.
@@ -233,7 +234,9 @@ impl Roster {
                     .flex_none()
                     .mt(size::PLAYERS_BAR_ABOVE)
                     .mb(size::PLAYERS_BAR_BELOW)
-                    .child(progress_bar(fraction, spoken.into())),
+                    .child(
+                        progress_bar(fraction, spoken.into()).id(format!("players-bar-{server}")),
+                    ),
             )
             .child(
                 div()

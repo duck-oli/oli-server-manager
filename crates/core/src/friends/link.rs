@@ -463,7 +463,7 @@ impl Friends {
     }
 
     /// Drops who came to a server that is removed.
-    pub(super) fn forget_asked(&self, server: &str) -> Result<()> {
+    pub(crate) fn forget_asked(&self, server: &str) -> Result<()> {
         self.note(SystemTime::now(), |record| {
             record.drop_askers(|of, _| of == server)
         })

@@ -8,6 +8,7 @@ use mcsm_core::{
     schedule::{Clock as _, WindowsClock},
 };
 
+use super::find::modrinth_page;
 use crate::pages::{object, topic, toward, with};
 
 /// What a kind is called.
@@ -121,14 +122,16 @@ pub(super) fn subtitle(item: &Item, receiving: bool) -> Subtitle {
 /// Where Modrinth shows the project of this slug. A slug is told by a server on
 /// the internet, so only one that can be nothing but a name leads anywhere.
 pub(super) fn page_at(kind: Kind, slug: &str) -> Option<String> {
-    let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_".contains(letter);
-    let kind = match kind {
+    modrinth_page(section(kind), slug)
+}
+
+/// What Modrinth calls the pages of a kind.
+pub(super) fn section(kind: Kind) -> &'static str {
+    match kind {
         Kind::Mod => "mod",
         Kind::Plugin => "plugin",
         Kind::DataPack => "datapack",
-    };
-    (!slug.is_empty() && slug.chars().all(plain))
-        .then(|| format!("https://modrinth.com/{kind}/{slug}"))
+    }
 }
 
 /// Why it is asked before this is turned off or taken out. Nothing if it need
@@ -136,9 +139,9 @@ pub(super) fn page_at(kind: Kind, slug: &str) -> Option<String> {
 pub(super) fn reasons(item: &Item) -> Vec<String> {
     let needed = (!item.needed_by.is_empty())
         .then(|| format!("{}에 필요합니다.", item.needed_by.join(", ")));
-    let terrain = item
-        .makes_terrain
-        .then(|| "월드가 이어지지 않을 수 있습니다.".to_string());
+    // What is off has made none of the world yet.
+    let terrain =
+        (item.makes_terrain && item.on).then(|| "월드가 이어지지 않을 수 있습니다.".to_string());
     needed.into_iter().chain(terrain).collect()
 }
 

@@ -3,6 +3,8 @@
 //! the way back, and the keyboard. Against a backend that only remembers what
 //! it was asked.
 
+mod common;
+
 use std::{
     path::PathBuf,
     rc::Rc,
@@ -11,12 +13,14 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
-    PathPromptOptions, TestAppContext, VisualTestContext, Window, px, size,
+    PathPromptOptions, TestAppContext, VisualTestContext, Window,
+    base::actions::Confirm,
+    px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
     Error,
-    content::{ItemId, Kind, Looked, modrinth::What},
+    content::{Edit, ItemId, Kind, Looked, Sha512, modrinth::What},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
@@ -24,7 +28,7 @@ use mcsm_core::{
     web_files::WebFile,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Backend as _, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     explain, open_main_window,
 };
@@ -228,9 +232,14 @@ impl Run {
         self.answer(cx, "동의하고 만들기");
     }
 
-    /// Back to the form that adds a server.
+    /// Back to the modpacks of the page that adds a server, which opened from
+    /// anywhere else begins at a new server.
     fn to_form(&self, cx: &mut TestAppContext) {
         self.step(cx, |window, cx| window.click("add-server", cx));
+        // The step after a pack is chosen has no row of ways: it is there still.
+        if self.has(cx, "모드팩") {
+            self.click(cx, "모드팩");
+        }
     }
 
     fn update(&self, cx: &mut TestAppContext, button: &str) {
@@ -310,6 +319,7 @@ fn pack(name: &str, kind: ServerKind, game: &str, mods: usize, bytes: u64) -> Pa
         left_out: Vec::new(),
         players: None,
         curseforge: false,
+        seen: None,
     }
 }
 
@@ -449,6 +459,55 @@ fn a_file_of_my_pc_makes_a_server_or_says_why_not(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_pack_file_that_is_another_by_then_is_looked_at_anew(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let file = PathBuf::from("D:\\packs\\SkyVillage.mrpack");
+    let looked = |mods: usize, seen: u8| {
+        let mut pack = pack("Sky Village", ServerKind::Fabric, "1.21.1", mods, 1 << 20);
+        pack.seen = Some(Sha512([seen; 64]));
+        Ok(Read::Pack(pack))
+    };
+    run.backend.set_pack_read(looked(5, 1));
+    run.pick_file(cx, "D:\\packs\\SkyVillage.mrpack");
+    run.make(cx);
+    // What is asked for is the very file that was looked at.
+    let first = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        first.source,
+        Source::Looked {
+            file: file.clone(),
+            sha512: Sha512([1; 64]),
+        }
+    );
+
+    // Another by the time it is made: nothing is made, and it is looked at anew.
+    run.backend.set_pack_read(looked(9, 2));
+    let job = job_of(&run.backend);
+    let changed = Error::Changed {
+        name: "SkyVillage.mrpack".to_string(),
+    };
+    run.backend.fail_job(job, changed);
+    cx.run_until_parked();
+    assert_eq!(
+        run.backend.pack_looks().last(),
+        Some(&Source::File(file.clone()))
+    );
+    assert_eq!(run.backend.pack_looks().len(), 2);
+
+    run.click(cx, "고쳐서 다시 만들기");
+    assert!(run.shows(cx, "모드 9개"));
+    run.make(cx);
+    let second = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        second.source,
+        Source::Looked {
+            file,
+            sha512: Sha512([2; 64]),
+        }
+    );
+}
+
+#[gpui_kit::test]
 fn the_pack_is_one_row_and_its_mods_have_no_update_of_their_own(cx: &mut TestAppContext) {
     let run = contents(cx, DemoBackend::pack_mockup());
 
@@ -547,10 +606,9 @@ fn the_way_back_says_what_is_lost(cx: &mut TestAppContext) {
     run.click(cx, "모드팩 메뉴");
     run.click(cx, "1.8.4로 되돌리기");
     assert!(run.shows(cx, "1.8.4로 되돌릴까요?"));
-    assert!(run.shows(
-        cx,
-        "업데이트한 뒤 플레이한 내용이 사라집니다. 지금 상태는 먼저 백업합니다."
-    ));
+    // What is lost has a line of its own, which is written as a warning.
+    assert!(run.has(cx, "업데이트한 뒤 플레이한 내용이 사라집니다."));
+    assert!(run.has(cx, "지금 상태는 먼저 백업합니다."));
     run.answer(cx, "취소");
     assert!(run.backend.pack_undos().is_empty());
 
@@ -741,6 +799,10 @@ fn a_file_the_pack_brought_already_is_asked_about_by_its_name(cx: &mut TestAppCo
             fits: true,
             page: None,
             curseforge: false,
+            sha512: None,
+            has_sha512: None,
+            facts: Default::default(),
+            coming: None,
         },
     );
     let run = contents(cx, backend);
@@ -796,10 +858,10 @@ fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut Test
     let run = contents(cx, backend);
 
     run.open_kept(cx);
-    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(run.has(cx, "1.8.3 · config/old.toml 내 파일 보기"));
     assert!(run.shows(cx, "mine.jar.disabled"));
     assert!(
-        !run.has(cx, "mods/mine.jar.disabled 내 파일 보기"),
+        !run.has(cx, "1.8.3 · mods/mine.jar.disabled 내 파일 보기"),
         "a mod is not a text to read"
     );
     assert!(!run.shows(cx, "새것으로 바뀐 설정 파일"), "not all are");
@@ -820,6 +882,41 @@ fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut Test
     run.answer(cx, "휴지통으로 보내기");
     run.answer(cx, "휴지통으로 보내기");
     assert!(forgot(&run.backend));
+}
+
+#[gpui_kit::test]
+fn kept_files_that_are_others_by_then_are_asked_about_anew(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 1개를 휴지통으로 보낼까요?"));
+
+    // Another came while the question was up.
+    run.backend.set_pack_kept(
+        COBBLE,
+        &["1.8.3/config/old.toml", "1.8.3/config/other.toml"],
+    );
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_kept(COBBLE).len(), 2, "none is gone");
+    assert!(run.shows(cx, "보관한 내 파일 2개를 휴지통으로 보낼까요?"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert_eq!(run.backend.pack_kept(COBBLE), Vec::<String>::new());
+}
+
+#[gpui_kit::test]
+fn kept_files_stay_while_the_pack_is_updated(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    backend.hold_pack_updates();
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(!forgot(&run.backend));
 }
 
 #[gpui_kit::test]
@@ -844,19 +941,23 @@ fn the_menu_lists_every_kept_file_and_the_card_those_of_the_update(cx: &mut Test
     assert_eq!(said(&run, cx, "1.8.3"), 0);
     run.press(cx, "escape");
 
+    // Among all of them each line says which update it is of.
     run.open_kept(cx);
-    assert!(run.has(cx, "config/cobblemon/main.json 내 파일 보기"));
-    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
-    assert!(run.has(cx, "config/other.toml 내 파일 보기"));
-    assert_eq!(said(&run, cx, "1.8.4"), 1);
-    assert_eq!(said(&run, cx, "1.8.3"), 1);
-    assert!(!run.shows(cx, "1.8.3/config"), "not before each file");
+    for line in [
+        "1.8.4 · config/cobblemon/main.json",
+        "1.8.3 · config/old.toml",
+        "1.8.3 · config/other.toml",
+    ] {
+        assert_eq!(said(&run, cx, line), 1, "{line}");
+        assert!(run.has(cx, &format!("{line} 내 파일 보기")));
+    }
+    assert_eq!(said(&run, cx, "1.8.3"), 0, "no heading is needed");
     run.answer(cx, "휴지통으로 보내기");
     assert!(run.shows(cx, "보관한 내 파일 3개를 휴지통으로 보낼까요?"));
     run.answer(cx, "취소");
     // The file that is opened is the one of that pack.
     run.open_kept(cx);
-    run.click(cx, "config/old.toml 내 파일 보기");
+    run.click(cx, "1.8.3 · config/old.toml 내 파일 보기");
     let read = run.backend.calls();
     let is_it =
         |call: &Call| matches!(call, Call::ReadKept(_, name) if name == "1.8.3/config/old.toml");
@@ -1131,6 +1232,26 @@ fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn changes_that_are_others_by_then_are_not_dropped_unasked(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Lithium 켜기");
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다."));
+
+    // Another change is made while the question is up.
+    let other = ItemId::stand_in("mods/겨울도우미.jar");
+    let backend = run.backend.clone();
+    gpui_kit::block_on(backend.change_content(COBBLE, vec![Edit::Off(other)])).unwrap();
+    cx.run_until_parked();
+    run.answer(cx, "버리고 업데이트");
+    assert!(!dropped(&run.backend));
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 2개가 있습니다."));
+    run.answer(cx, "버리고 업데이트");
+    assert!(dropped(&run.backend));
+    assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+}
+
+#[gpui_kit::test]
 fn what_waits_is_asked_about_before_the_way_back_too(cx: &mut TestAppContext) {
     let run = contents(cx, DemoBackend::pack_mockup());
     run.update(cx, "끄고 업데이트");
@@ -1330,6 +1451,23 @@ fn downloaded(cx: &mut TestAppContext) -> Run {
 }
 
 #[gpui_kit::test]
+fn the_source_switch_is_at_the_end_of_the_head_and_stays_there(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let place = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, |window, _| window.find_by_label(name).bounds())
+    };
+    let before = ["Modrinth", "CurseForge"].map(|name| place(cx, name));
+    // In the row of the ways of adding, after the way to a file.
+    assert_eq!(before[1].center().y, place(cx, "새로 만들기").center().y);
+    assert!(place(cx, "파일로 만들기").right() < before[0].left());
+    for chosen in ["CurseForge", "Modrinth"] {
+        run.click(cx, chosen);
+        let now = ["Modrinth", "CurseForge"].map(|name| place(cx, name));
+        assert_eq!(now, before, "{chosen}");
+    }
+}
+
+#[gpui_kit::test]
 fn curseforge_has_only_the_way_to_its_modpacks(cx: &mut TestAppContext) {
     let run = finding(cx, DemoBackend::pack_mockup());
     assert!(run.has(cx, "모드팩 이름으로 찾기"));
@@ -1349,7 +1487,8 @@ fn curseforge_has_only_the_way_to_its_modpacks(cx: &mut TestAppContext) {
     run.click(cx, "Modrinth");
     assert!(run.has(cx, "모드팩 이름으로 찾기"));
     assert!(!run.has(cx, "CurseForge 열기"));
-    assert_eq!(run.backend.watching(), 0);
+    // What was waited for is waited for still.
+    assert_eq!(run.backend.watching(), 1);
 }
 
 #[gpui_kit::test]
@@ -1484,8 +1623,9 @@ fn a_pack_from_curseforge_is_chosen_with_the_keyboard_alone(cx: &mut TestAppCont
     let run = finding(cx, DemoBackend::pack_mockup());
     run.tab_to(cx, "Modrinth");
     run.press(cx, "right");
-    // The switch moved with the search box gone: the focus is on what is next.
-    assert!(run.focused(cx, "CurseForge 열기"));
+    // The switch stays where it is, and the focus with it.
+    assert!(run.focused(cx, "CurseForge"));
+    run.tab_to(cx, "CurseForge 열기");
     run.press(cx, "enter");
     assert_eq!(cx.opened_url().as_deref(), Some(PACKS_PAGE));
     run.backend.set_came(vec![server_pack()]);
@@ -1588,7 +1728,7 @@ fn a_file_laid_among_the_kept_ones_has_no_empty_heading(cx: &mut TestAppContext)
     run.open_kept(cx);
     // It stands a row below the last, with nothing between.
     let tops = run.step(cx, |window, _| {
-        ["a.toml", "b.toml", "loose.toml"].map(|file| {
+        ["1.8.3 · a.toml", "1.8.3 · b.toml", "loose.toml"].map(|file| {
             let button = window.find_by_label(&format!("{file} 내 파일 보기"));
             button.bounds().top()
         })
@@ -1630,4 +1770,193 @@ fn an_answer_of_an_earlier_question_does_not_count_for_a_new_one(cx: &mut TestAp
         run.answer(cx, "끄고 업데이트");
         assert_eq!(run.backend.pack_updates().len(), 2);
     }
+}
+
+#[gpui_kit::test]
+fn the_rows_of_a_pack_stay_while_another_version_of_it_is_read(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_pack_looks();
+    let run = finding(cx, backend);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    run.click(cx, "Cobblemon 고르기");
+    run.backend.release_pack_look(0);
+    cx.run_until_parked();
+    run.wait(cx, Duration::from_millis(300));
+    let form =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("pack-form").bounds());
+    let stands = form(cx);
+    run.choose(cx, "모드팩 버전", "1.8.3");
+    for _ in 0..4 {
+        run.wait(cx, Duration::from_millis(50));
+        assert_eq!(form(cx), stands);
+    }
+    assert!(run.shows(cx, "모드팩 파일을 읽는 중"));
+    assert_eq!(run.value(cx, "이름"), "Cobblemon");
+    assert!(run.disabled(cx, "서버 만들기"), "not known yet what of");
+    run.backend.release_pack_look(1);
+    cx.run_until_parked();
+    assert_eq!(form(cx), stands);
+    assert!(!run.disabled(cx, "서버 만들기"));
+}
+
+const EARLIER: &str = "이전 업데이트에서 보관한 파일도 함께 보냅니다.";
+
+#[gpui_kit::test]
+fn the_question_from_the_last_update_tells_of_older_files_and_shows_them(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.has(cx, EARLIER));
+    // An Enter that does not come from the button of the answer sends nothing
+    // away: here it is as the dialog itself gets it, where a screen reader can
+    // put the focus.
+    assert!(run.focused(cx, "취소"));
+    cx.executor().advance_clock(motion::ARM);
+    run.step(cx, |window, cx| {
+        window.dispatch_action(Box::new(Confirm { secondary: false }), cx)
+    });
+    assert!(!forgot(&run.backend));
+    assert!(run.has(cx, EARLIER), "the question stays");
+    run.answer(cx, "지울 파일 보기");
+    assert!(run.has(cx, "1.8.3 · config/old.toml 내 파일 보기"));
+    assert!(!forgot(&run.backend));
+
+    // From the list of all of them nothing more is to be told.
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(!run.has(cx, EARLIER));
+    assert!(!run.has(cx, "지울 파일 보기"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(forgot(&run.backend));
+}
+
+#[gpui_kit::test]
+fn the_question_tells_of_nothing_older_where_there_is_nothing(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 1개를 휴지통으로 보낼까요?"));
+    assert!(!run.has(cx, EARLIER));
+    assert!(!run.has(cx, "지울 파일 보기"));
+}
+
+#[gpui_kit::test]
+fn the_name_of_a_pack_that_was_found_opens_its_page_and_chooses_nothing(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Cobblemon Modrinth에서 보기");
+    let page = cx.opened_url().unwrap_or_default();
+    assert!(page.starts_with("https://modrinth.com/modpack/"), "{page}");
+    assert!(!run.has(cx, "목록으로"), "nothing was chosen");
+}
+
+#[gpui_kit::test]
+fn two_updates_that_set_aside_the_same_name_are_told_apart(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(
+        COBBLE,
+        &[
+            "1.8.2/config/main.json",
+            "1.8.2/mods/mine.jar",
+            "1.8.3/config/main.json",
+            "1.8.3/mods/mine.jar",
+        ],
+    );
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    let names = run.names(cx);
+    for line in [
+        "1.8.2 · config/main.json",
+        "1.8.3 · config/main.json",
+        "1.8.2 · mods/mine.jar",
+        "1.8.3 · mods/mine.jar",
+    ] {
+        let said = names.iter().filter(|name| *name == line).count();
+        assert_eq!(said, 1, "{line}: {names:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_question_to_bin_the_kept_files_has_a_blue_button(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.open_kept(cx);
+    run.answer(cx, "휴지통으로 보내기");
+    // It goes to the Recycle Bin, so it is no loss.
+    let blue = run.step(cx, |window, _| common::is_blue(window, "휴지통으로 보내기"));
+    assert!(blue);
+}
+
+#[gpui_kit::test]
+fn what_curseforge_has_going_stays_while_the_packs_of_modrinth_are_looked_at(
+    cx: &mut TestAppContext,
+) {
+    let run = downloaded(cx);
+    let card = "SkyVillage-Server-1.12.zip 고르기";
+    run.click(cx, "Modrinth");
+    assert_eq!(run.backend.watching(), 1);
+    assert!(!run.has(cx, card));
+    // A pack of Modrinth is chosen and given up: the focus is on the search.
+    run.click(cx, "Cobblemon 고르기");
+    run.click(cx, "목록으로");
+    assert!(run.focused(cx, "모드팩 이름으로 찾기"));
+    run.click(cx, "CurseForge");
+    assert!(run.has(cx, card));
+    assert_eq!(run.backend.watches_begun(), 1);
+
+    // Another way of adding ends it, whichever side is in front.
+    run.click(cx, "Modrinth");
+    run.click(cx, "새로 만들기");
+    assert_eq!(run.backend.watching(), 0);
+    run.click(cx, "모드팩");
+    run.click(cx, "CurseForge");
+    assert!(!run.has(cx, card));
+}
+
+#[gpui_kit::test]
+fn no_pack_can_be_chosen_once_other_words_stand_in_the_field(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let choose = "Cobblemon 고르기";
+    assert!(!run.disabled(cx, choose));
+    run.step(cx, |window, cx| {
+        let field = window.find_by_label("모드팩 이름으로 찾기");
+        let id = field.path().last().unwrap().clone();
+        window.click(id, cx);
+        window.input("factory", cx);
+    });
+    assert!(run.disabled(cx, choose));
+    run.click(cx, choose);
+    assert!(run.has(cx, "모드팩 이름으로 찾기"), "no form was opened");
+}
+
+#[gpui_kit::test]
+fn the_form_of_a_pack_follows_the_keyboard(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let mut both = pack("Both", ServerKind::NeoForge, "1.21.1", 2, 10 << 20);
+    both.inside.push(Inside {
+        at: "plugins/two.jar".to_string(),
+        entry: 1,
+        size: 10,
+    });
+    run.backend.set_pack_read(Ok(Read::AskKind(both)));
+    run.pick_file(cx, "D:\\packs\\Both-Server.zip");
+    run.click(cx, "Arclight");
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(600.)));
+    cx.run_until_parked();
+
+    // The rows do not all fit. The one the keyboard is in comes into view
+    // whole, not only its control: the note under "메모리" too.
+    run.tab_to(cx, "메모리");
+    let (form, note) = run.step(cx, |window, _| {
+        (
+            window.find("pack-form").bounds(),
+            window.find_by_label("이 PC는 16 GB입니다").bounds(),
+        )
+    });
+    assert!(note.bottom() <= form.bottom(), "{note:?} {form:?}");
 }

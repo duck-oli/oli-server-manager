@@ -10,8 +10,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    controls::{ClickHandler, Dot, expandable, focus_mark, keyed_focus, status_dot_sized, tip},
+    controls::{ClickHandler, Dot, expandable, focus_mark, keyed_focus, status_dot_sized},
     icons::{IconName, icon},
+    motion::{Glide, glide},
+    tips::{Tip, tipped},
     tokens::{self, StyledText as _, color, radius, size, text},
 };
 
@@ -27,6 +29,7 @@ pub struct ServerTile {
     in_folder: bool,
     dragged: bool,
     quiet: bool,
+    mark: Option<Glide>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -53,6 +56,7 @@ pub fn server_tile(
         in_folder: false,
         dragged: false,
         quiet: false,
+        mark: None,
         focus: None,
         on_click: None,
     }
@@ -80,6 +84,12 @@ impl ServerTile {
     /// Without the name under the mouse, while something is dragged over it.
     pub fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// The mark of the rail, from [`rail_mark`].
+    pub fn mark(mut self, mark: &Glide) -> Self {
+        self.mark = Some(mark.clone());
         self
     }
 
@@ -148,9 +158,17 @@ fn dot_on_ring(dot: Dot, behind: Rgba) -> Div {
         .child(status_dot_sized(dot, size::SERVER_DOT))
 }
 
+/// The mark of the chosen server or folder at the window's edge. It goes into
+/// the list of the tiles, before them.
+pub fn rail_mark(chosen: Option<SharedString>) -> Glide {
+    glide("rail-mark", chosen)
+        .color(color::TEXT)
+        .rounded_right(radius::RAIL_MARK)
+}
+
 /// A row of the rail: as wide as the rail, with the mark of the chosen one at
 /// the window's edge. `id` is that of the tile in it.
-fn row(id: &SharedString, height: Pixels, chosen: bool) -> Div {
+fn row(id: &SharedString, height: Pixels, chosen: bool, mark: Option<Glide>) -> Div {
     div()
         .relative()
         .w(size::RAIL)
@@ -159,18 +177,22 @@ fn row(id: &SharedString, height: Pixels, chosen: bool) -> Div {
         .flex()
         .justify_center()
         .when(chosen, |this| {
-            this.child(
-                div()
-                    .id(SharedString::from(format!("{id}-mark")))
-                    .test_support()
-                    .absolute()
-                    .left_0()
-                    .top((height - size::RAIL_MARK.1) / 2.)
-                    .w(size::RAIL_MARK.0)
-                    .h(size::RAIL_MARK.1)
+            let place = div()
+                .id(SharedString::from(format!("{id}-mark")))
+                .test_support()
+                .absolute()
+                .left_0()
+                .top((height - size::RAIL_MARK.1) / 2.)
+                .w(size::RAIL_MARK.0)
+                .h(size::RAIL_MARK.1);
+            this.child(match mark {
+                // Painted by the rail, which has it glide.
+                Some(mark) => mark.on(true, place),
+                None => place
                     .rounded_r(radius::RAIL_MARK)
-                    .bg(color::TEXT),
-            )
+                    .bg(color::TEXT)
+                    .into_any_element(),
+            })
         })
 }
 
@@ -180,21 +202,21 @@ impl RenderOnce for ServerTile {
         let focus = self
             .focus
             .unwrap_or_else(|| keyed_focus(&element, window, cx));
-        let name = self.name.clone();
-        let quiet = self.quiet;
+        let wanted = Tip {
+            name: self.name.clone(),
+            beside: true,
+            quiet: self.quiet,
+        };
         let behind = if self.in_folder {
             color::RAISED
         } else {
             color::RAIL
         };
-        let button = Button::new(element)
+        let button = Button::new(element.clone())
             .track_focus(&focus)
             .accessibility_label(self.name)
             // Windows offers no press of a button that is called selected.
             .when(self.selected, |this| this.aria_description("고른 서버"))
-            .when(!quiet, |this| {
-                this.tooltip(move |window, cx| tip(name.clone(), window, cx))
-            })
             .relative()
             .flex_none()
             .size(size::SERVER_TILE)
@@ -208,8 +230,9 @@ impl RenderOnce for ServerTile {
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
+        let button = tipped(button, &element, wanted, window, cx);
 
-        row(&self.id, size::SERVER_TILE, self.selected)
+        row(&self.id, size::SERVER_TILE, self.selected, self.mark)
             .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
             .child(
                 div()
@@ -241,6 +264,7 @@ pub struct FolderTile {
     chosen: bool,
     dragged: bool,
     quiet: bool,
+    mark: Option<Glide>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -265,6 +289,7 @@ pub fn folder_tile(
         chosen: false,
         dragged: false,
         quiet: false,
+        mark: None,
         focus: None,
         on_click: None,
     }
@@ -290,6 +315,12 @@ impl FolderTile {
 
     pub fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// The mark of the rail, from [`rail_mark`].
+    pub fn mark(mut self, mark: &Glide) -> Self {
+        self.mark = Some(mark.clone());
         self
     }
 
@@ -372,15 +403,16 @@ impl RenderOnce for FolderTile {
             .focus
             .unwrap_or_else(|| keyed_focus(&element, window, cx));
         let (open, height) = (self.open, head_height(self.open));
-        let tipped = self.tip.clone();
+        let wanted = Tip {
+            name: self.tip.clone(),
+            beside: true,
+            quiet: self.quiet,
+        };
         let handler = self.on_click;
-        let button = Button::new(element)
+        let button = Button::new(element.clone())
             .track_focus(&focus)
             .accessibility_label(self.name)
             .when(self.chosen, |this| this.aria_description("고른 서버"))
-            .when(!self.quiet, |this| {
-                this.tooltip(move |window, cx| tip(tipped.clone(), window, cx))
-            })
             .map(|this| match handler.clone() {
                 Some(handler) => expandable(this, open, move |window, cx| {
                     handler(&ClickEvent::default(), window, cx);
@@ -403,9 +435,10 @@ impl RenderOnce for FolderTile {
             .when_some(handler, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
+        let button = tipped(button, &element, wanted, window, cx);
         let dot = self.dot.filter(|_| !open);
 
-        row(&self.id, height, self.chosen)
+        row(&self.id, height, self.chosen, self.mark)
             .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
             .child(
                 div()

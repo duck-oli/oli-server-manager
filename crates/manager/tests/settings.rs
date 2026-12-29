@@ -682,6 +682,9 @@ fn search_covers_every_file(cx: &mut TestAppContext) {
 
     run.fill(cx, "설정 찾기", "qqqq");
     assert!(run.shows(cx, "찾는 설정이 없습니다"));
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    assert!(!run.shows(cx, "찾는 설정이 없습니다"));
+    run.fill(cx, "설정 찾기", "qqqq");
     // Escape gives the tab back.
     run.press(cx, "escape");
     assert!(!run.shows(cx, "찾는 설정이 없습니다"));
@@ -3625,6 +3628,7 @@ fn world(name: &str, in_use: bool) -> World {
     World {
         name: name.to_string(),
         folders: vec![name.to_string()],
+        ids: Vec::new(),
         in_use,
         last_played: None,
         version: None,
@@ -3657,6 +3661,11 @@ fn a_new_name_of_the_world_says_what_a_restart_does(cx: &mut TestAppContext) {
         "{:?}",
         run.names(cx)
     );
+    // Of a name that goes into a folder it is not known whether there is one.
+    for inside in ["worlds/season-2", "worlds\\season-2"] {
+        run.fill(cx, "월드 폴더 이름", inside);
+        assert!(!run.shows(cx, SAID), "{inside}: {:?}", run.names(cx));
+    }
     for same in ["world", ""] {
         run.fill(cx, "월드 폴더 이름", same);
         assert!(!run.shows(cx, SAID), "{same}: {:?}", run.names(cx));

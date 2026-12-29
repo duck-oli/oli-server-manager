@@ -4,7 +4,7 @@ use std::{f32::consts::TAU, rc::Rc, time::Instant};
 
 use gpui_kit::{
     App, Bounds, ClickEvent, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    Path, PathBuilder, Pixels, Point, RenderOnce, Role, SharedString,
+    Path, PathBuilder, Pixels, Point, RenderOnce, Rgba, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::{Button, Selectable, Transition, transition},
     canvas, div, point,
@@ -13,8 +13,10 @@ use gpui_kit::{
 
 use crate::{
     bar::part_of_one,
-    controls::{ClickHandler, Dot, HOVER, focus_mark, keyed_focus, status_dot, tip},
+    controls::{ClickHandler, Dot, HOVER, focus_mark, keyed_focus, status_dot},
     icons::{IconName, icon},
+    motion::slowing,
+    tips::{Tip, tipped},
     tokens::{color, motion, radius, size},
 };
 
@@ -113,6 +115,7 @@ impl ProgressRing {
     }
 
     /// `Dot::New` when everything arrived, `Dot::Fail` when something failed.
+    /// It is not shown while there is a ring.
     pub fn dot(mut self, dot: Option<Dot>) -> Self {
         self.dot = dot;
         self
@@ -150,18 +153,25 @@ impl RenderOnce for ProgressRing {
             sweep: transition(
                 (self.id.clone(), "sweep"),
                 arc.sweep,
-                Transition::new(motion::QUICK).ease(|t| t),
+                Transition::new(motion::MOVE).easing(slowing()),
                 window,
                 cx,
             ),
             ..arc
         });
         let lit = arc.is_some() || self.selected;
+        // The dot would lie on the ring: it waits until that is gone.
+        let dot = self.dot.filter(|_| arc.is_none());
+        // Selected is while its list is open.
+        let wanted = Tip {
+            name: name.clone(),
+            beside: true,
+            quiet: self.selected,
+        };
 
-        Button::new(self.id)
+        let button = Button::new(self.id.clone())
             .track_focus(&focus)
-            .accessibility_label(name.clone())
-            .tooltip(move |window, cx| tip(name.clone(), window, cx))
+            .accessibility_label(name)
             .group(HOVER)
             .relative()
             .size(size::ICON_BUTTON_LARGE)
@@ -180,6 +190,7 @@ impl RenderOnce for ProgressRing {
                                 arc,
                                 size::RING + size::RING_LINE,
                                 size::RING_LINE,
+                                [color::BAR, color::OVER],
                                 window,
                             )
                         },
@@ -197,7 +208,7 @@ impl RenderOnce for ProgressRing {
                 )
                 .group_hover(HOVER, |style| style.text_color(color::TEXT)),
             )
-            .children(self.dot.map(|dot| {
+            .children(dot.map(|dot| {
                 div()
                     .absolute()
                     .top(size::RING_DOT_INSET)
@@ -207,32 +218,47 @@ impl RenderOnce for ProgressRing {
             .children(focus_mark(&focus, radius::SERVER, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        tipped(button, &self.id, wanted, window, cx)
     }
 }
 
 /// A small ring that turns, for a button whose work is under way. Where
 /// animations are turned off it stands still.
 pub fn spinner() -> impl IntoElement {
-    Spinner
+    Spinner::default()
 }
 
 #[derive(IntoElement)]
-struct Spinner;
+struct Spinner {
+    side: Pixels,
+    /// The filled part and what it fills.
+    colors: [Rgba; 2],
+}
+
+impl Default for Spinner {
+    fn default() -> Self {
+        Self {
+            side: size::SPINNER,
+            colors: [color::BAR, color::OVER],
+        }
+    }
+}
 
 impl RenderOnce for Spinner {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let arc = ring_arc(RingState::Unknown, window, cx);
+        let Self { side, colors } = self;
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 if let Some(arc) = arc {
-                    paint(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
+                    paint(bounds, arc, side, size::SPINNER_LINE, colors, window);
                 }
             },
         )
         .flex_none()
-        .size(size::SPINNER)
+        .size(side)
     }
 }
 
@@ -242,6 +268,7 @@ impl RenderOnce for Spinner {
 pub struct Turning {
     id: ElementId,
     name: SharedString,
+    spinner: Spinner,
 }
 
 /// `name` says what goes on.
@@ -249,6 +276,18 @@ pub fn turning(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Turni
     Turning {
         id: id.into(),
         name: name.into(),
+        spinner: Spinner::default(),
+    }
+}
+
+impl Turning {
+    /// On a button: `side` wide and in the color of its words.
+    pub(crate) fn on_button(mut self, side: Pixels, front: Rgba) -> Self {
+        self.spinner = Spinner {
+            side,
+            colors: [front, color::track(front)],
+        };
+        self
     }
 }
 
@@ -260,18 +299,25 @@ impl RenderOnce for Turning {
             .role(Role::ProgressIndicator)
             .aria_label(self.name)
             .flex_none()
-            .size(size::SPINNER)
-            .child(spinner())
+            .size(self.spinner.side)
+            .child(self.spinner)
     }
 }
 
 /// The empty ring and on it the filled part, `side` wide with the line.
-fn paint(bounds: Bounds<Pixels>, arc: RingArc, side: Pixels, line: Pixels, window: &mut Window) {
+fn paint(
+    bounds: Bounds<Pixels>,
+    arc: RingArc,
+    side: Pixels,
+    line: Pixels,
+    [filled, empty]: [Rgba; 2],
+    window: &mut Window,
+) {
     let full = RingArc {
         start: 0.,
         sweep: 1.,
     };
-    for (arc, color) in [(full, color::OVER), (arc, color::BAR)] {
+    for (arc, color) in [(full, empty), (arc, filled)] {
         if let Some(path) = arc_path(bounds.center(), arc, side, line) {
             window.paint_path(path, color);
         }

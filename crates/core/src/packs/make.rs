@@ -233,6 +233,16 @@ impl Making<'_> {
                 let file = file.clone();
                 return self.blocking(move || open_file(hold(&file)?, &file)).await;
             }
+            Source::Looked { file, sha512 } => {
+                let (file, sha512, cancel) = (file.clone(), *sha512, self.cancel.clone());
+                return self
+                    .blocking(move || {
+                        let mut held = hold(&file)?;
+                        check_looked(&mut held, &file, sha512, &cancel)?;
+                        open_file(held, &file)
+                    })
+                    .await;
+            }
             Source::Modrinth { version, .. } => version,
         };
         let contents = &self.with.contents;
@@ -286,7 +296,7 @@ impl Making<'_> {
         // What it is called, and whether it has to be an `.mrpack`: in the
         // cache it is named by its hash.
         let (name, mrpack) = match &self.req.source {
-            Source::File(file) => {
+            Source::File(file) | Source::Looked { file, .. } => {
                 let ending = file.extension();
                 let mrpack = ending.is_some_and(|ending| ending.eq_ignore_ascii_case("mrpack"));
                 (file.clone(), mrpack)
@@ -496,7 +506,7 @@ impl Making<'_> {
                 Some(version.id.clone()),
                 Some(version.number.clone()),
             ),
-            Source::File(_) => (None, None, pack.version.clone()),
+            Source::File(_) | Source::Looked { .. } => (None, None, pack.version.clone()),
         };
         let source = &self.req.source;
         let curseforge = curseforge_mods(pack, source, &files, Default::default());
@@ -790,6 +800,23 @@ fn broke_off() -> Error {
         path: PathBuf::new(),
         source: io::Error::other("making a server of a modpack broke off"),
     }
+}
+
+/// Fails if the pack file that is held is not the one of this hash: the one
+/// that the user was shown, and said yes to.
+pub(super) fn check_looked(
+    held: &mut File,
+    file: &Path,
+    sha512: Sha512,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if sha512_of(held, file, cancel)? != sha512 {
+        let name = file.file_name().unwrap_or_default();
+        return Err(Error::Changed {
+            name: name.to_string_lossy().into_owned(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

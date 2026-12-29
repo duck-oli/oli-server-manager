@@ -238,7 +238,15 @@ fn what_the_user_is_at_is_waited_for(cx: &mut TestAppContext) {
     let run = launch(cx, with_update());
     run.click(cx, DOT);
     run.click(cx, "업데이트");
-    for page in [Page::Files, Page::Settings, Page::AddServer] {
+    for page in [
+        Page::Files,
+        Page::Settings,
+        Page::AddServer,
+        // Their windows hold what is typed and chosen.
+        Page::Content,
+        Page::Users,
+        Page::Connection,
+    ] {
         run.open(cx, page);
         run.pass(cx, LONG);
         assert!(!run.left(), "{page:?}");
@@ -413,4 +421,26 @@ fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
     assert!(run.has(cx, "새 버전으로 바꿨습니다. 가장 새 버전입니다"));
     tell(cx, Origin::Failed);
     assert!(run.has(cx, "업데이트하지 못했습니다"));
+}
+
+/// Whatever is typed or chosen in a window of the app would go with it.
+#[gpui_kit::test]
+fn the_app_does_not_end_for_its_update_while_a_window_of_it_is_open(cx: &mut TestAppContext) {
+    for page in [Page::Home, Page::Schedule, Page::Backup] {
+        let run = launch(cx, with_update());
+        run.click(cx, DOT);
+        run.click(cx, "업데이트");
+        run.open(cx, page);
+        run.step(cx, |window, cx| {
+            mcsm_ui::dialog("언제").cancel_first().open(window, cx)
+        });
+        run.pass(cx, LONG);
+        assert!(!run.left(), "{page:?}");
+        let held = cx.read(|cx| run.model.read(cx).holds_update(cx));
+        assert_eq!(held, Some("열린 창을 닫으면 바꿉니다"), "{page:?}");
+
+        run.click(cx, "취소");
+        run.pass(cx, LONG);
+        assert!(run.left(), "{page:?}");
+    }
 }

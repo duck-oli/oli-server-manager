@@ -46,9 +46,23 @@ pub(crate) enum SchedulePatch {
     SetOn(bool),
     SetOnlyRunning(bool),
     AddStep(Step),
-    SetStep { index: usize, step: Step },
+    SetStep {
+        index: usize,
+        step: Step,
+    },
     RemoveStep(usize),
-    MoveStep { from: usize, to: usize },
+    MoveStep {
+        from: usize,
+        to: usize,
+    },
+    /// Puts a step that was taken out back in its place, and switches on again
+    /// what went off with it.
+    RestoreStep {
+        index: usize,
+        step: Step,
+        on: bool,
+        only_running: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +121,10 @@ impl SchedulePatch {
                     schedule.steps.insert(*to, step);
                 }
             }
+            SchedulePatch::RestoreStep { index, step, .. } => {
+                let index = (*index).min(schedule.steps.len());
+                schedule.steps.insert(index, step.clone());
+            }
         }
         let is_first_start = matches!(
             schedule.steps.first(),
@@ -119,6 +137,14 @@ impl SchedulePatch {
         }
         if schedule.steps.is_empty() {
             schedule.on = false;
+        }
+        // Back as it was: nothing follows from the step's return.
+        if let SchedulePatch::RestoreStep {
+            on, only_running, ..
+        } = self
+        {
+            schedule.on = *on;
+            schedule.only_running = *only_running;
         }
     }
 }
@@ -167,6 +193,8 @@ pub(super) struct ScheduleState {
     confirmed: HashMap<String, Plans>,
     /// Queued ops not yet confirmed by the backend, oldest first, per server.
     pending: HashMap<String, VecDeque<ScheduleOp>>,
+    /// How many ops of each server were ever queued.
+    begun: HashMap<String, u64>,
     /// Active drain task per server while `pending` is non-empty.
     draining: HashMap<String, Task<()>>,
     /// The plans of the backups that are not written yet, oldest first, per
@@ -577,6 +605,11 @@ impl AppModel {
         dropped.map(|(number, server, id)| (*number, server.as_str(), id.as_str()))
     }
 
+    /// How many changes of the schedules of a server were ever begun.
+    pub(crate) fn schedules_begun(&self, id: &str) -> u64 {
+        self.schedules.begun.get(id).copied().unwrap_or_default()
+    }
+
     pub fn add_schedule(&mut self, id: &str, template: Template, cx: &mut Context<Self>) {
         self.enqueue_schedule_op(id, ScheduleOp::Add(template), cx);
     }
@@ -608,6 +641,7 @@ impl AppModel {
         }
         // Any earlier read in flight is now stale.
         *self.schedules.asked.entry(id.to_string()).or_default() += 1;
+        *self.schedules.begun.entry(id.to_string()).or_default() += 1;
 
         self.schedules
             .pending

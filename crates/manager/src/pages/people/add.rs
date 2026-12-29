@@ -1,7 +1,7 @@
 //! What adds to the lists and gives rights: the button beside the tabs, the
-//! window it opens for a name, and the question before OP is given to someone of
-//! a line. A name that is typed is always looked up: the account has the
-//! number, and also its own way of writing the name.
+//! window it opens for a name, and the question before OP is given, to someone
+//! of a line or to a name that was typed. A name that is typed is always looked
+//! up: the account has the number, and also its own way of writing the name.
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
@@ -156,10 +156,28 @@ fn open_add(
             answered.update(cx, |asked, cx| {
                 let name = window::typed(&asked.what.name, cx);
                 let (allow, op) = (asked.what.allow, asked.what.op);
-                if asked.answer(ADD, asked.what.ready(cx), cx).1 {
+                if !asked.answer(ADD, asked.what.ready(cx), cx).1 {
+                    return;
+                }
+                if !op {
                     let act = move |who| Act::Add { who, allow, op };
                     asked.look_up(name, None, act, window, cx);
+                    return;
                 }
+                // OP is asked about first, by the account's own name, in the
+                // place of this window.
+                let then = move |who,
+                                 asked: &mut Asked<Add>,
+                                 window: &mut Window,
+                                 cx: &mut Context<Asked<Add>>| {
+                    let (model, server) = (asked.model.clone(), asked.server.clone());
+                    asked.close(window, cx);
+                    let what = Op::Typed { who, allow };
+                    window.defer(cx, move |window, cx| {
+                        open_op(&model, &server, what, window, cx);
+                    });
+                };
+                asked.look_up_then(name, None, then, window, cx);
             });
             // It closes itself once the account is there.
             false
@@ -171,10 +189,25 @@ fn open_add(
 }
 
 /// The question before someone is made an operator.
-struct Op {
-    name: String,
-    /// Where the number of the line can be trusted: else the name is looked up.
-    known: Option<Account>,
+enum Op {
+    /// Someone of a line, whose account is `known` where the number of the
+    /// line can be trusted: else the name is looked up.
+    Line {
+        name: String,
+        known: Option<Account>,
+    },
+    /// The account that was found for a name that was typed, which may be put
+    /// on the whitelist along with it.
+    Typed { who: Account, allow: bool },
+}
+
+impl Op {
+    fn name(&self) -> &str {
+        match self {
+            Op::Line { name, .. } => name,
+            Op::Typed { who, .. } => &who.name,
+        }
+    }
 }
 
 impl Question for Op {
@@ -183,10 +216,11 @@ impl Question for Op {
             .flex()
             .flex_col()
             .gap(size::DIALOG_GAP)
-            .child(div().text_color(color::DIM).child(line(
-                "people-op-text",
-                "서버의 모든 명령어를 쓸 수 있습니다.",
-            )))
+            .child(
+                div()
+                    .text_color(color::DIM)
+                    .child(line("people-op-text", "관리자 명령어를 쓸 수 있습니다.")),
+            )
             .children(asked.unfound.clone().map(|why| {
                 div()
                     .text_color(color::FAIL)
@@ -206,26 +240,40 @@ pub(super) fn ask_op(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let what = Op {
-        name: name.to_string(),
-        known,
-    };
+    let name = name.to_string();
+    open_op(model, server, Op::Line { name, known }, window, cx);
+}
+
+fn open_op(model: &Entity<AppModel>, server: &str, what: Op, window: &mut Window, cx: &mut App) {
+    let title = format!("{}에게 OP를 줄까요?", what.name());
     let asked = window::asked(model, server, what, window, cx);
     let (state, answered) = (asked.clone(), asked.clone());
-    let dialog = dialog(format!("{name}에게 OP를 줄까요?"))
-        .cancel_first()
-        .checked_action(
-            move |cx| state.read(cx).answer(GIVE, true, cx),
-            BtnStyle::Primary,
-            move |window, cx| {
-                answered.update(cx, |asked, cx| {
-                    let (name, row) = (asked.what.name.clone(), asked.what.known.clone());
+    let dialog = dialog(title).cancel_first().checked_action(
+        move |cx| state.read(cx).answer(GIVE, true, cx),
+        BtnStyle::Primary,
+        move |window, cx| {
+            answered.update(cx, |asked, cx| match &asked.what {
+                Op::Line { name, known } => {
+                    let (name, row) = (name.clone(), known.clone());
                     asked.look_up(name, row, Act::Op, window, cx);
-                });
-                // It closes itself once the account is there.
-                false
-            },
-        );
+                }
+                Op::Typed { who, allow } => {
+                    let (who, allow) = (who.clone(), *allow);
+                    asked.change(
+                        Act::Add {
+                            who,
+                            allow,
+                            op: true,
+                        },
+                        cx,
+                    );
+                    asked.close(window, cx);
+                }
+            });
+            // It closes itself once it is done.
+            false
+        },
+    );
     window::open(asked, dialog, window, cx);
 }
 

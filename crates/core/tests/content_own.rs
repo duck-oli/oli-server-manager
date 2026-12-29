@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mcsm_core::Error;
+use mcsm_core::content::facts::facts_of;
 use mcsm_core::content::modrinth::Modrinth;
 use mcsm_core::content::{Contents, Kind, Looked, OnBytes, Own};
 use mcsm_core::http::Http;
@@ -171,6 +172,10 @@ fn hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn sha512(bytes: &[u8]) -> mcsm_core::content::Sha512 {
+    mcsm_core::content::Sha512(Sha512::digest(bytes).into())
+}
+
 /// A version as Modrinth gives it.
 fn version(project: &str, number: &str, loaders: &[&str], environment: &str) -> Value {
     json!({
@@ -274,6 +279,10 @@ async fn a_file_goes_to_the_folder_of_its_kind() {
             fits: true,
             page: None,
             curseforge: false,
+            sha512: Some(sha512(&plugin("Essentials", "2.21.0"))),
+            has_sha512: None,
+            facts: facts_of(&chosen).unwrap(),
+            coming: None,
         }
     );
     // It stays where it is, and nothing is put anywhere.
@@ -984,4 +993,92 @@ async fn a_server_that_is_not_listed_takes_nothing() {
         matches!(refused, Err(Error::UnknownServer(_))),
         "{refused:?}"
     );
+}
+
+/// A plugin with a file in it that is stored as it is, of which `broken` turns
+/// one byte, so that it does not fit its checksum.
+fn plugin_with_a_file(broken: bool) -> Vec<u8> {
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("plugin.yml", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"name: A\nversion: 1\n").unwrap();
+    zip.start_file("a/Main.class", stored).unwrap();
+    zip.write_all(b"the program of the plugin").unwrap();
+    let mut bytes = zip.finish().unwrap().into_inner();
+    if broken {
+        let at = bytes.windows(7).position(|part| part == b"program");
+        bytes[at.unwrap()] ^= 1;
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn a_jar_that_is_broken_inside_is_refused() {
+    let server = MockServer::start().await;
+    serves(&server, "/a.jar", bytes(plugin_with_a_file(true))).await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    let chosen = world.chosen("a.jar", &plugin_with_a_file(true));
+    let address = format!("{}/a.jar", server.uri());
+    for own in [Own::File(chosen), Own::Url(address)] {
+        let refused = world.look(own).await;
+        assert!(
+            matches!(&refused, Err(Error::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData),
+            "{refused:?}"
+        );
+    }
+    assert!(world.cached().is_empty());
+    let whole = world.file("b.jar", &plugin_with_a_file(false)).await;
+    assert_eq!(whole.title, "A");
+}
+
+#[tokio::test]
+async fn a_look_tells_by_what_the_change_knows_both_files() {
+    let world = World::new(ServerKind::Fabric, NOWHERE);
+    let old = fabric_mod("Sodium", "1");
+    world.put("mods/sodium-1.jar", &old);
+    let new = fabric_mod("Sodium", "2");
+    let looked = world.file("sodium-2.jar", &new).await;
+    assert_eq!(looked.sha512, Some(sha512(&new)));
+    assert_eq!(looked.has_sha512, Some(sha512(&old)));
+    assert_eq!(looked.facts.id.as_deref(), Some("sodium"));
+}
+
+#[tokio::test]
+async fn a_download_that_is_looked_at_again_keeps_its_name() {
+    let server = MockServer::start().await;
+    serves(&server, "/a.jar", bytes(plugin("A", "1"))).await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    let address = format!("{}/a.jar", server.uri());
+    let looked = world.look(Own::Url(address)).await.unwrap();
+    let again = Own::Downloaded {
+        file: looked.from.clone(),
+        name: looked.name.clone(),
+    };
+    assert_eq!(world.look(again).await.unwrap(), looked);
+}
+
+#[tokio::test]
+async fn a_download_goes_from_the_cache_after_thirty_days() {
+    let server = MockServer::start().await;
+    serves(&server, "/a.jar", bytes(plugin("A", "1"))).await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    let address = format!("{}/a.jar", server.uri());
+    let looked = world.look(Own::Url(address)).await.unwrap();
+    // As an earlier version of the app named what it fetched, too.
+    let earlier = looked
+        .from
+        .with_file_name("own-0123456789abcdef0123456789abcdef");
+    fs::copy(&looked.from, &earlier).unwrap();
+    world.contents.expire();
+    assert_eq!(world.cached().len(), 2);
+
+    let then = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    for file in world.cached() {
+        let opened = fs::OpenOptions::new().write(true).open(file).unwrap();
+        opened.set_modified(then).unwrap();
+    }
+    world.contents.expire();
+    assert_eq!(world.cached(), Vec::<PathBuf>::new());
 }

@@ -6,22 +6,23 @@ use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, Image,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
     div, img, prelude::FluentBuilder as _,
 };
 use mcsm_core::{layout::Item, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, button, card, focus_mark, icon, icon_button,
-    keyed_focus, segmented, status_dot, text_input,
+    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, focus_mark,
+    icon, icon_button, keyed_focus, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
-    with_scrollbar,
+    with_margin_scrollbar,
 };
 
 use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem, WAITS, Wanted},
-    pages::settings::AskFirst,
+    pages::{clearing, nothing_found, settings::AskFirst},
+    put_off,
     server_menu::{
         Ended, MenuAt, NameField, Named, Open, Rename, Side, ask_delete, group_menu, menu_area,
         name_field, server_menu,
@@ -691,17 +692,15 @@ impl HomePage {
         .disabled(disabled)
         .turns(waits, WAITS)
         .when_some(reason, |btn, reason| btn.reason(reason))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            action_model.update(cx, |model, cx| {
-                if is_start {
-                    model.press_start(&action_server_id, cx);
-                } else if is_force {
-                    model.ask_left(&action_server_id, cx);
-                } else {
-                    model.stop(&action_server_id, cx);
-                }
-            });
+            if is_start {
+                action_model.update(cx, |model, cx| model.press_start(&action_server_id, cx));
+            } else if is_force {
+                action_model.update(cx, |model, cx| model.ask_left(&action_server_id, cx));
+            } else {
+                put_off::stop(&action_model, &action_server_id, window, cx);
+            }
         });
 
         let menu = self.menu_of(&id, cx);
@@ -867,16 +866,15 @@ impl Render for HomePage {
                 }),
             );
 
+        let arrived = arriving("home-filtered", self.only_running, window, cx);
         let sections = self.sections(cx);
         let content: AnyElement = if sections.is_empty() {
-            div()
-                .w_full()
-                .py(size::HOME_EMPTY_PAD_Y)
-                .flex()
-                .justify_center()
-                .text_color(color::DIM)
-                .child(line("home-empty", "찾는 서버가 없습니다"))
-                .into_any_element()
+            nothing_found(
+                "home-empty",
+                "찾는 서버가 없습니다",
+                clearing(&self.search, cx),
+            )
+            .into_any_element()
         } else {
             let items: Vec<AnyElement> =
                 sections
@@ -903,6 +901,7 @@ impl Render for HomePage {
 
             let list = div()
                 .id("home-list")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -912,7 +911,7 @@ impl Render for HomePage {
                 .gap(size::CARD_GAP)
                 .children(items);
 
-            with_scrollbar(list, "home-scroll", &self.scroll, Pixels::ZERO)
+            with_margin_scrollbar(list, "home-scroll", &self.scroll)
                 .flex_1()
                 .min_h_0()
                 .into_any_element()
@@ -924,6 +923,14 @@ impl Render for HomePage {
             .flex()
             .flex_col()
             .child(search_bar)
-            .child(content)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .risen(arrived, size::ARRIVE)
+                    .child(content),
+            )
     }
 }

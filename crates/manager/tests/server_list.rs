@@ -699,6 +699,10 @@ fn home_finds_by_name_kind_and_version(cx: &mut TestAppContext) {
     search("없는서버", cx);
     assert!(run.shows(cx, "찾는 서버가 없습니다"));
     assert!(!run.has_row(cx, "s1"));
+    // The way out of it stands with the words.
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    assert!(run.has_row(cx, "s1"));
+    assert!(!run.shows(cx, "찾는 서버가 없습니다"));
 }
 
 #[gpui_kit::test]
@@ -876,7 +880,7 @@ fn a_row_starts_and_stops_its_own_server(cx: &mut TestAppContext) {
     run.click(cx, "둘 켜기");
     assert_eq!(
         run.title(cx).as_deref(),
-        Some("'둘' · 메모리가 부족한데 그래도 켤까요?")
+        Some("메모리가 부족한데 '둘'을 켤까요?")
     );
     run.click(cx, "그래도 켜기");
     assert!(run.backend.calls().contains(&Call::Start("b".into(), true)));
@@ -1438,7 +1442,7 @@ fn the_menu_copies_the_address_opens_the_folder_and_moves_between_folders(cx: &m
     run.click_id(cx, "menu-address");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("192.168.0.12:25565"));
-    assert!(run.shows(cx, "복사했습니다"));
+    assert!(run.shows(cx, "같은 네트워크 주소를 복사했습니다"));
 
     run.right_click(cx, "home-row-b");
     run.click_id(cx, "menu-explorer");
@@ -2225,6 +2229,43 @@ fn the_mark_is_on_the_folder_that_hides_the_chosen_server(cx: &mut TestAppContex
     assert!(!run.has_id(cx, "server-c-mark"));
     run.click_id(cx, "folder-g");
     assert!(!run.has_id(cx, "folder-g-mark"));
+}
+
+#[gpui_kit::test]
+fn a_folder_opens_what_is_below_glides_and_its_servers_can_be_pressed(cx: &mut TestAppContext) {
+    let backend = rowed(&[("g", "지난 시즌", false, &["b", "c"]), alone("a")]);
+    let run = launch(cx, backend);
+    let closed = run.bounds(cx, "server-a");
+    run.click_id(cx, "folder-g");
+    let (open, inside) = (run.bounds(cx, "server-a"), run.bounds(cx, "server-c"));
+    run.click_id(cx, "folder-g");
+    assert_eq!(run.bounds(cx, "server-a"), closed);
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let wait = |cx: &mut TestAppContext, ms| {
+        let passed = std::time::Duration::from_millis(ms);
+        cx.executor().advance_clock(passed);
+        cx.run_until_parked();
+    };
+    run.click_id(cx, "folder-g");
+    wait(cx, 60);
+    let between = run.bounds(cx, "server-a").top();
+    assert!(
+        between > closed.top() && between < open.top(),
+        "{between:?}"
+    );
+    run.click_id(cx, "server-b");
+    assert!(run.has_id(cx, "server-b-mark"), "chosen on its way");
+    wait(cx, 200);
+    assert_eq!(run.bounds(cx, "server-a"), open);
+    assert_eq!(run.bounds(cx, "server-c"), inside);
+
+    run.click_id(cx, "folder-g");
+    wait(cx, 60);
+    assert!(run.has_id(cx, "server-c"), "seen going");
+    wait(cx, 120);
+    assert!(!run.has_id(cx, "server-c"));
+    assert_eq!(run.bounds(cx, "server-a"), closed);
 }
 
 #[gpui_kit::test]

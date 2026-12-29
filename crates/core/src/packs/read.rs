@@ -17,6 +17,7 @@ use super::archive::{
     Listed, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Names, Zip, check_place, extract, extract_new, list,
     open, put, read_entry,
 };
+use super::controls::{is_watched, opens_the_server};
 use super::players::is_for_servers;
 use super::tell::tell;
 use super::{Inside, Pack, PackFile, Players, PlayersFile, Read};
@@ -155,10 +156,12 @@ pub(super) fn unpack_from(
 /// what the server is started from.
 pub(crate) fn is_refused(at: &str) -> bool {
     /// Right in the server folder, with all that is in it.
-    const ROOT: [&str; 17] = [
+    const ROOT: [&str; 18] = [
         "EULA.TXT",
         "OPS.JSON",
         "OPS.TXT",
+        // What everyone may do, the commands of an operator too.
+        "PERMISSIONS.YML",
         "WHITELIST.JSON",
         "WHITE-LIST.TXT",
         "SERVER.JSON",
@@ -318,12 +321,26 @@ impl Gathered {
         self.left_out.insert(named.to_string());
     }
 
-    fn lay(&mut self, at: &str, entry: &Listed) -> Result<()> {
+    fn lay(&mut self, zip: &mut Zip, at: &str, entry: &Listed) -> Result<()> {
         if !self.take(at)? {
             return Ok(());
         }
         if is_settings(at) && entry.size > MAX_SETTINGS {
             return Err(Error::BadPack);
+        }
+        if is_watched(at) {
+            // One that is longer than any settings file cannot be looked at.
+            let harmless = entry.size <= MAX_SETTINGS && {
+                let bytes = read_entry(zip, entry.index, entry.size, MAX_SETTINGS)?;
+                !opens_the_server(at, &bytes)
+            };
+            if !harmless {
+                // Also not the one of a layer below: this is the file there is.
+                self.inside.remove(at);
+                self.leave(at);
+                return Ok(());
+            }
+            self.left_out.remove(at);
         }
         self.downloads.remove(at);
         let file = Inside {
@@ -371,6 +388,7 @@ impl Gathered {
             left_out: self.left_out.into_iter().collect(),
             players: self.players,
             curseforge: false,
+            seen: None,
         })
     }
 }
@@ -470,7 +488,7 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
             continue;
         }
         // What it sets could not be looked at.
-        if is_settings(&file.path) {
+        if is_settings(&file.path) || is_watched(&file.path) {
             gathered.leave(&file.path);
             continue;
         }
@@ -508,7 +526,7 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
     for layer in LAYERS {
         for entry in listed.iter().filter(|one| !one.folder) {
             if let Some(at) = entry.name.strip_prefix(layer) {
-                gathered.lay(at, entry)?;
+                gathered.lay(zip, at, entry)?;
             }
         }
     }
@@ -683,7 +701,7 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
 
     let mut gathered = Gathered::default();
     for &(at, entry) in &files {
-        gathered.lay(at, entry)?;
+        gathered.lay(zip, at, entry)?;
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;

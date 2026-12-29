@@ -16,8 +16,10 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::keep::Doomed,
     model::JavaVendor,
     run::RunState,
+    schedule::{Clock as _, Local, WindowsClock},
     store::{CloseBehavior, Pace},
 };
 use mcsm_manager::{
@@ -42,6 +44,8 @@ struct FakeDesktop {
     quits: Cell<usize>,
     /// What it was told about keeping the PC awake, oldest first.
     awake: RefCell<Vec<bool>>,
+    /// Whether Windows says no to that.
+    refuses_awake: Cell<bool>,
 }
 
 impl Desktop for FakeDesktop {
@@ -53,8 +57,9 @@ impl Desktop for FakeDesktop {
 
     fn set_live(&self, _: usize) {}
 
-    fn keep_awake(&self, on: bool) {
+    fn keep_awake(&self, on: bool) -> bool {
         self.awake.borrow_mut().push(on);
+        !self.refuses_awake.get()
     }
 
     fn has_tray(&self) -> bool {
@@ -1005,6 +1010,96 @@ fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, LIMIT_GB), "");
 }
 
+/// A backup of a server that a limit deletes, made at three in the morning.
+fn doomed(server: &str, day: u8) -> Doomed {
+    let local = Local {
+        year: 2025,
+        month: 1,
+        day,
+        hour: 3,
+        minute: 0,
+        second: 0,
+        weekday: 0,
+    };
+    Doomed {
+        server: server.to_string(),
+        id: format!("{server}-{day}"),
+        at: WindowsClock.system(&local).expect("a time there is"),
+    }
+}
+
+const SEE_DOOMED: &str = "지울 백업 보기";
+const CHANGED: &str = "그사이 지울 백업이 바뀌었습니다.";
+
+#[gpui_kit::test]
+fn what_the_total_deletes_is_seen_by_server_and_date(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.set_total_backup_doomed(vec![doomed("lab", 3), doomed("oak", 6), doomed("oak", 5)]);
+    let run = app_settings_at(cx, backend, "백업");
+    run.click(cx, LIMIT);
+    assert!(run.shows(cx, &goes(3)));
+    let early = "2025년 1월 5일 03:00";
+    assert!(!run.has(cx, early), "only when it is asked for");
+
+    run.click(cx, SEE_DOOMED);
+    let tops = run.step(cx, |window, _| {
+        let names = [
+            "참나무 마을",
+            early,
+            "2025년 1월 6일 03:00",
+            "모드 실험실",
+            "2025년 1월 3일 03:00",
+        ];
+        names.map(|name| {
+            let of_dialog = window
+                .find_all_by_label(name)
+                .into_iter()
+                .find(|found| format!("{:?}", found.path()).contains("dialog-"));
+            let found = of_dialog.unwrap_or_else(|| panic!("the window has no {name}"));
+            f32::from(found.bounds().top())
+        })
+    });
+    // By server, as they stand at the left, and the oldest of each first.
+    assert!(tops.windows(2).all(|two| two[0] < two[1]), "{tops:?}");
+
+    run.click(cx, SEE_DOOMED);
+    assert!(!run.has(cx, early));
+}
+
+#[gpui_kit::test]
+fn a_total_that_would_delete_other_backups_by_now_is_asked_again(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.set_total_backup_doomed(vec![doomed("oak", 5)]);
+    let run = app_settings_at(cx, backend, "백업");
+    run.click(cx, LIMIT);
+    run.click(cx, SEE_DOOMED);
+    assert!(!run.shows(cx, CHANGED));
+
+    // Another goes with it by the time the answer comes.
+    run.backend
+        .set_total_backup_doomed(vec![doomed("oak", 5), doomed("oak", 6)]);
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), None, "not what was agreed to");
+    assert!(run.shows(cx, CHANGED), "{:?}", run.names(cx));
+    assert!(run.shows(cx, &goes(2)));
+    assert!(run.has(cx, "2025년 1월 6일 03:00"), "the list stays open");
+    // The same again: kept.
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), Some(100));
+    assert!(!run.shows(cx, "지워집니다"));
+
+    // Where nothing goes any more, it is kept without asking.
+    run.backend.set_total_backup_doomed(vec![doomed("oak", 6)]);
+    type_limit(&run, cx, "50");
+    run.backend.set_total_backup_doomed(Vec::new());
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), Some(50));
+    assert!(!run.shows(cx, "지워집니다"));
+}
+
 #[gpui_kit::test]
 fn only_a_whole_number_of_gigabytes_is_taken_as_the_limit(cx: &mut TestAppContext) {
     let run = app_settings_at(cx, limited(100), "백업");
@@ -1079,9 +1174,54 @@ fn a_question_is_not_asked_on_another_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     assert_eq!(limit_of(&run), Some(100));
+    // What was entered is kept, and asked about once the user is back at it.
     run.click(cx, "구동기 설정");
+    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     run.part(cx, "백업");
+    assert_eq!(run.value(cx, LIMIT_GB), "10");
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, &goes(3)), "{:?}", run.names(cx));
+    run.answer(cx, "취소");
     assert_eq!(run.value(cx, LIMIT_GB), "100");
+    assert_eq!(limit_of(&run), Some(100));
+}
+
+#[gpui_kit::test]
+fn a_limit_is_not_lost_by_choosing_another_section(cx: &mut TestAppContext) {
+    let backend = limited(100);
+    backend.hold_total_backup_deletes();
+    backend.set_total_backup_doomed(vec![doomed("oak", 5)]);
+    let run = app_settings_at(cx, backend, "백업");
+    let away_and_back = |cx: &mut TestAppContext| {
+        run.part(cx, "일반");
+        run.backend.release_total_backup_deletes();
+        cx.run_until_parked();
+        assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
+        assert_eq!(limit_of(&run), Some(100));
+        run.part(cx, "백업");
+        assert_eq!(run.value(cx, LIMIT_GB), "10");
+        run.backend.release_total_backup_deletes();
+        cx.run_until_parked();
+    };
+    type_limit(&run, cx, "10");
+    away_and_back(cx);
+    assert!(run.shows(cx, &goes(1)), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, CHANGED));
+
+    // Also after a yes, where something else would go by now.
+    run.backend
+        .set_total_backup_doomed(vec![doomed("oak", 5), doomed("oak", 6)]);
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    away_and_back(cx);
+    assert!(run.shows(cx, CHANGED), "{:?}", run.names(cx));
+    assert!(run.shows(cx, &goes(2)));
+    read_question(cx);
+    run.answer(cx, SHRINK);
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert_eq!(limit_of(&run), Some(10));
 }
 
 #[gpui_kit::test]
@@ -1299,22 +1439,6 @@ fn the_switch_of_staying_awake_is_written_at_once_and_goes_back(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn a_limit_is_not_asked_about_in_another_part(cx: &mut TestAppContext) {
-    let backend = limited(100);
-    backend.hold_total_backup_deletes();
-    backend.set_total_backup_deletes(3);
-    let run = app_settings_at(cx, backend, "백업");
-    type_limit(&run, cx, "10");
-    run.part(cx, "일반");
-    run.backend.release_total_backup_deletes();
-    cx.run_until_parked();
-    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
-    assert_eq!(limit_of(&run), Some(100));
-    run.part(cx, "백업");
-    assert_eq!(run.value(cx, LIMIT_GB), "100");
-}
-
-#[gpui_kit::test]
 fn what_is_typed_as_the_limit_is_taken_when_the_part_is_left(cx: &mut TestAppContext) {
     let run = app_settings_at(cx, limited(100), "백업");
     run.fill(cx, LIMIT_GB, "200");
@@ -1387,6 +1511,41 @@ fn the_pc_stays_awake_while_a_server_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_windows_refuses_is_asked_again_while_it_is_needed(cx: &mut TestAppContext) {
+    let run = launch_in(cx, all_off());
+    let since = SystemTime::now();
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+    };
+    run.desktop.refuses_awake.set(true);
+    run.set_state(cx, OAK, RunState::Starting { since });
+    assert_eq!(told(&run), [true]);
+    run.set_state(cx, OAK, running());
+    assert_eq!(told(&run), [true, true], "at the next change");
+    wait(cx);
+    wait(cx);
+    assert_eq!(told(&run), [true; 4], "and each minute");
+
+    run.desktop.refuses_awake.set(false);
+    wait(cx);
+    assert_eq!(told(&run), [true; 5]);
+    wait(cx);
+    run.set_state(cx, LAB, running());
+    assert_eq!(told(&run), [true; 5], "taken, it is not asked again");
+
+    // What is needed no more is not asked for.
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, LAB, RunState::Stopped);
+    run.desktop.refuses_awake.set(true);
+    run.set_state(cx, OAK, running());
+    run.set_state(cx, OAK, RunState::Stopped);
+    let before = told(&run);
+    wait(cx);
+    assert_eq!(told(&run), before);
+}
+
+#[gpui_kit::test]
 fn a_switch_that_was_left_off_is_heeded_from_the_start(cx: &mut TestAppContext) {
     let backend = all_off();
     let mut settings = backend.settings_now();
@@ -1402,4 +1561,24 @@ fn a_switch_that_was_left_off_is_heeded_from_the_start(cx: &mut TestAppContext) 
     run.backend.fail_next_settings_save(refused());
     switch_awake(&run, cx, false);
     assert_eq!(told(&run), [true, false, true]);
+}
+
+#[gpui_kit::test]
+fn a_long_path_is_one_line_and_whole_under_the_mouse(cx: &mut TestAppContext) {
+    let long = format!(r"D:\{}끝 폴더", "아주 긴 폴더 이름\\".repeat(12));
+    let backend = DemoBackend::settings_mockup();
+    let mut settings = backend.settings_now();
+    settings.servers_dir = PathBuf::from(long);
+    backend.set_settings(settings);
+    let run = launch(cx, backend);
+    run.click(cx, "구동기 설정");
+    run.part(cx, JAVA);
+    run.step(cx, |window, cx| {
+        let line = window.find("servers-dir").bounds();
+        assert!(line.size.height < px(30.), "{line:?}");
+        window.hover("servers-dir", cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    run.step(cx, |window, _| assert!(window.try_find("tip").is_some()));
 }

@@ -1,9 +1,10 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, ElementId, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, RenderOnce, Rgba, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window,
+    AnyElement, App, Bounds, ElementId, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, RenderOnce,
+    Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
+    TestSupportExt as _, Window,
     base::{Button, ElementExt as _, NumberInput, Popover},
     component::input::Input,
     div,
@@ -13,8 +14,9 @@ use gpui_kit::{
 pub use gpui_kit::component::input::{InputEvent, InputState};
 
 use crate::{
-    controls::{SelectHandler, expandable, focus_mark, keyed_focus},
+    controls::{SelectHandler, expandable, focus_mark, icon_button, keyed_focus},
     icons::{IconName, icon},
+    motion::{passing, reveal},
     tokens::{self, StyledText as _, TextStyle, color, radius, size, text},
 };
 
@@ -51,6 +53,8 @@ pub struct Field {
     invalid: Option<SharedString>,
     disabled: bool,
     read_only: bool,
+    /// A search field without the cross of its own.
+    no_cross: bool,
     /// The width of a short field, and whether it stands at the right end.
     short: Option<(Pixels, bool)>,
 }
@@ -71,6 +75,7 @@ fn field(
         invalid: None,
         disabled: false,
         read_only: false,
+        no_cross: false,
         short: None,
     }
 }
@@ -93,6 +98,12 @@ pub fn number_input(
 impl Field {
     pub fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// For a search field beside which a button closes the search.
+    pub fn no_cross(mut self) -> Self {
+        self.no_cross = true;
         self
     }
 
@@ -144,6 +155,24 @@ impl RenderOnce for Field {
         } else {
             self.surface.field()
         };
+        // A search that has words in it can be taken back in one press.
+        let cross = (self.icon == Some(IconName::Search)
+            && !self.no_cross
+            && !self.disabled
+            && !self.read_only
+            && !self.state.read(cx).value().is_empty())
+        .then(|| {
+            let state = self.state.clone();
+            icon_button("clear-search", IconName::X, "검색어 지우기")
+                .small()
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |input, cx| {
+                        // As typing does, so that who filters hears of it.
+                        input.clean(window, cx);
+                        input.focus(window, cx);
+                    });
+                })
+        });
         let input = Input::new(&self.state)
             .bordered(false)
             .focus_bordered(false)
@@ -152,6 +181,7 @@ impl RenderOnce for Field {
             .when_some(self.icon, |this, name| {
                 this.prefix(icon(name, size::ICON, color::DIM))
             })
+            .when_some(cross, |this, cross| this.suffix(cross))
             .bg(background)
             .rounded(radius::CONTROL)
             .px(size::FIELD_PAD)
@@ -185,18 +215,23 @@ impl RenderOnce for Field {
                     .into_any_element(),
                 None => control,
             })
-            .when_some(self.invalid, |this, reason| {
-                this.child(
-                    div()
-                        .id("input-error")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(reason.clone())
-                        .text(text::CAPTION)
-                        .text_color(color::FAIL)
-                        .child(reason),
+            .child(
+                reveal(
+                    ("input-wrong", self.state.entity_id()),
+                    self.invalid,
+                    |reason, _, _| {
+                        div()
+                            .id("input-error")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(reason.clone())
+                            .text(text::CAPTION)
+                            .text_color(color::FAIL)
+                            .child(reason)
+                    },
                 )
-            })
+                .gap(size::FIELD_ERROR_GAP),
+            )
     }
 }
 
@@ -372,7 +407,7 @@ impl RenderOnce for Choice {
             let (menu, choose, options) = (menu.clone(), choose.clone(), self.options);
             let name = self.name;
             let selected = self.selected;
-            move |_: &mut Window, cx: &mut App| {
+            move |_: &mut Window, cx: &mut App| -> AnyElement {
                 let state = menu.read(cx);
                 let cursor = state.cursor.min(count.saturating_sub(1));
                 let rows = options.into_iter().enumerate().map(|(ix, option)| {
@@ -428,8 +463,17 @@ impl RenderOnce for Choice {
                     .text(text::BODY)
                     .text_color(color::TEXT)
                     .children(rows)
+                    .into_any_element()
             }
         };
+        let passing = passing(
+            (self.id.clone(), "list"),
+            -size::OPENING,
+            Box::new(list),
+            window,
+            cx,
+        );
+        let around = passing.clone();
 
         div()
             .w_full()
@@ -474,7 +518,7 @@ impl RenderOnce for Choice {
                     .w_full()
                     .offset(size::MENU_PAD)
                     .open(open)
-                    .trigger_with(move |_, _, _| field.into_any_element())
+                    .trigger_with(move |_, _, _| around.around(field).into_any_element())
                     .on_open_change(move |open, window, cx| {
                         menu.update(cx, |menu, _| {
                             if *open && usable {
@@ -485,7 +529,7 @@ impl RenderOnce for Choice {
                         });
                         window.refresh();
                     })
-                    .content(move |_, window, cx| list(window, cx)),
+                    .content(move |_, window, cx| passing.open(window, cx)),
             )
     }
 }

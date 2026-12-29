@@ -449,6 +449,7 @@ mod tests {
     /// is to have its place back.
     #[test]
     fn a_version_that_cannot_be_put_back_is_not_told_as_put_back_and_is_tried_again() {
+        let _alone = event_alone();
         let dir = tempfile::tempdir().unwrap();
         let (exe, of) = places(dir.path());
         let app = format!("mcsm-test-{}-stuck", std::process::id());
@@ -456,14 +457,20 @@ mod tests {
         let users = first(&app);
         let new = exe.clone();
         let holds = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
+            // Once it is in its place, however long that takes on a busy PC.
+            while !std::fs::metadata(&new).is_ok_and(|exe| exe.len() > 3) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             // As a scanner does: others may read and run it, and that is all.
-            let held = std::os::windows::fs::OpenOptionsExt::share_mode(
-                std::fs::OpenOptions::new().read(true),
-                1,
-            )
-            .open(&new)
-            .unwrap();
+            let mut only_reading = std::fs::OpenOptions::new();
+            std::os::windows::fs::OpenOptionsExt::share_mode(only_reading.read(true), 1);
+            let held = loop {
+                // While it is put there it is still held.
+                match only_reading.open(&new) {
+                    Ok(held) => break held,
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            };
             drop(users);
             held
         });

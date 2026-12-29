@@ -170,6 +170,23 @@ impl<Q: Question> Asked<Q> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let then = move |who, asked: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            asked.change(then(who), cx);
+            asked.close(window, cx);
+        };
+        self.look_up_then(name, row, then, window, cx);
+    }
+
+    /// [`Asked::look_up`] where the account is not all that is needed: what is
+    /// done with it, and with the window, is up to `then`.
+    pub(super) fn look_up_then(
+        &mut self,
+        name: String,
+        row: Option<Account>,
+        then: impl FnOnce(Account, &mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.searching() {
             return;
         }
@@ -196,8 +213,7 @@ impl<Q: Question> Asked<Q> {
                         Some(OTHER_ACCOUNT.into())
                     }
                     Ok(Found::Account(who)) => {
-                        asked.change(then(who), cx);
-                        asked.close(window, cx);
+                        then(who, asked, window, cx);
                         None
                     }
                     Ok(Found::NoSuchPlayer) => Some(NO_SUCH_PLAYER.into()),

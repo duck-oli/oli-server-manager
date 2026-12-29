@@ -11,35 +11,44 @@ pub mod curve;
 pub mod fields;
 pub mod fonts;
 pub mod icons;
+pub mod motion;
 pub mod overlay;
 pub mod rail;
 pub mod ring;
 pub mod system;
 pub mod theme;
+mod tips;
 pub mod title_bar;
 pub mod tokens;
 pub mod usage_curve;
+mod words;
 
 pub use bar::{moving_bar, progress_bar, split_bar};
 pub use controls::{
     Badge, BtnStyle, Chip, Dot, SideItem, SideMark, SideRow, SliderState, TabItem, breadcrumb,
     button, card, checkbox, choice_chips, face, icon_button, keyboard_scroll, link, nav_item,
-    nav_menu, radio_rows, segmented, side_list, slider, status_dot, switch, tabs, with_scrollbar,
+    nav_menu, radio_rows, segmented, side_list, slider, status_dot, switch, tabs,
+    with_margin_scrollbar, with_scrollbar,
 };
 pub use controls::{focus_mark, focus_mark_within, keyed_focus, tip};
 pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
+pub use motion::{
+    Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
+    reveal_drawn, turn, usable,
+};
 pub use overlay::{
     ContextMenu, Dialog, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
-    layer_open, menu_entry, open_panel, popover, toast,
+    dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_room,
 };
-pub use rail::{Mini, folder_face, folder_tile, server_face, server_tile};
+pub use rail::{Mini, folder_face, folder_tile, rail_mark, server_face, server_tile};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc, spinner, turning};
 pub use title_bar::{
     WindowButtons, WindowState, title_bar, title_bar_in, title_bar_with_actions, window_options,
 };
 pub use usage_curve::{CurveMark, Scale, usage_curve};
+pub use words::whole_words;
 
 /// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
 /// the first window.

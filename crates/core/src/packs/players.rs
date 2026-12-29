@@ -11,15 +11,17 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::archive::{Listed, Zip, extract, hold, list, open_file, read_entry};
+use super::make::{check_looked, sha512_of};
 use super::read::{INDEX, MAX_INDEX, is_refused, is_settings};
 use super::{Pack, Source};
 use crate::content::facts::facts_of;
 use crate::content::modrinth::VersionFile;
-use crate::content::{Kind, Sha512, fit, sha512_of};
+use crate::content::{Kind, Sha512, fit};
 use crate::files::handles::failed;
 use crate::friends::{Friends, Kept, calls_server_only, take_in};
 use crate::java::windows_name;
@@ -119,7 +121,9 @@ pub(crate) fn players_dir(state: &Path, id: &str) -> PathBuf {
 /// Whether the pack that came from `source` is from CurseForge: by its own
 /// list, or by what Windows noted of the download. Reads the disk.
 fn is_of_curseforge(pack: &Pack, source: &Source) -> bool {
-    pack.curseforge || matches!(source, Source::File(file) if origin(file).curseforge)
+    pack.curseforge
+        || matches!(source, Source::File(file) | Source::Looked { file, .. }
+            if origin(file).curseforge)
 }
 
 /// The mods that are noted as come from CurseForge once `files`, by their
@@ -181,12 +185,17 @@ pub(super) fn players_note(
             note.sha512 = Some(file.sha512);
             note.url = Some(file.url.clone());
         }
-        Source::File(file) => {
+        Source::File(file) | Source::Looked { file, .. } => {
             note.curseforge = is_of_curseforge(pack, source);
+            // Another that lies there by now is not what the server is of.
+            let seen = match source {
+                Source::Looked { sha512, .. } => Some(*sha512),
+                _ => None,
+            };
             let kept = match note.curseforge {
                 // Friends take it from CurseForge, as it is there.
-                true => measured(file),
-                false => client_copy(&players_dir(state, id), file, pack),
+                true => measured(file, seen),
+                false => client_copy(&players_dir(state, id), file, seen, pack),
             };
             match kept {
                 Ok(kept) => {
@@ -206,10 +215,15 @@ pub(super) fn players_note(
 }
 
 /// The size and hash of a file of which no copy is kept.
-fn measured(file: &Path) -> Result<Kept> {
-    let size = std::fs::symlink_metadata(file).map_err(|error| failed(file, error))?;
+fn measured(file: &Path, seen: Option<Sha512>) -> Result<Kept> {
+    let (mut held, cancel) = (hold(file)?, CancellationToken::new());
+    let size = held.metadata().map_err(|error| failed(file, error))?;
+    let sha512 = match seen {
+        Some(seen) => check_looked(&mut held, file, seen, &cancel).map(|()| seen)?,
+        None => sha512_of(&mut held, file, &cancel)?,
+    };
     Ok(Kept {
-        sha512: sha512_of(file).map_err(|error| failed(file, error))?,
+        sha512,
         size: size.len(),
         modified: 0,
     })
@@ -224,11 +238,15 @@ fn place(at: &str) -> PathBuf {
 /// for a player: its list without the files that are not, and what it lays over
 /// every game and over a player's, without what only a server takes and what
 /// stands where the list has nothing for a player.
-fn client_copy(folder: &Path, file: &Path, pack: &Pack) -> Result<Kept> {
+fn client_copy(folder: &Path, file: &Path, seen: Option<Sha512>, pack: &Pack) -> Result<Kept> {
     let unwritten = |error| failed(folder, error);
     let loaders = fit(pack.kind, None, &pack.game, Kind::Mod);
     let loaders = loaders.map(|fit| fit.loaders).unwrap_or_default();
-    let mut zip = open_file(hold(file)?, file)?;
+    let mut held = hold(file)?;
+    if let Some(seen) = seen {
+        check_looked(&mut held, file, seen, &CancellationToken::new())?;
+    }
+    let mut zip = open_file(held, file)?;
     let listed = list(&mut zip)?;
     std::fs::create_dir_all(folder).map_err(unwritten)?;
     let work = tempfile::tempdir_in(folder).map_err(unwritten)?;

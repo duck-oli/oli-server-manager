@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::auto::{ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Weighed, Weight, made, over_all, too_old};
+use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
@@ -522,16 +522,26 @@ impl Backups {
     /// How many automatic backups go after the next one if this is the plan and the
     /// next one has nothing new.
     pub async fn would_delete(self: &Arc<Self>, id: &str, plan: &BackupPlan) -> Result<usize> {
+        Ok(self.would_delete_which(id, plan).await?.len())
+    }
+
+    /// Which automatic backups [`Backups::would_delete`] counts, the oldest
+    /// first.
+    pub async fn would_delete_which(
+        self: &Arc<Self>,
+        id: &str,
+        plan: &BackupPlan,
+    ) -> Result<Vec<Doomed>> {
         let (this, id, plan) = (self.clone(), id.to_string(), plan.clone());
         blocking(move || {
             let Some(dir) = this.ctx.plans.get(&id)?.backup.dir else {
-                return Ok(0);
+                return Ok(Vec::new());
             };
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
             let mut all = home.weigh_readable()?;
             let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
-                return Ok(0);
+                return Ok(Vec::new());
             };
             let clean = newest.clean;
             all.push(Weighed {
@@ -554,7 +564,19 @@ impl Backups {
                 },
                 None => Vec::new(),
             };
-            Ok(old.len() + too_much.len())
+            // The next one, which is only supposed here, never goes.
+            let gone = all
+                .iter()
+                .filter(|one| old.contains(&one.id) || too_much.contains(&one.id));
+            let mut doomed: Vec<Doomed> = gone
+                .map(|one| Doomed {
+                    server: id.clone(),
+                    id: one.id.clone(),
+                    at: one.at,
+                })
+                .collect();
+            oldest_first(&mut doomed);
+            Ok(doomed)
         })
         .await
     }
@@ -1487,12 +1509,46 @@ impl Backups {
     /// How many automatic backups go after the next one that is made if those of
     /// all servers may take `limit_gb` together. None with 0, which is no limit.
     pub async fn total_deletes(self: &Arc<Self>, limit_gb: u32) -> Result<usize> {
+        Ok(self.total_doomed(limit_gb).await?.len())
+    }
+
+    /// Which automatic backups [`Backups::total_deletes`] counts, the oldest
+    /// first.
+    pub async fn total_doomed(self: &Arc<Self>, limit_gb: u32) -> Result<Vec<Doomed>> {
         let this = self.clone();
         blocking(move || {
-            let limit = || this.total_limit(Some(limit_gb));
-            Ok(this.over_total_limit(&limit, false))
+            let Some(limit) = this.total_limit(Some(limit_gb)) else {
+                return Ok(Vec::new());
+            };
+            let (all, others) = this.counted_all();
+            let gone = over_all(&all, others.values().sum(), limit);
+            let mut doomed: Vec<Doomed> = gone
+                .into_iter()
+                .filter_map(|(server, id)| {
+                    let (_, weight) = all.iter().find(|(of, _)| *of == server)?;
+                    let at = weight.may_go.iter().find(|one| one.id == id)?.at;
+                    Some(Doomed { server, id, at })
+                })
+                .collect();
+            oldest_first(&mut doomed);
+            Ok(doomed)
         })
         .await
+    }
+
+    /// Of each server only what its backups take and what each would free, and
+    /// what it takes beside them: their pieces are looked at for one server at
+    /// a time.
+    fn counted_all(&self) -> (Vec<(String, Weight)>, HashMap<String, u64>) {
+        let mut all = Vec::new();
+        let mut others = HashMap::new();
+        for id in self.ctx.store.ids() {
+            if let Some((weight, other)) = self.counted(&id, |_, weight, other| (weight, other)) {
+                all.push((id.clone(), weight));
+                others.insert(id, other);
+            }
+        }
+        (all, others)
     }
 
     /// What the backups of all servers may take, in bytes. 0 is no limit, as none
@@ -1528,7 +1584,7 @@ impl Backups {
             let _one = locked(&this.tidying);
             // As the settings have it whenever it is asked for.
             let limit = || this.total_limit(this.ctx.store.settings().backups_limit_gb);
-            if this.over_total_limit(&limit, true) > 0 {
+            if this.over_total_limit(&limit) > 0 {
                 this.has_changed();
             }
             Ok(())
@@ -1538,31 +1594,19 @@ impl Backups {
         }
     }
 
-    /// Tells how many automatic backups are over the limit of all servers, and
-    /// deletes them if `deletes` is set: then it tells how many are gone.
+    /// Deletes the automatic backups that are over the limit of all servers,
+    /// and tells how many are gone.
     ///
     /// One server is looked at after the other, each under its turn, so that never
     /// two turns are held. `limit` gives the limit as it is now, in bytes, and is
     /// asked again before each backup that goes: once there is none, nothing more
     /// does, and once it is another, nothing more of what was over the one before.
-    fn over_total_limit(&self, limit: &dyn Fn() -> Option<u64>, deletes: bool) -> usize {
+    fn over_total_limit(&self, limit: &dyn Fn() -> Option<u64>) -> usize {
         let Some(first) = limit() else {
             return 0;
         };
-        // Of each server only what its backups take and what each would free:
-        // their pieces are looked at for one server at a time.
-        let mut all = Vec::new();
-        let mut others = HashMap::new();
-        for id in self.ctx.store.ids() {
-            if let Some((weight, other)) = self.counted(&id, |_, weight, other| (weight, other)) {
-                all.push((id.clone(), weight));
-                others.insert(id, other);
-            }
-        }
+        let (mut all, mut others) = self.counted_all();
         let too_much = over_all(&all, others.values().sum(), first);
-        if !deletes {
-            return too_much.len();
-        }
         let mut servers: Vec<&String> = Vec::new();
         for (server, _) in &too_much {
             if !servers.contains(&server) {
@@ -2428,6 +2472,7 @@ fn again(error: &Error) -> Error {
         Error::WorldLoadsPrograms(name) => Error::WorldLoadsPrograms(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
+        Error::PackBlocked { name } => Error::PackBlocked { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },
         Error::Changed { name } => Error::Changed { name: name.clone() },
         Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),

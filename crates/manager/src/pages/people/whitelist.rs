@@ -182,7 +182,7 @@ impl PeoplePage {
             .gap(size::CONTENT_GAP)
             .px(size::CONTENT_CARD_PAD_LEFT)
             .py(size::CONTENT_GAP)
-            .mb(size::CONTENT_GAP)
+            .mb(size::CARD_GAP)
             .child(words)
             .child(pressed);
         Some(card.into_any_element())

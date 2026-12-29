@@ -40,7 +40,7 @@ pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     net::Ipv4Addr,
     path::PathBuf,
@@ -56,6 +56,7 @@ use gpui_kit::{
 use mcsm_core::{
     APP_NAME, Error,
     backup::Cause,
+    content::ChangeId,
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
@@ -80,7 +81,7 @@ use crate::{
     },
     open::Place,
     pages::{
-        add_server::{AddForm, Listed as FolderListed},
+        add_server::{AddForm, Listed as FolderListed, Mode},
         object,
         settings::SettingsDemo,
     },
@@ -89,6 +90,8 @@ use crate::{
 
 /// How long the user's "keep waiting" lasts before the question comes again.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// How long after Windows says no to keeping the PC awake it is asked again.
+const AWAKE_AGAIN: Duration = Duration::from_secs(60);
 /// How long the end of the app waits for the last settings to be written.
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
@@ -222,9 +225,12 @@ pub trait Desktop: 'static {
     fn notify(&self, notice: Notification);
     /// How many servers run or are about to, for when Windows shuts down.
     fn set_live(&self, servers: usize);
-    /// Whether the PC is to be kept from going to sleep by itself. Told only when
-    /// that changes. A desktop with nothing to keep awake leaves it.
-    fn keep_awake(&self, _on: bool) {}
+    /// Whether the PC is to be kept from going to sleep by itself. Told when
+    /// that changes, and again as long as it says no. Gives whether it is as
+    /// asked. A desktop with nothing to keep awake leaves it.
+    fn keep_awake(&self, _on: bool) -> bool {
+        true
+    }
     /// Whether there is an icon in the notification area to come back with.
     fn has_tray(&self) -> bool;
     fn minimize(&self, window: &mut Window);
@@ -465,6 +471,8 @@ pub enum Question {
         id: String,
         /// How many, or 0 where only the core knows of it.
         count: usize,
+        /// The last of them, by which they are known again.
+        asked: Option<ChangeId>,
         change: PackChange,
         may_stop: bool,
     },
@@ -485,8 +493,10 @@ type SettingsChange = Box<dyn FnOnce(&mut AppSettings)>;
 pub struct AppModel {
     backend: Rc<dyn Backend>,
     desktop: Rc<dyn Desktop>,
-    /// What the desktop was last told of keeping the PC awake.
+    /// What the desktop last took of keeping the PC awake.
     awake: bool,
+    /// Asks it again after what it did not take.
+    awake_again: Option<Task<()>>,
     servers: Vec<ServerItem>,
     /// Whether the list has been read.
     loaded: bool,
@@ -516,6 +526,8 @@ pub struct AppModel {
     /// How often [끄기] was pressed of each server: what waits to be started
     /// goes by it.
     stops_pressed: HashMap<String, Rc<Cell<u64>>>,
+    /// Of which servers [끄기] or [다시 시작] is looked up or asked about.
+    pub(crate) asking: Rc<RefCell<HashSet<String>>>,
     /// Overdue stops the user chose to wait for, by when they began.
     waiting: HashMap<String, SystemTime>,
     /// What waits for an answer, each with the number it is answered by.
@@ -625,6 +637,7 @@ impl AppModel {
                 backend,
                 desktop,
                 awake: false,
+                awake_again: None,
                 servers: Vec::new(),
                 loaded: false,
                 lists_asked: 0,
@@ -641,6 +654,7 @@ impl AppModel {
                 retried: HashSet::new(),
                 starting: HashMap::new(),
                 stops_pressed: HashMap::new(),
+                asking: Rc::default(),
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
                 numbered: 0,
@@ -1247,6 +1261,13 @@ impl AppModel {
         if page != Page::Connection {
             self.leave_reach();
         }
+        // Opened from elsewhere, adding a server begins at a new one. What was
+        // typed stays, and a way to another of its tabs chooses that after this.
+        if page == Page::AddServer && (self.page != page || self.watching().is_some()) {
+            self.add.update(cx, |form, cx| form.set_mode(Mode::New, cx));
+            self.pack_form
+                .update(cx, |form, cx| form.set_front(false, cx));
+        }
         self.page = page;
         self.watching = None;
         self.watch_overview(cx);
@@ -1301,7 +1322,7 @@ impl AppModel {
                 change(settings);
                 let after = settings.clone();
                 self.save_settings(before, after, cx);
-                self.keep_awake();
+                self.keep_awake(cx);
                 cx.notify();
             }
             None => self.changes.push(Box::new(change)),
@@ -1504,12 +1525,13 @@ impl AppModel {
             }
             Question::PackWaits {
                 id,
+                asked,
                 change,
                 may_stop,
                 ..
             } => {
                 if yes {
-                    self.drop_and_change(&id, change, may_stop, cx);
+                    self.drop_and_change(&id, asked, change, may_stop, cx);
                 }
             }
             Question::PortsHeld { id, .. } => {
@@ -1971,7 +1993,7 @@ impl AppModel {
         }
         self.folded = None;
         self.settings = Some(settings);
-        self.keep_awake();
+        self.keep_awake(cx);
         // The end of the app may have waited for this.
         if self.quit_asked && self.written() {
             self.leave(cx);
@@ -2013,7 +2035,7 @@ impl AppModel {
                                 carry(&mut shown, before, after);
                             }
                             model.settings = Some(shown);
-                            model.keep_awake();
+                            model.keep_awake(cx);
                         }
                         model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
                         cx.notify();
@@ -2452,7 +2474,7 @@ impl AppModel {
         for job in &self.jobs {
             if !matches!(job.state, JobState::Active) {
                 self.add.update(cx, |form, _| form.ended(job.id));
-                self.pack_form.update(cx, |form, _| form.ended(job.id));
+                self.pack_form.update(cx, |form, cx| form.ended(job, cx));
             }
         }
         for job in &made {
@@ -2489,17 +2511,24 @@ impl AppModel {
     fn update_live(&mut self, cx: &mut Context<Self>) {
         self.settle_unread(cx);
         self.desktop.set_live(self.live().len());
-        self.keep_awake();
+        self.keep_awake(cx);
         self.check_quit(cx);
     }
 
     /// Keeps the PC awake while a server is in use, unless that is switched off.
-    fn keep_awake(&mut self) {
+    fn keep_awake(&mut self, cx: &mut Context<Self>) {
         let wanted = self.settings.as_ref().is_some_and(|s| s.keep_awake);
         let on = wanted && self.servers.iter().any(|item| self.in_use(item));
-        if std::mem::replace(&mut self.awake, on) != on {
-            self.desktop.keep_awake(on);
+        if on != self.awake && self.desktop.keep_awake(on) {
+            self.awake = on;
         }
+        // Windows may say no: asked at the next change, and after a while.
+        self.awake_again = (on != self.awake).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(AWAKE_AGAIN).await;
+                let _ = this.update(cx, |model, cx| model.keep_awake(cx));
+            })
+        });
     }
 
     // Starting

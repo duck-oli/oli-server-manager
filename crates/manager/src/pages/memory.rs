@@ -139,6 +139,7 @@ pub fn memory_control(
                 div()
                     .flex()
                     .items_center()
+                    .min_h(size::CONTROL)
                     .gap(size::FORM_GAP)
                     .child(div().flex_1().child(bar))
                     .child(

@@ -46,8 +46,8 @@ pub mod color {
         TEXT "text" 0xF3F3F4;
         /// Secondary text. Not on `OVER`.
         DIM "dim" 0xA0A1A8;
-        /// Only for text that may be missed.
-        FAINT "faint" 0x7C7D85;
+        /// Only for text that may be missed. Not on `RAISED` or `OVER`.
+        FAINT "faint" 0x8F9098;
         ACCENT "accent" 0x3D5FF0;
         /// Curves, bars, sliders and the keyboard focus mark.
         BAR "bar" 0x5B7BFF;
@@ -59,7 +59,7 @@ pub mod color {
         WAIT "wait" 0xF0B45A;
         FAIL "fail" 0xFF8A80;
         /// Under a delete button and under a wrong value.
-        FAIL_BG "fail-bg" 0x43272A;
+        FAIL_BG "fail-bg" 0x3C2225;
         /// The window's close button under the mouse.
         CLOSE "close" 0xC42B1C;
     }
@@ -75,6 +75,11 @@ pub mod color {
     /// Selected text.
     pub const SELECTION: Rgba = fade(BAR, 0.4);
     pub const CLEAR: Rgba = fade(MAIN, 0.);
+
+    /// The empty part of a ring drawn in `front`, on a button.
+    pub const fn track(front: Rgba) -> Rgba {
+        fade(front, 0.3)
+    }
 
     /// Server icons, in the order the servers were made. Letters on them are
     /// `NAV`.
@@ -302,6 +307,11 @@ pub mod size {
     /// while it waits.
     pub const SPINNER: Pixels = px(16.);
     pub const SPINNER_LINE: Pixels = px(2.);
+    /// The ring on a button that has no sign whose place it could take, and
+    /// between it and the words. It is paid for from the sides of the button,
+    /// which keeps its width.
+    pub const BUTTON_RING: Pixels = px(12.);
+    pub const BUTTON_RING_GAP: Pixels = px(4.);
 
     /// A line in the list of files, and the room in it: at its ends, between
     /// its columns, and between a name and what is said next to it.
@@ -408,6 +418,9 @@ pub mod size {
 
     /// Around the lines of the console, from the card's edges. Part of it is
     /// outside the lines' own box, where the focus mark goes.
+    /// Between the time of a line of the console and what it says: two letters
+    /// of the console.
+    pub const CONSOLE_TIME_GAP: Pixels = px(13.);
     pub const CONSOLE_PAD_X: Pixels = px(18.);
     pub const CONSOLE_PAD_Y: Pixels = px(14.);
     pub const CONSOLE_FOCUS_ROOM: Pixels = px(4.);
@@ -438,6 +451,10 @@ pub mod size {
 
     pub const POPUP_PAD: Pixels = px(16.);
     pub const POPUP_GAP: Pixels = px(8.);
+    /// How far below its place a page, a dialog or a notice comes from.
+    pub const ARRIVE: Pixels = px(8.);
+    /// How much nearer to its button a menu or a list comes from.
+    pub const OPENING: Pixels = px(4.);
     pub const DOWNLOADS: Pixels = px(330.);
     pub const MENU_PAD: Pixels = px(4.);
     pub const MENU_ITEM: Pixels = px(32.);
@@ -463,6 +480,12 @@ pub mod size {
     pub const TOAST_PAD_Y: Pixels = px(8.);
     pub const TOAST_PAD_X: Pixels = px(16.);
     pub const TOAST_GAP: Pixels = px(14.);
+    /// A notice of one line.
+    pub const TOAST_LINE: Pixels = px(44.);
+    /// What a page leaves free at its bottom while a notice of one line is up:
+    /// it is 44 high and stands `TOAST_BOTTOM` above the window's edge, the page
+    /// ends `PAGE_PAD_BOTTOM` above it, and 8 stay between them.
+    pub const TOAST_ROOM: Pixels = px(26. + 44. + 8. - 24.);
     pub const TOOLTIP_PAD_X: Pixels = px(8.);
     pub const TOOLTIP_PAD_Y: Pixels = px(4.);
 
@@ -475,6 +498,9 @@ pub mod size {
 
     /// A card of settings for something new: one line each, the name on the
     /// left and the control on the right.
+    /// The widest the form of the server to be added is: farther apart, a name
+    /// and its field are not seen together.
+    pub const FORM_CARD: Pixels = px(720.);
     pub const FORM_PAD_X: Pixels = px(18.);
     pub const FORM_PAD_Y: Pixels = px(8.);
     pub const FORM_ROW: Pixels = px(60.);
@@ -493,8 +519,7 @@ pub mod size {
     /// The most an installer's lines take before they scroll.
     pub const OUTPUT_LINES: Pixels = px(220.);
 
-    /// The schedules page: cards, rows, steps, and row menu.
-    pub const SCHEDULE_GAP: Pixels = px(10.);
+    /// The schedules page: rows, steps, and row menu.
     pub const SCHEDULE_ROW: Pixels = px(64.);
     pub const SCHEDULE_PAD_X: Pixels = px(14.);
     pub const SCHEDULE_ROW_GAP: Pixels = px(12.);
@@ -601,6 +626,12 @@ pub mod size {
     pub const GUIDE_PROTO: Pixels = px(28.);
     pub const GUIDE_NUMBER: Pixels = px(84.);
     pub const GUIDE_ADDRESS: Pixels = px(92.);
+    /// The least of the table's lines that stays seen where it has to scroll.
+    pub const GUIDE_TABLE: Pixels = px(72.);
+    /// The height of the guide beside the lines of its table, with the window's
+    /// room around it, and what the words about a second router add.
+    pub const GUIDE_REST: Pixels = px(378.);
+    pub const GUIDE_BEHIND: Pixels = px(69.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
 
@@ -621,8 +652,10 @@ pub mod size {
     pub const FOUND_CARD: Pixels = px(112.);
     pub const FOUND_DESCRIPTION_BELOW: Pixels = px(8.);
     pub const FOUND_BETWEEN: Pixels = px(10.);
-    /// Beside lines, where a scroll bar lies.
-    pub const BAR_ROOM: Pixels = px(12.);
+    /// What a scroll bar takes at the right of what it scrolls: its thumb, 4
+    /// from the edge and 8 wide when pointed at, and 4 clear of what is beside
+    /// it.
+    pub const BAR_ROOM: Pixels = px(16.);
     pub const FOUND_HEADING_ABOVE: Pixels = px(16.);
     pub const FOUND_TAG_GAP: Pixels = px(6.);
     pub const FOUND_TAG_PAD: Pixels = px(9.);
@@ -649,7 +682,7 @@ pub mod size {
     pub const HOME_ACTION: Pixels = px(92.);
     pub const HOME_META_GAP: Pixels = px(7.);
     pub const HOME_META_ICON: Pixels = px(14.);
-    pub const HOME_EMPTY_PAD_Y: Pixels = px(26.);
+    pub const FOUND_NONE_PAD_Y: Pixels = px(26.);
 
     // The menu of the right button, and the field of a name beside a tile
     pub const CONTEXT_MENU: Pixels = px(188.);
@@ -674,10 +707,10 @@ pub mod size {
     pub const BACKUP_ROW_PAD_X: Pixels = px(10.);
     pub const BACKUP_ROW_GAP: Pixels = px(14.);
     pub const BACKUP_SIZE_COL: Pixels = px(76.);
-    pub const BACKUP_ACTIONS_COL: Pixels = px(98.);
-    pub const BACKUP_ACTIONS_GAP: Pixels = px(2.);
     /// Above and below the rows of the settings of the backups.
     pub const BACKUP_SETTINGS_PAD: Pixels = px(4.);
+    /// How high the list of what a limit deletes is at most, in its question.
+    pub const BACKUP_DOOMED_LIST: Pixels = px(236.);
 
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
@@ -704,10 +737,16 @@ pub const GHOST_OPACITY: f32 = 0.95;
 pub mod motion {
     use std::time::Duration;
 
-    /// Answers to what the user does.
+    /// A colour, a switch, the ground under what is pressed.
     pub const QUICK: Duration = Duration::from_millis(120);
-    /// Folding the menu.
-    pub const FOLD: Duration = Duration::from_millis(160);
+    /// What goes.
+    pub const LEAVE: Duration = Duration::from_millis(120);
+    /// What changes its place, its height or its width.
+    pub const MOVE: Duration = Duration::from_millis(200);
+    /// What comes.
+    pub const ENTER: Duration = Duration::from_millis(200);
+    /// The two points of the curve that all of them slow down by.
+    pub const SLOWING: (f32, f32, f32, f32) = (0.2, 0., 0., 1.);
     /// One turn of the download ring while the size is unknown.
     pub const RING_TURN: Duration = Duration::from_millis(1200);
     /// How long a curve takes to new values.
@@ -715,6 +754,8 @@ pub mod motion {
     /// The least time between two frames of a moving curve. It draws at the
     /// first refresh of the screen after that: 60 to 80 times a second.
     pub const CURVE_FRAME: Duration = Duration::from_millis(10);
+    /// How long the pointer rests on a control before its tooltip comes.
+    pub const TIP: Duration = Duration::from_millis(500);
     /// How long a notice stays.
     pub const TOAST: Duration = Duration::from_secs(6);
     /// How long after a dialog came its button that agrees to something does

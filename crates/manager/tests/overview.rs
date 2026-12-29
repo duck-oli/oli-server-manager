@@ -342,6 +342,46 @@ fn lines(run: &Run, cx: &mut TestAppContext) -> Vec<String> {
     names.into_iter().filter(marked).collect()
 }
 
+// The looks of 1.0
+
+#[gpui_kit::test]
+fn a_server_that_takes_commands_says_how_one_looks(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    assert_eq!(run.placeholder(cx), "명령어 입력 (예: say 안녕하세요)");
+    assert!(!run.has(cx, "서버를 켜면 명령어를 보낼 수 있습니다"));
+}
+
+#[gpui_kit::test]
+fn a_console_without_lines_says_that_there_are_none(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new().with_server(OAK, "참나무 마을"));
+    run.set_state(cx, OAK, running());
+    assert!(run.has(cx, "아직 기록이 없습니다"));
+    run.line(cx, OAK, Level::Info, "줄 1.");
+    assert!(!run.has(cx, "아직 기록이 없습니다"));
+}
+
+/// A line that is too long for one row goes on below its own words, not below
+/// the time.
+#[gpui_kit::test]
+fn a_long_line_of_the_console_stays_beside_its_time(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let long = format!("{}줄 끝.", "긴 줄 ".repeat(60));
+    run.line(cx, OAK, Level::Info, &long);
+    let label = lines(&run, cx).pop().expect("the line is on the screen");
+    let (row, words) = run.step(cx, |window, _| {
+        let row = window.find_by_label(&label);
+        let id = row.path().last().unwrap().clone();
+        let words = window.within(id).find("console-text").bounds();
+        (row.bounds(), words)
+    });
+    assert!(
+        row.size.height > px(30.),
+        "it takes more than one row: {row:?}"
+    );
+    assert!(words.left() > row.left() + px(40.), "{words:?} in {row:?}");
+    assert_eq!(words.size.height, row.size.height);
+}
+
 // What the brief names
 
 #[gpui_kit::test]
@@ -396,6 +436,8 @@ fn the_curve_moves_to_new_values_of_the_same_metric(cx: &mut TestAppContext) {
     assert!(asks_for_frames(cx));
     // The other metric is another curve.
     run.click(cx, "메모리");
+    // The mark of the tabs is there before a curve would be.
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
     assert!(!asks_for_frames(cx));
 }
 
@@ -418,7 +460,10 @@ fn command_is_sent_and_kept_in_history(cx: &mut TestAppContext) {
 fn command_input_disabled_when_stopped(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.set_state(cx, OAK, RunState::Stopped);
-    assert_eq!(run.placeholder(cx), "서버를 켜면 명령어를 보낼 수 있습니다");
+    // Why is said in words of their own, not in the faint ones of a field
+    // that is off.
+    assert!(run.has(cx, "서버를 켜면 명령어를 보낼 수 있습니다"));
+    assert_eq!(run.placeholder(cx), "");
     let disabled = run.step(cx, |window, _| window.find_by_label("보내기").disabled());
     assert_eq!(disabled, Some(true));
     run.click(cx, INPUT);
@@ -504,14 +549,24 @@ fn copy_address(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.click(cx, "주소 복사");
     assert_eq!(run.clipboard(cx).as_deref(), Some("192.168.0.12:25565"));
-    assert!(run.shows(cx, "복사했습니다"));
-    cx.executor().advance_clock(Duration::from_millis(1900));
-    cx.run_until_parked();
-    assert!(run.shows(cx, "복사했습니다"));
-    cx.executor().advance_clock(Duration::from_millis(200));
-    cx.run_until_parked();
-    assert!(!run.shows(cx, "복사했습니다"));
-    assert!(run.shows(cx, "주소 복사"));
+    // Which address it was is said, and the button keeps its name.
+    assert!(run.has(cx, "같은 네트워크 주소를 복사했습니다"));
+    assert!(run.has(cx, "주소 복사"));
+}
+
+#[gpui_kit::test]
+fn an_address_that_leads_in_from_outside_is_said_to_be_one(cx: &mut TestAppContext) {
+    for address in ["203.0.113.7", "mc.example.com:25566"] {
+        let backend = DemoBackend::mockup();
+        backend.set_address(Ok(address.to_string()));
+        let run = launch(cx, backend);
+        run.click(cx, "주소 복사");
+        assert_eq!(run.clipboard(cx).as_deref(), Some(address));
+        assert!(
+            run.has(cx, "밖에서 접속하는 주소를 복사했습니다"),
+            "{address}"
+        );
+    }
 }
 
 // The decisions
@@ -520,9 +575,9 @@ fn copy_address(cx: &mut TestAppContext) {
 fn what_was_copied_is_not_said_of_another_server(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.click(cx, "주소 복사");
-    assert!(run.shows(cx, "복사했습니다"));
+    assert!(run.shows(cx, "주소를 복사했습니다"));
     run.click(cx, "모드 실험실, 꺼짐");
-    assert!(!run.shows(cx, "복사했습니다"));
+    assert!(!run.shows(cx, "주소를 복사했습니다"));
     assert!(run.shows(cx, "주소 복사"));
 }
 
@@ -659,13 +714,26 @@ fn a_server_that_is_prepared_says_why_no_command_goes(cx: &mut TestAppContext) {
     // The start does not end, and the core has no process yet.
     run.backend.hold_starts();
     run.click(cx, "켜기");
-    assert_eq!(
-        run.placeholder(cx),
-        "서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다"
-    );
+    let why = "서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다";
+    assert!(run.has(cx, why));
+    assert_eq!(run.placeholder(cx), "");
     run.click(cx, INPUT);
     run.type_text(cx, "a");
     assert_eq!(run.value(cx), "");
+}
+
+/// What is typed there does not make the reason an error: red is for a command
+/// that was refused.
+#[gpui_kit::test]
+fn a_draft_leaves_the_reason_as_it_is(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.click(cx, INPUT);
+    run.type_text(cx, "say hi");
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.value(cx), "say hi");
+    let said = ["command-off", "command-refused"]
+        .map(|id| run.step(cx, |window, _| window.try_find(id).is_some()));
+    assert_eq!(said, [true, false]);
 }
 
 #[gpui_kit::test]
@@ -1500,4 +1568,92 @@ fn the_choice_of_the_curve_has_a_name(cx: &mut TestAppContext) {
             .collect::<Vec<_>>()
     });
     assert_eq!(names, ["그래프"]);
+}
+
+#[gpui_kit::test]
+fn a_crash_in_a_low_window_does_not_move_the_console_up_and_back(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    resize(&run, cx, 940., 600.);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let top =
+        |cx: &mut TestAppContext| run.step(cx, |window, _| window.find("console").bounds().top());
+    let curve = top(cx);
+    let crashed = RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    run.set_state(cx, OAK, crashed);
+    let notice = top(cx);
+    run.advance(cx, 300);
+    assert_eq!(top(cx), notice);
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(top(cx), curve);
+    run.advance(cx, 300);
+    assert_eq!(top(cx), curve);
+}
+
+#[gpui_kit::test]
+fn the_page_of_another_server_comes_once_and_its_bar_is_its_own(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let fills = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let bars = window.find_all_by_role(Role::ProgressIndicator);
+            let bars = bars.iter().map(|bar| bar.bounds());
+            let bar = bars.reduce(|a, b| if a.size.width > b.size.width { a } else { b });
+            let bar = bar.expect("the bar of the players");
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            let inside = quads.iter().filter(|quad| {
+                let at = quad.bounds.map(|side| px(side.0 / scale));
+                at.left() == bar.left() && at.top() == bar.top() && at.size.width < bar.size.width
+            });
+            inside.count()
+        })
+    };
+    run.advance(cx, 300);
+    assert!(fills(cx) > 0, "four of twenty");
+    cx.update(|cx| {
+        run.model.update(cx, |model, cx| {
+            let other = model.servers()[1].id.clone();
+            model.select(&other, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(fills(cx), 0, "nothing of the server before");
+
+    for page in [Page::Users, Page::Settings, Page::Backup, Page::Content] {
+        run.open_page(cx, page);
+        run.advance(cx, 300);
+        let to = |cx: &mut TestAppContext, at: usize| {
+            cx.update(|cx| {
+                run.model.update(cx, |model, cx| {
+                    let id = model.servers()[at].id.clone();
+                    model.select(&id, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        // The lowest and the highest that anything of it is drawn.
+        let tops = |cx: &mut TestAppContext| {
+            run.step(cx, |window, _| {
+                let labels = window.find_all_by_role(Role::Label);
+                let tops: Vec<f32> = labels
+                    .iter()
+                    .map(|at| f32::from(at.bounds().top()))
+                    .collect();
+                tops
+            })
+        };
+        to(cx, 0);
+        run.advance(cx, 300);
+        to(cx, 1);
+        let begin = tops(cx);
+        run.advance(cx, 300);
+        let end = tops(cx);
+        assert_eq!(begin.len(), end.len(), "{page:?}");
+        for (begin, end) in begin.iter().zip(&end) {
+            assert!((begin - end).abs() <= 8.1, "{page:?}: {begin} to {end}");
+        }
+    }
 }

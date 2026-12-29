@@ -22,11 +22,12 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item,
-    nav_menu, status_dot,
+    Badge, BtnStyle, Dot, IconName, Rise as _, WindowButtons, arriving, button, card, dialog,
+    glide, icon_button, nav_item, nav_menu, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
+    whole_words,
 };
 
 use crate::{
@@ -37,7 +38,8 @@ use crate::{
     },
     downloads,
     eula::{self, eula_dialog},
-    pages::{Pages, connection::words_of_astray, settings, subject},
+    pages::{Pages, connection::words_of_astray, object, settings, subject},
+    put_off,
     rail::RailState,
     win,
 };
@@ -86,7 +88,8 @@ pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> i
         .test_support()
         .role(Role::Label)
         .aria_label(text.clone())
-        .child(text)
+        // Read as it is written, and wrapped between its words.
+        .child(whole_words(text))
 }
 
 pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
@@ -319,8 +322,9 @@ impl Shell {
                     Some(("강제로 끄기", BtnStyle::Secondary)),
                 )
             }
+            // The reason first, then what is asked.
             Question::LowMemory { id, notices } => (
-                format!("'{}' · 메모리가 부족한데 그래도 켤까요?", model.name_of(id)),
+                format!("메모리가 부족한데 {} 켤까요?", named(model.name_of(id))),
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
@@ -330,7 +334,7 @@ impl Shell {
             ),
             Question::CancelDownloads => {
                 let mut lines = vec!["새로 만들던 서버는 지웁니다.".to_string()];
-                if model.held_by_work().is_some() {
+                if model.held_by_copies().is_some() {
                     lines.push("복사는 마친 뒤에 끝냅니다.".to_string());
                 }
                 (
@@ -428,7 +432,7 @@ impl Shell {
                     .open(window, cx);
             }
             Question::PortsHeld { id, held } => (
-                format!("'{}' · 그래도 켤까요?", model.name_of(id)),
+                format!("포트가 겹치는데 {} 켤까요?", named(model.name_of(id))),
                 held.iter().map(said_of_held).collect(),
                 "취소",
                 Some(("그래도 켜기", BtnStyle::Primary)),
@@ -436,7 +440,7 @@ impl Shell {
             Question::AddressMoved { servers, .. } => {
                 // No server is named where it is of more than one.
                 let title = match servers.as_slice() {
-                    [only] => format!("'{}' · 접속 주소가 바뀌었습니다", model.name_of(&only.id)),
+                    [only] => format!("'{}'의 접속 주소가 바뀌었습니다", model.name_of(&only.id)),
                     _ => "접속 주소가 바뀌었습니다".to_string(),
                 };
                 let astray = servers
@@ -565,6 +569,7 @@ impl Shell {
                 }),
             );
 
+        let mark = glide("menu-mark", Some(page as usize));
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
             // What of the server's mods and plugins has something newer.
             let updates = match to {
@@ -583,6 +588,7 @@ impl Shell {
                 badge,
                 folded,
             )
+            .mark(&mark)
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.open(to, cx));
             })
@@ -605,6 +611,7 @@ impl Shell {
                 badge,
                 folded,
             )
+            .mark(&mark)
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.open(to, cx));
             })
@@ -612,6 +619,7 @@ impl Shell {
         Some(
             nav_menu("menu", folded)
                 .name(format!("{name} 메뉴"))
+                .mark(mark.clone())
                 .child(head)
                 .children(items)
                 .child(
@@ -694,6 +702,13 @@ impl Shell {
             })
         };
 
+        // One button is blue: on these pages it is the page's own.
+        let start = match model.page() {
+            Page::Content if self.pages.on_worlds(cx) => BtnStyle::Primary,
+            Page::Users | Page::Content => BtnStyle::Secondary,
+            _ => BtnStyle::Primary,
+        };
+
         let actions = if is_home {
             let to_add = self.model.clone();
             Some(
@@ -721,7 +736,7 @@ impl Shell {
                     .read(cx)
                     .asks_rights(&Wanted::Start(power_id.clone()));
                 let power_button = if idle {
-                    button("power", "켜기", BtnStyle::Primary)
+                    button("power", "켜기", start)
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
                         .turns(waits, WAITS)
@@ -739,8 +754,8 @@ impl Shell {
                     button("power", "끄기", BtnStyle::Secondary)
                         .icon(IconName::Power)
                         .disabled(stopping)
-                        .on_click(move |_, _, cx| {
-                            power.update(cx, |model, cx| model.stop(&power_id, cx));
+                        .on_click(move |_, window, cx| {
+                            put_off::stop(&power, &power_id, window, cx);
                         })
                 };
                 let restart_waits = self
@@ -757,8 +772,8 @@ impl Shell {
                                 .icon(IconName::RotateCw)
                                 .disabled(!running || starting)
                                 .turns(restart_waits, WAITS)
-                                .on_click(move |_, _, cx| {
-                                    restart.update(cx, |model, cx| model.restart(&restart_id, cx));
+                                .on_click(move |_, window, cx| {
+                                    put_off::restart(&restart, &restart_id, window, cx);
                                 }),
                         )
                     })
@@ -767,11 +782,15 @@ impl Shell {
         };
 
         div()
+            .id("page-head")
+            .test_support()
             .flex()
             .flex_none()
             .justify_between()
             .items_center()
             .gap(size::HEADER_GAP)
+            // As high as its buttons where it has none, so that no page jumps.
+            .min_h(size::CONTROL)
             .mb(size::HEADER_BELOW)
             .child(
                 div()
@@ -807,9 +826,25 @@ impl Shell {
         })
     }
 
-    fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The page. `bare` while no menu stands between it and the rail: its own
+    /// corner is then the round one.
+    fn main(
+        &self,
+        bare: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let page = model.page();
+        // Another server is another page, too, and so is one that is made.
+        let shown = (
+            page,
+            page.of_a_server()
+                .then(|| model.selected().map(|item| item.id.clone())),
+            model.watching().map(|job| job.id),
+        );
+        let arrived = arriving("page", shown, window, cx);
+        let model = self.model.read(cx);
         let loaded = model.loaded();
         let item = model.selected();
         let broken = item.filter(|_| page.of_a_server()).and_then(|item| {
@@ -833,7 +868,7 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(color::MAIN)
-            .when(page == Page::Home, |this| this.rounded_tl(radius::NAV))
+            .when(bare, |this| this.rounded_tl(radius::NAV))
             .pt(size::PAGE_PAD_TOP)
             .px(size::PAGE_PAD_X)
             .pb(size::PAGE_PAD_BOTTOM);
@@ -843,25 +878,16 @@ impl Shell {
         }
         if none {
             let to_add = self.model.clone();
-            return main.items_center().justify_center().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(size::DIALOG_PAD)
-                    .child(
-                        div()
-                            .text(text::SERVER_NAME)
-                            .child(line("empty", "아직 서버가 없습니다")),
-                    )
-                    .child(
-                        button("empty-add", "서버 추가", BtnStyle::Primary)
-                            .icon(IconName::Plus)
-                            .on_click(move |_, _, cx| {
-                                to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
-                            }),
-                    ),
-            );
+            let add = button("empty-add", "서버 추가", BtnStyle::Primary)
+                .icon(IconName::Plus)
+                .on_click(move |_, _, cx| {
+                    to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                });
+            return main.child(crate::pages::nothing_yet(
+                "empty",
+                "아직 서버가 없습니다",
+                [add.into_any_element()],
+            ));
         }
         if let Some(name) = going {
             return main.child(self.header(name.into(), cx)).child(
@@ -905,6 +931,7 @@ impl Shell {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .risen(arrived, size::ARRIVE)
                     .child(self.pages.view(page)),
             )
     }
@@ -983,9 +1010,9 @@ impl Render for Shell {
         let body = if quitting {
             self.quitting(cx).into_any_element()
         } else {
-            let rail = self.rail(cx);
+            let rail = self.rail(window, cx);
             let menu = self.menu(cx);
-            let main = self.main(cx);
+            let main = self.main(menu.is_none(), window, cx);
             div()
                 .size_full()
                 .flex()
@@ -1010,13 +1037,19 @@ impl Render for Shell {
             }))
             .child(bar)
             .child(div().flex_1().min_h_0().child(body))
-            .when(self.downloads_open && !quitting, |this| {
+            .when(!quitting, |this| {
                 this.children(downloads::list(self, window, cx))
             })
     }
 }
 
 /// A port that something else has, as it is said before a start.
+/// "'참나무 마을'을", for a question that does something to it.
+fn named(name: impl std::fmt::Display) -> String {
+    let name = format!("'{name}'");
+    format!("{name}{}", object(&name))
+}
+
 fn said_of_held(held: &Held) -> String {
     let kind = match held.proto {
         Proto::Tcp => "TCP",

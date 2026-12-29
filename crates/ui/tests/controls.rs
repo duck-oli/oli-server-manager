@@ -5,24 +5,26 @@ use std::{
     time::Duration,
 };
 
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, Role, ScrollDelta, Styled as _,
-    TestAppContext, VisualTestContext, Window, WindowVisibility,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Background, Bounds, Context, ElementId,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, Rgba, Role, ScrollDelta, Styled as _, TestAppContext, TestSupportExt as _,
+    VisualTestContext, Window, WindowVisibility,
     base::Root,
     div, point, px, size,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar,
-    breadcrumb, button, card, checkbox, choice_chips, controls, dialog, icon_button, link,
-    moving_bar, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows,
-    ring_arc, segmented, select, server_tile, side_list, slider, split_bar, status_dot, switch,
-    tabs, text_input, title_bar, title_bar_in, toast,
+    breadcrumb, button, card, checkbox, choice_chips, context_menu, controls, dialog, icon_button,
+    link, menu_entry, moving_bar, nav_item, nav_menu, number_input, popover, progress_bar,
+    progress_ring, radio_rows, ring_arc, segmented, select, server_tile, side_list, slider,
+    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
     tokens::{self, color, motion, radius, size as sizes},
-    usage_curve,
+    usage_curve, whole_words,
 };
 
 type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -122,6 +124,34 @@ fn hex_values(text: &str) -> Vec<String> {
         .filter(|part| part.len() == 7 && part.starts_with('#'))
         .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn faint_letters_can_be_read_on_the_grounds_they_stand_on() {
+    let light = |color: gpui_kit::Rgba| {
+        let part = |value: f32| {
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+    };
+    let contrast = |a, b| (light(a) + 0.05) / (light(b) + 0.05);
+    // The page, the menu, a card, the title bar, rail and a field that has
+    // the cursor, and the placeholder of a field whose value is wrong. Popups
+    // and hovered buttons are lighter still; no faint letters stand there.
+    for ground in [
+        color::MAIN,
+        color::NAV,
+        color::CARD,
+        color::RAIL,
+        color::FAIL_BG,
+    ] {
+        let ratio = contrast(color::FAINT, ground);
+        assert!(ratio >= 4.5, "{ratio:.2} on {ground:?}");
+    }
 }
 
 #[test]
@@ -292,6 +322,52 @@ fn disabled_button_ignores_click(cx: &mut TestAppContext) {
     disabled.set(false);
     step(cx, window, |window, cx| window.click("save", cx));
     assert_eq!(seen.get(), 1);
+}
+
+#[gpui_kit::test]
+fn a_button_whose_press_is_waited_for_keeps_its_width_and_its_colour(cx: &mut TestAppContext) {
+    let waits = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let waits = waits.clone();
+        move |_, _| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(10.))
+                .child(button("plain", "서버 만들기", BtnStyle::Primary).turns(waits.get(), "가"))
+                .child(
+                    button("iconed", "켜기", BtnStyle::Primary)
+                        .icon(IconName::Power)
+                        .turns(waits.get(), "나"),
+                )
+        }
+    });
+    let bounds = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            ["plain", "iconed"].map(|id| window.find(id).bounds())
+        })
+    };
+    let before = bounds(cx);
+    waits.set(true);
+    let after = bounds(cx);
+    assert_eq!(after, before);
+    step(cx, window, |window, _| {
+        for (button, ring) in before.into_iter().zip(["가", "나"]) {
+            let ring = window.find_by_label(ring).bounds();
+            assert!(button.contains(&ring.origin), "{ring:?} {button:?}");
+            assert!(button.contains(&ring.bottom_right()), "{ring:?} {button:?}");
+        }
+        // Not paled as a button is that cannot be used.
+        let accent = Background::from(color::ACCENT);
+        let scale = window.scale_factor();
+        for button in before {
+            assert!(window.painted_quads().iter().any(|quad| {
+                let middle = quad.bounds.center().map(|part| px(part.0 / scale));
+                quad.background == accent && button.contains(&middle)
+            }));
+        }
+    });
 }
 
 #[gpui_kit::test]
@@ -567,12 +643,12 @@ fn folding_is_instant_with_reduced_motion(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(false));
     folded.set(false);
     assert_eq!(width(cx), px(64.));
-    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.executor().advance_clock(Duration::from_millis(40));
     let middle = width(cx);
     assert!(middle > px(64.) && middle < px(212.), "{middle:?}");
-    cx.executor().advance_clock(Duration::from_millis(40));
-    assert!(width(cx) < px(212.), "still folding after 120 ms");
-    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.executor().advance_clock(Duration::from_millis(140));
+    assert!(width(cx) < px(212.), "still folding after 180 ms");
+    cx.executor().advance_clock(Duration::from_millis(20));
     assert_eq!(width(cx), px(212.));
 }
 
@@ -673,6 +749,7 @@ fn checkbox_is_pressed_as_a_whole_by_mouse_and_keyboard(cx: &mut TestAppContext)
             )
         }
     });
+    cx.update(|cx| cx.set_reduce_motion(true));
     step(cx, window, |window, cx| window.press("tab", cx));
     step(cx, window, |window, cx| window.press("space", cx));
     assert!(on.get());
@@ -799,6 +876,7 @@ fn an_answer_can_ask_the_next_question(cx: &mut TestAppContext) {
 fn toast_leaves_after_six_seconds(cx: &mut TestAppContext) {
     let (undone, undos) = counter();
     let window = open(cx, |_, _| div());
+    cx.update(|cx| cx.set_reduce_motion(true));
     let show = |cx: &mut TestAppContext, text: &'static str| {
         let undone = undone.clone();
         step(cx, window, move |window, cx| {
@@ -2965,5 +3043,211 @@ fn the_side_list_looks_as_its_draft(cx: &mut TestAppContext) {
             assert_eq!(dots[0].right(), row.right() - sizes::SIDE_PAD_X);
             assert_eq!(dots[0].center().y, row.center().y);
         }
+    });
+}
+
+// Tooltips
+
+/// The tooltip there is once the pointer has rested, if there is one.
+fn rested(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Bounds<Pixels>> {
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    step(cx, window, |window, _| {
+        window.try_find("tip").map(|tip| tip.bounds())
+    })
+}
+
+fn point_at(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+    step(cx, window, |window, cx| window.hover(id, cx));
+}
+
+/// An icon button, a tile and a folder, apart from each other.
+fn tipped(cx: &mut TestAppContext) -> AnyWindowHandle {
+    open(cx, |_, _| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(200.))
+            .p(px(100.))
+            .child(icon_button("more", IconName::Ellipsis, "메뉴"))
+            .child(server_tile(
+                "server-a",
+                "참",
+                color::RUN,
+                Dot::Run,
+                false,
+                "참나무 마을, 켜짐",
+            ))
+            .child(div().id("away").test_support().size(px(36.)))
+    })
+}
+
+#[gpui_kit::test]
+fn a_tooltip_stays_away_after_a_click_until_the_pointer_has_left(cx: &mut TestAppContext) {
+    let window = tipped(cx);
+    for id in ["more", "server-a"] {
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_some(), "{id}");
+        step(cx, window, |window, cx| window.click(id, cx));
+        assert!(rested(cx, window).is_none(), "{id} clicked");
+        // A move within it brings none either.
+        step(cx, window, |window, cx| {
+            let at = window.find(id).bounds().origin + point(px(3.), px(3.));
+            window.pointer_move(at, None, cx);
+        });
+        assert!(rested(cx, window).is_none(), "{id} moved within");
+        point_at(cx, window, "away");
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_some(), "{id} come back to");
+        point_at(cx, window, "away");
+        assert!(rested(cx, window).is_none(), "{id} left");
+    }
+}
+
+#[gpui_kit::test]
+fn a_tooltip_stays_away_after_a_key_too_until_the_pointer_has_left(cx: &mut TestAppContext) {
+    let window = tipped(cx);
+    for (tabs, id, key) in [(1, "more", "enter"), (1, "server-a", "space")] {
+        for _ in 0..tabs {
+            step(cx, window, |window, cx| window.press("tab", cx));
+        }
+        step(cx, window, |window, cx| window.press(key, cx));
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_none(), "{id} used by the keyboard");
+        point_at(cx, window, "away");
+        point_at(cx, window, id);
+        assert!(rested(cx, window).is_some(), "{id} come back to");
+        point_at(cx, window, "away");
+        assert!(rested(cx, window).is_none(), "{id} left");
+    }
+}
+
+#[gpui_kit::test]
+fn the_tooltip_of_a_tile_stands_to_its_right(cx: &mut TestAppContext) {
+    let window = tipped(cx);
+    point_at(cx, window, "server-a");
+    let tip = rested(cx, window).expect("a tooltip");
+    let tile = step(cx, window, |window, _| window.find("server-a").bounds());
+    assert!(tip.left() >= tile.right(), "{tip:?} {tile:?}");
+    let off = (tip.center().y - tile.center().y).abs();
+    assert!(off <= px(1.), "{tip:?} {tile:?}");
+}
+
+#[gpui_kit::test]
+fn no_tooltip_while_the_popup_of_the_button_is_open(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .flex()
+            .gap(px(200.))
+            .p(px(100.))
+            .child(popover(
+                "popup",
+                icon_button("more", IconName::Ellipsis, "메뉴"),
+                |_, _| div().child(button("cancel", "취소", BtnStyle::Secondary)),
+            ))
+            .child(div().id("away").test_support().size(px(36.)))
+    });
+    step(cx, window, |window, cx| window.click("more", cx));
+    point_at(cx, window, "away");
+    point_at(cx, window, "more");
+    step(cx, window, |window, _| {
+        assert!(
+            window.try_find_by_label("취소").is_some(),
+            "the popup is open"
+        );
+    });
+    assert!(rested(cx, window).is_none());
+}
+
+#[gpui_kit::test]
+fn no_tooltip_while_a_menu_is_open(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .flex()
+            .gap(px(200.))
+            .p(px(100.))
+            .child(
+                icon_button("more", IconName::Ellipsis, "메뉴").on_click(|_, window, cx| {
+                    context_menu("메뉴")
+                        .entry(menu_entry("one", "하나", IconName::Copy, |_, _| {}))
+                        .open(point(px(600.), px(400.)), window, cx);
+                }),
+            )
+            .child(div().id("away").test_support().size(px(36.)))
+    });
+    step(cx, window, |window, cx| window.click("more", cx));
+    point_at(cx, window, "away");
+    point_at(cx, window, "more");
+    step(cx, window, |window, _| {
+        assert!(
+            window.try_find_by_label("하나").is_some(),
+            "the menu is open"
+        );
+    });
+    assert!(rested(cx, window).is_none());
+}
+
+#[gpui_kit::test]
+fn a_search_field_with_words_has_a_cross_that_takes_them_away(cx: &mut TestAppContext) {
+    let slot: Rc<RefCell<Option<gpui_kit::Entity<InputState>>>> = Rc::default();
+    let window = open(cx, {
+        let slot = slot.clone();
+        move |window, cx| {
+            let state = slot
+                .borrow_mut()
+                .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
+                .clone();
+            div()
+                .p(px(20.))
+                .child(text_input(&state, "이름 찾기", Surface::Main).icon(IconName::Search))
+        }
+    });
+    let search = slot.borrow().clone().unwrap();
+    let cross = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            window.try_find_by_label("검색어 지우기").is_some()
+        })
+    };
+    assert!(!cross(cx), "nothing to take away");
+    let changes = Rc::new(Cell::new(0));
+    let heard = cx.update({
+        let changes = changes.clone();
+        |cx| {
+            cx.subscribe(&search, move |_, event: &InputEvent, _| {
+                if matches!(event, InputEvent::Change) {
+                    changes.set(changes.get() + 1);
+                }
+            })
+        }
+    });
+    step(cx, window, |window, cx| {
+        search.update(cx, |input, cx| input.set_value("zzz", window, cx));
+    });
+    assert!(cross(cx));
+    step(cx, window, |window, cx| window.click("clear-search", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(search.read(cx).value(), "");
+        assert!(search.read(cx).focus_handle(cx).is_focused(window));
+    });
+    assert_eq!(changes.get(), 1, "who filters hears of it");
+    assert!(!cross(cx));
+    drop(heard);
+}
+
+#[gpui_kit::test]
+fn korean_text_is_wrapped_between_its_words(cx: &mut TestAppContext) {
+    const WORDS: &str = "가나다라 마바사아 자차카타";
+    let window = open(cx, |_, _| {
+        // Room for a word and most of the next, not for two.
+        div()
+            .id("narrow")
+            .test_support()
+            .w(px(110.))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .child(whole_words(WORDS))
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("narrow").bounds().size.height, px(60.));
     });
 }

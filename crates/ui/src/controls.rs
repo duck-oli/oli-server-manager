@@ -24,12 +24,15 @@ pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use crate::{
     fields::Surface,
     icons::{IconName, icon},
+    motion::{Glide, Rise as _, glide, mix, slowing, turn},
     ring::turning,
+    tips::{Tip, tipped},
     tokens::{
         self, StyledText as _, TextStyle, color, motion, radius,
         size::{self, FOCUS_GAP, FOCUS_LINE},
         text,
     },
+    words::whole_words,
 };
 
 pub(crate) type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -86,16 +89,21 @@ pub fn focus_mark_within(focus: &FocusHandle, radius: Pixels, window: &Window) -
 
 /// What a tooltip looks like, for a text that may be cut off.
 pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
-    Tooltip::new(name)
-        .border_0()
-        .shadow(Vec::new())
-        .rounded(radius::BADGE)
-        .bg(color::RAISED)
-        .text_color(color::TEXT)
-        .px(size::TOOLTIP_PAD_X)
-        .py(size::TOOLTIP_PAD_Y)
-        .text(text::CAPTION)
-        .build(window, cx)
+    Tooltip::element(move |_, _| {
+        div()
+            .id("tip")
+            .test_support()
+            .child(whole_words(name.clone()))
+    })
+    .border_0()
+    .shadow(Vec::new())
+    .rounded(radius::BADGE)
+    .bg(color::RAISED)
+    .text_color(color::TEXT)
+    .px(size::TOOLTIP_PAD_X)
+    .py(size::TOOLTIP_PAD_Y)
+    .text(text::CAPTION)
+    .build(window, cx)
 }
 
 /// Says whether `control` is open, and has `activate` open and close it for
@@ -148,6 +156,8 @@ pub struct Btn {
     disabled: bool,
     selected: bool,
     expanded: Option<bool>,
+    /// An arrow after the words shows whether it is open.
+    arrow: bool,
     reason: Option<SharedString>,
     tab_stop: bool,
     /// What goes on while the press of it is not done with.
@@ -169,6 +179,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         disabled: false,
         selected: false,
         expanded: None,
+        arrow: false,
         reason: None,
         tab_stop: true,
         turns: None,
@@ -224,6 +235,13 @@ impl Btn {
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = Some(expanded);
         self
+    }
+
+    /// [`Self::expanded`] with an arrow after the words: down while what it
+    /// shows is closed, up while it is open. The words stay as they are.
+    pub fn arrow(mut self, open: bool) -> Self {
+        self.arrow = true;
+        self.expanded(open)
     }
 
     /// Why it is disabled: shown under the mouse and read aloud.
@@ -295,7 +313,32 @@ impl RenderOnce for Btn {
             (size::CONTROL, size::CONTROL_PAD, radius::CONTROL)
         };
 
-        let disabled = self.disabled || self.turns.is_some();
+        // A button whose press is waited for takes no other one, and is not
+        // paled: its ring is to be seen.
+        let waits = self.turns.is_some();
+        let disabled = self.disabled || waits;
+        let hover = if waits { background } else { hover };
+        // The ring takes the place of the sign. Where there is none, it and
+        // its gap are paid for from the sides, so that the width stays.
+        let (ring_side, padding, gap) = if waits && self.icon.is_none() {
+            let paid = (size::BUTTON_RING + size::BUTTON_RING_GAP) / 2.;
+            (size::BUTTON_RING, padding - paid, size::BUTTON_RING_GAP)
+        } else {
+            (size::ICON, padding, size::CONTROL_GAP)
+        };
+        let sign = self.icon.filter(|_| !waits);
+        let arrow = self.expanded.filter(|_| self.arrow).map(|open| {
+            let (id, name) = if open {
+                ("arrow-open", IconName::ChevronUp)
+            } else {
+                ("arrow-closed", IconName::ChevronDown)
+            };
+            div()
+                .id(id)
+                .test_support()
+                .flex_none()
+                .child(icon(name, size::ICON, front))
+        });
 
         Button::new(self.id)
             .track_focus(&focus)
@@ -314,7 +357,7 @@ impl RenderOnce for Btn {
             .flex_none()
             .h(height)
             .px(padding)
-            .gap(size::CONTROL_GAP)
+            .gap(gap)
             .rounded(corner)
             .bg(if self.selected { hover } else { background })
             .text(style)
@@ -322,7 +365,9 @@ impl RenderOnce for Btn {
             .whitespace_nowrap()
             .hover(move |style| style.bg(hover))
             .map(|this| {
-                if disabled {
+                if waits {
+                    this
+                } else if disabled {
                     this.opacity(tokens::DISABLED_OPACITY)
                 } else {
                     this.cursor_pointer()
@@ -333,9 +378,13 @@ impl RenderOnce for Btn {
                 this.aria_description(reason)
                     .tooltip(move |window, cx| tip(shown.clone(), window, cx))
             })
-            .children(self.turns.map(|name| turning("turning", name)))
-            .children(self.icon.map(|name| icon(name, size::ICON, front)))
+            .children(
+                self.turns
+                    .map(|name| turning("turning", name).on_button(ring_side, front)),
+            )
+            .children(sign.map(|name| icon(name, size::ICON, front)))
             .child(self.label.clone().test_text(self.label))
+            .children(arrow)
             .children(focus_mark(&focus, corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
@@ -355,10 +404,16 @@ pub struct IconBtn {
     filled: bool,
     disabled: bool,
     selected: bool,
+    /// The popup that it opens is open.
+    opened: bool,
     expanded: Option<bool>,
+    /// For the server rail, where its tooltip stands beside it.
+    rail: bool,
     tab_stop: bool,
     dot: Option<Dot>,
+    mark: Option<Glide>,
     focus: Option<FocusHandle>,
+    description: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -376,10 +431,14 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         filled: false,
         disabled: false,
         selected: false,
+        opened: false,
         expanded: None,
+        rail: false,
         tab_stop: true,
         dot: None,
+        mark: None,
         focus: None,
+        description: None,
         on_click: None,
     }
 }
@@ -396,12 +455,20 @@ impl IconBtn {
         self.side = size::ICON_BUTTON_LARGE;
         self.icon_size = size::NAV_ICON;
         self.corner = radius::SERVER;
+        self.rail = true;
         self
     }
 
     /// For a large one that has something new. The name should say it too.
     pub fn dot(mut self, dot: Option<Dot>) -> Self {
         self.dot = dot;
+        self
+    }
+
+    /// Leaves the ground it has while it is selected to the mark of the row it
+    /// is in, which glides to it.
+    pub fn mark(mut self, mark: &Glide) -> Self {
+        self.mark = Some(mark.clone());
         self
     }
 
@@ -450,6 +517,12 @@ impl IconBtn {
         self
     }
 
+    /// Read after the name: the state the button shows without a word.
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -468,6 +541,17 @@ impl Selectable for IconBtn {
     fn is_selected(&self) -> bool {
         self.selected
     }
+
+    // Kept apart from selected: a button can be on and have no list.
+    fn open(mut self, open: bool) -> Self {
+        self.opened = open;
+        self.selected |= open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.opened
+    }
 }
 
 impl RenderOnce for IconBtn {
@@ -475,17 +559,25 @@ impl RenderOnce for IconBtn {
         let focus = self
             .focus
             .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
-        let name = self.name.clone();
+        let wanted = Tip {
+            name: self.name.clone(),
+            beside: self.rail,
+            quiet: self.opened,
+        };
         let front = if self.selected || self.filled {
             color::TEXT
         } else {
             color::DIM
         };
-        Button::new(self.id)
+        let (mark, selected) = (self.mark, self.selected);
+        let grounded = self.filled || (selected && mark.is_none());
+        let button = Button::new(self.id.clone())
             .track_focus(&focus)
             .tab_stop(self.tab_stop)
             .accessibility_label(self.name)
-            .tooltip(move |window, cx| tip(name.clone(), window, cx))
+            .when_some(self.description, |this, description| {
+                this.aria_description(description)
+            })
             .disabled(self.disabled)
             .when_some(self.expanded, |this, expanded| {
                 match self.on_click.clone().filter(|_| !self.disabled) {
@@ -500,7 +592,7 @@ impl RenderOnce for IconBtn {
             .flex_none()
             .size(self.side)
             .rounded(self.corner)
-            .when(self.selected || self.filled, |this| this.bg(color::RAISED))
+            .when(grounded, |this| this.bg(color::RAISED))
             .hover(move |style| {
                 style.bg(if self.on_raised || self.filled {
                     color::OVER
@@ -530,7 +622,12 @@ impl RenderOnce for IconBtn {
             .children(focus_mark(&focus, self.corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        let button = tipped(button, &self.id, wanted, window, cx);
+        match mark {
+            Some(mark) => mark.on(selected, button),
+            None => button.into_any_element(),
+        }
     }
 }
 
@@ -559,6 +656,7 @@ pub struct NavMenu {
     id: ElementId,
     folded: bool,
     name: Option<SharedString>,
+    mark: Option<Glide>,
     children: Vec<AnyElement>,
 }
 
@@ -567,6 +665,7 @@ pub fn nav_menu(id: impl Into<ElementId>, folded: bool) -> NavMenu {
         id: id.into(),
         folded,
         name: None,
+        mark: None,
         children: Vec::new(),
     }
 }
@@ -575,6 +674,13 @@ impl NavMenu {
     /// What the menu is read as, such as "참나무 마을 메뉴".
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// The mark of the chosen item, the same that its items got with
+    /// [`NavItem::mark`].
+    pub fn mark(mut self, mark: Glide) -> Self {
+        self.mark = Some(mark.rounded(radius::CONTROL));
         self
     }
 }
@@ -594,7 +700,7 @@ impl RenderOnce for NavMenu {
             } else {
                 size::NAV
             },
-            Transition::new(motion::FOLD),
+            Transition::new(motion::MOVE).easing(slowing()),
             window,
             cx,
         );
@@ -603,6 +709,7 @@ impl RenderOnce for NavMenu {
             .test_support()
             .role(Role::Navigation)
             .when_some(self.name, |this, name| this.aria_label(name))
+            .relative()
             .w(width)
             .h_full()
             .flex_none()
@@ -614,6 +721,7 @@ impl RenderOnce for NavMenu {
             .py(size::NAV_PAD_Y)
             .rounded_tl(radius::NAV)
             .bg(color::NAV)
+            .children(self.mark)
             .children(self.children)
     }
 }
@@ -626,6 +734,7 @@ pub struct NavItem {
     selected: bool,
     badge: Option<Badge>,
     folded: bool,
+    mark: Option<Glide>,
     on_click: Option<ClickHandler>,
 }
 
@@ -646,11 +755,18 @@ pub fn nav_item(
         selected,
         badge,
         folded,
+        mark: None,
         on_click: None,
     }
 }
 
 impl NavItem {
+    /// Leaves its ground to the mark of the menu, which glides to it.
+    pub fn mark(mut self, mark: &Glide) -> Self {
+        self.mark = Some(mark.clone());
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -692,16 +808,14 @@ impl NavItem {
 impl RenderOnce for NavItem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = keyed_focus(&self.id, window, cx);
-        let front = if self.selected {
-            color::TEXT
-        } else {
-            color::DIM
-        };
+        let lit = turn(self.id.clone(), self.selected, window, cx);
+        let front = mix(color::DIM, color::TEXT, lit);
         let name = self.label.clone();
+        let mark = self.mark;
         let shown = self.selected.then(|| "지금 보는 화면".to_owned());
         let badge = self.badge.map(Badge::spoken);
         let described: Vec<_> = shown.into_iter().chain(badge).collect();
-        Button::new(self.id)
+        let item = Button::new(self.id)
             .track_focus(&focus)
             .accessibility_label(self.label.clone())
             // Windows offers no press of a button that is called selected.
@@ -724,10 +838,12 @@ impl RenderOnce for NavItem {
             .text(text::LABEL)
             .text_color(front)
             .map(|this| {
-                if self.selected {
+                if !self.selected {
+                    this.hover(|style| style.bg(color::RAIL).text_color(color::TEXT))
+                } else if mark.is_none() {
                     this.bg(color::RAISED)
                 } else {
-                    this.hover(|style| style.bg(color::RAIL).text_color(color::TEXT))
+                    this
                 }
             })
             .child(
@@ -744,7 +860,11 @@ impl RenderOnce for NavItem {
             .children(focus_mark(&focus, radius::CONTROL, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        match mark {
+            Some(mark) => mark.on(self.selected, item),
+            None => item.into_any_element(),
+        }
     }
 }
 
@@ -1032,6 +1152,7 @@ impl RenderOnce for Segmented {
             ..place
         };
         let of = self.of.clone();
+        let mark = glide((self.id.clone(), "chosen"), place.current).rounded(radius::BADGE);
         let options: Vec<_> = self
             .options
             .into_iter()
@@ -1043,7 +1164,8 @@ impl RenderOnce for Segmented {
                     Some(of) => format!("{label}, {of}").into(),
                     None => label.clone(),
                 };
-                place
+                let lit = turn(id.clone(), selected, window, cx);
+                let option = place
                     .radio(id, ix, name)
                     .relative()
                     .flex()
@@ -1054,28 +1176,27 @@ impl RenderOnce for Segmented {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .text(text::LABEL)
-                    .map(|this| {
-                        if selected {
-                            this.bg(color::RAISED).text_color(color::TEXT)
-                        } else {
-                            this.text_color(color::DIM)
-                                .hover(|style| style.text_color(color::TEXT))
-                        }
+                    .text_color(mix(color::DIM, color::TEXT, lit))
+                    .when(!selected, |this| {
+                        this.hover(|style| style.text_color(color::TEXT))
                     })
                     .child(label.clone().test_text(label))
-                    .children(place.mark(ix, radius::BADGE, window))
+                    .children(place.mark(ix, radius::BADGE, window));
+                mark.on(selected, option)
             })
             .collect();
         place
             .row(self.id, Role::RadioGroup)
             .aria_orientation(Orientation::Horizontal)
             .when_some(self.name.or(self.of), |this, name| this.aria_label(name))
+            .relative()
             .flex()
             .flex_none()
             .p(size::SEGMENTED_PAD)
             .gap(size::SEGMENTED_GAP)
             .rounded(radius::CONTROL)
             .bg(self.surface.ground_of_choices())
+            .child(mark)
             .children(options)
     }
 }
@@ -1134,6 +1255,7 @@ impl RenderOnce for RadioRows {
             .map(|(ix, (label, help))| {
                 let id = ElementId::from((self.id.clone(), ix.to_string()));
                 let selected = place.current == Some(ix);
+                let lit = turn(id.clone(), selected, window, cx);
                 let mark = div()
                     .mt(size::RADIO_TOP)
                     .size(size::RADIO)
@@ -1142,17 +1264,14 @@ impl RenderOnce for RadioRows {
                     .items_center()
                     .justify_center()
                     .rounded(radius::ROUND)
-                    .bg(if selected {
-                        color::ACCENT
-                    } else {
-                        color::RAISED
-                    })
-                    .when(selected, |this| {
+                    .bg(mix(color::RAISED, color::ACCENT, lit))
+                    .when(lit > 0., |this| {
                         this.child(
                             div()
                                 .size(size::RADIO_DOT)
                                 .rounded(radius::ROUND)
-                                .bg(color::ON_ACCENT),
+                                .bg(color::ON_ACCENT)
+                                .risen(lit, Pixels::ZERO),
                         )
                     });
                 place
@@ -1167,7 +1286,7 @@ impl RenderOnce for RadioRows {
                     .py(size::RADIO_ROW_PAD_Y)
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
-                    .bg(if selected { color::RAISED } else { color::MAIN })
+                    .bg(mix(color::MAIN, color::RAISED, lit))
                     .child(mark)
                     .child(
                         div()
@@ -1373,69 +1492,77 @@ impl RenderOnce for TabRow {
         }
         let (handle, watch) = scrolled_to(&self.id, place.current, window, cx);
 
-        let row = self.items.into_iter().enumerate().map(|(ix, item)| {
-            let is_selected = place.current == Some(ix);
-            let badge = item.count.map(|count| {
-                div()
-                    .flex_none()
-                    .min_w(size::BADGE_MIN)
-                    .px(size::BADGE_PAD_X)
-                    .py(size::BADGE_PAD_Y)
-                    .flex()
-                    .justify_center()
-                    .rounded(radius::BADGE)
-                    .bg(if is_selected {
-                        color::OVER
-                    } else {
-                        color::RAISED
+        let mark = glide((self.id.clone(), "chosen"), place.current)
+            .rounded(radius::CONTROL)
+            .clipped();
+        let row: Vec<_> = self
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let is_selected = place.current == Some(ix);
+                let badge = item.count.map(|count| {
+                    div()
+                        .flex_none()
+                        .min_w(size::BADGE_MIN)
+                        .px(size::BADGE_PAD_X)
+                        .py(size::BADGE_PAD_Y)
+                        .flex()
+                        .justify_center()
+                        .rounded(radius::BADGE)
+                        .bg(if is_selected {
+                            color::OVER
+                        } else {
+                            color::RAISED
+                        })
+                        .text(text::BADGE)
+                        .text_color(color::TEXT)
+                        .child(count.to_string())
+                });
+                let count_desc = item.count.map(|count| format!("{count}개"));
+                let description = match (&item.tooltip, &count_desc) {
+                    (Some(tip), Some(count)) => Some(SharedString::from(format!("{tip}, {count}"))),
+                    (Some(tip), None) => Some(tip.clone()),
+                    (None, Some(count)) => Some(SharedString::from(count.clone())),
+                    (None, None) => None,
+                };
+                let lit = turn((self.id.clone(), ix.to_string()), is_selected, window, cx);
+                let tab = place
+                    .choice(ix.into(), ix, Role::Tab, item.label.clone())
+                    .when_some(description, |this, description| {
+                        this.aria_description(description)
                     })
-                    .text(text::BADGE)
-                    .text_color(color::TEXT)
-                    .child(count.to_string())
-            });
-            let count_desc = item.count.map(|count| format!("{count}개"));
-            let description = match (&item.tooltip, &count_desc) {
-                (Some(tip), Some(count)) => Some(SharedString::from(format!("{tip}, {count}"))),
-                (Some(tip), None) => Some(tip.clone()),
-                (None, Some(count)) => Some(SharedString::from(count.clone())),
-                (None, None) => None,
-            };
-            let tab = place
-                .choice(ix.into(), ix, Role::Tab, item.label.clone())
-                .when_some(description, |this, description| {
-                    this.aria_description(description)
-                })
-                .when_some(item.tooltip, |this, tooltip| {
-                    this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
-                })
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(size::TAB_BADGE_GAP)
-                .h(size::TAB)
-                .rounded(radius::CONTROL)
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text(text::LABEL)
-                .map(|this| {
-                    if is_selected {
-                        this.bg(color::RAISED).text_color(color::TEXT)
-                    } else {
-                        this.text_color(color::DIM)
-                            .hover(|style| style.text_color(color::TEXT))
-                    }
-                })
-                .child(item.label.clone().test_text(item.label))
-                .children(badge);
-            marked_inside(tab, size::TAB_PAD)
-        });
+                    .when_some(item.tooltip, |this, tooltip| {
+                        this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                    })
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(size::TAB_BADGE_GAP)
+                    .h(size::TAB)
+                    .rounded(radius::CONTROL)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text(text::LABEL)
+                    .text_color(mix(color::DIM, color::TEXT, lit))
+                    .when(!is_selected, |this| {
+                        this.hover(|style| style.text_color(color::TEXT))
+                    })
+                    .child(item.label.clone().test_text(item.label))
+                    .children(badge);
+                mark.on(is_selected, marked_inside(tab, size::TAB_PAD))
+            })
+            .collect();
 
         place
             .row(self.id, Role::TabList)
             .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Horizontal)
+            .relative()
             .w_full()
             .min_w_0()
+            // Not in the row that scrolls, which counts what is in it.
+            .child(mark)
             .child(
                 div()
                     .id("scroll")
@@ -1526,7 +1653,8 @@ pub struct SideList {
 /// The sections of a page, one above the other at its left: [`tabs`] stood on
 /// end, where the up and down arrows choose right away. `selected`, and what is
 /// told of a choice, count the items and no heading. It is as wide as its place
-/// and scrolls where that is not high enough.
+/// and scrolls where that is not high enough; the bar then stands in the
+/// [`size::BAR_ROOM`] after its place, which what is beside it leaves free.
 pub fn side_list(id: impl Into<ElementId>, rows: &[SideRow], selected: usize) -> SideList {
     SideList {
         id: id.into(),
@@ -1593,6 +1721,9 @@ impl RenderOnce for SideList {
         }
         let chosen = place.current.map(|ix| lines[ix]);
         let (handle, watch) = scrolled_to(&self.id, chosen, window, cx);
+        let mark = glide((self.id.clone(), "chosen"), place.current)
+            .rounded(radius::CONTROL)
+            .clipped();
 
         let mut items = 0;
         let rows: Vec<AnyElement> = self
@@ -1638,7 +1769,7 @@ impl RenderOnce for SideList {
                         .text(text::LABEL)
                         .map(|this| {
                             if place.current == Some(ix) {
-                                this.bg(color::RAISED).text_color(color::TEXT)
+                                this.text_color(color::TEXT)
                             } else {
                                 this.text_color(color::DIM)
                                     .hover(|style| style.bg(color::CARD).text_color(color::TEXT))
@@ -1658,13 +1789,15 @@ impl RenderOnce for SideList {
                                 .rounded(radius::ROUND)
                                 .bg(mark.color())
                         }));
-                    marked_inside(line, size::SIDE_PAD_X).into_any_element()
+                    let is_chosen = place.current == Some(ix);
+                    mark.on(is_chosen, marked_inside(line, size::SIDE_PAD_X))
                 }
             })
             .collect();
 
         let scrolled = div()
             .id("side-scroll")
+            .test_support()
             .min_h_0()
             .flex()
             .flex_col()
@@ -1676,11 +1809,14 @@ impl RenderOnce for SideList {
             .row(self.id, Role::TabList)
             .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Vertical)
+            .relative()
             .w_full()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(with_scrollbar(scrolled, "side-bar", &handle, Pixels::ZERO))
+            // Not in the list that scrolls, which counts what is in it.
+            .child(mark)
+            .child(with_margin_scrollbar(scrolled, "side-bar", &handle))
             .child(watch)
     }
 }
@@ -1874,6 +2010,7 @@ impl RenderOnce for Chips {
                 if chip.blocked {
                     return blocked_chip(id, name, chip.label, chip.description).into_any_element();
                 }
+                let lit = turn(id.clone(), selected, window, cx);
                 place
                     .radio(id, ix, name)
                     .when_some(chip.description, |this, description| {
@@ -1890,14 +2027,11 @@ impl RenderOnce for Chips {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .text(text::LABEL)
-                    .map(|this| {
-                        if selected {
-                            this.bg(color::RAISED).text_color(color::TEXT)
-                        } else {
-                            this.bg(color::MAIN)
-                                .text_color(color::DIM)
-                                .hover(|style| style.text_color(color::TEXT))
-                        }
+                    // They wrap onto more lines, so nothing glides over them.
+                    .bg(mix(color::MAIN, color::RAISED, lit))
+                    .text_color(mix(color::DIM, color::TEXT, lit))
+                    .when(!selected, |this| {
+                        this.hover(|style| style.text_color(color::TEXT))
                     })
                     .child(chip.label.clone().test_text(chip.label))
                     .children(place.mark(ix, radius::CHIP, window))
@@ -2053,9 +2187,10 @@ where
 
 /// `region`, which scrolls by `handle`, with a scroll bar that is there while it
 /// is longer than its place, so that one sees without scrolling that there is
-/// more. The bar lies over the right edge of `region`, whose own padding keeps
-/// what it holds out from under it. `inset` is how far above and below the bar
-/// stops short of `region`: what `region` has around its scrolled part.
+/// more. The bar lies over the right edge of `region`, which keeps
+/// [`size::BAR_ROOM`] there free of what it holds, whether there is a bar or not:
+/// nothing moves sideways when it comes. `inset` is how far above and below the
+/// bar stops short of `region`: what `region` has around its scrolled part.
 pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     region: impl IntoElement,
     id: &'static str,
@@ -2080,6 +2215,18 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
                 .right_0()
                 .child(Scrollbar::vertical(handle).id(id).viewport_from_layout()),
         )
+}
+
+/// [`with_scrollbar`] for what fills its place from side to side, a page of
+/// cards above all: the bar stands in the margin at the right of that place, so
+/// that what is scrolled ends where it does without a bar, in line with what is
+/// above it.
+pub fn with_margin_scrollbar<H: ScrollbarHandle + Clone>(
+    region: impl Styled + IntoElement,
+    id: &'static str,
+    handle: &H,
+) -> Div {
+    with_scrollbar(region.pr(size::BAR_ROOM), id, handle, Pixels::ZERO).mr(-size::BAR_ROOM)
 }
 
 // Small parts
@@ -2200,22 +2347,11 @@ impl RenderOnce for Toggle {
         let focus = self
             .focus
             .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
-        let (track, thumb, target) = if self.on {
-            (
-                color::ACCENT,
-                color::ON_ACCENT,
-                size::SWITCH_WIDTH - size::SWITCH_THUMB - size::SWITCH_INSET,
-            )
-        } else {
-            (color::RAISED, color::DIM, size::SWITCH_INSET)
-        };
-        let left = transition(
-            (self.id.clone(), "thumb"),
-            target,
-            Transition::new(motion::QUICK),
-            window,
-            cx,
-        );
+        let lit = turn(self.id.clone(), self.on, window, cx);
+        let track = mix(color::RAISED, color::ACCENT, lit);
+        let thumb = mix(color::DIM, color::ON_ACCENT, lit);
+        let way = size::SWITCH_WIDTH - size::SWITCH_THUMB - size::SWITCH_INSET * 2.;
+        let left = size::SWITCH_INSET + way * lit;
         Switch::new(self.id)
             .checked(self.on)
             .disabled(self.disabled)
@@ -2298,6 +2434,7 @@ impl RenderOnce for Check {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = keyed_focus(&self.id, window, cx);
         let on = self.on;
+        let lit = turn(self.id.clone(), on, window, cx);
         let square = div()
             .size(size::CHECKBOX)
             .mt(size::CHECK_TOP)
@@ -2306,12 +2443,13 @@ impl RenderOnce for Check {
             .items_center()
             .justify_center()
             .rounded(radius::BADGE)
-            .bg(if on { color::ACCENT } else { color::RAISED })
+            .bg(mix(color::RAISED, color::ACCENT, lit))
             .when(!on && !self.disabled, |this| {
                 this.group_hover(HOVER, |style| style.bg(color::OVER))
             })
-            .when(on, |this| {
-                this.child(icon(IconName::Check, size::CHECK_ICON, color::ON_ACCENT))
+            .when(lit > 0., |this| {
+                let tick = icon(IconName::Check, size::CHECK_ICON, color::ON_ACCENT);
+                this.child(div().child(tick).risen(lit, Pixels::ZERO))
             });
         let words = div()
             .flex_1()
