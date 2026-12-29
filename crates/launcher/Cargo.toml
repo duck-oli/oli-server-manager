@@ -11,17 +11,26 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 # What starts the game is put in place as a trait with `async fn`.
 async-trait.workspace = true
+# The numbers nobody can guess by which an answer of the browser is known.
+aws-lc-rs.workspace = true
+base64.workspace = true
+# Bodies of requests that are wiped once they are sent.
+bytes.workspace = true
 gpui-kit.workspace = true
 mcsm-core = { path = "../core" }
 mcsm-ui = { path = "../ui" }
 # The loader a server runs, what a name from outside may be, and the connection
 # to a manager.
 mcsm-link = { path = "../link", features = ["net"] }
+# Signing in. The client of `mcsm-core` is made for files: it follows to other
+# addresses, and its errors name them.
+reqwest.workspace = true
 # Tells where in a text a value stands, so that all around it stays as it is.
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 # The hashes of what a run has checked.
 sha1.workspace = true
+sha2.workspace = true
 # The folder a loader is made in.
 tempfile.workspace = true
 thiserror.workspace = true
@@ -30,11 +39,15 @@ tokio-util.workspace = true
 tracing.workspace = true
 # Writes what `tracing` records into the log file, without what `may_log` keeps out.
 tracing-subscriber.workspace = true
-windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+url.workspace = true
+uuid.workspace = true
+windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+zeroize.workspace = true
 # What an installer says of itself.
 zip.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+wiremock.workspace = true

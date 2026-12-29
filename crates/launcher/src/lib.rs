@@ -1,5 +1,6 @@
 //! The launcher for the friends of who runs a server.
 
+pub mod account;
 pub mod app;
 pub mod backend;
 pub mod demo;
