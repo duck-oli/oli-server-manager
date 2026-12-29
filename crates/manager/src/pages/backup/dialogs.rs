@@ -15,7 +15,7 @@ use mcsm_ui::{
 
 use crate::shell::line;
 
-use super::{BackupPage, text::format_backup_time};
+use super::{BackupPage, text::format_note};
 
 /// Matches `MAX_NOTE` in `mcsm_core::backup::full`.
 const MAX_NOTE: usize = 200;
@@ -179,11 +179,21 @@ impl BackupPage {
         let Some(server) = self.server.clone() else {
             return;
         };
-        let at = format_backup_time(backup.at, SystemTime::now());
+        // It can be gone since the menu that asks was opened.
+        if !self.is_listed(&server, tab, &backup.id, cx) {
+            return;
+        }
+        let at = self.time_of(&server, backup.at, SystemTime::now(), cx);
+        let note = format_note(tab, backup);
         let backup_id = backup.id.clone();
         let model = self.model.clone();
         let (of, of_backup) = (server.clone(), backup_id.clone());
-        let asked = dialog(format!("{at} 백업을 지울까요?"))
+        let asked = dialog(format!("{at} 백업을 지울까요?"));
+        let asked = match note.is_empty() {
+            true => asked,
+            false => asked.text(note),
+        };
+        let asked = asked
             .careful_action("지우기", BtnStyle::Danger, move |_, cx| {
                 model.update(cx, |model, cx| {
                     model.delete_backup(&server, tab, &backup_id, cx);
@@ -266,8 +276,10 @@ impl BackupPage {
                 .read(cx)
                 .status_of(&server)
                 .is_some_and(|state| !state.is_off());
-        let at = format_backup_time(backup.at, SystemTime::now());
+        let at = self.time_of(&server, backup.at, SystemTime::now(), cx);
         let title = format!("{at} 백업으로 되살릴까요?");
+        let note = format_note(tab, &backup);
+        let left_out = backup.left_out;
         let action_label = if was_running {
             "끄고 되살리기"
         } else {
@@ -293,6 +305,9 @@ impl BackupPage {
                     .flex()
                     .flex_col()
                     .gap(size::DIALOG_GAP)
+                    .when(!note.is_empty(), |this| {
+                        this.child(div().child(line("restore-of", note.clone())))
+                    })
                     .child(
                         div()
                             .text_color(color::DIM)
@@ -320,6 +335,16 @@ impl BackupPage {
                                 });
                                 window.refresh();
                             }),
+                        )
+                    })
+                    // All of the folder is asked for, and this is not all of it.
+                    .when(selected == 1 && left_out > 0, |this| {
+                        let said =
+                            format!("이 백업에 빠진 파일 {left_out}개는 되살리지 않습니다.");
+                        this.child(
+                            div()
+                                .text_color(color::WAIT)
+                                .child(line("restore-left-out", said)),
                         )
                     })
             })

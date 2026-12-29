@@ -679,8 +679,6 @@ pub mod size {
     pub const BACKUP_ROW_PAD_X: Pixels = px(10.);
     pub const BACKUP_ROW_GAP: Pixels = px(14.);
     pub const BACKUP_SIZE_COL: Pixels = px(76.);
-    pub const BACKUP_ACTIONS_COL: Pixels = px(98.);
-    pub const BACKUP_ACTIONS_GAP: Pixels = px(2.);
     /// Above and below the rows of the settings of the backups.
     pub const BACKUP_SETTINGS_PAD: Pixels = px(4.);
 

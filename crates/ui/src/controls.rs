@@ -359,6 +359,7 @@ pub struct IconBtn {
     tab_stop: bool,
     dot: Option<Dot>,
     focus: Option<FocusHandle>,
+    description: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -380,6 +381,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         tab_stop: true,
         dot: None,
         focus: None,
+        description: None,
         on_click: None,
     }
 }
@@ -450,6 +452,12 @@ impl IconBtn {
         self
     }
 
+    /// Read after the name: the state the button shows without a word.
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -485,6 +493,9 @@ impl RenderOnce for IconBtn {
             .track_focus(&focus)
             .tab_stop(self.tab_stop)
             .accessibility_label(self.name)
+            .when_some(self.description, |this, description| {
+                this.aria_description(description)
+            })
             .tooltip(move |window, cx| tip(name.clone(), window, cx))
             .disabled(self.disabled)
             .when_some(self.expanded, |this, expanded| {

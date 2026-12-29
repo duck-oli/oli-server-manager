@@ -1,10 +1,10 @@
 //! Formatting helpers for backup timestamps, causes, sizes, drive space,
 //! and export filenames.
 
-use std::{path::Path, time::SystemTime};
+use std::{collections::HashSet, path::Path, time::SystemTime};
 
 use mcsm_core::{
-    backup::{BackupInfo, Cause, Work},
+    backup::{BackupInfo, Cause, Tab, Work},
     schedule::{Clock as _, Local, WindowsClock},
 };
 
@@ -25,6 +25,32 @@ pub(crate) fn format_backup_time(at: SystemTime, now: SystemTime) -> String {
         _ if at.year == now.year => format!("{}월 {}일 {clock}", at.month, at.day),
         _ => format!("{}년 {}월 {}일 {clock}", at.year, at.month, at.day),
     }
+}
+
+/// The minutes, as they are written, in which more than one of these was made.
+pub(crate) fn shared_minutes(
+    made: impl IntoIterator<Item = SystemTime>,
+    now: SystemTime,
+) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let minutes = made.into_iter().map(|at| format_backup_time(at, now));
+    minutes
+        .filter(|minute| !seen.insert(minute.clone()))
+        .collect()
+}
+
+/// [`format_backup_time`], to the second where the minute is one of `shared`:
+/// two backups of one minute are told apart.
+pub(crate) fn format_backup_time_among(
+    at: SystemTime,
+    now: SystemTime,
+    shared: &HashSet<String>,
+) -> String {
+    let minute = format_backup_time(at, now);
+    if !shared.contains(&minute) {
+        return minute;
+    }
+    format!("{minute}:{:02}", WindowsClock.local(at).second)
 }
 
 /// Days since 1970-01-01 for a local calendar date.
@@ -55,10 +81,13 @@ pub(super) fn format_cause(cause: &Cause) -> String {
     }
 }
 
-/// Formats the secondary caption of a manual backup row: note (or restore
-/// marker) plus any files left out while the server was running.
-pub(super) fn format_manual_caption(info: &BackupInfo) -> String {
-    let base = if !info.note.is_empty() {
+/// What is said of a backup, in its line and in a question about it: what an
+/// automatic one was made for, the note (or restore marker) of a manual one.
+pub(super) fn format_note(tab: Tab, info: &BackupInfo) -> String {
+    if tab == Tab::Auto {
+        return format_cause(&info.cause);
+    }
+    let note = if !info.note.is_empty() {
         info.note.as_str()
     } else if info.cause == Cause::BeforeRestore {
         "되살리기 직전"
@@ -69,8 +98,15 @@ pub(super) fn format_manual_caption(info: &BackupInfo) -> String {
     } else {
         ""
     };
+    note.to_string()
+}
+
+/// The caption of a manual backup row: its note, and how many files were left
+/// out while the server was running.
+pub(super) fn format_manual_caption(info: &BackupInfo) -> String {
+    let base = format_note(Tab::Manual, info);
     if info.left_out == 0 {
-        return base.to_string();
+        return base;
     }
     let skipped = format!("파일 {}개 제외", info.left_out);
     if base.is_empty() {

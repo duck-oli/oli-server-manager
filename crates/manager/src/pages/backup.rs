@@ -7,15 +7,22 @@ mod dialogs;
 mod settings;
 pub(crate) mod text;
 
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    time::SystemTime,
+};
 
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
-    base::Selectable as _,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window,
+    base::{ElementExt as _, Selectable as _},
     component::{WindowExt as _, dialog::DialogId},
-    div,
+    div, point,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
@@ -24,7 +31,8 @@ use mcsm_core::{
     plans::AUTO_BACKUP,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, TabItem, button, card, icon_button, moving_bar, progress_bar, tabs,
+    BtnStyle, IconName, TabItem, button, card, context_menu, icon_button, menu_entry, moving_bar,
+    progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_scrollbar,
 };
@@ -39,12 +47,13 @@ use crate::{
 use self::dialogs::Restore;
 use self::settings::{LimitField, is_empty};
 use self::text::{
-    format_backup_size, format_backup_time, format_cause, format_export_name, format_free,
-    format_manual_caption, format_usage, work_label,
+    format_backup_size, format_backup_time, format_backup_time_among, format_export_name,
+    format_free, format_manual_caption, format_note, format_usage, shared_minutes, work_label,
 };
 
 pub const TITLE: &str = "백업";
 
+const KEPT_STAYS: &str = "지킨 백업입니다. 지킴을 해제하면 지울 수 있습니다.";
 const OVER_LIMIT: &str = "용량 제한을 넘었습니다. 필요 없는 백업을 지우거나 제한을 늘리세요";
 
 /// A question that is open, and what it is about. It closes when another server
@@ -64,6 +73,8 @@ pub struct BackupPage {
     /// Whether the initial `--demo backup-*` state has been applied.
     demo_applied: bool,
     scroll: ScrollHandle,
+    /// Where the ⋯ of each line that was drawn is.
+    places: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// Whether the settings are in front of the backups.
     settings: bool,
     limit: LimitField,
@@ -89,6 +100,7 @@ impl BackupPage {
             tab: Tab::Auto,
             demo_applied: false,
             scroll: ScrollHandle::new(),
+            places: Rc::default(),
             settings: false,
             limit: LimitField::new(window, cx),
             folder: None,
@@ -113,6 +125,7 @@ impl BackupPage {
             self.settings = false;
             self.limit.forget();
             self.folder = None;
+            self.places.borrow_mut().clear();
         }
         if !self.demo_applied
             && let Some(demo) = model.backup_demo()
@@ -170,6 +183,121 @@ impl BackupPage {
             };
             listing.backups.iter().any(|one| one.id == backup)
         })
+    }
+
+    /// The minutes in which more than one backup of a server was made, on
+    /// either tab.
+    fn shared_minutes_of(&self, server: &str, now: SystemTime, cx: &App) -> HashSet<String> {
+        let overview = self.model.read(cx).backups_of(server);
+        let made = overview.into_iter().flat_map(|overview| {
+            let both = overview.auto.backups.iter();
+            both.chain(&overview.manual.backups).map(|one| one.at)
+        });
+        shared_minutes(made, now)
+    }
+
+    /// When a backup of a server was made, as its line and the questions about
+    /// it say.
+    fn time_of(&self, server: &str, at: SystemTime, now: SystemTime, cx: &App) -> String {
+        format_backup_time_among(at, now, &self.shared_minutes_of(server, now, cx))
+    }
+
+    /// Opens the menu of a backup at `place`, or below its ⋯.
+    fn open_menu(
+        &mut self,
+        tab: Tab,
+        backup: &str,
+        place: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let below = self.places.borrow().get(backup).map(|at| {
+            let left = at.right() - size::CONTEXT_MENU;
+            point(left, at.bottom() + size::CONTENT_MENU_GAP)
+        });
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let info = self
+            .model
+            .read(cx)
+            .backups_of(&server)
+            .and_then(|overview| {
+                let listing = match tab {
+                    Tab::Auto => &overview.auto,
+                    Tab::Manual => &overview.manual,
+                };
+                listing.backups.iter().find(|one| one.id == backup).cloned()
+            });
+        let (Some(place), Some(info)) = (place.or(below), info) else {
+            return;
+        };
+        let at = self.time_of(&server, info.at, SystemTime::now(), cx);
+        let page = cx.entity().downgrade();
+        let delete = {
+            let (page, info) = (page.clone(), info.clone());
+            menu_entry("backup-delete", "지우기", IconName::Trash, move |window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.confirm_delete(tab, &info, window, cx);
+                });
+            })
+            .danger()
+        };
+        let menu = context_menu(at);
+        let menu = match tab {
+            Tab::Auto => {
+                let kept = info.kept;
+                let keep = {
+                    let (model, server, id) = (self.model.clone(), server.clone(), info.id.clone());
+                    let label = if kept { "지킴 해제" } else { "지키기" };
+                    menu_entry("backup-keep", label, IconName::Lock, move |_, cx| {
+                        model.update(cx, |model, cx| {
+                            model.keep_backup(&server, &id, !kept, cx);
+                        });
+                    })
+                };
+                let export = {
+                    let (page, info) = (page.clone(), info.clone());
+                    menu_entry(
+                        "backup-export",
+                        "zip으로 내보내기",
+                        IconName::Upload,
+                        move |window, cx| {
+                            let _ = page.update(cx, |page, cx| {
+                                page.export_backup(&info, window, cx);
+                            });
+                        },
+                    )
+                };
+                menu.entry(keep)
+                    .entry(export)
+                    .split()
+                    .entry(delete.reason(kept.then_some(KEPT_STAYS)))
+            }
+            Tab::Manual => {
+                let show = {
+                    let (model, server, id) = (self.model.clone(), server.clone(), info.id.clone());
+                    menu_entry(
+                        "backup-show",
+                        "탐색기에서 보기",
+                        IconName::FolderOpen,
+                        move |_, cx| {
+                            model.update(cx, |model, cx| model.show_backup(&server, &id, cx));
+                        },
+                    )
+                };
+                let note = {
+                    let (page, info) = (page.clone(), info.clone());
+                    menu_entry("backup-note", "메모", IconName::Pencil, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.open_note_dialog(&info, window, cx);
+                        });
+                    })
+                };
+                menu.entry(show).entry(note).split().entry(delete)
+            }
+        };
+        menu.open(place, window, cx);
     }
 
     /// Notes the question just opened, to close it when it is about nothing any
@@ -320,13 +448,34 @@ impl BackupPage {
             )
     }
 
+    /// [지금 백업], beside [백업 설정] on both tabs. It waits while something
+    /// else is done with the backups, and says what.
+    fn now_button(
+        &self,
+        active_job: Option<&BackupJob>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let asked = Wanted::BackUp(self.server.clone().unwrap_or_default());
+        let waits = self.model.read(cx).asks_rights(&asked);
+        let now = button("backup-now", "지금 백업", BtnStyle::Primary)
+            .icon(IconName::Archive)
+            .turns(waits, WAITS)
+            .disabled(active_job.is_some())
+            .on_click(cx.listener(|page, _, window, cx| {
+                page.ask_manual_backup(window, cx);
+            }));
+        match active_job {
+            Some(job) => now.reason(format!("{} 중입니다", work_label(job.work))),
+            None => now,
+        }
+    }
+
     fn summary_card(
         &self,
         overview: &BackupOverview,
         next_auto: Option<SystemTime>,
         backup_dir: Option<&PathBuf>,
         now: SystemTime,
-        cx: &mut Context<Self>,
     ) -> Div {
         let taken = overview.auto.bytes + overview.manual.bytes;
         let (usage_head, usage_bar) = format_usage(taken, overview.limit);
@@ -358,8 +507,6 @@ impl BackupPage {
                 )
             });
 
-        let asked = Wanted::BackUp(self.server.clone().unwrap_or_default());
-        let waits = self.model.read(cx).asks_rights(&asked);
         let row = match self.tab {
             Tab::Auto => {
                 let last_text = match overview.auto.backups.first() {
@@ -429,14 +576,6 @@ impl BackupPage {
                             .children(free_line),
                     )
                     .child(div().flex_1().min_w_0().child(usage_col))
-                    .child(
-                        button("backup-now", "지금 백업", BtnStyle::Primary)
-                            .icon(IconName::Archive)
-                            .turns(waits, WAITS)
-                            .on_click(cx.listener(|page, _, window, cx| {
-                                page.ask_manual_backup(window, cx);
-                            })),
-                    )
             }
         };
         let unreadable = overview.auto.unreadable + overview.manual.unreadable;
@@ -474,15 +613,15 @@ impl BackupPage {
         tab: Tab,
         info: &BackupInfo,
         now: SystemTime,
+        shared: &HashSet<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let at = format_backup_time(info.at, now);
+        let at = format_backup_time_among(info.at, now, shared);
         let sub = match tab {
-            Tab::Auto => format_cause(&info.cause),
+            Tab::Auto => format_note(tab, info),
             Tab::Manual => format_manual_caption(info),
         };
         let size_str = format_backup_size(info.new_bytes);
-        let id_str = info.id.clone();
         // Keys of what the row is about, not of its place: the focus and a press
         // under way stay with their backup when the list changes.
         let of = format!(
@@ -496,102 +635,29 @@ impl BackupPage {
         );
         let key = |part: &str| SharedString::from(format!("backup-{part}/{of}"));
 
-        let actions: Div = match tab {
-            Tab::Auto => {
-                let server = self.server.clone();
-                let kept = info.kept;
-                let keep_label = if kept {
-                    format!("{at}, 지킴. 저절로 지우지 않습니다")
-                } else {
-                    format!("{at}, 지키기")
-                };
-                let model = self.model.clone();
-                let keep_id = id_str.clone();
-                let keep_btn = icon_button(key("keep"), IconName::Lock, &keep_label)
+        // Where it is kept the lock is seen, and takes it off. All else is in
+        // the menu, by name.
+        let lock = (tab == Tab::Auto).then(|| {
+            let lock = info.kept.then(|| {
+                let (model, server) = (self.model.clone(), self.server.clone());
+                let id = info.id.clone();
+                icon_button(key("keep"), IconName::Lock, &format!("{at}, 지킴 해제"))
                     .small()
-                    .selected(kept)
+                    .description("지킨 백업")
+                    .selected(true)
                     .on_click(move |_, _, cx| {
                         if let Some(server) = &server {
                             model.update(cx, |model, cx| {
-                                model.keep_backup(server, &keep_id, !kept, cx);
+                                model.keep_backup(server, &id, false, cx);
                             });
                         }
-                    });
-
-                let export_info = info.clone();
-                let export_btn = icon_button(
-                    key("export"),
-                    IconName::Upload,
-                    &format!("{at}, zip으로 내보내기"),
-                )
-                .small()
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    page.export_backup(&export_info, window, cx);
-                }));
-
-                let delete_info = info.clone();
-                let delete_btn =
-                    icon_button(key("delete"), IconName::Trash, &format!("{at}, 지우기"))
-                        .small()
-                        .disabled(kept)
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            page.confirm_delete(Tab::Auto, &delete_info, window, cx);
-                        }));
-
-                div()
-                    .w(size::BACKUP_ACTIONS_COL)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(size::BACKUP_ACTIONS_GAP)
-                    .child(keep_btn)
-                    .child(export_btn)
-                    .child(delete_btn)
-            }
-            Tab::Manual => {
-                let server = self.server.clone();
-                let model = self.model.clone();
-                let show_id = id_str.clone();
-                let show_btn = icon_button(
-                    key("show"),
-                    IconName::FolderOpen,
-                    &format!("{at}, 탐색기에서 보기"),
-                )
-                .small()
-                .on_click(move |_, _, cx| {
-                    if let Some(server) = &server {
-                        model.update(cx, |model, cx| model.show_backup(server, &show_id, cx));
-                    }
-                });
-
-                let note_info = info.clone();
-                let note_btn = icon_button(key("note"), IconName::Pencil, &format!("{at}, 메모"))
-                    .small()
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        page.open_note_dialog(&note_info, window, cx);
-                    }));
-
-                let delete_info = info.clone();
-                let delete_btn =
-                    icon_button(key("delete"), IconName::Trash, &format!("{at}, 지우기"))
-                        .small()
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            page.confirm_delete(Tab::Manual, &delete_info, window, cx);
-                        }));
-
-                div()
-                    .w(size::BACKUP_ACTIONS_COL)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(size::BACKUP_ACTIONS_GAP)
-                    .child(show_btn)
-                    .child(note_btn)
-                    .child(delete_btn)
-            }
-        };
+                    })
+            });
+            div()
+                .w(size::ICON_BUTTON_SMALL)
+                .flex_none()
+                .children(lock)
+        });
 
         let restore_info = info.clone();
         let of_server = self.server.clone().unwrap_or_default();
@@ -609,6 +675,21 @@ impl BackupPage {
                 page.ask_restore(asked_for, window, cx);
             }));
 
+        let id = info.id.clone();
+        let more = icon_button(key("menu"), IconName::Ellipsis, &format!("{at} 메뉴"))
+            .small()
+            .on_click(cx.listener(move |page, _, window, cx| {
+                page.open_menu(tab, &id, None, window, cx);
+            }));
+        let (places, id) = (self.places.clone(), info.id.clone());
+        let more = div()
+            .flex_none()
+            .on_prepaint(move |bounds, _, _| {
+                places.borrow_mut().insert(id.clone(), bounds);
+            })
+            .child(more);
+
+        let id = info.id.clone();
         div()
             .id(key("row"))
             .min_h(size::BACKUP_ROW)
@@ -618,6 +699,12 @@ impl BackupPage {
             .items_center()
             .gap(size::BACKUP_ROW_GAP)
             .hover(|style| style.bg(color::RAIL))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |page, event: &MouseDownEvent, window, cx| {
+                    page.open_menu(tab, &id, Some(event.position), window, cx);
+                }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -649,8 +736,9 @@ impl BackupPage {
                     .tabular()
                     .child(line(key("size"), size_str)),
             )
-            .child(actions)
+            .children(lock)
             .child(restore_btn)
+            .child(more)
             .into_any_element()
     }
 }
@@ -814,12 +902,18 @@ impl Render for BackupPage {
                         });
                     }),
             )
-            .child(self.settings_button(cx));
+            .child(
+                div()
+                    .flex()
+                    .gap(size::CONTROL_GAP)
+                    .child(self.now_button(active_job.as_ref(), cx))
+                    .child(self.settings_button(cx)),
+            );
 
         let now = SystemTime::now();
         let top_card = match &active_job {
             Some(job) => self.job_card(job),
-            None => self.summary_card(&overview, next_auto, backup_dir.as_ref(), now, cx),
+            None => self.summary_card(&overview, next_auto, backup_dir.as_ref(), now),
         };
 
         let items = match self.tab {
@@ -833,10 +927,13 @@ impl Render for BackupPage {
                 .child(line("backup-tab-empty", "아직 백업이 없습니다"))
                 .into_any_element()
         } else {
+            let shared = self.shared_minutes_of(&server, now, cx);
             let rows: Vec<AnyElement> = items
                 .iter()
-                .map(|info| self.backup_row(self.tab, info, now, cx))
+                .map(|info| self.backup_row(self.tab, info, now, &shared, cx))
                 .collect();
+            // As high as its lines, and no higher than there is room for.
+            let height = size::BACKUP_ROW * items.len() as f32 + size::BACKUP_LIST_PAD * 2.;
             let list = div()
                 .id("backup-list")
                 .test_support()
@@ -860,7 +957,8 @@ impl Render for BackupPage {
                 .pr(size::BAR_ROOM)
                 .child(list);
             card()
-                .flex_1()
+                .h(height)
+                .flex_shrink(1.0)
                 .min_h_0()
                 .overflow_hidden()
                 .flex()

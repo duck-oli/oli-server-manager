@@ -222,6 +222,49 @@ impl Run {
         })
     }
 
+    /// Opens the menu of the backup made at `at`, as the line says it.
+    fn menu(&self, cx: &mut TestAppContext, at: &str) {
+        self.click(cx, &format!("{at} 메뉴"));
+    }
+
+    /// Uses the entry `entry` of the menu of the backup made at `at`.
+    fn of_menu(&self, cx: &mut TestAppContext, at: &str, entry: &str) {
+        self.menu(cx, at);
+        self.click(cx, entry);
+    }
+
+    /// Whether the dialog in front says exactly this.
+    fn in_dialog(&self, cx: &mut TestAppContext, text: &str) -> bool {
+        self.step(cx, |window, _| {
+            window
+                .find_all_by_label(text)
+                .iter()
+                .any(|found| format!("{:?}", found.path()).contains("dialog-"))
+        })
+    }
+
+    /// Whether something of the dialog in front has this in what it says.
+    fn shows_in_dialog(&self, cx: &mut TestAppContext, part: &str) -> bool {
+        let names = self.names(cx);
+        names
+            .iter()
+            .filter(|name| name.contains(part))
+            .any(|name| self.in_dialog(cx, name))
+    }
+
+    fn description(&self, cx: &mut TestAppContext, name: &str) -> String {
+        let window = self.open(cx);
+        VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
+        cx.run_until_parked();
+        self.step(cx, |window, _| {
+            window
+                .find_by_label(name)
+                .description()
+                .unwrap_or_default()
+                .to_string()
+        })
+    }
+
     fn open_settings(&self, cx: &mut TestAppContext) {
         self.open_backups(cx);
         self.click(cx, "백업 설정");
@@ -434,7 +477,7 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "엔더 드래곤 전"));
 
     // Edit note of an existing manual backup.
-    run.click(cx, "오늘 13:20, 메모");
+    run.of_menu(cx, "오늘 13:20", "메모");
     run.type_in(cx, "메모 입력", "네더 요새 찾은 뒤");
     run.click(cx, "저장");
     assert_eq!(
@@ -649,25 +692,37 @@ fn a_kept_backup_cannot_be_deleted(cx: &mut TestAppContext) {
     let run = launch(cx, backend_with_backups());
     run.open_backups(cx);
 
-    // Kept backup a2 (어제 23:48) has disabled delete button.
-    assert!(run.disabled(cx, "어제 23:48, 지우기"));
-    run.click(cx, "어제 23:48, 지우기");
+    // Kept backup a2 (어제 23:48) says so, and why it cannot be deleted.
+    run.menu(cx, "어제 23:48");
+    assert!(run.has(cx, "지킴 해제"));
+    assert!(!run.has(cx, "지키기"));
+    assert!(run.disabled(cx, "지우기"));
+    assert_eq!(
+        run.description(cx, "지우기"),
+        "지킨 백업입니다. 지킴을 해제하면 지울 수 있습니다."
+    );
+    run.click(cx, "지우기");
     assert!(!run.shows(cx, "백업을 지울까요?"));
+    run.press(cx, "escape");
     assert_eq!(
         run.count(&Call::DeleteBackup(OAK.into(), Tab::Auto, "a2".into())),
         0
     );
 
-    // Unkeeping enables delete.
-    run.click(cx, "어제 23:48, 지킴. 저절로 지우지 않습니다");
+    // The lock that stands where it is on takes it off, and enables delete.
+    assert_eq!(run.description(cx, "어제 23:48, 지킴 해제"), "지킨 백업");
+    run.click(cx, "어제 23:48, 지킴 해제");
     assert_eq!(
         run.count(&Call::KeepBackup(OAK.into(), "a2".into(), false)),
         1
     );
-    assert!(!run.disabled(cx, "어제 23:48, 지우기"));
+    assert!(!run.has(cx, "어제 23:48, 지킴 해제"));
+    run.menu(cx, "어제 23:48");
+    assert!(!run.disabled(cx, "지우기"));
+    run.press(cx, "escape");
 
     // Deleting asks first; cancelling leaves it alone.
-    run.click(cx, "오늘 18:00, 지우기");
+    run.of_menu(cx, "오늘 18:00", "지우기");
     assert!(run.shows(cx, "오늘 18:00 백업을 지울까요?"));
     run.click(cx, "취소");
     assert_eq!(
@@ -676,12 +731,51 @@ fn a_kept_backup_cannot_be_deleted(cx: &mut TestAppContext) {
     );
 
     // Confirming deletes it.
-    run.click(cx, "오늘 18:00, 지우기");
+    run.of_menu(cx, "오늘 18:00", "지우기");
     run.answer(cx, "지우기");
     assert_eq!(
         run.count(&Call::DeleteBackup(OAK.into(), Tab::Auto, "a1".into())),
         1
     );
+}
+
+#[gpui_kit::test]
+fn a_backup_has_its_ways_by_name_in_the_menu_of_its_line(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+
+    // No buttons without words on a line, but the lock where it is on.
+    for gone in ["지키기", "zip으로 내보내기", "지우기"] {
+        assert!(!run.has(cx, &format!("오늘 18:00, {gone}")), "{gone}");
+    }
+    assert!(!run.has(cx, "오늘 18:00, 지킴 해제"));
+    assert!(run.has(cx, "어제 23:48, 지킴 해제"));
+
+    run.menu(cx, "오늘 18:00");
+    for entry in ["지키기", "zip으로 내보내기", "지우기"] {
+        assert!(run.has(cx, entry), "{entry}");
+    }
+    run.click(cx, "지키기");
+    assert_eq!(
+        run.count(&Call::KeepBackup(OAK.into(), "a1".into(), true)),
+        1
+    );
+
+    run.click(cx, "수동 백업");
+    run.menu(cx, "오늘 13:20");
+    for entry in ["탐색기에서 보기", "메모", "지우기"] {
+        assert!(run.has(cx, entry), "{entry}");
+    }
+    assert!(!run.has(cx, "zip으로 내보내기"));
+    run.press(cx, "escape");
+
+    // As in the other lists, the right button of the mouse opens the same.
+    run.step(cx, |window, cx| {
+        let line = window.find_by_label("네더 원정 전");
+        let id = line.path().last().unwrap().clone();
+        window.right_click(id, cx);
+    });
+    assert!(run.has(cx, "탐색기에서 보기"));
 }
 
 #[gpui_kit::test]
@@ -741,8 +835,9 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.press(cx, "left");
     assert!(run.shows(cx, "오늘 18:00"));
 
-    // Toggle keep with keyboard.
-    run.tab_to(cx, "오늘 18:00, 지키기");
+    // Toggle keep with keyboard: the first of the menu of its line.
+    run.tab_to(cx, "오늘 18:00 메뉴");
+    run.press(cx, "enter");
     run.press(cx, "enter");
     assert_eq!(
         run.count(&Call::KeepBackup(OAK.into(), "a1".into(), true)),
@@ -1212,14 +1307,15 @@ fn automatic_backups_are_turned_on_from_the_empty_page(cx: &mut TestAppContext) 
 fn a_manual_backup_is_shown_in_explorer(cx: &mut TestAppContext) {
     let run = launch(cx, backend_with_backups());
     run.open_backups(cx);
-    assert!(!run.has(cx, "오늘 18:00, 탐색기에서 보기"));
+    run.menu(cx, "오늘 18:00");
+    assert!(!run.has(cx, "탐색기에서 보기"));
+    run.press(cx, "escape");
     run.click(cx, "수동 백업");
-    assert!(run.has(cx, "오늘 13:20, 메모"));
-    run.click(cx, "오늘 13:20, 탐색기에서 보기");
+    run.of_menu(cx, "오늘 13:20", "탐색기에서 보기");
     assert_eq!(run.count(&Call::ShowBackup(OAK.into(), "m1".into())), 1);
 
     run.backend.fail_next_open(OpenError::Gone);
-    run.click(cx, "오늘 13:20, 탐색기에서 보기");
+    run.of_menu(cx, "오늘 13:20", "탐색기에서 보기");
     assert!(run.shows(cx, "파일을 찾을 수 없습니다."));
 }
 
@@ -1287,6 +1383,138 @@ fn no_scroll_bar_is_seen_where_nothing_scrolls(cx: &mut TestAppContext) {
     assert!(list <= place - around, "{list:?} in {place:?}");
 }
 
+// The looks of 1.0
+
+#[gpui_kit::test]
+fn a_backup_is_made_now_from_either_tab(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let beside = |run: &Run, cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            let now = window.find_by_label("지금 백업").bounds();
+            let settings = window.find_by_label("백업 설정").bounds();
+            assert_eq!(now.top(), settings.top());
+            assert!(now.right() < settings.left(), "{now:?} {settings:?}");
+            now
+        })
+    };
+    let on_auto = beside(&run, cx);
+    run.click(cx, "지금 백업");
+    assert!(run.has(cx, "메모 입력"));
+    run.press(cx, "escape");
+    run.click(cx, "수동 백업");
+    assert_eq!(beside(&run, cx), on_auto, "it stays where it is");
+
+    // While something is done with the backups it waits, and says for what.
+    run.backend.set_backup_jobs(vec![BackupJob {
+        id: 51,
+        server_id: OAK.into(),
+        work: Work::Export,
+        stage: Stage::Copying,
+        done: 0,
+        total: None,
+        state: JobState::Active,
+    }]);
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "지금 백업"));
+    assert_eq!(run.description(cx, "지금 백업"), "백업 내보내기 중입니다");
+}
+
+/// The card of the list ends after its last line.
+#[gpui_kit::test]
+fn the_list_of_backups_is_as_high_as_its_lines(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let high = |run: &Run, cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find("backup-list-place").bounds().size.height
+        })
+    };
+    assert_eq!(high(&run, cx), gpui_kit::px(3. * 56. + 2. * 8.));
+    run.click(cx, "수동 백업");
+    assert_eq!(high(&run, cx), gpui_kit::px(2. * 56. + 2. * 8.));
+
+    // With more than there is room for, it takes the room and scrolls.
+    let mut many = sample_overview();
+    many.manual.backups = (0..30)
+        .map(|n| manual_info(&format!("m{n}"), local_at(-n, 12, 0), "", MIB, "26.4.1"))
+        .collect();
+    run.backend.set_backups(OAK, many);
+    cx.run_until_parked();
+    let room = high(&run, cx);
+    assert!(room < gpui_kit::px(30. * 56.), "{room:?}");
+    assert!(room > gpui_kit::px(5. * 56.), "{room:?}");
+}
+
+/// Two backups of one minute are told apart, in the line and in the window
+/// that asks about one, which says the note the line says.
+#[gpui_kit::test]
+fn a_question_names_the_backup_as_its_line_does(cx: &mut TestAppContext) {
+    let mut overview = sample_overview();
+    let minute = local_at(0, 13, 20);
+    overview.manual.backups[0].at = minute + Duration::from_secs(4);
+    overview.manual.backups.push(manual_info(
+        "m3",
+        minute + Duration::from_secs(40),
+        "네더 원정 뒤",
+        MIB,
+        "26.4.1",
+    ));
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, overview);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+    assert!(run.shows(cx, "오늘 13:20:04"));
+    assert!(run.shows(cx, "오늘 13:20:40"));
+
+    run.click(cx, "오늘 13:20:04, 되살리기");
+    assert!(run.shows(cx, "오늘 13:20:04 백업으로 되살릴까요?"));
+    assert!(run.in_dialog(cx, "네더 원정 전"));
+    assert!(!run.in_dialog(cx, "네더 원정 뒤"));
+    run.answer(cx, "취소");
+
+    run.of_menu(cx, "오늘 13:20:40", "지우기");
+    assert!(run.shows(cx, "오늘 13:20:40 백업을 지울까요?"));
+    assert!(run.in_dialog(cx, "네더 원정 뒤"));
+    run.answer(cx, "취소");
+
+    // One alone in its minute is written to the minute, and an automatic one
+    // says what it was made for.
+    run.click(cx, "자동 백업");
+    run.click(cx, "오늘 18:00, 되살리기");
+    assert!(run.shows(cx, "오늘 18:00 백업으로 되살릴까요?"));
+    assert!(run.in_dialog(cx, "3시간마다"));
+}
+
+#[gpui_kit::test]
+fn what_a_backup_does_not_hold_is_told_before_all_is_put_back(cx: &mut TestAppContext) {
+    const SAID: &str = "이 백업에 빠진 파일 2개는 되살리지 않습니다.";
+    let mut overview = sample_overview();
+    overview.manual.backups[0].left_out = 2;
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, overview);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+
+    run.click(cx, "오늘 13:20, 되살리기");
+    // The note alone, without the count that stands behind it in the line.
+    assert!(run.in_dialog(cx, "네더 원정 전"));
+    assert!(!run.shows_in_dialog(cx, "파일 2개"), "the worlds are asked for");
+    run.click(cx, "서버 전체");
+    assert!(run.in_dialog(cx, SAID));
+    run.click(cx, "월드만");
+    assert!(!run.in_dialog(cx, SAID));
+    run.answer(cx, "취소");
+
+    let second = run.names(cx);
+    let second = second.iter().find(|name| name.ends_with("20:00, 되살리기"));
+    run.click(cx, second.expect("the second manual backup"));
+    run.click(cx, "서버 전체");
+    assert!(!run.shows_in_dialog(cx, "빠진 파일"), "nothing is left out of it");
+}
+
 fn restores(run: &Run) -> Vec<(String, bool)> {
     let calls = run.backend.calls().into_iter();
     calls
@@ -1345,12 +1573,14 @@ fn a_question_closes_with_its_server_or_its_backup(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
 
-    for (button, question) in [
-        ("오늘 18:00, 되살리기", "오늘 18:00 백업으로 되살릴까요?"),
-        ("오늘 18:00, 지우기", "오늘 18:00 백업을 지울까요?"),
+    let restore: fn(&Run, &mut TestAppContext) = |run, cx| run.click(cx, "오늘 18:00, 되살리기");
+    let delete: fn(&Run, &mut TestAppContext) = |run, cx| run.of_menu(cx, "오늘 18:00", "지우기");
+    for (ask, question) in [
+        (restore, "오늘 18:00 백업으로 되살릴까요?"),
+        (delete, "오늘 18:00 백업을 지울까요?"),
     ] {
         // Another server is in front.
-        run.click(cx, button);
+        ask(&run, cx);
         assert!(run.shows(cx, question));
         select(cx, "lab");
         assert!(!run.shows(cx, question), "{question}");
@@ -1358,7 +1588,7 @@ fn a_question_closes_with_its_server_or_its_backup(cx: &mut TestAppContext) {
         assert!(!run.shows(cx, question), "{question}");
 
         // The backup is gone.
-        run.click(cx, button);
+        ask(&run, cx);
         assert!(run.shows(cx, question));
         run.backend.set_backups(OAK, without_the_first());
         cx.run_until_parked();
@@ -1369,7 +1599,7 @@ fn a_question_closes_with_its_server_or_its_backup(cx: &mut TestAppContext) {
 
     // The note of one, and a question about no one backup.
     run.click(cx, "수동 백업");
-    run.click(cx, "오늘 13:20, 메모");
+    run.of_menu(cx, "오늘 13:20", "메모");
     run.backend.set_backups(OAK, without_the_first());
     cx.run_until_parked();
     assert!(!run.has(cx, "메모 입력"));
@@ -1400,15 +1630,15 @@ fn the_controls_of_a_row_stay_with_its_backup(cx: &mut TestAppContext) {
         auto_info("a0", local_at(0, 19, 0), Cause::OnStop, MIB, false),
     );
 
-    run.tab_to(cx, "오늘 18:00, 지우기");
+    run.tab_to(cx, "오늘 18:00 메뉴");
     run.backend.set_backups(OAK, newer.clone());
     cx.run_until_parked();
-    assert!(run.focused(cx, "오늘 18:00, 지우기"));
+    assert!(run.focused(cx, "오늘 18:00 메뉴"));
 
     run.backend.set_backups(OAK, sample_overview());
     cx.run_until_parked();
     let at = run.step(cx, |window, _| {
-        window.find_by_label("오늘 18:00, 지우기").bounds().center()
+        window.find_by_label("오늘 18:00, 되살리기").bounds().center()
     });
     let window = run.open(cx);
     let mut visual = VisualTestContext::from_window(window, cx);
@@ -1418,7 +1648,7 @@ fn the_controls_of_a_row_stay_with_its_backup(cx: &mut TestAppContext) {
     run.step(cx, |_, _| ());
     visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
-    assert!(!run.shows(cx, "오늘 19:00 백업을 지울까요?"));
+    assert!(!run.shows(cx, "오늘 19:00 백업으로 되살릴까요?"));
 }
 
 #[gpui_kit::test]
@@ -1427,7 +1657,7 @@ fn a_press_on_its_way_does_not_restore_or_delete(cx: &mut TestAppContext) {
     run.open_backups(cx);
     let started = SystemTime::now() - Duration::from_secs(3600);
 
-    run.click(cx, "오늘 18:00, 지우기");
+    run.of_menu(cx, "오늘 18:00", "지우기");
     run.answer_at_once(cx, "지우기");
     assert!(run.shows(cx, "오늘 18:00 백업을 지울까요?"));
     run.press(cx, "escape");
