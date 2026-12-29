@@ -2,7 +2,7 @@
 //! wait or to fail at any point.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -22,7 +22,7 @@ use mcsm_launcher::{
     account::{Out, Player, Session, Token},
     backend::{Added, Backend, Manager, Reach, Server},
     choices::Choices,
-    desk::{Desk as _, Moved},
+    desk::{Desk as _, Mark, Moved, Seen},
     fit::{self, Ask, Plan},
     game::Offer,
     hands::{self, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
@@ -233,6 +233,9 @@ pub struct Told {
     pub offline: bool,
     /// Tells that the net is another.
     pub net: watch::Sender<u64>,
+    /// How often another folder came to a path, and the paths where there is none.
+    pub others: HashMap<PathBuf, u64>,
+    pub gone: HashSet<PathBuf>,
     /// What the clock tells, and for how long the PC was awake.
     pub clocks: (Duration, Duration),
     pub kept: Option<Pack>,
@@ -344,6 +347,14 @@ impl Fake {
 }
 
 impl Fake {
+    /// The number of a folder is how often another came to its path.
+    fn mark_of(&self, folder: &Path) -> Option<Mark> {
+        self.told(|told| {
+            let there = !told.gone.contains(folder);
+            there.then(|| (1, told.others.get(folder).copied().unwrap_or(0), 0))
+        })
+    }
+
     /// Waits where a test holds this point, and is no call.
     async fn wait(&self, point: &'static str) {
         let mut held = self.held.subscribe();
@@ -724,11 +735,25 @@ impl Hands for Fake {
         self.told(|told| told.free)
     }
 
-    async fn to_bin(&self, site: &Site) -> Result<()> {
-        self.pass("to_bin", &site.id.server).await
+    async fn to_bin(&self, site: &Site, mark: Option<Mark>) -> Result<()> {
+        let now = self.mark_of(&self.folder(site));
+        match now == mark {
+            true => self.pass("to_bin", &site.id.server).await,
+            false => Err(Error::OtherFolder),
+        }
+    }
+
+    async fn mark(&self, folder: &Path) -> Option<Mark> {
+        self.mark_of(folder)
+    }
+
+    async fn open_exactly(&self, folder: &Path) -> bool {
+        self.open_folder(folder);
+        !self.told(|told| told.gone.contains(folder))
     }
 
     async fn can_hold(&self, folder: &Path) -> Moved {
+        self.wait("can_hold").await;
         match folder.file_name().and_then(|name| name.to_str()) {
             Some("full") => Moved::No,
             Some("closed") => Moved::Closed,
@@ -924,8 +949,8 @@ impl World {
     }
 
     /// The folder of the game as it is shown, for the question about it.
-    pub fn folder(&self, server: &str) -> Option<PathBuf> {
-        Some(self.now().of.get(&id(server))?.folder.clone())
+    pub async fn folder(&self, server: &str) -> Option<Seen> {
+        Some(self.work.see_folder(&id(server)).await)
     }
 
     pub fn notices(&self) -> Vec<String> {

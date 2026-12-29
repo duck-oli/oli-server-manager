@@ -2,8 +2,8 @@
 //! the way.
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Bounds, ClickEvent, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     base::Button, div, prelude::FluentBuilder as _,
 };
@@ -495,10 +495,11 @@ impl Shell {
             &format!("{} 메뉴", row.name),
         )
         .small()
-        .on_click(move |event: &ClickEvent, window, cx| {
-            let at = event.position();
-            let of = Bounds::new(at, Default::default());
-            menu(MenuAt { at, of }, window, cx);
+        .on_click({
+            let scroll = self.home.scroll.clone();
+            move |event: &ClickEvent, window, cx| {
+                menu(MenuAt::of_button(event, &scroll, window), window, cx);
+            }
         });
         let line = div()
             .id(part("row"))
@@ -521,6 +522,7 @@ impl Shell {
             .child(
                 menu_area(part("area"), Side::Below, line, menu)
                     .full()
+                    .scrolls(&self.home.scroll)
                     .demo(demo),
             )
             .into_any_element()

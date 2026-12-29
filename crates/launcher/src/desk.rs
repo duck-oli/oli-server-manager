@@ -1,7 +1,7 @@
 //! What the screens ask for. [`crate::work::Work`] does it, `--demo` and tests only
 //! show what would come of it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use mcsm_core::content::modrinth::Found;
@@ -27,6 +27,17 @@ pub enum Moved {
     /// And what is in the folder of before stays there.
     LeftSome,
 }
+
+/// The folder of a game as the friend is asked about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub folder: PathBuf,
+    /// Which folder that is, whatever comes to its path later. `None` where there is none.
+    pub mark: Option<Mark>,
+}
+
+/// The volume of a folder, its number there and when it was made.
+pub type Mark = (u32, u64, u64);
 
 /// Nothing here waits, but for what is `async`, and that runs whoever awaits it.
 #[async_trait]
@@ -85,13 +96,18 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn set_memory(&self, id: &Id, mb: Option<u32>);
     fn set_jvm(&self, id: &Id, options: Option<String>);
     async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved;
-    fn open_folder(&self, id: &Id);
+    /// Opens this folder of its game, and no other: it is looked whether it is the one
+    /// still, and is there.
+    fn open_folder(&self, id: &Id, folder: &Path);
     /// Opens the one folder of the launcher, where the game files are.
     fn open_place(&self) {}
+    /// The folder of its game as it is now, for the question whether it goes.
+    async fn see_folder(&self, id: &Id) -> Seen;
     /// Takes the server out of the list. `bin` is the folder of its game that the friend
-    /// was asked about, to go to the Recycle Bin: that one, or none. `false` where nothing
-    /// is done, as something goes on for it.
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool;
+    /// was asked about, to go to the Recycle Bin: if it is another by then, nothing goes
+    /// and [`Shown::asks_anew`] has them asked again. `false` where nothing is done, as
+    /// something goes on for it.
+    fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool;
     fn put_back(&self, id: &Id);
 
     async fn add(&self, invite: Invite) -> Result<()>;

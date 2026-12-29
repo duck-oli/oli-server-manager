@@ -752,7 +752,7 @@ impl At<'_> {
     }
 }
 
-const SIZE: &str = "파일 크기 확인 중";
+pub(crate) const SIZE: &str = "파일 크기 확인 중";
 const BROKE: &str = "게임이 오류로 끝났습니다";
 const OF_THE_SERVER: &str = "서버 파일에 문제가 있습니다. 서버 주인에게 알려 주세요";
 const NOT_READY: &str = "게임을 준비하지 못했습니다";

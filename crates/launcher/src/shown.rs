@@ -259,6 +259,8 @@ pub struct Of {
     pub adding: Option<String>,
     /// What a game takes beside the files of the server, and which one that is.
     pub sized: Option<(Base, u64)>,
+    /// How many times another folder is being looked at for its game just now.
+    pub moves: usize,
 }
 
 /// Something that is told once.
@@ -313,6 +315,9 @@ pub struct Shown {
     pub fetched: Vec<Id>,
     /// The last few.
     pub notices: Vec<Notice>,
+    /// The folder of this server was another than the friend was asked about: they are
+    /// asked anew. The number is larger than that of the time before.
+    pub asks_anew: Option<(u64, Id)>,
     /// The memory of this PC.
     pub memory_mb: u32,
     /// The notice that the launcher stays was given once.
@@ -341,6 +346,7 @@ impl Default for Shown {
             last: None,
             fetched: Vec::new(),
             notices: Vec::new(),
+            asks_anew: None,
             memory_mb: 0,
             told_tray: false,
             place: PathBuf::new(),

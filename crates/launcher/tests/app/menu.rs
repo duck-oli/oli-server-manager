@@ -1,5 +1,7 @@
 //! What the right button offers of a server, in the rail and on home.
 
+use std::path::Path;
+
 use gpui_kit::SharedString;
 use mcsm_launcher::app::Tab;
 
@@ -86,7 +88,13 @@ fn a_server_has_the_same_menu_in_the_rail_and_on_home(cx: &mut TestAppContext) {
 fn the_dots_of_a_line_open_the_same_menu(cx: &mut TestAppContext) {
     let run = small(cx, "home");
     run.click(cx, "참나무 마을 메뉴");
-    assert_eq!(entries(&run, cx).len(), 4);
+    let all = entries(&run, cx);
+    assert_eq!(names(&all), ["플레이", "설정", "탐색기로 열기", "삭제"]);
+    // It is off, and the other is on.
+    let why = "서버 주인이 켜면 들어갈 수 있습니다";
+    assert_eq!(all[0].1.as_deref(), Some(why));
+    use_it(&run, cx, "menu-settings");
+    assert_eq!(run.page(cx), Page::Server(id("oak")));
 }
 
 #[gpui_kit::test]
@@ -173,11 +181,41 @@ fn what_is_fetched_is_agreed_to_on_the_page_of_the_server(cx: &mut TestAppContex
     assert_eq!(run.page(cx), Page::Server(id("lab")));
     assert!(run.shows(cx, "처음 받는 서버입니다"));
     assert!(run.has_focus(cx, "받고 플레이"));
-    // Once it stands there it is the same as the button.
+    // Also where it stands there already, whatever has come to be offered meanwhile.
     run.wait(cx, 1000);
+    run.click(cx, "모드 실험실, 켜짐");
     open_at(&run, cx, "server", "lab");
+    run.change(cx, |shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        let Files::Known(known) = &mut of.files else {
+            panic!("it is known what comes");
+        };
+        known.game_bytes = Some(9_000_000_000);
+    });
+    run.wait(cx, 1000);
     use_it(&run, cx, "menu-main");
+    assert!(run.asked().is_empty());
+    assert!(run.has_focus(cx, "받고 플레이"));
+    // By the button it is agreed to.
+    run.wait(cx, 1000);
+    run.click(cx, "받고 플레이");
     assert_eq!(run.asked(), ["press lab 받고 플레이"]);
+}
+
+/// There is nothing to press on its page before that is known.
+#[gpui_kit::test]
+fn what_is_being_sized_is_dim_on_its_own_page(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    run.change(cx, |shown| {
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        (of.fitted, of.files) = (false, Files::Unknown);
+    });
+    open_at(&run, cx, "server", "lab");
+    assert_eq!(entries(&run, cx)[0].1, None);
+    use_it(&run, cx, "menu-main");
+    open_at(&run, cx, "server", "lab");
+    let why = "파일 크기 확인 중".to_string();
+    assert_eq!(entries(&run, cx)[0], ("받고 플레이".into(), Some(why)));
 }
 
 /// A server that nobody has looked at yet: its page asks how much comes.
@@ -221,7 +259,9 @@ fn the_folder_of_a_game_is_opened_where_there_is_one(cx: &mut TestAppContext) {
     let run = small(cx, "home");
     open_at(&run, cx, "home-row", "lab");
     use_it(&run, cx, "menu-explorer");
-    assert_eq!(run.asked(), ["open folder lab"]);
+    let folder = Path::new("games").join("01010101-lab");
+    let opens = format!("open folder lab {}", folder.display());
+    assert_eq!(run.asked(), [opens]);
     assert_eq!(run.page(cx), Page::Home);
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().fitted = false
@@ -238,6 +278,24 @@ fn the_folder_of_a_game_is_opened_where_there_is_one(cx: &mut TestAppContext) {
     });
     open_at(&run, cx, "home-row", "lab");
     assert_eq!(entries(&run, cx)[2].1, None);
+    // The one that was offered, not the one that is there once it is pressed.
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().folder = "D:/games/new".into();
+    });
+    use_it(&run, cx, "menu-explorer");
+    assert!(run.asked().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_settings_open_no_folder_either_that_is_not_there(cx: &mut TestAppContext) {
+    let run = small(cx, "set");
+    assert!(!run.disabled(cx, "게임 폴더 열기"));
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().fitted = false
+    });
+    assert!(run.disabled(cx, "게임 폴더 열기"));
+    let why = described(&run, cx, "게임 폴더 열기");
+    assert_eq!(why.as_deref(), Some("게임 폴더가 아직 없습니다"));
 }
 
 #[gpui_kit::test]
@@ -273,8 +331,16 @@ fn deleting_is_dim_while_something_goes_on_and_not_while_the_owner_is_away(
         ("away", None),
         ("offline", None),
         ("link", None),
+        ("moves", Some("폴더를 바꾼 뒤 할 수 있습니다")),
     ] {
-        let run = small(cx, variant);
+        let run = match variant {
+            "moves" => {
+                let run = small(cx, "ready");
+                run.change(cx, |shown| shown.of.get_mut(&id("lab")).unwrap().moves = 1);
+                run
+            }
+            _ => small(cx, variant),
+        };
         open_at(&run, cx, "server", "lab");
         let all = entries(&run, cx);
         assert_eq!(
@@ -306,18 +372,160 @@ fn an_entry_that_fits_no_more_does_nothing(cx: &mut TestAppContext) {
         run.press(cx, "escape");
         run.change(cx, |shown| shown.playing = None);
     }
-    // One that is gone has no menu and no page.
-    open_at(&run, cx, "home-row", "lab");
-    run.change(cx, |shown| {
-        shown.managers[0].servers.retain(|one| one.id != "lab")
-    });
-    for entry in ["menu-settings", "menu-explorer"] {
-        if run.step(cx, |window, _| window.try_find(entry).is_some()) {
-            use_it(&run, cx, entry);
-        }
-        assert_eq!(run.page(cx), Page::Home);
-        assert!(run.asked().is_empty());
+    // One that is gone has no page, no folder and no question.
+    for entry in ["menu-main", "menu-settings", "menu-explorer", "menu-delete"] {
+        let run = small(cx, "home");
+        open_at(&run, cx, "home-row", "lab");
+        run.change(cx, |shown| {
+            shown.managers[0].servers.retain(|one| one.id != "lab")
+        });
+        use_it(&run, cx, entry);
+        assert_eq!(run.page(cx), Page::Home, "{entry}");
+        assert!(run.asked().is_empty(), "{entry}");
+        assert!(!run.shows(cx, "삭제할까요?"), "{entry}");
     }
+}
+
+/// Two managers can have given the same name to a server.
+#[gpui_kit::test]
+fn a_menu_is_of_the_server_of_its_own_manager(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    let other = Id {
+        host: [2; 32],
+        server: "lab".into(),
+    };
+    run.change(cx, |shown| {
+        let mut manager = shown.managers[0].clone();
+        manager.host = [2; 32];
+        manager.servers.retain(|one| one.id == "lab");
+        manager.servers[0].name = "다른 실험실".into();
+        shown.managers.push(manager);
+        let of = shown.of[&id("lab")].clone();
+        shown.of.insert(other.clone(), of);
+    });
+    for place in PLACES {
+        let of = SharedString::from(format!("{place}-{}-lab", "02".repeat(32)));
+        run.step(cx, |window, cx| window.right_click(of.clone(), cx));
+        assert!(run.shows(cx, "다른 실험실 메뉴"));
+        use_it(&run, cx, "menu-delete");
+        assert!(run.shows(cx, "'다른 실험실'을 삭제할까요?"), "{place}");
+        run.press(cx, "escape");
+        run.step(cx, |window, cx| window.right_click(of, cx));
+        use_it(&run, cx, "menu-settings");
+        assert_eq!(run.page(cx), Page::Server(other.clone()), "{place}");
+        run.click_id(cx, "home");
+    }
+}
+
+/// What had it is gone with the page or the line.
+#[gpui_kit::test]
+fn the_keyboard_goes_on_where_an_entry_leads(cx: &mut TestAppContext) {
+    let opened = |cx: &mut TestAppContext, entry: &'static str| {
+        let run = small(cx, "home");
+        tab_until(&run, cx, "모드 실험실, Fabric 26.4.1, 켜짐, 3 / 20");
+        run.press(cx, "shift-f10");
+        while !run.step(cx, |window, _| window.find(entry).focused() == Some(true)) {
+            run.press(cx, "down");
+        }
+        run.press(cx, "enter");
+        run
+    };
+    let run = opened(cx, "menu-main");
+    assert_eq!(run.asked(), ["press lab 플레이"]);
+    assert!(run.step(cx, |window, cx| window.focused(cx).is_some()));
+    assert!(run.has_focus(cx, "확인하는 중"));
+    let run = opened(cx, "menu-settings");
+    assert!(run.shows(cx, "게임 폴더 열기"));
+    assert!(run.has_focus(cx, "설정"));
+    for bin in [false, true] {
+        let run = opened(cx, "menu-delete");
+        if bin {
+            tab_until(&run, cx, "게임 폴더도 휴지통으로 보내기");
+            run.press(cx, "space");
+        }
+        run.wait(cx, 600);
+        let answer = if bin {
+            "삭제하고 휴지통으로 보내기"
+        } else {
+            "삭제"
+        };
+        tab_until(&run, cx, answer);
+        run.press(cx, "enter");
+        run.wait(cx, 600);
+        assert_eq!(run.asked().len(), 1, "{bin}");
+        assert!(run.has_focus(cx, "홈"), "{bin}");
+    }
+}
+
+fn tab_until(run: &Run, cx: &mut TestAppContext, name: &str) {
+    for _ in 0..90 {
+        if run.has_focus(cx, name) {
+            return;
+        }
+        run.press(cx, "tab");
+    }
+    panic!("Tab does not reach {name}");
+}
+
+/// Nothing is done to a server that is not seen.
+#[gpui_kit::test]
+fn a_menu_by_the_keyboard_brings_its_server_into_view(cx: &mut TestAppContext) {
+    let far =
+        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-4000.)));
+    for (place, list, name, key) in [
+        ("server", "servers", "모드 실험실, 켜짐", "shift-f10"),
+        (
+            "home-row",
+            "home-list",
+            "모드 실험실, Fabric 26.4.1, 켜짐, 3 / 20",
+            "menu",
+        ),
+        ("home-row", "home-list", "모드 실험실 메뉴", "enter"),
+    ] {
+        let run = small(cx, "40");
+        let of = part(place, "lab");
+        tab_until(&run, cx, name);
+        run.step(cx, |window, cx| window.scroll(list, far, cx));
+        let seen = |run: &Run, cx: &mut TestAppContext| {
+            run.step(cx, |window, _| {
+                let (list, at) = (window.find(list).bounds(), window.find(of.clone()).bounds());
+                at.top() >= list.top() && at.bottom() <= list.bottom()
+            })
+        };
+        assert!(!seen(&run, cx), "{place}: it was scrolled away");
+        run.press(cx, key);
+        assert_eq!(entries(&run, cx).len(), 4, "{place}");
+        assert!(seen(&run, cx), "{place}");
+        // It stands at its server, and not where that was.
+        let (menu, at) = run.step(cx, |window, _| {
+            let entry = window.find("menu-main").bounds();
+            (entry, window.find(of.clone()).bounds())
+        });
+        let away = f32::from(menu.top() - at.top()).abs();
+        assert!(away < 80., "{place}: {menu:?} {at:?}");
+    }
+}
+
+/// The question comes with the folder that is there now, and the box as it was.
+#[gpui_kit::test]
+fn a_folder_that_is_another_by_then_is_asked_about_anew(cx: &mut TestAppContext) {
+    let run = small(cx, "delete-bin");
+    run.wait(cx, 600);
+    run.click(cx, "삭제하고 휴지통으로 보내기");
+    run.asked();
+    let run = small(cx, "home");
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().own.folder = Some("D:/games/new".into());
+        shown.asks_anew = Some((7, id("lab")));
+    });
+    assert!(run.shows(cx, "'모드 실험실'을 삭제할까요?"));
+    assert!(run.shows(cx, "D:/games/new"));
+    assert!(run.shows(cx, "삭제하고 휴지통으로 보내기"));
+    run.press(cx, "escape");
+    assert!(run.asked().is_empty());
+    // Once.
+    run.change(cx, |shown| shown.offline = true);
+    assert!(!run.shows(cx, "삭제할까요?"));
 }
 
 #[gpui_kit::test]

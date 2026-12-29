@@ -1,15 +1,15 @@
 //! What can be done with one server: the menu of the right button, by the menu key and by
 //! Shift+F10, in the rail and on home, made as that of the manager.
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{App, Context, Entity, Window};
 use mcsm_ui::{IconName, MenuAt, Open, context_menu, menu_entry};
 
 use crate::{
     app::{Page, ShowsMenu, Tab},
-    line::{Big, Mark, line},
-    pages::own::busy,
+    line::{Big, Mark, SIZE, line},
+    pages::own::{busy, folder_to_open},
     shell::Shell,
     shown::{Id, Shown},
 };
@@ -17,12 +17,13 @@ use crate::{
 const DELETE: &str = "삭제";
 
 /// An entry of the menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     /// What the big button of the server is.
     Main(Big),
     Settings,
-    Explorer,
+    /// The folder that is opened, and no other.
+    Explorer(PathBuf),
     Delete,
 }
 
@@ -32,37 +33,37 @@ struct Offer {
     why: Option<String>,
 }
 
-/// The entries of the menu of a server as it is now, in their groups. `None` if it is not
-/// listed.
-fn offers(shown: &Shown, id: &Id) -> Option<[Vec<Offer>; 3]> {
+/// The entries of the menu of a server as it is now, in their groups, while its page is
+/// `in_front` or not. `None` if it is not listed.
+fn offers(shown: &Shown, id: &Id, in_front: bool) -> Option<[Vec<Offer>; 3]> {
     shown.find(id)?;
     let offer = |entry, why: Option<String>| Offer { entry, why };
     let now = line(shown, id);
     let main = match now.big {
         Big::SignIn | Big::Get { .. } | Big::Play => None,
-        // Its page asks how much that is.
+        // Its page asks how much that is. There is nothing more to do there.
+        Big::Sizing { .. } if in_front => Some(SIZE.into()),
         Big::Sizing { .. } => None,
         // A number says not why.
         Big::Busy(word) if matches!(now.mark, Mark::Players | Mark::Bar(_)) => Some(word.into()),
         Big::Busy(_) | Big::Dead => Some(now.text),
     };
-    let has_folder = shown
-        .of
-        .get(id)
-        .is_some_and(|of| of.fitted || of.own.folder.is_some() || !of.mine.files.is_empty());
-    let no_folder = (!has_folder).then(|| "게임 폴더가 아직 없습니다".to_string());
+    let (folder, no_folder) = match folder_to_open(shown, id) {
+        Ok(folder) => (folder, None),
+        Err(why) => (PathBuf::new(), Some(why.to_string())),
+    };
     Some([
         vec![offer(Entry::Main(now.big), main)],
         vec![
             offer(Entry::Settings, None),
-            offer(Entry::Explorer, no_folder),
+            offer(Entry::Explorer(folder), no_folder),
         ],
         vec![offer(Entry::Delete, busy(shown, id).map(str::to_string))],
     ])
 }
 
 impl Entry {
-    fn part(self) -> (&'static str, &'static str, IconName) {
+    fn part(&self) -> (&'static str, &'static str, IconName) {
         match self {
             Entry::Main(Big::SignIn) => ("menu-main", Big::SignIn.word(), IconName::Users),
             Entry::Main(big @ (Big::Get { early: true } | Big::Sizing { early: true })) => {
@@ -70,7 +71,7 @@ impl Entry {
             }
             Entry::Main(big) => ("menu-main", big.word(), IconName::Play),
             Entry::Settings => ("menu-settings", "설정", IconName::Settings),
-            Entry::Explorer => ("menu-explorer", "탐색기로 열기", IconName::FolderOpen),
+            Entry::Explorer(_) => ("menu-explorer", "탐색기로 열기", IconName::FolderOpen),
             Entry::Delete => ("menu-delete", DELETE, IconName::Trash),
         }
     }
@@ -114,21 +115,24 @@ impl Shell {
     fn use_entry(&mut self, id: &Id, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         // The desk may be ahead of what is on the screen.
         let desk = self.launcher.read(cx).desk().clone();
+        let in_front = *self.launcher.read(cx).page() == Page::Server(id.clone());
         let fits = |shown: &Shown| {
-            let offers = offers(shown, id);
+            let offers = offers(shown, id, in_front);
             let mut offers = offers.iter().flatten().flatten();
             offers.any(|offer| offer.entry == entry && offer.why.is_none())
         };
         if !fits(self.shown(cx)) || !fits(&desk.shown().borrow()) {
             return;
         }
+        // What had the focus goes with the page before.
+        let by_keyboard = window.last_input_was_keyboard();
         match entry {
             Entry::Main(big) => {
                 let agrees = matches!(big, Big::Get { .. } | Big::Sizing { .. });
                 self.launcher
                     .update(cx, |launcher, cx| launcher.press_of(id, big, cx));
-                if agrees {
-                    // There it is read what comes, and pressed.
+                // There it is read what comes, and pressed.
+                if agrees || by_keyboard {
                     self.server.go.focus(window, cx);
                 }
             }
@@ -136,16 +140,20 @@ impl Shell {
                 self.open(Page::Server(id.clone()), cx);
                 self.launcher
                     .update(cx, |launcher, cx| launcher.choose(Tab::Settings, cx));
+                if by_keyboard {
+                    self.server.tab.focus(window, cx);
+                }
             }
-            Entry::Explorer => desk.open_folder(id),
+            Entry::Explorer(folder) => desk.open_folder(id, &folder),
             Entry::Delete => self.ask_to_delete(id, false, window, cx),
         }
     }
 }
 
 fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mut App) {
-    let shown = shell.read(cx).shown(cx);
-    let Some(groups) = offers(shown, id) else {
+    let launcher = shell.read(cx).launcher.read(cx);
+    let (shown, page) = (launcher.shown(), launcher.page());
+    let Some(groups) = offers(shown, id, *page == Page::Server(id.clone())) else {
         return;
     };
     let mut menu = context_menu(format!("{} 메뉴", shown.name(id)));
@@ -156,12 +164,14 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
         for Offer { entry, why } in group {
             let (part, word, sign) = entry.part();
             let (shell, id) = (shell.downgrade(), id.clone());
+            let is_delete = entry == Entry::Delete;
             let shown = menu_entry(part, word, sign, move |window, cx| {
+                let entry = entry.clone();
                 let _ = shell.update(cx, |shell, cx| shell.use_entry(&id, entry, window, cx));
             });
-            let shown = match entry {
-                Entry::Delete => shown.danger(),
-                _ => shown,
+            let shown = match is_delete {
+                true => shown.danger(),
+                false => shown,
             };
             menu = menu.entry(shown.reason(why));
         }

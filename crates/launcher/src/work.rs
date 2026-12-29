@@ -45,7 +45,7 @@ use crate::{
     account::{Out, Player},
     backend::{Added, Backend, Manager, Reach},
     choices::Choices,
-    desk::{Desk, Moved},
+    desk::{Desk, Moved, Seen},
     fit::{self, Ask, Plan},
     hands::{self, Got, Hands, Look, Page, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
@@ -2265,8 +2265,61 @@ impl Inner {
 
     /// Whether the server is worked for or played on.
     fn is_busy(&self, id: &Id) -> bool {
+        self.shown
+            .borrow()
+            .of
+            .get(id)
+            .is_some_and(|of| of.moves > 0)
+            || self.works_for(id)
+    }
+
+    fn works_for(&self, id: &Id) -> bool {
         let shown = self.shown.borrow();
         shown.does(id) || shown.plays(id)
+    }
+
+    /// Notes that another folder is being looked at for its game, or is no more.
+    fn moves(&self, id: &Id, begins: bool) {
+        self.change(|shown| {
+            if let Some(of) = shown.of.get_mut(id) {
+                of.moves = match begins {
+                    true => of.moves + 1,
+                    false => of.moves.saturating_sub(1),
+                };
+            }
+        });
+    }
+
+    async fn change_folder(self: &Arc<Self>, id: &Id, folder: PathBuf) -> Moved {
+        let _one = self.folders.lock().await;
+        // It may have been begun to work for it meanwhile, or it was taken out.
+        let stays = || self.works_for(id) || lock(&self.choices).of(id).hidden;
+        if stays() || self.is_of_another(id, folder.clone()).await {
+            return Moved::No;
+        }
+        let can = self.hands.can_hold(&folder).await;
+        if can != Moved::Done {
+            return can;
+        }
+        let before = self.hands.folder(&self.site(id));
+        let left = self.hands.holds_something(&before).await;
+        if stays() {
+            return Moved::No;
+        }
+        self.set(id, |own| own.folder = Some(folder));
+        // What was wrong was of the one before.
+        self.change(|shown| {
+            if let Some(of) = shown.of.get_mut(id) {
+                let of_folder =
+                    |failed: &mut Failed| matches!(failed, Failed::Folder | Failed::FolderTaken);
+                of.failed.take_if(of_folder);
+            }
+        });
+        self.look_at(id);
+        match left {
+            true => Moved::LeftSome,
+            false => Moved::Done,
+        }
     }
 
     fn hide(self: &Arc<Self>, id: &Id, hidden: bool) {
@@ -2372,13 +2425,27 @@ impl Inner {
     }
 
     /// Sends the folder of a game to the Recycle Bin, and takes its server out.
-    /// Only `folder`, which the friend saw: by now it can have another.
-    async fn send_to_bin(self: &Arc<Self>, id: &Id, folder: PathBuf) {
+    /// Only the one the friend saw: by now it can be another, about which they are asked
+    /// anew.
+    async fn send_to_bin(self: &Arc<Self>, id: &Id, seen: Seen) {
         let _one = self.folders.lock().await;
         let site = self.site(id);
-        let is_free = self.hands.folder(&site) == folder && !self.is_of_another(id, folder).await;
-        if !is_free || self.hands.to_bin(&site).await.is_err() {
-            return self.tell("게임 폴더를 휴지통으로 보내지 못했습니다");
+        let gone = match self.hands.folder(&site) == seen.folder {
+            false => Err(Error::OtherFolder),
+            true if self.is_of_another(id, seen.folder).await => Err(Error::FolderTaken),
+            true => self.hands.to_bin(&site, seen.mark).await,
+        };
+        match gone {
+            Ok(()) => {}
+            Err(Error::OtherFolder) => {
+                let number = {
+                    let mut state = lock(&self.state);
+                    state.number += 1;
+                    state.number
+                };
+                return self.change(|shown| shown.asks_anew = Some((number, id.clone())));
+            }
+            Err(_) => return self.tell("게임 폴더를 휴지통으로 보내지 못했습니다"),
         }
         // The next time it is a folder of the launcher's own again.
         self.set(id, |own| *own = Own::default());
@@ -2570,7 +2637,9 @@ impl Desk for Work {
                 };
                 match file.as_deref().and_then(std::path::Path::parent) {
                     Some(folder) => inner.hands.open_folder(folder),
-                    None => self.open_folder(id),
+                    None => inner
+                        .hands
+                        .open_folder(&inner.hands.folder(&inner.site(id))),
                 }
             }
             Act::Again => self.again(id),
@@ -2723,51 +2792,45 @@ impl Desk for Work {
 
     async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved {
         let (inner, id) = (self.0.clone(), id.clone());
+        // From here on: the server is not to go before that is through.
+        inner.moves(&id, true);
         let set = self.0.handle.spawn(async move {
-            let _one = inner.folders.lock().await;
-            if inner.is_busy(&id) || inner.is_of_another(&id, folder.clone()).await {
-                return Moved::No;
-            }
-            let can = inner.hands.can_hold(&folder).await;
-            if can != Moved::Done {
-                return can;
-            }
-            let before = inner.hands.folder(&inner.site(&id));
-            let left = inner.hands.holds_something(&before).await;
-            // It may have been begun to work for it meanwhile.
-            if inner.is_busy(&id) {
-                return Moved::No;
-            }
-            inner.set(&id, |own| own.folder = Some(folder));
-            // What was wrong was of the one before.
-            inner.change(|shown| {
-                if let Some(of) = shown.of.get_mut(&id) {
-                    let of_folder = |failed: &mut Failed| {
-                        matches!(failed, Failed::Folder | Failed::FolderTaken)
-                    };
-                    of.failed.take_if(of_folder);
-                }
-            });
-            inner.look_at(&id);
-            match left {
-                true => Moved::LeftSome,
-                false => Moved::Done,
-            }
+            let moved = inner.change_folder(&id, folder).await;
+            inner.moves(&id, false);
+            moved
         });
         set.await.unwrap_or(Moved::No)
     }
 
-    fn open_folder(&self, id: &Id) {
-        let folder = self.0.hands.folder(&self.0.site(id));
-        self.0.hands.open_folder(&folder);
+    fn open_folder(&self, id: &Id, folder: &Path) {
+        let (inner, id, folder) = (self.0.clone(), id.clone(), folder.to_path_buf());
+        self.0.handle.spawn(async move {
+            if inner.hands.folder(&inner.site(&id)) != folder {
+                inner.tell("게임 폴더가 바뀌었습니다");
+            } else if !inner.hands.open_exactly(&folder).await {
+                inner.tell("게임 폴더가 없습니다");
+            }
+        });
     }
 
     fn open_place(&self) {
         self.0.hands.open_folder(&self.0.hands.place());
     }
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
-        let Some(folder) = bin else {
+    async fn see_folder(&self, id: &Id) -> Seen {
+        let (inner, id) = (self.0.clone(), id.clone());
+        let folder = inner.hands.folder(&inner.site(&id));
+        let looked = folder.clone();
+        let mark = self
+            .0
+            .handle
+            .spawn(async move { inner.hands.mark(&looked).await });
+        let mark = mark.await.unwrap_or(None);
+        Seen { folder, mark }
+    }
+
+    fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool {
+        let Some(seen) = bin else {
             let can = !self.0.is_busy(id);
             if can {
                 self.0.hide(id, true);
@@ -2785,7 +2848,7 @@ impl Desk for Work {
         self.0.goes_on(|inner| async move {
             let whole = inner.clone();
             let gone = inner.to_its_end(async move {
-                whole.send_to_bin(&id, folder).await;
+                whole.send_to_bin(&id, seen).await;
                 lock(&whole.state).to_bin.remove(&id);
             });
             let _ = gone.await;

@@ -74,7 +74,7 @@ impl Shell {
         cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
         Shell {
             launcher,
-            rail: Rail::default(),
+            rail: Rail::new(cx),
             downloads,
             home: Home::new(window, cx),
             server: Server::new(cx),
@@ -113,6 +113,12 @@ impl Shell {
         self.follow_contents(window, cx);
         if asks {
             self.ask_to_quit(window, cx);
+        }
+        let another = self
+            .launcher
+            .update(cx, |launcher, _| launcher.take_folder_question());
+        if let Some(id) = another {
+            self.ask_to_delete(&id, true, window, cx);
         }
         self.follow_downloads(window, cx);
         self.fill_settings(window, cx);

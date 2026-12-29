@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -24,7 +24,7 @@ use mcsm_launcher::{
     app::{Desktop, Launcher, Page, open_window},
     backend::Reach,
     demo::Demo,
-    desk::{Desk, Moved},
+    desk::{self, Desk, Moved},
     line::{Act, Big},
     one::{Answer as Said, Taken},
     own::At,
@@ -203,19 +203,23 @@ impl Desk for Asked {
         self.moved
     }
 
-    fn open_folder(&self, id: &Id) {
-        self.note(format!("open folder {}", id.server));
+    fn open_folder(&self, id: &Id, folder: &Path) {
+        self.note(format!("open folder {} {}", id.server, folder.display()));
+    }
+
+    async fn see_folder(&self, id: &Id) -> desk::Seen {
+        self.demo.see_folder(id).await
     }
 
     fn open_place(&self) {
         self.note("open place");
     }
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
+    fn take_out(&self, id: &Id, bin: Option<desk::Seen>) -> bool {
         if *self.busy.lock().unwrap() {
             return false;
         }
-        let folder = bin.as_ref().and_then(|folder| folder.file_name());
+        let folder = bin.as_ref().and_then(|seen| seen.folder.file_name());
         let folder = folder.map_or("alone".into(), |name| name.to_string_lossy());
         self.note(format!("take out {} {folder}", id.server));
         self.demo.take_out(id, bin)

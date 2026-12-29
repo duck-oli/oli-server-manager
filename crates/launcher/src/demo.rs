@@ -4,7 +4,7 @@
 
 use std::{
     future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -33,7 +33,7 @@ use crate::{
     account::{Out, Player},
     app::{Find, Launcher, Page, ShowsMenu, Tab},
     backend::{Manager, Reach, Server},
-    desk::{Desk, Moved},
+    desk::{Desk, Moved, Seen},
     fit::{Ask, Plan, Web},
     hands::lock,
     line::{Act, Big, with},
@@ -1115,9 +1115,19 @@ impl Desk for Demo {
         Moved::LeftSome
     }
 
-    fn open_folder(&self, _: &Id) {}
+    fn open_folder(&self, _: &Id, _: &Path) {}
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
+    async fn see_folder(&self, id: &Id) -> Seen {
+        let shown = self.shown.borrow();
+        let of = shown.of.get(id);
+        let folder = of.map(|of| of.own.folder.clone().unwrap_or(of.folder.clone()));
+        Seen {
+            folder: folder.unwrap_or_default(),
+            mark: None,
+        }
+    }
+
+    fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool {
         self.change(|shown| {
             let servers = &mut shown.managers[0].servers;
             servers.retain(|server| server.id != id.server);

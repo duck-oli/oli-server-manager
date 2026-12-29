@@ -1,13 +1,16 @@
 //! What the friend sets for a server in place of what its manager recommends, where its
 //! game is, and taking it out of the list.
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, prelude::FluentBuilder as _,
 };
 use mcsm_core::run::split_args;
 use mcsm_ui::{
@@ -22,7 +25,7 @@ use mcsm_ui::{
 
 use crate::{
     app::{Page, Tab},
-    desk::Moved,
+    desk::{Desk, Moved, Seen},
     line::with,
     pages::contents::{waiting, waits},
     parts::{caption, cut, picked, said, setting},
@@ -77,10 +80,15 @@ pub(crate) fn as_typed(options: &[String]) -> String {
 
 /// Where the game is. One of the launcher's own is told without the name of the user.
 fn shown_folder(of: &Of, place: &Path) -> String {
-    match &of.own.folder {
-        Some(folder) => folder.display().to_string(),
-        None => {
-            let name = of.folder.file_name().unwrap_or_default();
+    let folder = of.own.folder.as_ref().unwrap_or(&of.folder);
+    folder_words(folder, of.own.folder.is_some(), place)
+}
+
+fn folder_words(folder: &Path, chosen: bool, place: &Path) -> String {
+    match chosen {
+        true => folder.display().to_string(),
+        false => {
+            let name = folder.file_name().unwrap_or_default();
             let name = Path::new(&shown_place(place)).join("games").join(name);
             name.display().to_string()
         }
@@ -105,8 +113,55 @@ pub(crate) fn busy(shown: &Shown, id: &Id) -> Option<&'static str> {
         Some("게임이 끝난 뒤 할 수 있습니다")
     } else if shown.does(id) {
         Some("받은 뒤 할 수 있습니다")
+    } else if shown.of.get(id).is_some_and(|of| of.moves > 0) {
+        Some("폴더를 바꾼 뒤 할 수 있습니다")
     } else {
         None
+    }
+}
+
+/// The folder of a game, or why there is none to open.
+pub(crate) fn folder_to_open(shown: &Shown, id: &Id) -> Result<PathBuf, &'static str> {
+    let of = shown.of.get(id);
+    let has = |of: &&Of| of.fitted || of.own.folder.is_some() || !of.mine.files.is_empty();
+    let of = of.filter(has).ok_or("게임 폴더가 아직 없습니다")?;
+    Ok(of.folder.clone())
+}
+
+/// Whether the folder goes to the bin with its server, and which one that is.
+struct Bin {
+    on: bool,
+    /// The one the friend sees and agrees to. `None` while it is looked at.
+    seen: Option<Seen>,
+    _looks: Option<Task<()>>,
+}
+
+impl Bin {
+    fn new(on: bool, desk: Arc<dyn Desk>, id: Id, cx: &mut Context<Self>) -> Bin {
+        let mut bin = Bin {
+            on: false,
+            seen: None,
+            _looks: None,
+        };
+        bin.tick(on, desk, id, cx);
+        bin
+    }
+
+    fn tick(&mut self, on: bool, desk: Arc<dyn Desk>, id: Id, cx: &mut Context<Self>) {
+        (self.on, self.seen) = (on, None);
+        self._looks = on.then(|| {
+            cx.spawn(async move |bin, cx| {
+                let seen = desk.see_folder(&id).await;
+                let _ = bin.update(cx, |bin, cx| {
+                    bin.seen = Some(seen);
+                    cx.refresh_windows();
+                });
+            })
+        });
+    }
+
+    fn is_ready(&self) -> bool {
+        !self.on || self.seen.is_some()
     }
 }
 
@@ -328,19 +383,26 @@ impl Shell {
             None => button,
         };
         let (opened, picked, out) = (id.clone(), id.clone(), id.clone());
+        let to_open = folder_to_open(shown, id);
+        let not_there = to_open.as_ref().err().copied();
+        let open = button("open-folder", "열기", BtnStyle::Secondary)
+            .icon(IconName::FolderOpen)
+            .name("게임 폴더 열기")
+            .track_focus(&opens)
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                if let Ok(folder) = &to_open {
+                    shell.launcher.read(cx).desk().open_folder(&opened, folder);
+                }
+            }));
+        let open = match not_there {
+            Some(why) => open.disabled(true).reason(why),
+            None => open,
+        };
         let folder_buttons = div()
             .flex()
             .flex_none()
             .gap(size::CONTROL_GAP)
-            .child(
-                button("open-folder", "열기", BtnStyle::Secondary)
-                    .icon(IconName::FolderOpen)
-                    .name("게임 폴더 열기")
-                    .track_focus(&opens)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.launcher.read(cx).desk().open_folder(&opened);
-                    })),
-            )
+            .child(open)
             .child(reasoned(
                 button("change-folder", "바꾸기", BtnStyle::Secondary)
                     .name("게임 폴더 바꾸기")
@@ -448,29 +510,32 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let name = self.shown(cx).name(id).to_string();
-        // The one that is asked about, whichever it is once it is answered.
-        let shown = self.shown(cx);
-        let of = shown.of.get(id);
-        let folder = of.map(|of| of.folder.clone());
-        let path = of.map(|of| shown_folder(of, &shown.place));
-        let path: SharedString = path.unwrap_or_default().into();
-        let bin = cx.new(|_| bin);
+        let place = self.shown(cx).place.clone();
+        let desk = self.launcher.read(cx).desk().clone();
+        let bin = cx.new(|cx| Bin::new(bin, desk, id.clone(), cx));
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
-        let (seen, of_seen) = (self.launcher.clone(), id.clone());
+        let (seen_by, of_seen) = (self.launcher.clone(), id.clone());
         let (can, of_can) = (self.launcher.clone(), id.clone());
+        let home = self.rail.home.clone();
         let quoted = format!("'{name}'");
         dialog(format!("{} 삭제할까요?", with(&quoted, "을", "를")))
             .body(move |_, cx| {
                 let ticked = ticked.clone();
-                let goes = *ticked.read(cx);
+                let goes = ticked.read(cx).on;
+                let path = ticked.read(cx).seen.as_ref().map(|seen| {
+                    let shown = seen_by.read(cx).shown();
+                    let of = shown.of.get(&of_seen);
+                    let chosen = of.is_some_and(|of| of.own.folder.is_some());
+                    SharedString::from(folder_words(&seen.folder, chosen, &place))
+                });
+                let (desk, id) = (seen_by.read(cx).desk().clone(), of_seen.clone());
                 let check = checkbox("folder-to-bin", "게임 폴더도 휴지통으로 보내기", goes)
                     .on_change(move |on, window, cx| {
-                        ticked.update(cx, |bin, _| *bin = on);
+                        ticked.update(cx, |bin, cx| bin.tick(on, desk.clone(), id.clone(), cx));
                         window.refresh();
                     });
                 // Whole, over as many lines as it takes: it is what goes.
-                let path = goes.then(|| path.clone());
                 let path = reveal("take-out-folder-room", path, |path, _, _| {
                     div()
                         .id("take-out-folder")
@@ -483,7 +548,7 @@ impl Shell {
                         .child(whole_words(path))
                 });
                 // Something can begin while the question stands here.
-                let why = busy(seen.read(cx).shown(), &of_seen);
+                let why = busy(seen_by.read(cx).shown(), &of_seen);
                 let why = why.map(|why| {
                     let why = caption(said("take-out-not", why));
                     why.pt(size::CONTROL_GAP)
@@ -497,20 +562,25 @@ impl Shell {
             })
             .live_action(
                 move |cx| {
-                    let word = match *word.read(cx) {
+                    let (goes, is_ready) = (word.read(cx).on, word.read(cx).is_ready());
+                    let word = match goes {
                         true => "삭제하고 휴지통으로 보내기",
                         false => DELETE,
                     };
                     let is_free = busy(can.read(cx).shown(), &of_can).is_none();
+                    let is_free = is_free && is_ready;
                     (word.into(), is_free)
                 },
                 BtnStyle::Secondary,
                 move |window, cx| {
-                    let bin = *answer.read(cx);
+                    let (bin, seen) = (answer.read(cx).on, answer.read(cx).seen.clone());
+                    if bin && seen.is_none() {
+                        return false;
+                    }
                     let desk = launcher.read(cx).desk().clone();
                     // A game may have come up that is not shown yet. Why it stays is told
                     // once it is.
-                    if !desk.take_out(&id, folder.clone().filter(|_| bin)) {
+                    if !desk.take_out(&id, seen) {
                         return false;
                     }
                     // Of the folder the desk tells itself, once it is gone. It does not
@@ -520,6 +590,12 @@ impl Shell {
                         toast(format!("{} 삭제했습니다", with(&name, "을", "를")))
                             .action("되돌리기", move |_, _| desk.put_back(&id))
                             .show(window, cx);
+                    }
+                    if window.last_input_was_keyboard() {
+                        // Its line and its tile go. After the window for the question, which
+                        // gives the focus back to them.
+                        let home = home.clone();
+                        window.defer(cx, move |window, cx| home.focus(window, cx));
                     }
                     true
                 },

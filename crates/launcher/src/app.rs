@@ -149,6 +149,8 @@ pub struct Launcher {
     since: Instant,
     /// The window is to ask whether the launcher may end.
     asks_to_quit: bool,
+    /// The last time the friend was asked anew about a folder.
+    asked_anew: u64,
     /// The window is to begin to look for something, as `--demo` shows it.
     asks_to_find: Option<Find>,
     /// What `--demo` shows of the menu of a server, and of which.
@@ -194,6 +196,7 @@ impl Launcher {
             big: None,
             since: cx.background_executor().now(),
             asks_to_quit: false,
+            asked_anew: 0,
             asks_to_find: None,
             shows_menu: None,
             quits: false,
@@ -523,17 +526,17 @@ impl Launcher {
         self.desk.press(&id, big, agreed.as_ref());
     }
 
-    /// The big button of a server from elsewhere, while it is `big`. What is fetched is
-    /// agreed to only where it can be read: its page is opened for that, and a press there
-    /// is the same as one of the button.
+    /// The big button of a server from its menu, while it is `big`. Nothing that is fetched
+    /// is ever agreed to there: its page is opened, where size and sender stand beside the
+    /// button.
     pub(crate) fn press_of(&mut self, id: &Id, big: Big, cx: &mut Context<Self>) {
         let page = Page::Server(id.clone());
-        if self.page == page {
-            let now = cx.background_executor().now();
-            return self.press(self.offer(id), now, false);
+        if self.page != page {
+            self.go_to(page, cx);
         }
-        self.go_to(page, cx);
         if !matches!(big, Big::Get { .. } | Big::Sizing { .. }) {
+            // It is played with what stands there.
+            self.keep_draft();
             self.desk.press(id, big, None);
         }
     }
@@ -665,6 +668,12 @@ impl Launcher {
 
     pub(crate) fn take_quit_question(&mut self) -> bool {
         std::mem::take(&mut self.asks_to_quit)
+    }
+
+    /// The server whose folder was another than the friend was asked about, once.
+    pub(crate) fn take_folder_question(&mut self) -> Option<Id> {
+        let (number, id) = self.shown.asks_anew.clone()?;
+        (std::mem::replace(&mut self.asked_anew, number) < number).then_some(id)
     }
 
     pub(crate) fn ask_to_find(&mut self, find: Find) {
