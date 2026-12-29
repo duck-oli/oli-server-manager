@@ -20,10 +20,10 @@ pub use about::{PackAbout, pack_about, read_kept};
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use read::read;
-pub(crate) use update::claiming_what_is_there;
 pub use update::{
     CanUpdate, KEPT_DIR, PackChanged, PackUndo, forget_kept_settings, kept_dir, kept_settings,
 };
+pub(crate) use update::{claiming_what_is_there, claims_soundly};
 
 /// Where a modpack is had from.
 #[derive(Debug, Clone, PartialEq, Eq)]

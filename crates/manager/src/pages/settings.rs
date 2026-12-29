@@ -1,5 +1,5 @@
-//! The settings of a server: how it is started, and one tab for each of its
-//! settings files.
+//! The settings of a server: how it is started, and its settings files, with
+//! the game's own by section, listed at the left.
 //!
 //! The page only reads [`AppModel`] and asks the backend. What the user changes
 //! stays in the page until [저장] or [되돌리기], also while the files are read
@@ -17,7 +17,7 @@ use mcsm_core::{
     model::ServerConfig,
     run::RunState,
 };
-use mcsm_ui::{IconName, InputState, Surface, TabItem, tabs, text_input, tokens::size};
+use mcsm_ui::{IconName, InputState, Surface, text_input, tokens::size};
 
 use crate::{
     app::{AppModel, Page},
@@ -39,15 +39,30 @@ mod remove;
 mod run;
 mod save;
 mod search;
+mod side;
 
 pub(crate) use self::core::{JAVA, OLDER, WOULD_EXCEED, unheld, warning};
 pub use copy::{CopyDemo, show_copy_demo};
+
+/// What `--demo settings-*` shows of the page once the files are read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingsDemo {
+    /// The last section of the game's settings.
+    More,
+    Search,
+    Run,
+    /// A number that is none, in the first section.
+    Wrong,
+    /// The file of all of Paper.
+    Paper,
+}
 pub(crate) use copy::{not_copyable, open_copy};
 pub use remove::{AskFirst, broken_buttons};
 pub(crate) use remove::{forget, held, no_inline, once, removable, trash};
 pub(crate) use run::wrong_name;
 
 use file::{FileTab, Lost, tab_label};
+use side::Open;
 
 pub const TITLE: &str = "설정";
 
@@ -96,8 +111,11 @@ pub struct SettingsPage {
     up: bool,
     front: bool,
     tabs: Vec<FileTab>,
-    /// The file of the open tab; `None` for the tab of the start.
-    open: Option<String>,
+    open: Open,
+    /// The names of the server's worlds, in small letters, once they are read.
+    worlds: Option<Vec<String>>,
+    /// Number of the latest look for them.
+    looked: u64,
     /// Number of the latest refresh. Starting a save invalidates it.
     reading: u64,
     /// Some settings files are behind links, which are not followed.
@@ -116,7 +134,7 @@ pub struct SettingsPage {
     asks: u64,
     /// The number of the newest of them for each file, by path.
     newest: HashMap<String, u64>,
-    /// Counts the tabs the user chose.
+    /// Counts what the user chose in the list.
     picked: u64,
     /// Why a file was not read as text, by path.
     unread: Option<(String, String)>,
@@ -158,7 +176,9 @@ impl SettingsPage {
             up: false,
             front: false,
             tabs: Vec::new(),
-            open: None,
+            open: Open::Common,
+            worlds: None,
+            looked: 0,
             reading: 0,
             linked: false,
             visit: 0,
@@ -239,7 +259,7 @@ impl SettingsPage {
         }
         if asked != self.run_asked {
             self.run_asked = asked;
-            self.open = None;
+            self.open = Open::Run;
             self.picked += 1;
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
@@ -266,7 +286,8 @@ impl SettingsPage {
     fn forget_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.known = None;
         self.tabs.clear();
-        self.open = None;
+        self.open = Open::Common;
+        self.worlds = None;
         self.reading += 1;
         self.linked = false;
         self.visit += 1;
@@ -303,6 +324,45 @@ impl SettingsPage {
             });
         })
         .detach();
+        self.read_worlds(window, cx);
+    }
+
+    /// Looks which worlds there are, for what is said of a new name.
+    fn read_worlds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.server.clone() else {
+            return;
+        };
+        let visit = self.visit;
+        self.looked += 1;
+        let asked = self.looked;
+        let worlds = self.model.read(cx).backend().worlds(&id);
+        cx.spawn_in(window, async move |page, cx| {
+            let worlds = worlds.await;
+            let _ = page.update(cx, |page, cx| {
+                if page.visit == visit && page.looked == asked {
+                    // Without them nothing is said of a name.
+                    page.worlds = worlds.ok().map(|worlds| {
+                        let names = worlds.into_iter().map(|world| world.name);
+                        names.map(|name| name.to_lowercase()).collect()
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What a restart does with a new name of the world. Windows takes a name
+    /// in any letters.
+    fn world_told(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        let worlds = self.worlds.as_ref().filter(|_| !name.is_empty())?;
+        let does = if worlds.contains(&name.to_lowercase()) {
+            "엽니다"
+        } else {
+            "새로 만듭니다"
+        };
+        Some(format!("다시 시작하면 '{name}' 월드를 {does}."))
     }
 
     /// Reads the files again, as a visit does, for what was gone to be found.
@@ -340,7 +400,7 @@ impl SettingsPage {
                         tab.rows.clear();
                     } else {
                         self.notes.push(format!(
-                            "'{}' 탭의 파일을 다시 읽지 못했습니다. {}",
+                            "'{}' 파일을 다시 읽지 못했습니다. {}",
                             tab.label, why.what
                         ));
                     }
@@ -366,14 +426,38 @@ impl SettingsPage {
         self.tabs.sort_by_key(|tab| rank(&tab.file.path));
         let there = |path: &String| self.tabs.iter().any(|tab| tab.file.path == *path);
         self.raws.retain(|path, _| there(path));
-        if self.open.as_ref().is_some_and(|path| !there(path)) {
-            self.open = None;
-        }
-        if let Some(path) = self.open.clone() {
+        self.settle();
+        if let Open::File(path) = self.open.clone() {
             self.text_only(&path, window, cx);
         }
+        self.show_settings_demo(window, cx);
         self.tell(cx);
         cx.notify();
+    }
+
+    fn show_settings_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(demo) = self.model.update(cx, |model, _| model.take_settings_demo()) else {
+            return;
+        };
+        match demo {
+            SettingsDemo::More => self.open_at(Open::Section(side::LAST), window, cx),
+            SettingsDemo::Search => self
+                .search
+                .update(cx, |search, cx| search.set_value("접속", window, cx)),
+            SettingsDemo::Run => self.open_at(Open::Run, window, cx),
+            SettingsDemo::Wrong => {
+                if let Some(tab) = self.tab_mut(PROPERTIES) {
+                    tab.typed(&["max-players".to_string()], "abc".to_string());
+                }
+            }
+            SettingsDemo::Paper => {
+                self.open_at(
+                    Open::File("config/paper-global.yml".to_string()),
+                    window,
+                    cx,
+                );
+            }
+        }
     }
 
     fn note(&mut self, lost: Lost) {
@@ -470,13 +554,13 @@ impl SettingsPage {
         self.search.read(cx).value().trim().to_lowercase()
     }
 
-    fn open_tab(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_at(&mut self, open: Open, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.list.hide_secrets();
         self.picked += 1;
-        self.open = path.clone();
-        if let Some(path) = path {
+        self.open = open.clone();
+        if let Open::File(path) = open {
             self.text_only(&path, window, cx);
         }
         cx.notify();
@@ -506,9 +590,7 @@ impl SettingsPage {
         self.tabs.retain(|tab| !tab.gone);
         let there = |path: &String| self.tabs.iter().any(|tab| tab.file.path == *path);
         self.raws.retain(|path, _| there(path));
-        if self.open.as_ref().is_some_and(|path| !there(path)) {
-            self.open = None;
-        }
+        self.settle();
         for tab in &mut self.tabs {
             tab.discard();
         }
@@ -535,50 +617,9 @@ impl SettingsPage {
         }
         cx.stop_propagation();
     }
-
-    fn tab_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let items: Vec<TabItem> = std::iter::once(TabItem::new("서버 실행"))
-            .chain(
-                self.tabs
-                    .iter()
-                    .map(|tab| TabItem::new(tab.label.clone()).tooltip(tab.file.path.clone())),
-            )
-            .collect();
-        let selected = self.open.as_ref().map_or(0, |open| {
-            let at = self.tabs.iter().position(|tab| tab.file.path == *open);
-            at.map_or(0, |at| at + 1)
-        });
-        let page = cx.entity().downgrade();
-        // A search is over every file: no tab is what is seen.
-        let row = tabs("settings-tabs", &items, selected)
-            .name("설정 파일")
-            .none_chosen(!self.query(cx).is_empty())
-            .on_select(move |ix, window, cx| {
-                let _ = page.update(cx, |page, cx| {
-                    let path = ix
-                        .checked_sub(1)
-                        .and_then(|at| page.tabs.get(at))
-                        .map(|tab| tab.file.path.clone());
-                    page.open_tab(path, window, cx);
-                });
-            });
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(size::SETTINGS_TABS_GAP)
-            .mb(size::SETTINGS_TABS_BELOW)
-            .child(div().flex_1().min_w_0().child(row))
-            .child(
-                div().w(size::SETTINGS_SEARCH).flex_none().child(
-                    text_input(&self.search, "설정 찾기", Surface::Main).icon(IconName::Search),
-                ),
-            )
-    }
 }
 
-/// Where a file's tab stands: the game's own first, then Paper's, then the
-/// others.
+/// Where a file stands: the game's own first, then Paper's, then the others.
 fn rank(path: &str) -> usize {
     const ORDER: [&str; 9] = [
         PROPERTIES,
@@ -606,25 +647,46 @@ impl Render for SettingsPage {
         let body = if !query.is_empty() {
             let items = search::items(&self.tabs, &self.raws, &query, cx);
             self.list_view(format!("?{query}"), items, cx)
-        } else if let Some(path) = self.open.clone() {
+        } else if let Some(path) = self.open_path().map(str::to_string) {
             if self.raws.contains_key(&path) {
                 self.raw_view(&path, cx)
             } else if self.tab(&path).is_some_and(|tab| tab.gone) {
                 self.gone_view(&path, cx)
             } else {
-                let items = self.tab(&path).map(list::items).unwrap_or_default();
-                self.list_view(path, items, cx)
+                let tab = self.tab(&path);
+                let items = tab.map(|tab| side::section_rows(tab, &self.open));
+                self.list_view(self.open.view(), items.unwrap_or_default(), cx)
             }
         } else {
             self.run_view(window, cx)
         };
-        div()
-            .size_full()
+        let search = text_input(&self.search, "설정 찾기", Surface::Main).icon(IconName::Search);
+        let left = div()
+            .w(size::SIDE_WIDTH)
+            .flex_none()
             .min_h_0()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(Self::on_key))
-            .child(self.tab_row(cx))
+            .child(
+                div()
+                    .flex_none()
+                    .mb(size::SETTINGS_SEARCH_BELOW)
+                    .child(search),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.side(cx)),
+            );
+        let right = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .when(self.linked, |this| {
                 this.child(
@@ -635,7 +697,15 @@ impl Render for SettingsPage {
                 )
             })
             .when_some(self.footer(cx), |this, footer| this.child(footer))
-            .child(self.save_bar(cx))
+            .child(self.save_bar(cx));
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .gap(size::SETTINGS_SIDE_GAP)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(left)
+            .child(right)
             .into_any_element()
     }
 }

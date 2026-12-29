@@ -359,7 +359,8 @@ impl Backups {
         let state = &self.ctx.paths.state;
         // What a change or an undo left to be noted comes first: until then
         // what is written down may be of the change before.
-        if may_be_there(&pending_file(state, id)?) {
+        // So does what a backup that was put back said of the contents.
+        if may_be_there(&pending_file(state, id)?) || self.ctx.contents.has_restored(id) {
             return None;
         }
         let file = undo_file(state, id)?;
@@ -449,8 +450,7 @@ impl Backups {
         }
         // What the last change left to be noted is seen to first, or nothing
         // is begun.
-        let state = &self.ctx.paths.state;
-        if pending_file(state, id).is_some_and(|file| may_be_there(&file)) {
+        if pends(&self.ctx, id) {
             let turn = self.turn_now(id);
             let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
             settle(self, id)?;
@@ -543,23 +543,22 @@ impl Backups {
     /// Notes what a change of the modpack of a server left to be noted, and
     /// brings what is noted of its contents up to a whole backup that was put
     /// back: before the server is started, or its contents are changed.
-    /// [`Error::PackUnsettled`] if that cannot be done now, and
+    /// [`Error::PackUnsettled`] if that cannot be done now, also for a note
+    /// that cannot be read and may be of a modpack,
+    /// [`Error::RestoreUnfinished`] while the folder is between two, and
     /// [`Error::Changing`] while a job of the server has its turn: until that
     /// has noted it, nothing goes by what is noted.
     pub(crate) fn settle_pack(&self, id: &str) -> Result<()> {
-        let state = &self.ctx.paths.state;
-        if pending_file(state, id).is_some_and(|file| may_be_there(&file)) {
-            let turn = self.turn_now(id);
-            let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
-            if let Err(error @ Error::PackUnsettled(_)) = settle(self, id) {
-                return Err(error);
-            }
+        if !pends(&self.ctx, id) {
+            return Ok(());
         }
-        let adopted = self.ctx.contents.adopt_carried(id);
-        adopted.map_err(|error| {
-            tracing::warn!(server = %id, kind = error.kind(), "what is noted of the contents stays");
-            Error::PackUnsettled(id.to_string())
-        })
+        let turn = self.turn_now(id);
+        let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
+        match settle(self, id) {
+            // What is noted of the core alone keeps the server from nothing.
+            Err(Error::CoreUnsettled(_)) => Ok(()),
+            settled => settled,
+        }
     }
 
     /// Whether the Java of the user's own at `own` is the one that the core
@@ -791,12 +790,18 @@ fn undone(
     may_stop: bool,
 ) -> Result<()> {
     let state = &this.ctx.paths.state;
-    // Not by a note that may be of the change before the last.
+    // Not by a note that may be of the change before the last, nor by a way
+    // back that goes with what a backup said of the contents.
     settle(this, id)?;
     let stale = || Error::Changing(id.to_string());
-    let note = undo_file(state, id).and_then(|file| read_undo(&file));
+    let chosen = || undo_file(state, id).and_then(|file| read_undo(&file));
     // What can be taken back by now is not what the user agreed to.
-    let note = note.filter(|note| is_agreed(note)).ok_or_else(stale)?;
+    let note = chosen().filter(|note| is_agreed(note)).ok_or_else(stale)?;
+    let at = (note.backup.clone(), note.at);
+    let chosen = || match chosen() {
+        Some(now) if (now.backup.clone(), now.at) == at => Ok(()),
+        _ => Err(stale()),
+    };
     // Written down right before the first file is moved, with the exchange
     // that it is: a server that has its old core again has no way back to
     // take any more, whenever the program ends.
@@ -822,6 +827,7 @@ fn undone(
             mark: &note.mark,
             begun: &begun,
             pack: note.pack.is_some(),
+            chosen: &chosen,
         }),
     };
     let done = restore(this, job, id, asked, may_stop);
@@ -913,7 +919,30 @@ fn is_agreed(note: &UndoNote, agreed: &Undo) -> bool {
 ///
 /// Only for whoever has the turn of the server: between the first note of a
 /// job and its exchange this would take the note for one that never began.
+///
+/// Then what a whole backup that was put back said of the contents is noted
+/// in the same way, see [`Contents::settle_restored`]:
+/// [`Error::PackUnsettled`] while that cannot be.
+///
+/// [`Contents::settle_restored`]: crate::content::Contents::settle_restored
 pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
+    settle_core(this, id)?;
+    this.ctx.contents.settle_restored(id).map_err(|error| {
+        tracing::warn!(server = %id, kind = error.kind(), "what a backup said of the contents is not noted");
+        match error {
+            Error::RestoreUnfinished(_) => error,
+            _ => Error::PackUnsettled(id.to_string()),
+        }
+    })
+}
+
+/// Whether something may be written down that [`settle`] has to see to.
+pub(crate) fn pends(ctx: &crate::CoreCtx, id: &str) -> bool {
+    let pending = pending_file(&ctx.paths.state, id);
+    pending.is_some_and(|file| may_be_there(&file)) || ctx.contents.has_restored(id)
+}
+
+fn settle_core(this: &Backups, id: &str) -> Result<()> {
     let state = &this.ctx.paths.state;
     let (Some(pending), Some(undo)) = (pending_file(state, id), undo_file(state, id)) else {
         return Ok(());
@@ -929,16 +958,21 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
     let note = match read_note(&pending) {
         Ok(None) => return Ok(()),
         Ok(Some(note)) => note,
-        // No later try reads it: nobody will know what it was of, so no way
-        // back is offered by what is there.
-        Err(error) if is_damaged(&error) => {
-            return drop_both(state, id, limit).map_err(|error| told(error, false));
-        }
-        // Nobody knows what it is of: with a modpack it may say whose the
-        // files are, and all waits for it.
         Err(error) => {
-            let of_pack = this.ctx.contents.record_now(id).pack.is_some();
-            return Err(told(error, of_pack));
+            // Nobody knows what it is of, unless no modpack is noted of the
+            // server: then it is of its core. What cannot be read of that
+            // says nothing.
+            let of_core = this.ctx.contents.has_pack(id) == Some(false);
+            // What `settle_or_drop` left where the way back could not go.
+            let is_left = std::fs::metadata(&pending).is_ok_and(|note| note.len() == 0);
+            // No later try reads it: nobody will know what it was of, so no
+            // way back is offered by what is there. One that may be of a
+            // modpack says whose the files are: it stays, and all waits for
+            // it, until all of a backup is put back.
+            if is_damaged(&error) && (of_core || is_left) {
+                return drop_both(state, id, limit).map_err(|error| told(error, false));
+            }
+            return Err(told(error, !of_core));
         }
     };
     // A modpack whose notes are not settled is told as such: what is noted
@@ -1031,11 +1065,19 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
 /// Not so with what an update of a modpack left to be noted: that says whose
 /// the files are, and where those of the user's are kept. A backup is not put
 /// back over it: [`Error::PackUnsettled`].
-pub(crate) fn settle_or_drop(this: &Backups, id: &str) -> Result<()> {
+///
+/// Only where `whole` says that all of the folder comes from the backup,
+/// and what is noted of its contents with it, a note that nobody will ever
+/// read goes, whatever it was of.
+pub(crate) fn settle_or_drop(this: &Backups, id: &str, whole: bool) -> Result<()> {
     let state = &this.ctx.paths.state;
+    let is_lost = || {
+        let read = pending_file(state, id).map(|file| read_note(&file));
+        whole && matches!(read, Some(Err(error)) if is_damaged(&error))
+    };
     match settle(this, id) {
-        Err(error @ Error::PackUnsettled(_)) => return Err(error),
-        Err(Error::CoreUnsettled(_)) => {}
+        Err(error @ Error::PackUnsettled(_)) if !is_lost() => return Err(error),
+        Err(Error::CoreUnsettled(_) | Error::PackUnsettled(_)) => {}
         _ => return Ok(()),
     }
     let limit = this.options.held_limit.min(HELD_LIMIT);
@@ -1053,9 +1095,15 @@ pub(crate) fn settle_or_drop(this: &Backups, id: &str) -> Result<()> {
 
 /// Removes the way back of the last update of the modpack of a server, if
 /// that is the one there is: the folder is of another moment by now.
+/// One that cannot be read now is not taken for none; one that nobody will
+/// read is offered by nothing, and stays.
 pub(crate) fn forget_pack_undo(state: &Path, id: &str) -> Result<()> {
-    match undo_file(state, id) {
-        Some(file) if read_undo(&file).is_some_and(|note| note.pack.is_some()) => removed(&file),
+    let Some(file) = undo_file(state, id) else {
+        return Ok(());
+    };
+    match read_note(&file) {
+        Ok(Some(note)) if note.pack.is_some() => removed(&file),
+        Err(error) if !is_damaged(&error) => Err(error),
         _ => Ok(()),
     }
 }

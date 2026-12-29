@@ -7,6 +7,10 @@
 //! it running. In `--demo unsupported` its Java
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
+//! `--demo settings-common` opens the settings page there, `-more` at its last
+//! section, `-search` with a search, `-run` at the start of the server,
+//! `-wrong` with a value that cannot be saved, `-paper` at a file of Paper and
+//! `-folded` with the menu folded.
 //!
 //! These are on the page of performance: `--demo started`, whose server was
 //! started half a minute ago; `--demo pointed`, where the mouse is on the curve of
@@ -113,13 +117,15 @@ use mcsm_core::{
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, PackDemo, Page, ParentFolder, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
+    Notification, PackDemo, Page, ParentFolder, Part, PeopleDemo, ReachDemo, ScheduleDemo,
+    autostart,
+    awake::Awake,
     demo::{DEMO_FOLDER, DemoBackend, RightsAnswer},
     explain, installer,
     logfile::LogFile,
     messages::kind_of,
     open_main_window,
-    pages::settings::{CopyDemo, show_copy_demo},
+    pages::settings::{CopyDemo, SettingsDemo, show_copy_demo},
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
@@ -141,6 +147,7 @@ const WINDOW_LIMIT: Duration = Duration::from_secs(30);
 
 struct Windows {
     tray: Option<Rc<Tray>>,
+    awake: Awake,
 }
 
 impl Desktop for Windows {
@@ -182,6 +189,10 @@ impl Desktop for Windows {
         if let Some(tray) = &self.tray {
             tray.set_live(servers);
         }
+    }
+
+    fn keep_awake(&self, on: bool) {
+        self.awake.set(on);
     }
 
     fn has_tray(&self) -> bool {
@@ -264,6 +275,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "crashed" => DemoBackend::crashed_mockup(),
         "left" => DemoBackend::left_mockup(),
         "unsupported" => DemoBackend::unsupported_mockup(),
+        // The settings page of the first server, see the variants below.
+        page if page.starts_with("settings-") && page != "settings-stopped" => {
+            DemoBackend::settings_mockup()
+        }
         "settings" => DemoBackend::settings_mockup(),
         "settings-stopped" => DemoBackend::stopped_settings_mockup(),
         "installing" => DemoBackend::downloading_mockup(),
@@ -393,11 +408,16 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let total = matches!(variant, "total" | "total-question");
-    let settings = total
-        || matches!(
-            variant,
-            "update" | "places" | "moving" | "kept-cores" | "reach-switch"
-        );
+    // The part of the app's settings, for those whose card does not choose it.
+    let part = match variant {
+        "app-general" => Some(Part::General),
+        "app-server" | "reach-switch" => Some(Part::Server),
+        "app-backup" => Some(Part::Backup),
+        "app-java" | "places" | "moving" => Some(Part::Java),
+        "app-about" | "update" => Some(Part::About),
+        _ => None,
+    };
+    let settings = total || part.is_some() || variant == "kept-cores";
     let core = variant.starts_with("core");
     let content = variant.starts_with("content");
     let content_demo = match variant {
@@ -474,6 +494,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
     let rights = variant.starts_with("rights-").then(|| variant.to_string());
+    let server_settings = variant.starts_with("settings-") && variant != "settings-stopped";
+    let settings_demo = match variant {
+        "settings-more" => Some(SettingsDemo::More),
+        "settings-search" => Some(SettingsDemo::Search),
+        "settings-run" => Some(SettingsDemo::Run),
+        "settings-wrong" => Some(SettingsDemo::Wrong),
+        "settings-paper" => Some(SettingsDemo::Paper),
+        // What these show is of the start of the server.
+        _ if variant.starts_with("core") || variant.starts_with("copy") => Some(SettingsDemo::Run),
+        _ => None,
+    };
+    let folded = variant == "settings-folded";
     let copy = variant == "copy-refused";
     let copy_demo = match variant {
         "copy" => Some(CopyDemo::Open),
@@ -513,6 +545,22 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         if pointed {
             point_at_the_cpu_curve(model, cx);
         }
+        if let Some(demo) = settings_demo {
+            model.update(cx, |model, _| model.set_settings_demo(demo));
+        }
+        if server_settings {
+            model.update(cx, |model, cx| model.open(Page::Settings, cx));
+        }
+        if folded {
+            let model = model.clone();
+            // Once the app's settings are read, which say how the menu was.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(500);
+                cx.background_executor().timer(short).await;
+                cx.update(|cx| model.update(cx, |model, cx| model.toggle_fold(cx)));
+            })
+            .detach();
+        }
         if copy || copy_demo.is_some() {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
         }
@@ -542,7 +590,12 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             });
         }
         if settings {
-            model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+            model.update(cx, |model, cx| {
+                model.open(Page::AppSettings, cx);
+                if let Some(part) = part {
+                    model.show_part(part, cx);
+                }
+            });
         }
         if total {
             model.update(cx, |model, cx| model.set_total_demo(cx));
@@ -1083,7 +1136,10 @@ fn run(
         {
             tracing::warn!("cannot show the icon in the notification area");
         }
-        let desktop = Rc::new(Windows { tray: tray.clone() });
+        let desktop = Rc::new(Windows {
+            tray: tray.clone(),
+            awake: Awake::new(),
+        });
         let hidden = in_tray && desktop.has_tray();
         let model = AppModel::launch(backend.clone(), desktop, cx);
         if hidden {

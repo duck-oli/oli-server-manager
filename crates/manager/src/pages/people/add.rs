@@ -158,7 +158,7 @@ fn open_add(
                 let (allow, op) = (asked.what.allow, asked.what.op);
                 if asked.answer(ADD, asked.what.ready(cx), cx).1 {
                     let act = move |who| Act::Add { who, allow, op };
-                    asked.look_up(name, act, window, cx);
+                    asked.look_up(name, None, act, window, cx);
                 }
             });
             // It closes itself once the account is there.
@@ -218,17 +218,12 @@ pub(super) fn ask_op(
             move |cx| state.read(cx).answer(GIVE, true, cx),
             BtnStyle::Primary,
             move |window, cx| {
-                answered.update(cx, |asked, cx| match asked.what.known.clone() {
-                    Some(who) => {
-                        asked.change(Act::Op(who), cx);
-                        true
-                    }
-                    None => {
-                        let name = asked.what.name.clone();
-                        asked.look_up(name, Act::Op, window, cx);
-                        false
-                    }
-                })
+                answered.update(cx, |asked, cx| {
+                    let (name, row) = (asked.what.name.clone(), asked.what.known.clone());
+                    asked.look_up(name, row, Act::Op, window, cx);
+                });
+                // It closes itself once the account is there.
+                false
             },
         );
     window::open(asked, dialog, window, cx);

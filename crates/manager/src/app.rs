@@ -30,14 +30,17 @@ pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
 pub(crate) use packs::{CanPack, ServerPack};
 pub use packs::{PackChange, PackDemo};
 pub use people::PeopleDemo;
-pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
+pub(crate) use people::{
+    Act, Doing, Held, Line, NO_SUCH_PLAYER, OTHER_ACCOUNT, Said, no_number_fix,
+};
 pub use reach::ReachDemo;
 pub(crate) use reach::Told;
-pub(crate) use rights::{WAITS, Wanted, is_of_rights};
+pub(crate) use rights::{Press, WAITS, Wanted, is_of_rights};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     net::Ipv4Addr,
     path::PathBuf,
@@ -52,6 +55,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     APP_NAME, Error,
+    backup::Cause,
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
@@ -78,6 +82,7 @@ use crate::{
     pages::{
         add_server::{AddForm, Listed as FolderListed},
         object,
+        settings::SettingsDemo,
     },
     shell::Shell,
 };
@@ -200,12 +205,26 @@ pub enum Notification {
     HomeMoved,
 }
 
+/// A part of the app's settings, as the list at the left of that page names them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    General,
+    Server,
+    Backup,
+    Java,
+    About,
+}
+
 /// What the model needs of Windows.
 pub trait Desktop: 'static {
     fn quit(&self, cx: &mut App);
     fn notify(&self, notice: Notification);
     /// How many servers run or are about to, for when Windows shuts down.
     fn set_live(&self, servers: usize);
+    /// Whether the PC is to be kept from going to sleep by itself. Told only when
+    /// that changes. A desktop with nothing to keep awake leaves it.
+    fn keep_awake(&self, _on: bool) {}
     /// Whether there is an icon in the notification area to come back with.
     fn has_tray(&self) -> bool;
     fn minimize(&self, window: &mut Window);
@@ -259,6 +278,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         backups_limit_gb,
         asked_outside,
         look_at_address,
+        keep_awake,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -289,6 +309,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *look_at_address != before.look_at_address {
         onto.look_at_address = *look_at_address;
+    }
+    if *keep_awake != before.keep_awake {
+        onto.keep_awake = *keep_awake;
     }
 }
 
@@ -409,11 +432,11 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
-    /// The automatic backup that was the job `job` takes rights for a folder.
+    /// An automatic backup, to be made for `cause`, takes rights for a folder.
     /// Yes asks Windows for them and makes it.
     BackupNeedsRights {
         id: String,
-        job: u64,
+        cause: Cause,
         title: String,
         notices: Vec<Notice>,
     },
@@ -460,6 +483,8 @@ type SettingsChange = Box<dyn FnOnce(&mut AppSettings)>;
 pub struct AppModel {
     backend: Rc<dyn Backend>,
     desktop: Rc<dyn Desktop>,
+    /// What the desktop was last told of keeping the PC awake.
+    awake: bool,
     servers: Vec<ServerItem>,
     /// Whether the list has been read.
     loaded: bool,
@@ -474,6 +499,8 @@ pub struct AppModel {
     written_settings: Option<AppSettings>,
     /// How often the settings of a server's Java were asked for.
     run_settings: u64,
+    /// What `--demo settings-*` has still to show on the settings page.
+    settings_demo: Option<SettingsDemo>,
     /// What was chosen before the settings were read.
     changes: Vec<SettingsChange>,
     folded: Option<bool>,
@@ -484,6 +511,9 @@ pub struct AppModel {
     retried: HashSet<u64>,
     /// Starts and restarts under way, by server.
     starting: HashMap<String, usize>,
+    /// How often [끄기] was pressed of each server: what waits to be started
+    /// goes by it.
+    stops_pressed: HashMap<String, Rc<Cell<u64>>>,
     /// Overdue stops the user chose to wait for, by when they began.
     waiting: HashMap<String, SystemTime>,
     /// What waits for an answer, each with the number it is answered by.
@@ -531,6 +561,9 @@ pub struct AppModel {
     copies: HashMap<u64, String>,
     /// The list of downloads is to be opened once, for `--demo`.
     downloads_wanted: bool,
+    /// How often a part of the app's settings was asked for, and which was the
+    /// last.
+    part_asked: (u64, Part),
     /// The servers that are being taken off the list or recycled now.
     removing: HashSet<String>,
     /// Where friends join a server, as it was last read.
@@ -589,6 +622,7 @@ impl AppModel {
             let mut model = AppModel {
                 backend,
                 desktop,
+                awake: false,
                 servers: Vec::new(),
                 loaded: false,
                 lists_asked: 0,
@@ -597,12 +631,14 @@ impl AppModel {
                 settings: None,
                 written_settings: None,
                 run_settings: 0,
+                settings_demo: None,
                 changes: Vec::new(),
                 folded: None,
                 jobs: Vec::new(),
                 seen: HashSet::new(),
                 retried: HashSet::new(),
                 starting: HashMap::new(),
+                stops_pressed: HashMap::new(),
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
                 numbered: 0,
@@ -628,6 +664,7 @@ impl AppModel {
                 arrived: HashSet::new(),
                 copies: HashMap::new(),
                 downloads_wanted: false,
+                part_asked: (0, Part::default()),
                 removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
@@ -1145,10 +1182,46 @@ impl AppModel {
         self.open(Page::Settings, cx);
     }
 
+    pub fn set_settings_demo(&mut self, demo: SettingsDemo) {
+        self.settings_demo = Some(demo);
+    }
+
+    pub(crate) fn take_settings_demo(&mut self) -> Option<SettingsDemo> {
+        self.settings_demo.take()
+    }
+
     /// How often [`AppModel::open_run_settings`] was asked: the settings page
     /// looks for a number it has not seen.
     pub(crate) fn run_settings_asked(&self) -> u64 {
         self.run_settings
+    }
+
+    /// Opens the app's settings as the button of the rail does: where the dot
+    /// on it leads, if it has one.
+    pub fn press_app_settings(&mut self, cx: &mut Context<Self>) {
+        // Pressed on the page itself it is no way in, and moves nothing. Asked
+        // for also without a dot: an earlier way in may not have been gone.
+        if self.page != Page::AppSettings {
+            let part = if self.has_update() {
+                Part::About
+            } else {
+                Part::default()
+            };
+            self.show_part(part, cx);
+        }
+        self.open(Page::AppSettings, cx);
+    }
+
+    /// Has the app's settings show this part.
+    pub fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.part_asked = (self.part_asked.0 + 1, part);
+        cx.notify();
+    }
+
+    /// What [`AppModel::show_part`] was asked last, and how often: the page looks
+    /// for a number it has not seen.
+    pub(crate) fn part_asked(&self) -> (u64, Part) {
+        self.part_asked
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -1186,7 +1259,9 @@ impl AppModel {
     /// A folder was listed again. It is shown if the user is still there.
     fn folder_listed(&mut self, id: &str, show: bool, cx: &mut Context<Self>) {
         self.reload(cx);
-        if show && self.page == Page::AddServer && self.watching.is_none() {
+        // "모드팩" in front leaves the form of the folder as it was.
+        let there = self.page == Page::AddServer && !self.pack_form.read(cx).is_front();
+        if show && there && self.watching.is_none() {
             self.select(id, cx);
         }
     }
@@ -1210,6 +1285,7 @@ impl AppModel {
                 change(settings);
                 let after = settings.clone();
                 self.save_settings(before, after, cx);
+                self.keep_awake();
                 cx.notify();
             }
             None => self.changes.push(Box::new(change)),
@@ -1223,7 +1299,8 @@ impl AppModel {
         tracing::info!(server = %id, ignore_low_memory, "start asked");
         let (backend, of) = (self.backend.clone(), id.to_string());
         let start = move || backend.start(&of, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, start, cx);
+        let wanted = Wanted::Start(id.to_string());
+        self.follow_start(id, ignore_low_memory, wanted, start(), start, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1232,11 +1309,16 @@ impl AppModel {
         }
         tracing::info!(server = %id, "restart asked");
         let (backend, of) = (self.backend.clone(), id.to_string());
-        self.follow_start(id, false, move || backend.restart(&of), cx);
+        let run = backend.state(id).borrow().run;
+        let restart = move || backend.restart(&of, run);
+        let wanted = Wanted::Restart(id.to_string());
+        self.follow_start(id, false, wanted, restart(), restart, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
         tracing::info!(server = %id, "stop asked");
+        let stops = self.stops_pressed.entry(id.to_string()).or_default();
+        stops.set(stops.get() + 1);
         // Of a start that still looks at the ports there is nothing to stop yet.
         self.end_look(id, cx);
         let stopped = self.backend.stop(id);
@@ -1291,7 +1373,8 @@ impl AppModel {
     /// Asks for the rights a job failed for, and tries it once more. The one
     /// that failed for them goes from the list.
     fn retry_for_rights(&mut self, id: u64, folder: PathBuf, what: Use, cx: &mut Context<Self>) {
-        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
+        let then = move |model: &mut AppModel, checked, _, cx: &mut Context<AppModel>| match checked
+        {
             Ok(()) if model.try_again(id, cx) => {
                 model.mended.insert(id);
                 model.jobs.retain(|job| job.id != id);
@@ -1299,7 +1382,9 @@ impl AppModel {
             Ok(()) => {}
             Err(notice) => model.fail("다시 시도하지 못했습니다", vec![notice], cx),
         };
-        self.once_writable(Wanted::Retry(id), Some(folder), what, then, cx);
+        let still = |_: &AppModel, _: &App| true;
+        let pressed = (Wanted::Retry(id), &id as &dyn std::fmt::Debug);
+        self.once_writable(pressed, Some(folder), what, still, then, cx);
     }
 
     /// Whether there is a new try of a failed job now.
@@ -1389,9 +1474,11 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
-            Question::BackupNeedsRights { id, job, .. } => {
+            Question::BackupNeedsRights {
+                id, cause, notices, ..
+            } => {
                 if yes {
-                    self.back_up_allowed(&id, job, cx);
+                    self.back_up_allowed(&id, cause, notices, cx);
                 }
             }
             Question::PackWaits {
@@ -1440,7 +1527,24 @@ impl AppModel {
         let running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
         let downloads = self.active_downloads().count();
-        match on_close(behavior, running, downloads, told, keeps) {
+        let mut action = on_close(behavior, running, downloads, told, keeps);
+        // A press that is on its way keeps the app as a download does, also one
+        // the app waits for anyway: what the close does is done once its result
+        // is there.
+        if self.presses_on_their_way() {
+            let ends = match action {
+                CloseAction::Quit | CloseAction::StopThenQuit => true,
+                CloseAction::AskCancelDownloads => downloads == 0,
+                CloseAction::HideToTray { .. } => false,
+            };
+            if ends {
+                action = CloseAction::HideToTray { notify: false };
+            }
+            if matches!(action, CloseAction::HideToTray { .. }) {
+                self.close_waits();
+            }
+        }
+        match action {
             CloseAction::HideToTray { notify } => {
                 self.intent = if running == 0 && !keeps {
                     self.awaited = self.active_downloads().map(|job| job.id).collect();
@@ -1460,6 +1564,8 @@ impl AppModel {
                         .retain(|(_, question)| *question != Question::Minimized);
                     window.remove_window();
                     self.window = None;
+                    // The next window begins as a new way in does.
+                    self.part_asked = Default::default();
                     self.overview = None;
                     self.home_overviews.clear();
                     self.hidden = true;
@@ -1480,6 +1586,60 @@ impl AppModel {
                 self.intent = Intent::Quit;
                 self.quit(cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// What the close of the window does, once the presses that it waited for
+    /// are through. `closed_at`: the number among the questions then.
+    fn close_again(&mut self, closed_at: u64, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        // Nothing is decided by what was awaited before the works were through.
+        self.intent = Intent::Run;
+        // A work may have become a job that the screen has not heard of yet.
+        let jobs = self.backend.jobs().borrow().clone();
+        self.apply_jobs(jobs, cx);
+        let settings = self.settings.as_ref();
+        let behavior = settings.map(|s| s.close).unwrap_or_default();
+        let running = self.live().len();
+        let keeps = self.backend.schedules_keep_app();
+        let awaited: Vec<u64> = self.active_downloads().map(|job| job.id).collect();
+        let action = on_close(behavior, running, awaited.len(), true, keeps);
+        // What came of a press is kept as a notice: the app stays for it to be
+        // seen, and nothing is stopped or ended under it.
+        let came = self.questions.iter().any(|(number, question)| {
+            let told = matches!(
+                question,
+                Question::Failed { .. } | Question::BackupNeedsRights { .. }
+            );
+            told && *number > closed_at
+        });
+        if came && action != CloseAction::AskCancelDownloads {
+            // Servers that were to be stopped go on: that is seen at once.
+            if !self.desktop.has_tray() || action == CloseAction::StopThenQuit {
+                self.show_window(cx);
+            }
+            cx.notify();
+            return;
+        }
+        match action {
+            CloseAction::Quit => {
+                self.intent = Intent::Quit;
+                self.quit(cx);
+            }
+            CloseAction::StopThenQuit => self.begin_quit(false, cx),
+            CloseAction::AskCancelDownloads => {
+                self.show_window(cx);
+                self.ask(Question::CancelDownloads, cx);
+            }
+            CloseAction::HideToTray { .. } if running == 0 && !keeps => {
+                self.awaited = awaited;
+                self.intent = Intent::QuitAfterDownloads;
+                self.check_quit(cx);
+            }
+            CloseAction::HideToTray { .. } => self.intent = Intent::Run,
         }
         cx.notify();
     }
@@ -1528,6 +1688,7 @@ impl AppModel {
 
     /// The window is in front of the user again, so it is no longer closed.
     pub fn window_returned(&mut self, _: &mut Context<Self>) {
+        self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
@@ -1541,6 +1702,7 @@ impl AppModel {
 
     /// Opens the window, or brings it forward.
     pub fn show_window(&mut self, cx: &mut Context<Self>) {
+        self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
@@ -1696,7 +1858,8 @@ impl AppModel {
         match self.intent {
             Intent::Run => {}
             Intent::QuitAfterDownloads => {
-                if self.awaits_downloads() || !self.live().is_empty() {
+                let works = self.presses_on_their_way();
+                if works || self.awaits_downloads() || !self.live().is_empty() {
                     return;
                 }
                 // One that failed before the window was closed is not news.
@@ -1745,6 +1908,7 @@ impl AppModel {
         }
         self.folded = None;
         self.settings = Some(settings);
+        self.keep_awake();
         // The end of the app may have waited for this.
         if self.quit_asked && self.written() {
             self.leave(cx);
@@ -1786,6 +1950,7 @@ impl AppModel {
                                 carry(&mut shown, before, after);
                             }
                             model.settings = Some(shown);
+                            model.keep_awake();
                         }
                         model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
                         cx.notify();
@@ -2261,7 +2426,17 @@ impl AppModel {
     fn update_live(&mut self, cx: &mut Context<Self>) {
         self.settle_unread(cx);
         self.desktop.set_live(self.live().len());
+        self.keep_awake();
         self.check_quit(cx);
+    }
+
+    /// Keeps the PC awake while a server is in use, unless that is switched off.
+    fn keep_awake(&mut self) {
+        let wanted = self.settings.as_ref().is_some_and(|s| s.keep_awake);
+        let on = wanted && self.servers.iter().any(|item| self.in_use(item));
+        if std::mem::replace(&mut self.awake, on) != on {
+            self.desktop.keep_awake(on);
+        }
     }
 
     // Starting
@@ -2272,39 +2447,63 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, "the user accepts the EULA and starts");
+        let agreed = self.backend.start_agreeing(id, ignore_low_memory);
+        // The yes is written by now: what is asked for again is a start.
         let (backend, of) = (self.backend.clone(), id.to_string());
-        let start = move || backend.start_agreeing(&of, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, start, cx);
+        let again = move || backend.start(&of, ignore_low_memory);
+        let wanted = Wanted::Start(id.to_string());
+        self.follow_start(id, ignore_low_memory, wanted, agreed, again, cx);
     }
 
-    /// Follows a start that the user pressed, which `start` asks for. One that
-    /// takes rights for a folder has Windows asked, and is asked for again.
+    /// Follows a start that the user pressed, which `first` asks for. One that
+    /// takes rights for a folder has Windows asked, and is asked for `again`,
+    /// unless [끄기] was pressed since: a start only while the server is off
+    /// still, a restart whatever became of its run, which the core sees to.
     fn follow_start(
         &mut self,
         id: &str,
         ignore_low_memory: bool,
-        start: impl Fn() -> crate::backend::Fut<Result<(), StartError>> + 'static,
+        wanted: Wanted,
+        first: crate::backend::Fut<Result<(), StartError>>,
+        again: impl Fn() -> crate::backend::Fut<Result<(), StartError>> + 'static,
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
+        // Until Windows is asked the start counts as running, which the close
+        // of the window goes by: the press is waited for from then on.
+        let seen = self.seen();
+        let restarts = matches!(wanted, Wanted::Restart(_));
+        let stops = self.stops_pressed.entry(id.clone()).or_default().clone();
+        let stops_then = stops.get();
         self.count_start(&id, cx);
-        let started = start();
         cx.spawn(async move |this, cx| {
-            let mut result = started.await;
+            let mut held = None;
+            let mut result = first.await;
             if let Err(StartError::Other(Error::NeedsRights { folder, what })) = &result {
                 let (folder, what) = (folder.clone(), *what);
-                // The other ways a start can fail are not for the common way.
-                let again = move || {
-                    let started = start();
-                    async move {
-                        match started.await {
-                            Err(StartError::Other(error)) => Err(error),
-                            other => Ok(other),
-                        }
-                    }
-                };
                 let asked = this.update(cx, |model, cx| {
-                    model.allowed_then(Wanted::Start(id.clone()), folder, what, again, cx)
+                    if !model.may_ask(seen) {
+                        return Task::ready(Err(Error::Cancelled));
+                    }
+                    let press = model.press_since(seen, cx);
+                    held = Some(press.clone());
+                    let (backend, of) = (model.backend.clone(), id.clone());
+                    // The other ways a start can fail are not for the common way.
+                    let again = move || {
+                        let still = stops.get() == stops_then
+                            && (restarts || backend.state(&of).borrow().state.is_off());
+                        let started = still.then(&again);
+                        async move {
+                            match started {
+                                Some(started) => match started.await {
+                                    Err(StartError::Other(error)) => Err(error),
+                                    other => Ok(other),
+                                },
+                                None => Err(Error::Cancelled),
+                            }
+                        }
+                    };
+                    model.allowed_then(press, wanted, folder, what, again, cx)
                 });
                 if let Ok(asked) = asked {
                     result = asked
@@ -2315,6 +2514,7 @@ impl AppModel {
             let _ = this.update(cx, |model, cx| {
                 model.started(&id, ignore_low_memory, result, cx);
             });
+            drop(held);
         })
         .detach();
     }

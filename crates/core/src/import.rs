@@ -23,7 +23,7 @@ use crate::paths::{BACKUPS_DIR, Paths, simplified};
 use crate::rights::{self, Use};
 use crate::run::can_start_in;
 use crate::store::{
-    MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related,
+    Expected, MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related,
     read_up_to, stage, write_atomic_if,
 };
 use crate::update::EXE;
@@ -687,9 +687,9 @@ enum Change {
 /// What was done to the folder, which dropping takes back, the last first. What
 /// is no longer as it was written is left, and a take-back that fails is logged.
 ///
-/// Another program can still write between the look at a file and what is done
-/// with it. That instant is accepted everywhere in the app, and a file with the
-/// same bytes is no loss. A file that is put back has a new time.
+/// Another program can still write between the look at a file and its removal or
+/// renaming, and a file with the same bytes is no loss. A file that is put back
+/// has a new time.
 #[derive(Default)]
 struct Changes(Vec<Change>);
 
@@ -715,7 +715,7 @@ impl Changes {
 
     /// Writes over a file that is still `before`.
     fn replace(&mut self, file: PathBuf, before: Vec<u8>, bytes: Vec<u8>) -> Result<()> {
-        write_atomic_if(&file, &bytes, || still(&file, &before))?;
+        write_atomic_if(&file, Expected::File, &bytes, || still(&file, &before))?;
         self.0.push(Change::Replaced {
             file,
             bytes,
@@ -775,7 +775,10 @@ impl Drop for Changes {
                     file,
                     bytes,
                     before,
-                } => (file, write_atomic_if(file, before, || still(file, bytes))),
+                } => (
+                    file,
+                    write_atomic_if(file, Expected::File, before, || still(file, bytes)),
+                ),
                 Change::Renamed { from, to } => {
                     let back = long_path(to)
                         .and_then(|to| Ok((to, long_path(from)?)))

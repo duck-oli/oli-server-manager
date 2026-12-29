@@ -4,18 +4,28 @@
 //! still takes rights then is not asked about again. Nothing that runs by itself
 //! comes here: it says what failed, and the notice of a failed backup has a
 //! button. The path of the folder goes to no log.
+//!
+//! A press is one thing from its beginning until what came of it is in the
+//! model: [`Press`] goes with whatever sees to it, and the close of the window
+//! waits for it. Only a press that no prompt has come up beside brings one up:
+//! else it ends quietly, and the user presses again.
 
-use std::{future::Future, path::PathBuf};
+use std::{fmt::Debug, future::Future, path::PathBuf, rc::Rc};
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{App, Context, Task};
 use mcsm_core::{
-    Error, Result, import::ImportRequest, install::InstallRequest, packs::PackRequest,
-    places::Kind, rights::Use,
+    Error, Result,
+    import::ImportRequest,
+    install::InstallRequest,
+    packs::PackRequest,
+    places::Kind,
+    rights::{Need, Use},
 };
 use tokio::sync::oneshot;
 
 use super::{AppModel, Page, pack_form::Chosen};
 use crate::{
+    backend::ParentFolder,
     messages::{Notice, explain},
     pages::add_server::{Existing, Mode, NewServer},
     win,
@@ -55,6 +65,7 @@ pub(crate) enum Wanted {
     /// The modpack of a server.
     Pack(String),
     Start(String),
+    Restart(String),
     /// A job that failed is tried once more.
     Retry(u64),
 }
@@ -63,6 +74,36 @@ pub(crate) enum Wanted {
 pub(super) struct RightsState {
     /// The press Windows is asked about. One at a time.
     asking: Option<Wanted>,
+    /// How often Windows was asked.
+    asked: u64,
+    /// The presses that are on their way.
+    presses: usize,
+    /// What is pressed for and has no result yet: two presses of the same are
+    /// one.
+    becoming: Vec<(Wanted, String)>,
+    /// The window was closed while a press was on its way, with this number
+    /// among the questions. What the close does is done once all are through.
+    closed: Option<u64>,
+    /// How many folders were picked for new servers.
+    picks: u64,
+}
+
+/// A press of the user that is on its way. Every task that sees to it holds
+/// one, and it is over once the last of them has let go.
+#[derive(Debug, Clone)]
+pub(crate) struct Press {
+    pub(super) seen: Seen,
+    /// Nothing is sent over it: that it is dropped is what is heard.
+    _on_its_way: Rc<oneshot::Sender<()>>,
+}
+
+/// What was so when a press was made, by which it is told whether it may still
+/// bring up the prompt of Windows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seen {
+    asked: u64,
+    /// Windows was asked about another one then.
+    meanwhile: bool,
 }
 
 /// Whether an error says something of the rights for a folder, and of nothing
@@ -89,32 +130,134 @@ impl AppModel {
         self.rights.asking.is_some()
     }
 
-    /// Whether Windows is asked for the start of this server.
+    /// Whether Windows is asked for the start of this server, which counts as
+    /// no start as long as that goes on.
     pub(super) fn asks_start(&self, id: &str) -> bool {
-        matches!(&self.rights.asking, Some(Wanted::Start(of)) if of == id)
+        matches!(&self.rights.asking, Some(Wanted::Start(of) | Wanted::Restart(of)) if of == id)
+    }
+
+    pub(super) fn seen(&self) -> Seen {
+        Seen {
+            asked: self.rights.asked,
+            meanwhile: self.rights.asking.is_some(),
+        }
+    }
+
+    /// A press that is made now.
+    pub(crate) fn press(&mut self, cx: &mut Context<Self>) -> Press {
+        let seen = self.seen();
+        self.press_since(seen, cx)
+    }
+
+    /// A press that was made when that was `seen`, and is waited for from now
+    /// on.
+    pub(super) fn press_since(&mut self, seen: Seen, cx: &mut Context<Self>) -> Press {
+        let (on_its_way, over) = oneshot::channel::<()>();
+        self.rights.presses += 1;
+        cx.spawn(async move |this, cx| {
+            let _ = over.await;
+            let _ = this.update(cx, |model, cx| model.press_over(cx));
+        })
+        .detach();
+        Press {
+            seen,
+            _on_its_way: Rc::new(on_its_way),
+        }
+    }
+
+    /// Whether this press may have Windows asked: not once a prompt has come up
+    /// beside it, and not once the app is to end.
+    pub(crate) fn may_ask(&self, seen: Seen) -> bool {
+        !self.quitting() && !seen.meanwhile && seen.asked == self.rights.asked
+    }
+
+    /// Whether a press is on its way.
+    pub(super) fn presses_on_their_way(&self) -> bool {
+        self.rights.presses > 0
+    }
+
+    fn press_over(&mut self, cx: &mut Context<Self>) {
+        self.rights.presses -= 1;
+        if self.presses_on_their_way() {
+            return;
+        }
+        match self.rights.closed.take() {
+            Some(at) => self.close_again(at, cx),
+            None => self.check_quit(cx),
+        }
+    }
+
+    /// The window was closed, and the app stays for the presses on their way.
+    pub(super) fn close_waits(&mut self) {
+        self.rights.closed = Some(self.number());
+    }
+
+    /// The user is back: the close that waited is off.
+    pub(super) fn close_is_off(&mut self) {
+        self.rights.closed = None;
+    }
+
+    /// Notes that `pressed` is on its way. `false` if it is already, and the
+    /// press is nothing.
+    pub(super) fn is_first_press(&mut self, pressed: &(Wanted, String)) -> bool {
+        let first = !self.rights.becoming.contains(pressed);
+        if first {
+            self.rights.becoming.push(pressed.clone());
+        }
+        first
+    }
+
+    pub(super) fn press_answered(&mut self, pressed: &(Wanted, String)) {
+        self.rights.becoming.retain(|one| one != pressed);
     }
 
     /// Has `work` done, and where it takes rights for a folder, has Windows
     /// asked for them and does it once more: see [`Self::allowed_then`].
     ///
     /// The work goes on to its end also if the returned task is dropped, as
-    /// with a page that is left or a window that is closed.
+    /// with a page that is left or a window that is closed. With its answer
+    /// comes the press, to be held until that is in the model.
     pub(crate) fn with_rights<T, F>(
         &mut self,
         wanted: Wanted,
         work: impl Fn() -> F + 'static,
         cx: &mut Context<Self>,
-    ) -> Task<Result<T>>
+    ) -> Task<(Result<T>, Press)>
+    where
+        T: 'static,
+        F: Future<Output = Result<T>> + 'static,
+    {
+        let press = self.press(cx);
+        self.with_rights_of(press, wanted, |_, _| true, work, cx)
+    }
+
+    /// [`Self::with_rights`] for a press that was made before, or for what the
+    /// user can choose anew meanwhile: `still` says whether what was pressed
+    /// for is still what is chosen. No prompt comes up for another.
+    pub(crate) fn with_rights_of<T, F>(
+        &mut self,
+        press: Press,
+        wanted: Wanted,
+        still: impl Fn(&AppModel, &App) -> bool + 'static,
+        work: impl Fn() -> F + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<(Result<T>, Press)>
     where
         T: 'static,
         F: Future<Output = Result<T>> + 'static,
     {
         let (answer, answered) = oneshot::channel();
+        let theirs = press.clone();
         cx.spawn(async move |this, cx| {
             let done = match work().await {
                 Err(Error::NeedsRights { folder, what }) => {
                     let allowed = this.update(cx, |model, cx| {
-                        model.allowed_then(wanted, folder, what, work, cx)
+                        if model.may_ask(theirs.seen) && still(model, cx) {
+                            let press = theirs.clone();
+                            model.allowed_then(press, wanted, folder, what, work, cx)
+                        } else {
+                            Task::ready(Err(Error::Cancelled))
+                        }
                     });
                     match allowed {
                         Ok(allowed) => allowed.await,
@@ -124,9 +267,13 @@ impl AppModel {
                 done => done,
             };
             let _ = answer.send(done);
+            drop(theirs);
         })
         .detach();
-        cx.spawn(async move |_, _| answered.await.unwrap_or(Err(Error::Cancelled)))
+        cx.spawn(async move |_, _| {
+            let done = answered.await.unwrap_or(Err(Error::Cancelled));
+            (done, press)
+        })
     }
 
     /// Has Windows asked for `folder`, in front of the window of the app, and
@@ -137,6 +284,7 @@ impl AppModel {
     /// asked about another one, and once the app is to end.
     pub(crate) fn allowed_then<T, F>(
         &mut self,
+        press: Press,
         wanted: Wanted,
         folder: PathBuf,
         what: Use,
@@ -152,6 +300,7 @@ impl AppModel {
         }
         tracing::info!(?what, "Windows is asked for a folder");
         self.rights.asking = Some(wanted);
+        self.rights.asked += 1;
         cx.notify();
         let allowed = self.backend.allow_folder(folder, what, win::own_window());
         let (answer, answered) = oneshot::channel();
@@ -171,39 +320,112 @@ impl AppModel {
                 Err(error) => Err(error),
             };
             let _ = answer.send(done);
+            drop(press);
         })
         .detach();
         cx.spawn(async move |_, _| answered.await.unwrap_or(Err(Error::Cancelled)))
     }
 
     /// For a work that becomes a job among the downloads: `folder` is asked
-    /// about before any is made. `then` gets `Ok` once it can be written to,
-    /// and else what to say of it.
+    /// about before any is made. `pressed` is what for, and what was asked
+    /// for: a second press of the same while that goes on is nothing.
+    ///
+    /// `then` gets `Ok` once the folder can be written to, and else what to say
+    /// of it, and whether what was pressed for is `still` what is chosen. What
+    /// is wrong with a choice that was left is not said.
     pub(crate) fn once_writable(
         &mut self,
-        wanted: Wanted,
+        pressed: (Wanted, &dyn Debug),
         folder: Option<PathBuf>,
         what: Use,
-        then: impl FnOnce(&mut AppModel, std::result::Result<(), Notice>, &mut Context<Self>) + 'static,
+        still: impl Fn(&AppModel, &App) -> bool + Clone + 'static,
+        then: impl FnOnce(&mut AppModel, std::result::Result<(), Notice>, bool, &mut Context<Self>)
+        + 'static,
         cx: &mut Context<Self>,
     ) {
         // Unread settings name no folder: the job says what is wrong then.
         let Some(folder) = folder else {
-            then(self, Ok(()), cx);
+            then(self, Ok(()), true, cx);
             return;
         };
+        let (wanted, asked) = pressed;
+        let key = (wanted.clone(), format!("{asked:?}"));
+        if !self.is_first_press(&key) {
+            return;
+        }
         let backend = self.backend.clone();
         let work = move || backend.check_folder_rights(folder.clone(), what);
-        let checked = self.with_rights(wanted, work, cx);
+        let press = self.press(cx);
+        let checked = self.with_rights_of(press, wanted, still.clone(), work, cx);
         cx.spawn(async move |this, cx| {
-            let checked = checked.await;
+            // The press is held until the job is there.
+            let (checked, _press) = checked.await;
             let _ = this.update(cx, |model, cx| {
-                if model.quitting() || matches!(checked, Err(Error::Cancelled)) {
-                    return;
+                model.press_answered(&key);
+                if !model.quitting() && !matches!(checked, Err(Error::Cancelled)) {
+                    let current = still(model, cx);
+                    let checked = checked.map_err(|error| explain(&error));
+                    if current || checked.is_ok() {
+                        then(model, checked, current, cx);
+                        cx.notify();
+                    }
                 }
-                then(model, checked.map_err(|error| explain(&error)), cx);
-                cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// A folder that was picked for new servers: it is taken if it can be
+    /// written to, and where that takes rights Windows is asked first. Also
+    /// with the page gone by then.
+    ///
+    /// `told` gets what is known of the folder, and why Windows did not give
+    /// it, before it is taken. It is not called if nothing is to be said:
+    /// another was picked since, or the press ended quietly.
+    pub(crate) fn pick_servers_dir(
+        &mut self,
+        dir: PathBuf,
+        told: impl FnOnce(ParentFolder, Option<Notice>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.rights.picks += 1;
+        let pick = self.rights.picks;
+        let press = self.press(cx);
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let mut is = backend.check_parent(dir.clone()).await;
+            let mut refused = None;
+            let mut quiet = false;
+            if !is.own && !is.writable && is.rights == Need::Rights {
+                let (of, asks) = (dir.clone(), backend.clone());
+                let work = move || asks.check_folder_rights(of.clone(), Use::Servers);
+                let still = move |model: &AppModel, _: &App| model.rights.picks == pick;
+                let allowed = this.update(cx, |model, cx| {
+                    let press = press.clone();
+                    model.with_rights_of(press, Wanted::ServersDir, still, work, cx)
+                });
+                let allowed = match allowed {
+                    Ok(allowed) => allowed.await.0,
+                    Err(_) => Err(Error::Cancelled),
+                };
+                match allowed {
+                    // Looked at again: it can be written to now.
+                    Ok(()) => is = backend.check_parent(dir.clone()).await,
+                    Err(Error::Cancelled) => quiet = true,
+                    Err(error) => refused = Some(explain(&error)),
+                }
+            }
+            let _ = this.update(cx, |model, cx| {
+                // The last choice wins, whichever is looked at first.
+                if !quiet && model.rights.picks == pick {
+                    let taken = refused.is_none() && !is.own && is.writable;
+                    told(is, refused, cx);
+                    if taken {
+                        model.change_settings(move |settings| settings.servers_dir = dir, cx);
+                    }
+                }
+            });
+            drop(press);
         })
         .detach();
     }
@@ -218,18 +440,25 @@ impl AppModel {
         self.add
             .update(cx, |form, cx| form.set_refused(Mode::New, None, cx));
         let folder = self.servers_folder(request.parent_dir.as_ref());
-        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
-            Ok(()) => {
-                let job = model
-                    .add
-                    .update(cx, |form, cx| form.install(request, draft, cx));
-                model.watch_new(job, cx);
-            }
-            Err(notice) => model.add.update(cx, |form, cx| {
-                form.set_refused(Mode::New, Some(notice), cx);
-            }),
-        };
-        self.once_writable(Wanted::NewServer, folder, Use::Servers, then, cx);
+        let asked = format!("{request:?}");
+        let still = self.still_drafted(Mode::New, cx);
+        let then =
+            move |model: &mut AppModel, checked, current, cx: &mut Context<AppModel>| match checked
+            {
+                Ok(()) => {
+                    let job = model
+                        .add
+                        .update(cx, |form, cx| form.install(request, draft, cx));
+                    if current {
+                        model.watch_new(job, cx);
+                    }
+                }
+                Err(notice) => model.add.update(cx, |form, cx| {
+                    form.set_refused(Mode::New, Some(notice), cx);
+                }),
+            };
+        let pressed = (Wanted::NewServer, &asked as &dyn Debug);
+        self.once_writable(pressed, folder, Use::Servers, still, then, cx);
     }
 
     /// [서버 추가] of a folder, once the EULA is seen to.
@@ -242,18 +471,25 @@ impl AppModel {
         self.add
             .update(cx, |form, cx| form.set_refused(Mode::Existing, None, cx));
         let folder = Some(request.dir.clone());
-        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
-            Ok(()) => {
-                let job = model
-                    .add
-                    .update(cx, |form, cx| form.add(request, draft, cx));
-                model.watch_new(job, cx);
-            }
-            Err(notice) => model.add.update(cx, |form, cx| {
-                form.set_refused(Mode::Existing, Some(notice), cx);
-            }),
-        };
-        self.once_writable(Wanted::Import, folder, Use::Import, then, cx);
+        let asked = format!("{request:?}");
+        let still = self.still_drafted(Mode::Existing, cx);
+        let then =
+            move |model: &mut AppModel, checked, current, cx: &mut Context<AppModel>| match checked
+            {
+                Ok(()) => {
+                    let job = model
+                        .add
+                        .update(cx, |form, cx| form.add(request, draft, cx));
+                    if current {
+                        model.watch_new(job, cx);
+                    }
+                }
+                Err(notice) => model.add.update(cx, |form, cx| {
+                    form.set_refused(Mode::Existing, Some(notice), cx);
+                }),
+            };
+        let pressed = (Wanted::Import, &asked as &dyn Debug);
+        self.once_writable(pressed, folder, Use::Import, still, then, cx);
     }
 
     /// [다시 추가] of a folder that keeps what it was added with.
@@ -264,37 +500,64 @@ impl AppModel {
         };
         let (backend, of) = (self.backend.clone(), dir.clone());
         let work = move || backend.relist(of.clone(), seen.clone());
-        let listed = self.with_rights(Wanted::Relist, work, cx);
+        let still = self.still_drafted(Mode::Existing, cx);
+        let press = self.press(cx);
+        let listed = self.with_rights_of(press, Wanted::Relist, still, work, cx);
         let form = self.add.clone();
         cx.spawn(async move |_, cx| {
-            let listed = listed.await;
+            let (listed, _press) = listed.await;
             form.update(cx, |form, cx| form.relisted(looked, dir, listed, cx));
         })
         .detach();
     }
 
+    /// Tells whether the draft of `mode` that is there now is still what the
+    /// user has in front: its way of adding, and what was chosen in it.
+    fn still_drafted(
+        &self,
+        mode: Mode,
+        cx: &App,
+    ) -> impl Fn(&AppModel, &App) -> bool + Clone + 'static + use<> {
+        let choice = self.add.read(cx).choice(mode);
+        move |model, cx| {
+            let form = model.add.read(cx);
+            let front = !model.pack_form.read(cx).is_front() && form.mode == mode;
+            front && form.choice(mode) == choice
+        }
+    }
+
     /// [서버 만들기] of a modpack, once the user agreed to the EULA.
     pub(crate) fn make_pack_server(
         &mut self,
-        request: PackRequest,
+        mut request: PackRequest,
         draft: Chosen,
         cx: &mut Context<Self>,
     ) {
         self.pack_form
             .update(cx, |form, cx| form.set_refused(None, cx));
         let folder = self.servers_folder(request.parent_dir.as_ref());
-        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
-            Ok(()) => {
-                let job = model
-                    .pack_form
-                    .update(cx, |form, _| form.make(request, draft));
-                model.watch_new(job, cx);
-            }
-            Err(notice) => model.pack_form.update(cx, |form, cx| {
-                form.set_refused(Some(notice), cx);
-            }),
-        };
-        self.once_writable(Wanted::PackServer, folder, Use::Servers, then, cx);
+        // It goes where was asked about, whatever the settings are by then.
+        request.parent_dir = folder.clone();
+        let asked = format!("{request:?}");
+        let choice = self.pack_form.read(cx).asked();
+        let still = move |model: &AppModel, cx: &App| model.pack_form.read(cx).asked() == choice;
+        let then =
+            move |model: &mut AppModel, checked, current, cx: &mut Context<AppModel>| match checked
+            {
+                Ok(()) => {
+                    let job = model
+                        .pack_form
+                        .update(cx, |form, _| form.make(request, draft));
+                    if current {
+                        model.watch_new(job, cx);
+                    }
+                }
+                Err(notice) => model.pack_form.update(cx, |form, cx| {
+                    form.set_refused(Some(notice), cx);
+                }),
+            };
+        let pressed = (Wanted::PackServer, &asked as &dyn Debug);
+        self.once_writable(pressed, folder, Use::Servers, still, then, cx);
     }
 
     /// [서버 만들기] of what the form holds, without the window of the EULA:

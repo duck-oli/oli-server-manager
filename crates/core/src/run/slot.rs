@@ -271,6 +271,46 @@ impl Slot {
         over.cancelled().await;
     }
 
+    /// [`Self::stop`] for whoever starts the run `of` again, which may be over
+    /// by now. Gives whether too little memory was accepted for it, or `None`,
+    /// with nothing touched, if it is not to be started again: another run is
+    /// there by now, or somebody told it to stop or killed it. `of` of `None`:
+    /// the server was off when that was asked, and has to be off still.
+    ///
+    /// `stopping` is told the same as the process is chosen, before it is told
+    /// to stop.
+    pub(super) async fn stop_to_restart(
+        &self,
+        of: Option<u64>,
+        stopping: impl FnOnce(bool),
+    ) -> Option<bool> {
+        let (over, ignore_low_memory) = match &mut *self.lock() {
+            Phase::Idle => {
+                let Some(of) = of else {
+                    return Some(false);
+                };
+                let now = self.state.borrow();
+                if now.last_run != Some(of) || now.asked || now.killed {
+                    return None;
+                }
+                return Some(*lock(&self.low_memory_run) == Some(of));
+            }
+            // Another start is under way.
+            Phase::Preparing { .. } => return None,
+            Phase::Live(live) => {
+                if of != Some(live.run) || live.asked.is_some() || live.killed {
+                    return None;
+                }
+                stopping(live.ignore_low_memory);
+                // As in `stop`.
+                let _ = self.ask_to_stop(live, StopCommand::Plain);
+                (live.ended.clone(), live.ignore_low_memory)
+            }
+        };
+        over.cancelled().await;
+        Some(ignore_low_memory)
+    }
+
     pub(super) fn kill(&self) -> Result<()> {
         match &mut *self.lock() {
             Phase::Idle => return Err(Error::NotRunning(self.id.clone())),

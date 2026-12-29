@@ -25,7 +25,7 @@ use mcsm_core::{
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{AppModel, Notification, Page, Question, Wanted};
+use super::{AppModel, Notification, Page, Press, Question, Wanted};
 use crate::messages::{Notice, explain, kind_of};
 
 /// How often updates are looked for while the app runs.
@@ -200,21 +200,24 @@ impl AppModel {
     }
 
     /// Has `work` change the contents of `server`, and Windows asked first where
-    /// it takes rights for a folder. The app waits for it: see
-    /// [`Self::holding_for_contents`].
+    /// it takes rights for a folder. The press is handed on as
+    /// [`Self::with_rights`] does; the work is waited for also once that is
+    /// dropped: see [`Self::holding_for_contents`].
     pub(crate) fn change_contents<T, F>(
         &mut self,
         server: &str,
         work: impl Fn() -> F + 'static,
         cx: &mut Context<Self>,
-    ) -> Task<Result<T>>
+    ) -> Task<(Result<T>, Press)>
     where
         T: 'static,
         F: Future<Output = Result<T>> + 'static,
     {
         let wanted = Wanted::Content(server.to_string());
-        let done = self.with_rights(wanted, work, cx);
-        self.holding_for_contents(done, cx)
+        let press = self.press(cx);
+        let done = self.with_rights_of(press.clone(), wanted, |_, _| true, work, cx);
+        let done = self.holding_for_contents(async move { done.await.0 }, cx);
+        cx.spawn(async move |_, _| (done.await, press))
     }
 
     /// Counts `work` on the contents of a server until it is over, also if the
@@ -409,7 +412,7 @@ impl AppModel {
         let server = server.to_string();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let used = used.await;
+            let (used, _press) = used.await;
             this.update(cx, |model, cx| {
                 model.content.switching.remove(&server);
                 // Also the folders of data packs follow the world.
@@ -600,7 +603,7 @@ impl AppModel {
         let work = move || backend.take_back_content(&of, back.clone());
         let taken = self.change_contents(&id, work, cx);
         cx.spawn(async move |this, cx| {
-            let taken = taken.await;
+            let (taken, _press) = taken.await;
             let _ = this.update(cx, |model, cx| {
                 model.content.taking.remove(&id);
                 match taken {

@@ -1639,6 +1639,37 @@ async fn a_new_address_at_a_start_is_kept_and_told_once() {
     assert_eq!(starts.asked().await, ["/", "/"]);
 }
 
+// The site was never asked about the new address: the router may not lead there.
+#[tokio::test]
+async fn an_address_found_anew_at_a_start_is_not_confirmed_until_it_is_checked() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    let confirmed = || starts.reach.get("a").confirmed(25565, Some(LAN));
+    assert_eq!(confirmed(), Some(OLD.to_string()));
+    starts.look("a").await;
+    assert_eq!(confirmed(), None);
+    starts.change("a", |kept| {
+        kept.note(
+            &Found {
+                at_home: Some(NEW),
+                port: 25565,
+                checked: Checked {
+                    at: SystemTime::now(),
+                    java: Answer::Open,
+                    bedrock: None,
+                    again_in: None,
+                },
+                astray: None,
+                domain: None,
+                shut_here: false,
+                repeat: false,
+            },
+            Some(LAN),
+        );
+    });
+    assert_eq!(confirmed(), Some(NEW.to_string()));
+}
+
 #[tokio::test]
 async fn an_address_that_is_the_same_says_nothing() {
     let starts = Starts::new().await;

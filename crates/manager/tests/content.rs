@@ -3327,6 +3327,27 @@ fn giving_up_what_waits_holds_the_update_and_the_move(cx: &mut TestAppContext) {
     assert_eq!(run.count(&Call::Start(OAK.into(), false)), 2);
 }
 
+/// The close of the window waits once, for the press: the window goes at once,
+/// and the app once the change is through.
+#[gpui_kit::test]
+fn the_window_closed_on_a_change_of_the_contents_waits_for_it(cx: &mut TestAppContext) {
+    let run = still(cx);
+    run.backend.hold_content_changes();
+    run.click(cx, "LuckPerms 업데이트");
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
 #[gpui_kit::test]
 fn the_app_is_not_closed_on_a_change_of_the_contents(cx: &mut TestAppContext) {
     let run = still(cx);

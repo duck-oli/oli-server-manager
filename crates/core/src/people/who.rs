@@ -114,6 +114,19 @@ impl Names {
         })
     }
 
+    /// Whom the name of `who`, a row of the players, stands for now, before
+    /// anything is given to the name. With accounts a name can pass to another
+    /// one, so the files are believed as far as for a typed name. Elsewhere, and
+    /// for a name of a bridge, the number is the player's for good.
+    pub async fn anew(&self, server_dir: &Path, who: &Account) -> Result<Found> {
+        let lists = lists::read(server_dir)?;
+        let numbers = Numbers::of(server_dir, lists.online_mode);
+        if numbers != Numbers::Accounts || who.name.starts_with('.') {
+            return Ok(Found::Account(who.clone()));
+        }
+        self.find(server_dir, &who.name).await
+    }
+
     /// What Mojang says of a name. Whatever is no clear answer is none.
     async fn ask(&self, name: &str) -> Found {
         let url = format!("{}/minecraft/profile/lookup/name/{name}", self.base);
@@ -233,6 +246,15 @@ struct Seen {
     who: Account,
     /// When the server would ask anew, which is later the later they were there.
     expires: Option<i64>,
+}
+
+/// Whether a server without accounts has never had this one. For a command about
+/// such a name the game looks it up itself, and can come to another number than
+/// the server makes of the name: that of it in lower case, or of an account.
+pub(super) fn is_new_to_the_game(server_dir: &Path, who: &Account) -> bool {
+    let is_from_names = lists::read(server_dir)
+        .is_ok_and(|lists| Numbers::of(server_dir, lists.online_mode) == Numbers::FromNames);
+    is_from_names && !seen(server_dir).iter().any(|seen| seen.who == *who)
 }
 
 /// What `usercache.json` holds, the oldest first. It is only a note of the

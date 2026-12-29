@@ -1,7 +1,7 @@
 //! The copies of servers that are made. They are jobs among the downloads; only
 //! the app knows which of those are copies, and of which server.
 
-use gpui_kit::Context;
+use gpui_kit::{App, Context};
 use mcsm_core::{
     Error,
     backup::{BackupJob, Work},
@@ -24,15 +24,19 @@ pub(super) enum Waited<'a> {
 impl AppModel {
     /// Copies a server into a new one. The new one is neither opened nor
     /// started when it is there. The folder it goes to is asked about first.
-    pub(crate) fn copy_server(&mut self, request: CopyRequest, cx: &mut Context<Self>) {
+    pub(crate) fn copy_server(&mut self, mut request: CopyRequest, cx: &mut Context<Self>) {
         if self.quitting() {
             return;
         }
         let from = request.from.clone();
         tracing::info!(server = %from, "copy asked");
         let folder = self.servers_folder(None);
+        // It goes where was asked about, whatever the settings are by then.
+        request.parent_dir = folder.clone();
+        let asked = format!("{request:?}");
         let wanted = Wanted::Copy(from.clone());
-        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
+        let then = move |model: &mut AppModel, checked, _, cx: &mut Context<AppModel>| match checked
+        {
             Ok(()) => {
                 let job = model.backend.copy_server(request);
                 model.copies.insert(job, from);
@@ -42,7 +46,9 @@ impl AppModel {
                 model.fail(&title, vec![notice], cx);
             }
         };
-        self.once_writable(wanted, folder, Use::Servers, then, cx);
+        let still = |_: &AppModel, _: &App| true;
+        let pressed = (wanted, &asked as &dyn std::fmt::Debug);
+        self.once_writable(pressed, folder, Use::Servers, still, then, cx);
     }
 
     /// Has the list of downloads opened, for `--demo`.

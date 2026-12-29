@@ -1,27 +1,28 @@
-//! The cards "서버" and "백업" of the app's settings: what counts for every
-//! server, and the limit of the backups of all of them.
+//! The lines of the app's settings about servers and backups: what counts for
+//! every server, the limit of the backups of all of them, and the start of the
+//! app with Windows.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, Focusable as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, WeakEntity, Window,
+    App, AppContext as _, Context, Div, Entity, Focusable as _, ParentElement as _, Styled as _,
+    Subscription, WeakEntity, Window,
     component::{WindowExt as _, dialog::DialogId, input::InputEvent},
     div,
-    prelude::FluentBuilder as _,
 };
 use mcsm_core::store::AppSettings;
 use mcsm_ui::{
     BtnStyle, InputState, Surface, dialog, switch, text_input,
-    tokens::{StyledText as _, color, size, text},
+    tokens::{StyledText as _, color, size},
 };
 
-use super::{AppSettingsPage, BACKUPS_PART};
+use super::{AppSettingsPage, setting_row};
 use crate::{
-    app::AppModel,
+    app::{AppModel, Part},
     messages::{explain, kind_of},
     pages::backup::text::format_backup_size,
     shell::line,
 };
 
+const KEEP_AWAKE: &str = "서버가 켜져 있으면 절전 막기";
 const REVIVE: &str = "비정상 종료되면 다시 켜기";
 const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
 const LOOK: &str = "켤 때 접속 주소 확인";
@@ -160,14 +161,8 @@ impl AppSettingsPage {
             self.look_at_total(cx);
         }
         if front && demo && kept.is_some() && !std::mem::replace(&mut self.demo_applied, true) {
-            // The card stays in view, also in a window that is made smaller.
-            cx.observe_window_bounds(window, |page, _, cx| {
-                page.scroll.scroll_to_item(BACKUPS_PART);
-                cx.notify();
-            })
-            .detach();
+            self.show_part(Part::Backup, cx);
             cx.defer_in(window, |page, window, cx| {
-                page.scroll.scroll_to_item(BACKUPS_PART);
                 page.choose_limit(Some(FIRST_GB), window, cx);
             });
         }
@@ -342,7 +337,7 @@ impl AppSettingsPage {
                 self.keep_limit(Some(gb), cx);
             }
             // Asked where it was chosen, or not at all.
-            Ok(count) if self.front => {
+            Ok(count) if self.front && self.part == Part::Backup => {
                 let question = ask_to_shrink(cx.entity().downgrade(), number, count, window, cx);
                 if let Some(wanted) = &mut self.limit.wanted {
                     wanted.question = Some(question);
@@ -444,8 +439,15 @@ impl AppSettingsPage {
         setting_row(LIMIT, taken, control)
     }
 
-    /// What is done for all servers.
-    pub(super) fn server(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+    /// What is done for all servers, a line each.
+    pub(super) fn server(&self, settings: &AppSettings, cx: &mut Context<Self>) -> [Div; 3] {
+        let page = cx.entity().downgrade();
+        let awake =
+            switch("keep-awake", KEEP_AWAKE, settings.keep_awake).on_change(move |on, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.change(move |settings| settings.keep_awake = on, cx);
+                });
+            });
         let page = cx.entity().downgrade();
         let revive = switch("restart-after-crash", REVIVE, settings.restart_after_crash).on_change(
             move |on, _, cx| {
@@ -462,6 +464,15 @@ impl AppSettingsPage {
                 });
             },
         );
+        [
+            setting_row(KEEP_AWAKE, None::<Div>, awake),
+            setting_row(REVIVE, None::<Div>, revive),
+            setting_row(LOOK, None::<Div>, look),
+        ]
+    }
+
+    /// Whether Windows starts the app.
+    pub(super) fn with_windows_row(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.with_windows;
         let page = cx.entity().downgrade();
         let with_windows = switch("start-with-windows", WITH_WINDOWS, state.on == Some(true))
@@ -470,17 +481,7 @@ impl AppSettingsPage {
                 let _ = page.update(cx, |page, cx| page.start_with_windows(on, cx));
             });
         let note = line("start-with-windows-note", WITH_WINDOWS_NOTE);
-        div()
-            .flex()
-            .flex_col()
-            .gap(size::CONTROL_GAP)
-            .child(setting_row(REVIVE, None::<Div>, revive))
-            .child(setting_row(
-                WITH_WINDOWS,
-                Some(div().child(note)),
-                with_windows,
-            ))
-            .child(setting_row(LOOK, None::<Div>, look))
+        setting_row(WITH_WINDOWS, Some(note), with_windows)
     }
 }
 
@@ -503,36 +504,6 @@ fn ask_to_shrink(
             true
         })
         .open(window, cx)
-}
-
-/// The name of a setting with what goes with it below, and its control at the right.
-fn setting_row(
-    name: &'static str,
-    under: Option<impl IntoElement>,
-    control: impl IntoElement,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(size::FORM_ROW_GAP)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().text(text::LABEL).child(name))
-                .when_some(under, |this, under| {
-                    this.child(
-                        div()
-                            .text(text::CAPTION)
-                            .text_color(color::DIM)
-                            .child(under),
-                    )
-                }),
-        )
-        .child(control)
 }
 
 #[cfg(test)]

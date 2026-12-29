@@ -8,19 +8,19 @@ use std::{
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, Role, Styled as _, TestAppContext,
-    VisualTestContext, Window, WindowVisibility,
+    ParentElement as _, Pixels, Point, Render, Rgba, Role, ScrollDelta, Styled as _,
+    TestAppContext, VisualTestContext, Window, WindowVisibility,
     base::Root,
-    div, px, size,
+    div, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
-    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card, checkbox,
-    choice_chips, controls, dialog, icon_button, link, moving_bar, nav_item, nav_menu,
-    number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented, select,
-    server_tile, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
-    toast,
+    SideItem, SideMark, SideRow, Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar,
+    breadcrumb, button, card, checkbox, choice_chips, controls, dialog, icon_button, link,
+    moving_bar, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows,
+    ring_arc, segmented, select, server_tile, side_list, slider, split_bar, status_dot, switch,
+    tabs, text_input, title_bar, title_bar_in, toast,
     tokens::{self, color, motion, radius, size as sizes},
     usage_curve,
 };
@@ -953,7 +953,6 @@ fn tokens_hold_the_dimensions_of_design_md() {
     };
     let one = |value: gpui_kit::Pixels| f32::from(value).to_string();
     for text in [
-        format!("고정 {}", pair(sizes::LAUNCHER)),
         format!(
             "기본 {}, 최소 {}",
             pair(sizes::WINDOW),
@@ -983,7 +982,14 @@ fn tokens_hold_the_dimensions_of_design_md() {
             pair((sizes::CHECKBOX, sizes::CHECKBOX)),
             one(radius::BADGE)
         ),
-        format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
+        format!("런처의 큰 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
+        format!(
+            "| 왼쪽 목록 | 한 줄 높이 {}, 모서리 {}, 줄 사이 {}, 좌우 안쪽 {}",
+            one(sizes::SIDE_ROW),
+            one(radius::CONTROL),
+            one(sizes::SIDE_GAP),
+            one(sizes::SIDE_PAD_X)
+        ),
     ] {
         assert!(design.contains(&text), "DESIGN.md does not say {text:?}");
     }
@@ -1212,24 +1218,51 @@ fn focused_select_looks_like_a_focused_field(cx: &mut TestAppContext) {
 /// Draws one of the rows of choices with `count` choices called "0", "1", ...
 type Row = fn(usize, usize, Rc<dyn Fn(usize)>) -> AnyElement;
 
-const ROWS: [(&str, Row); 3] = [
-    ("tabs", |count, selected, to| {
-        let items: Vec<_> = (0..count).map(|ix| TabItem::new(ix.to_string())).collect();
-        tabs("row", &items, selected)
-            .on_select(move |ix, _, _| to(ix))
-            .into_any_element()
-    }),
-    ("segmented", |count, selected, to| {
-        segmented("row", &["0", "1", "2", "3"][..count], selected)
-            .on_select(move |ix, _, _| to(ix))
-            .into_any_element()
-    }),
-    ("radio_rows", |count, selected, to| {
-        let rows = [("0", "a"), ("1", "b"), ("2", "c"), ("3", "d")];
-        radio_rows("row", &rows[..count], selected)
-            .on_select(move |ix, _, _| to(ix))
-            .into_any_element()
-    }),
+/// Its name, how it is made, and the keys that lead back and onward in it.
+const ROWS: [(&str, Row, [&str; 2]); 4] = [
+    (
+        "tabs",
+        |count, selected, to| {
+            let items: Vec<_> = (0..count).map(|ix| TabItem::new(ix.to_string())).collect();
+            tabs("row", &items, selected)
+                .on_select(move |ix, _, _| to(ix))
+                .into_any_element()
+        },
+        ["left", "right"],
+    ),
+    (
+        "segmented",
+        |count, selected, to| {
+            segmented("row", &["0", "1", "2", "3"][..count], selected)
+                .on_select(move |ix, _, _| to(ix))
+                .into_any_element()
+        },
+        ["left", "right"],
+    ),
+    (
+        "radio_rows",
+        |count, selected, to| {
+            let rows = [("0", "a"), ("1", "b"), ("2", "c"), ("3", "d")];
+            radio_rows("row", &rows[..count], selected)
+                .on_select(move |ix, _, _| to(ix))
+                .into_any_element()
+        },
+        ["left", "right"],
+    ),
+    (
+        "side_list",
+        |count, selected, to| {
+            let mut rows: Vec<_> = (0..count)
+                .map(|ix| SideRow::Item(SideItem::new(ix.to_string())))
+                .collect();
+            // A heading is in the way of the arrows and is not counted.
+            rows.insert(rows.len().min(2), SideRow::Heading("제목".into()));
+            side_list("row", &rows, selected)
+                .on_select(move |ix, _, _| to(ix))
+                .into_any_element()
+        },
+        ["up", "down"],
+    ),
 ];
 
 fn setter(cell: &Rc<Cell<usize>>) -> Rc<dyn Fn(usize)> {
@@ -1247,7 +1280,7 @@ fn assert_current(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str, 
 
 #[gpui_kit::test]
 fn focus_follows_a_selection_that_the_caller_changes(cx: &mut TestAppContext) {
-    for (name, row) in ROWS {
+    for (name, row, [_, onward]) in ROWS {
         let selected = Rc::new(Cell::new(0));
         let window = open(cx, {
             let selected = selected.clone();
@@ -1257,7 +1290,7 @@ fn focus_follows_a_selection_that_the_caller_changes(cx: &mut TestAppContext) {
         assert_current(cx, window, name, 0);
         selected.set(2);
         assert_current(cx, window, name, 2);
-        step(cx, window, |window, cx| window.press("right", cx));
+        step(cx, window, |window, cx| window.press(onward, cx));
         assert_eq!(selected.get(), 3, "{name}");
         assert_current(cx, window, name, 3);
     }
@@ -1265,7 +1298,7 @@ fn focus_follows_a_selection_that_the_caller_changes(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_row_can_get_shorter_than_its_selection(cx: &mut TestAppContext) {
-    for (name, row) in ROWS {
+    for (name, row, [back, onward]) in ROWS {
         let selected = Rc::new(Cell::new(3));
         let count = Rc::new(Cell::new(4));
         let window = open(cx, {
@@ -1276,18 +1309,18 @@ fn a_row_can_get_shorter_than_its_selection(cx: &mut TestAppContext) {
         assert_current(cx, window, name, 3);
         count.set(2);
         assert_current(cx, window, name, 1);
-        step(cx, window, |window, cx| window.press("left", cx));
+        step(cx, window, |window, cx| window.press(back, cx));
         assert_eq!(selected.get(), 0, "{name}");
         assert_current(cx, window, name, 0);
         count.set(0);
-        step(cx, window, |window, cx| window.press("right", cx));
+        step(cx, window, |window, cx| window.press(onward, cx));
         assert_eq!(selected.get(), 0, "{name}");
     }
 }
 
 #[gpui_kit::test]
 fn a_clicked_choice_takes_the_focus_and_answers_once(cx: &mut TestAppContext) {
-    for (name, row) in ROWS {
+    for (name, row, [back, _]) in ROWS {
         let selected = Rc::new(Cell::new(0));
         let calls: Rc<RefCell<Vec<usize>>> = Rc::default();
         let window = open(cx, {
@@ -1313,13 +1346,13 @@ fn a_clicked_choice_takes_the_focus_and_answers_once(cx: &mut TestAppContext) {
         click(cx, "2");
         assert_eq!(*calls.borrow(), [2], "{name}");
         assert_current(cx, window, name, 2);
-        step(cx, window, |window, cx| window.press("left", cx));
+        step(cx, window, |window, cx| window.press(back, cx));
         assert_eq!(*calls.borrow(), [2, 1], "{name}");
 
         // A tab can be asked for again, as in the kit; a radio is on already.
         click(cx, "1");
         step(cx, window, |window, cx| window.press("enter", cx));
-        let expected: &[usize] = if name == "tabs" {
+        let expected: &[usize] = if name == "tabs" || name == "side_list" {
             &[2, 1, 1, 1]
         } else {
             &[2, 1]
@@ -1331,7 +1364,7 @@ fn a_clicked_choice_takes_the_focus_and_answers_once(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn enter_on_a_choice_does_not_answer_the_dialog(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
-    for (name, row) in ROWS {
+    for (name, row, _) in ROWS {
         let (confirmed, confirms) = counter();
         let window = open(cx, |_, _| div());
         step(cx, window, |window, cx| {
@@ -2594,4 +2627,343 @@ fn a_dialog_that_starts_on_cancel_gives_no_answer_to_an_enter_off_its_buttons(
     tab_to(cx, "함께");
     step(cx, window, |window, cx| window.press("enter", cx));
     assert_eq!((alones.get(), boths.get()), (1, 1));
+}
+
+/// Two sections, the heading of the server's files, and one of those.
+fn side_rows() -> Vec<SideRow> {
+    vec![
+        SideRow::Item(SideItem::new("월드")),
+        SideRow::Item(SideItem::new("성능")),
+        SideRow::Heading("서버 파일".into()),
+        SideRow::Item(SideItem::new("Bukkit").tooltip("bukkit.yml")),
+    ]
+}
+
+/// The list of [`side_rows`] with `selected` chosen, telling `calls` what is
+/// asked for and choosing it.
+fn open_side_list(
+    cx: &mut TestAppContext,
+    selected: &Rc<Cell<usize>>,
+    calls: &Rc<RefCell<Vec<usize>>>,
+) -> AnyWindowHandle {
+    let (selected, calls) = (selected.clone(), calls.clone());
+    open(cx, move |_, _| {
+        let (to, calls) = (selected.clone(), calls.clone());
+        side_list("side", &side_rows(), selected.get()).on_select(move |ix, _, _| {
+            calls.borrow_mut().push(ix);
+            to.set(ix);
+        })
+    })
+}
+
+fn click_named(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) {
+    step(cx, window, |window, cx| {
+        let id = window.find_by_label(label).path().last().unwrap().clone();
+        window.click(id, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_click_in_the_side_list_tells_the_place_without_the_headings(cx: &mut TestAppContext) {
+    let (selected, calls) = (Rc::new(Cell::new(0)), Rc::default());
+    let window = open_side_list(cx, &selected, &calls);
+    click_named(cx, window, "Bukkit");
+    assert_eq!(*calls.borrow(), [2]);
+    step(cx, window, |window, _| {
+        let chosen = window.find_by_label("Bukkit");
+        assert_eq!(chosen.selected(), Some(true));
+        assert_eq!(chosen.description(), Some("bukkit.yml"));
+        assert_eq!(window.find_by_label("월드").selected(), Some(false));
+        let heading = window.find_by_label("서버 파일");
+        assert_eq!(heading.role(), Some(Role::Heading));
+        assert_eq!(heading.selected(), None);
+    });
+}
+
+#[gpui_kit::test]
+fn up_and_down_choose_in_the_side_list_and_pass_headings(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(0));
+    let handle: Rc<RefCell<Option<gpui_kit::FocusHandle>>> = Rc::default();
+    let window = open(cx, {
+        let (selected, handle) = (selected.clone(), handle.clone());
+        move |_, cx| {
+            let focus = handle
+                .borrow_mut()
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            let to = selected.clone();
+            side_list("side", &side_rows(), selected.get())
+                .track_focus(&focus)
+                .on_select(move |ix, _, _| to.set(ix))
+        }
+    });
+    // The caller can give the list the focus.
+    step(cx, window, |window, cx| {
+        let focus = handle.borrow().clone().unwrap();
+        window.focus(&focus, cx);
+    });
+    for (key, expected) in [
+        ("down", 1),
+        ("down", 2),
+        ("down", 0),
+        ("up", 2),
+        ("up", 1),
+        ("home", 0),
+        ("end", 2),
+        ("left", 2),
+        ("right", 2),
+    ] {
+        step(cx, window, |window, cx| window.press(key, cx));
+        assert_eq!(selected.get(), expected, "after {key}");
+        step(cx, window, |window, _| {
+            let found = window.find_by_label(["월드", "성능", "Bukkit"][expected]);
+            assert_eq!(found.selected(), Some(true), "after {key}");
+            assert_eq!(found.focused(), Some(true), "after {key}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn the_side_list_is_one_stop_of_the_keyboard_and_its_headings_none(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .child(button("before", "앞", BtnStyle::Secondary))
+            .child(side_list("side", &side_rows(), 1))
+            .child(button("after", "뒤", BtnStyle::Secondary))
+    });
+    for label in ["앞", "성능", "뒤"] {
+        step(cx, window, |window, cx| window.press("tab", cx));
+        step(cx, window, |window, _| {
+            assert_eq!(window.find_by_label(label).focused(), Some(true), "{label}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_side_list_with_none_chosen_takes_any_also_the_one_that_was(cx: &mut TestAppContext) {
+    let calls: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let window = open(cx, {
+        let calls = calls.clone();
+        move |_, _| {
+            let calls = calls.clone();
+            side_list("side", &side_rows(), 1)
+                .none_chosen(true)
+                .on_select(move |ix, _, _| calls.borrow_mut().push(ix))
+        }
+    });
+    step(cx, window, |window, _| {
+        for label in ["월드", "성능", "Bukkit"] {
+            assert_eq!(
+                window.find_by_label(label).selected(),
+                Some(false),
+                "{label}"
+            );
+        }
+    });
+    click_named(cx, window, "성능");
+    assert_eq!(*calls.borrow(), [1]);
+
+    // The arrows start at the first one.
+    calls.borrow_mut().clear();
+    step(cx, window, |window, cx| window.press("down", cx));
+    assert_eq!(*calls.borrow(), [0]);
+}
+
+#[gpui_kit::test]
+fn a_long_side_list_scrolls_to_the_chosen_one(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(0));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let mut rows: Vec<_> = (0..12)
+                .map(|ix| SideRow::Item(SideItem::new(format!("설정 파일 {ix}"))))
+                .collect();
+            rows.insert(7, SideRow::Heading("서버 파일".into()));
+            div()
+                .h(px(200.))
+                .flex()
+                .flex_col()
+                .child(side_list("side", &rows, selected.get()))
+        }
+    });
+    step(cx, window, |window, _| {
+        assert!(!window.find_by_label("설정 파일 11").visible());
+    });
+    for (chosen, other) in [(11, 0), (0, 11)] {
+        selected.set(chosen);
+        step(cx, window, |_, _| ());
+        step(cx, window, |window, _| {
+            let item = window.find_by_label(&format!("설정 파일 {chosen}"));
+            assert!(item.visible(), "{chosen}");
+            assert!(item.bounds().top() >= px(0.) && item.bounds().bottom() <= px(200.));
+            assert_eq!(item.bounds().size.height, sizes::SIDE_ROW);
+            assert!(
+                !window
+                    .find_by_label(&format!("설정 파일 {other}"))
+                    .visible()
+            );
+        });
+    }
+}
+
+/// Draws whatever the test gives it over all of the window, which can then be
+/// made lower or narrower.
+fn resized(cx: &mut TestAppContext, window: AnyWindowHandle, width: f32, height: f32) {
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+    cx.run_until_parked();
+    // What one frame finds out is shown by the next.
+    step(cx, window, |_, _| ());
+}
+
+#[gpui_kit::test]
+fn a_side_list_that_gets_lower_keeps_the_chosen_one_in_view(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(11));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let mut rows: Vec<_> = (0..12)
+                .map(|ix| SideRow::Item(SideItem::new(format!("설정 파일 {ix}"))))
+                .collect();
+            rows.insert(7, SideRow::Heading("서버 파일".into()));
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(side_list("side", &rows, selected.get()))
+        }
+    });
+    let seen = |window: &Window, name: &str, height: f32| {
+        let item = window.find_by_label(name);
+        item.visible() && item.bounds().bottom() <= px(height) + px(0.5)
+    };
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 11", 720.));
+    });
+
+    resized(cx, window, 1100., 200.);
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 11", 200.), "it was in view before");
+        assert!(!window.find_by_label("설정 파일 0").visible());
+    });
+
+    // The user scrolls it away, and it stays so.
+    step(cx, window, |window, cx| {
+        window.scroll("side", ScrollDelta::Pixels(point(px(0.), px(1000.))), cx);
+    });
+    step(cx, window, |window, _| {
+        assert!(!seen(window, "설정 파일 11", 200.), "scrolled away");
+    });
+    resized(cx, window, 1100., 240.);
+    step(cx, window, |window, _| {
+        assert!(!seen(window, "설정 파일 11", 240.), "left where it is");
+        assert!(window.find_by_label("설정 파일 0").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn tabs_that_get_narrower_keep_the_chosen_one_in_view(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(7));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let items: Vec<_> = (0..8)
+                .map(|ix| TabItem::new(format!("설정 파일 {ix}")))
+                .collect();
+            div().w_full().child(tabs("files", &items, selected.get()))
+        }
+    });
+    let seen = |window: &Window, name: &str, width: f32| {
+        let tab = window.find_by_label(name);
+        tab.visible() && tab.bounds().right() <= px(width) + px(0.5)
+    };
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 7", 1100.));
+    });
+    resized(cx, window, 400., 720.);
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 7", 400.), "it was in view before");
+    });
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_reads_the_side_list_as_tabs_one_above_the_other(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        let rows = [
+            SideRow::Item(SideItem::new("월드").marked(Some(SideMark::Wrong))),
+            SideRow::Item(SideItem::new("성능").marked(None)),
+            SideRow::Item(SideItem::new("정보").marked(Some(SideMark::News))),
+        ];
+        side_list("side", &rows, 0).name("설정 분류")
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("side").role(), Some(Role::TabList));
+        assert_eq!(window.find("side").label(), Some("설정 분류"));
+        let tree = a11y_tree(window);
+        let list = a11y_node(&tree, "설정 분류").expect("the list");
+        assert_eq!(
+            find_value(&list, "orientation")
+                .as_ref()
+                .and_then(|v| v.as_str()),
+            Some("Vertical"),
+            "{list}"
+        );
+        for name in ["월드, 확인 필요", "성능", "정보, 새 소식"] {
+            assert_eq!(window.find_by_label(name).role(), Some(Role::Tab), "{name}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_is_told_the_headings_of_the_side_list(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        side_list("side", &side_rows(), 0).name("설정 분류")
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        let heading = window.find_by_label("서버 파일");
+        assert_eq!(heading.role(), Some(Role::Heading));
+        let tree = a11y_tree(window);
+        let node = a11y_node(&tree, "서버 파일").expect("the heading is read");
+        // It takes no place among the items, as an item does.
+        let item = a11y_node(&tree, "월드").expect("an item");
+        assert!(find_value(&item, "position_in_set").is_some(), "{item}");
+        assert_eq!(find_value(&node, "position_in_set"), None, "{node}");
+    });
+}
+
+#[gpui_kit::test]
+fn the_side_list_looks_as_its_draft(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        let mut rows = side_rows();
+        rows[1] = SideRow::Item(SideItem::new("성능").marked(Some(SideMark::Wrong)));
+        rows[3] = SideRow::Item(SideItem::new("Bukkit").marked(Some(SideMark::News)));
+        div()
+            .w(sizes::SIDE_WIDTH)
+            .child(side_list("side", &rows, 0))
+    });
+    step(cx, window, |window, _| {
+        let first = window.find_by_label("월드").bounds();
+        let second = window.find_by_label("성능, 확인 필요").bounds();
+        let filed = window.find_by_label("Bukkit, 새 소식").bounds();
+        assert_eq!(first.size, size(sizes::SIDE_WIDTH, sizes::SIDE_ROW));
+        assert_eq!(second.top() - first.bottom(), sizes::SIDE_GAP);
+        // The heading, with the room above and below it and the gaps around.
+        let heading =
+            sizes::SIDE_HEADING_ABOVE + tokens::text::CAPTION.line + sizes::SIDE_HEADING_BELOW;
+        assert_eq!(
+            filed.top() - second.bottom(),
+            heading + sizes::SIDE_GAP * 2.
+        );
+        let chosen = painted(window, color::RAISED);
+        assert!(chosen.contains(&first), "{chosen:?}");
+        assert!(!chosen.contains(&second));
+        for (row, color) in [(second, color::FAIL), (filed, color::ACCENT)] {
+            let dots = painted(window, color);
+            assert_eq!(dots.len(), 1, "{dots:?}");
+            assert_eq!(dots[0].size, size(sizes::DOT, sizes::DOT));
+            assert_eq!(dots[0].right(), row.right() - sizes::SIDE_PAD_X);
+            assert_eq!(dots[0].center().y, row.center().y);
+        }
+    });
 }
