@@ -3,6 +3,7 @@
 
 use std::{
     rc::Rc,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -12,20 +13,23 @@ use gpui_kit::{
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
-    metrics::{FolderSize, Net, Overview, Usage},
+    metrics::{FolderSize, KEPT, Net, Overview, Reading, Usage},
     net_agent::{NetState, NoNet},
     run::RunState,
+    store::Pace,
 };
 use mcsm_manager::{
     AppModel, Desktop, Notification, Page,
     demo::DemoBackend,
     open_main_window,
-    pages::performance::{file_size, net_top, peak, rate, traffic_size},
+    pages::performance::{file_size, net_top, rate, traffic_size},
 };
 use mcsm_ui::tokens::size as sizes;
 use serde_json::Value;
 
 const OAK: &str = "oak";
+/// How many readings the mockup has before the five minutes that were drawn for it.
+const BEFORE: usize = 302;
 const LAB: &str = "lab";
 /// Traffic counts in thousands, files and drives in 1024.
 const MB: u64 = 1_000_000;
@@ -174,9 +178,10 @@ impl Run {
     /// Where `step` is on a curve, in the window.
     fn at(&self, cx: &mut TestAppContext, curve: &'static str, step: usize) -> Point<Pixels> {
         let bounds = self.bounds(cx, curve);
-        // A pixel short of the edge, which is outside.
+        // The values of the mockup are five seconds apart, and the last is now. A pixel
+        // short of the edge, which is outside.
         point(
-            bounds.left() + (bounds.size.width - px(1.)) * (step as f32 / 59.),
+            bounds.left() + (bounds.size.width - px(1.)) * ((step + 1) as f32 / 60.),
             bounds.top() + px(48.),
         )
     }
@@ -249,6 +254,17 @@ impl Run {
     }
 }
 
+/// `overview` with one more reading, so many seconds after the last.
+fn read_on(mut overview: Overview, seconds: u64, change: impl FnOnce(&mut Usage)) -> Overview {
+    let mut next = *overview.history.last().unwrap();
+    overview.history_now += Duration::from_secs(seconds);
+    next.at = overview.history_now;
+    change(&mut next.usage);
+    Arc::make_mut(&mut overview.history).push(next);
+    overview.usage = Some(next.usage);
+    overview
+}
+
 // What the brief names
 
 #[test]
@@ -285,17 +301,30 @@ fn units() {
     assert_eq!(rate(u64::MAX), "999 GB/s");
 }
 
-#[test]
-fn highest_value_and_when() {
-    let mut values = [None; 60];
-    assert_eq!(peak(&values), None);
-    values[40] = Some(92.);
-    values[50] = Some(10.);
-    values[59] = Some(f32::NAN);
-    assert_eq!(peak(&values), Some((92., 19)));
+#[gpui_kit::test]
+fn the_highest_value_is_the_latest_of_the_five_minutes(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let set = |cx: &mut TestAppContext, change: &dyn Fn(&mut Vec<Reading>)| {
+        let mut overview = run.overview(cx, OAK);
+        change(Arc::make_mut(&mut overview.history));
+        run.set_overview(cx, OAK, overview);
+    };
     // The latest of two that are as high.
-    values[55] = Some(92.);
-    assert_eq!(peak(&values), Some((92., 4)));
+    set(cx, &|history| history[BEFORE + 56].usage.cpu = 92.);
+    run.says(cx, "cpu-line", "가장 높았을 때 92%, 20초 전");
+    // One that has left the curve is still kept, and does not count.
+    let out = Reading {
+        usage: Usage {
+            cpu: 99.,
+            ..Usage::default()
+        },
+        ..Reading::default()
+    };
+    let mut overview = read_on(run.overview(cx, OAK), 5, |_| ());
+    Arc::make_mut(&mut overview.history).insert(0, out);
+    run.set_overview(cx, OAK, overview);
+    run.says(cx, "cpu-line", "가장 높았을 때 92%, 25초 전");
+    run.node(cx, "CPU 최근 5분, 지금 23%, 최고 92%");
 }
 
 #[gpui_kit::test]
@@ -352,8 +381,8 @@ fn the_four_cards_are_of_one_size(cx: &mut TestAppContext) {
 fn cpu_peak_line(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.says(cx, "cpu-now", "23%");
-    run.says(cx, "cpu-note", "최근 10분");
-    run.says(cx, "cpu-line", "가장 높았을 때 92%, 3분 10초 전");
+    run.says(cx, "cpu-note", "최근 5분");
+    run.says(cx, "cpu-line", "가장 높았을 때 92%, 1분 35초 전");
     run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "memory-line", "이 PC에는 5.2 GB가 남아 있습니다");
     // One sentence below the curve, and no word on how Java takes memory.
@@ -432,10 +461,10 @@ fn only_the_card_pointed_at_tells_of_that_time(cx: &mut TestAppContext) {
     // What the cards say of now.
     let now = |cx: &mut TestAppContext, but: &str| {
         for (card, texts) in [
-            ("cpu", [("cpu-now", "23%"), ("cpu-note", "최근 10분")]),
+            ("cpu", [("cpu-now", "23%"), ("cpu-note", "최근 5분")]),
             (
                 "memory",
-                [("memory-now", "4.1 GB"), ("memory-note", "최근 10분")],
+                [("memory-now", "4.1 GB"), ("memory-note", "최근 5분")],
             ),
             ("net", [("net-up", "640 KB/s"), ("net-note", "이 서버")]),
         ] {
@@ -450,19 +479,19 @@ fn only_the_card_pointed_at_tells_of_that_time(cx: &mut TestAppContext) {
     let at = run.at(cx, "perf-cpu-oak", 40);
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "92%");
-    run.says(cx, "cpu-note", "3분 10초 전");
+    run.says(cx, "cpu-note", "1분 35초 전");
     now(cx, "cpu");
     // Straight from one curve to another, without a gap between them.
     let at = run.at(cx, "perf-memory-oak", 40);
     run.move_to(cx, at);
     run.says(cx, "memory-now", "3.8 GB");
-    run.says(cx, "memory-note", "3분 10초 전");
+    run.says(cx, "memory-note", "1분 35초 전");
     now(cx, "memory");
     let at = run.at(cx, "perf-net-oak", 40);
     run.move_to(cx, at);
     run.says(cx, "net-up", "600 KB/s");
     run.says(cx, "net-down", "60 KB/s");
-    run.says(cx, "net-note", "이 서버, 3분 10초 전");
+    run.says(cx, "net-note", "이 서버, 1분 35초 전");
     now(cx, "net");
     run.says(cx, "disk-now", "2.4 GB");
     run.says(cx, "disk-note", "서버 폴더 크기");
@@ -482,8 +511,7 @@ fn the_curves_move_to_what_is_read_next(cx: &mut TestAppContext) {
         assert!(!run.asks_for_frames(cx), "after its time");
     };
     let read = |cx: &mut TestAppContext, cpu: f32| {
-        let mut overview = run.overview(cx, OAK);
-        overview.history[59].as_mut().unwrap().cpu = cpu;
+        let overview = read_on(run.overview(cx, OAK), 1, |usage| usage.cpu = cpu);
         run.set_overview(cx, OAK, overview);
     };
 
@@ -491,24 +519,24 @@ fn the_curves_move_to_what_is_read_next(cx: &mut TestAppContext) {
     assert!(run.asks_for_frames(cx), "new values");
     settle(cx);
 
-    // A step is over, though the values are as they were.
-    let mut overview = run.overview(cx, OAK);
-    overview.history.rotate_left(1);
-    overview.history[59] = overview.history[58];
-    overview.history_step += 1;
+    // Time has gone on, though the values are as they were.
+    let overview = read_on(run.overview(cx, OAK), 5, |_| ());
     run.set_overview(cx, OAK, overview);
-    assert!(run.asks_for_frames(cx), "a step");
+    assert!(run.asks_for_frames(cx), "a later time");
     settle(cx);
-
-    // A new run is shown at once, also one whose steps are as many as those of
-    // the last were.
-    let mut overview = run.overview(cx, OAK);
+    // A second is less than a pixel here, and the values are as they were: there
+    // is nothing to see move.
+    run.resize(cx, 940., 600.);
+    let overview = read_on(run.overview(cx, OAK), 1, |_| ());
+    run.set_overview(cx, OAK, overview);
+    assert!(!run.asks_for_frames(cx), "nothing to see");
+    // A new run is shown at once.
+    let mut overview = read_on(run.overview(cx, OAK), 1, |usage| usage.cpu = 5.);
     overview.history_run += 1;
-    overview.history[..59].fill(None);
-    overview.history[59].as_mut().unwrap().cpu = 5.;
+    let history = Arc::make_mut(&mut overview.history);
+    history.drain(..history.len() - 1);
     run.set_overview(cx, OAK, overview);
     assert!(!run.asks_for_frames(cx), "a new run");
-
     // So is what came while the page was away.
     run.click(cx, "현황");
     read(cx, 10.);
@@ -528,11 +556,12 @@ fn stopped_server_keeps_history(cx: &mut TestAppContext) {
     run.says(cx, "net-now", "꺼짐");
     run.silent(cx, "net-up");
     run.says(cx, "disk-now", "2.4 GB");
-    run.says(cx, "cpu-line", "가장 높았을 때 92%, 3분 10초 전");
+    run.says(cx, "cpu-line", "가장 높았을 때 92%, 1분 35초 전");
 
     // The curves are there, broken off where the server was off.
-    let history = run.overview(cx, OAK).history;
-    assert!(history[45].is_some() && history[46..].iter().all(Option::is_none));
+    let overview = run.overview(cx, OAK);
+    let ended = overview.history_now - Duration::from_secs(70);
+    assert_eq!(overview.history.last().unwrap().at, ended);
     for curve in ["perf-cpu-oak", "perf-memory-oak", "perf-net-oak"] {
         run.bounds(cx, curve);
     }
@@ -600,6 +629,8 @@ fn sums_that_are_not_all_say_at_least(cx: &mut TestAppContext) {
         );
     }
     // After a gap there is no rate, and no zero in its place.
+    let overview = read_on(run.overview(cx, OAK), 1, |usage| usage.net = None);
+    run.set_overview(cx, OAK, overview);
     run.says(cx, "net-up", "—");
     run.says(cx, "net-down", "—");
 }
@@ -668,7 +699,7 @@ fn another_server_changes_the_whole_page_at_once(cx: &mut TestAppContext) {
     for id in ["cpu-now", "memory-now", "net-now"] {
         run.says(cx, id, "꺼짐");
     }
-    run.says(cx, "cpu-note", "최근 10분");
+    run.says(cx, "cpu-note", "최근 5분");
     run.says(cx, "net-note", "이 서버");
     run.says(cx, "disk-now", "세는 중");
     run.silent(cx, "net-line");
@@ -705,36 +736,36 @@ fn a_crashed_server_is_off(cx: &mut TestAppContext) {
 fn the_curves_work_with_the_keyboard(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.tab_to(cx, "perf-cpu-oak");
-    for _ in 0..19 {
+    for _ in 0..9 {
         run.press(cx, "left");
     }
-    run.says(cx, "cpu-now", "92%");
+    run.says(cx, "cpu-now", "80%");
     run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "net-note", "이 서버");
-    let node = run.node(cx, "CPU 최근 10분");
+    let node = run.node(cx, "CPU 최근 5분");
     assert_eq!(
         node["value"].as_str(),
-        Some("3분 10초 전, 92%"),
+        Some("1분 30초 전, 80%"),
         "what is read of the step: {node}"
     );
 
     // Going on to the next curve lets the step go.
     run.tab_to(cx, "perf-memory-oak");
-    run.says(cx, "cpu-note", "최근 10분");
+    run.says(cx, "cpu-note", "최근 5분");
     run.press(cx, "home");
-    run.says(cx, "memory-note", "9분 50초 전");
-    run.says(cx, "cpu-note", "최근 10분");
+    run.says(cx, "memory-note", "5분 전");
+    run.says(cx, "cpu-note", "최근 5분");
     run.press(cx, "escape");
-    run.says(cx, "memory-note", "최근 10분");
+    run.says(cx, "memory-note", "최근 5분");
 }
 
 #[gpui_kit::test]
 fn each_curve_says_its_value_and_highest(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let names = [
-        "CPU 최근 10분, 지금 23%, 최고 92%",
-        "메모리 최근 10분, 지금 4.1 GB, 최고 ",
-        "네트워크 최근 10분, 지금 보내기 640 KB/s, 받기 85 KB/s, 최고 보내기 640 KB/s, 받기 92 KB/s",
+        "CPU 최근 5분, 지금 23%, 최고 92%",
+        "메모리 최근 5분, 지금 4.1 GB, 최고 ",
+        "네트워크 최근 5분, 지금 보내기 640 KB/s, 받기 85 KB/s, 최고 보내기 640 KB/s, 받기 92 KB/s",
     ];
     for name in names {
         run.node(cx, name);
@@ -743,25 +774,27 @@ fn each_curve_says_its_value_and_highest(cx: &mut TestAppContext) {
 
 #[test]
 fn the_network_scale_holds_still() {
-    let history = |highest: u64| {
-        let mut history = [None; 60];
-        history[3] = Some(Usage {
-            net: Some(Net {
-                up: highest,
-                down: 10,
-            }),
-            ..Usage::default()
-        });
-        history
+    let history = |highest: u64| Overview {
+        history: Arc::new(vec![Reading {
+            usage: Usage {
+                net: Some(Net {
+                    up: highest,
+                    down: 10,
+                }),
+                ..Usage::default()
+            },
+            ..Reading::default()
+        }]),
+        ..Overview::default()
     };
-    assert_eq!(net_top(&[None; 60]), 1_000_000.);
-    assert_eq!(net_top(&history(3_000)), 1_000_000.);
+    assert_eq!(net_top(&Overview::default(), KEPT), 1_000_000.);
+    assert_eq!(net_top(&history(3_000), KEPT), 1_000_000.);
     // New values below the next step change nothing.
-    assert_eq!(net_top(&history(1_100_000)), 2_000_000.);
-    assert_eq!(net_top(&history(1_999_999)), 2_000_000.);
-    assert_eq!(net_top(&history(2_100_000)), 5_000_000.);
-    assert_eq!(net_top(&history(7_000_000)), 10_000_000.);
-    assert_eq!(net_top(&history(12_000_000)), 20_000_000.);
+    assert_eq!(net_top(&history(1_100_000), KEPT), 2_000_000.);
+    assert_eq!(net_top(&history(1_999_999), KEPT), 2_000_000.);
+    assert_eq!(net_top(&history(2_100_000), KEPT), 5_000_000.);
+    assert_eq!(net_top(&history(7_000_000), KEPT), 10_000_000.);
+    assert_eq!(net_top(&history(12_000_000), KEPT), 20_000_000.);
 }
 
 #[gpui_kit::test]
@@ -769,7 +802,7 @@ fn a_curve_that_goes_away_lets_its_step_go(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let at = run.at(cx, "perf-net-oak", 40);
     run.move_to(cx, at);
-    run.says(cx, "net-note", "이 서버, 3분 10초 전");
+    run.says(cx, "net-note", "이 서버, 1분 35초 전");
 
     // Its card now says why there is nothing, and has no curve to leave.
     let mut overview = run.overview(cx, OAK);
@@ -791,11 +824,13 @@ fn both_rates_stay_inside_their_card(cx: &mut TestAppContext) {
         run.resize(cx, width, height);
         for bytes in [999_000, 99_900_000, 999_000_000, 999_000_000_000, u64::MAX] {
             let mut overview = run.overview(cx, OAK);
+            let net = Some(Net {
+                up: bytes,
+                down: bytes,
+            });
+            overview.usage.as_mut().unwrap().net = net;
             overview.net = NetState::Measuring {
-                rate: Some(Net {
-                    up: bytes,
-                    down: bytes,
-                }),
+                rate: net,
                 total: Net::default(),
                 complete: true,
             };
@@ -817,66 +852,36 @@ fn both_rates_stay_inside_their_card(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_last_step_tells_of_its_average(cx: &mut TestAppContext) {
+fn pointing_at_now_tells_of_now(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    let mut overview = run.overview(cx, OAK);
-    overview.history[59] = Some(Usage {
-        cpu: 50.,
-        memory_mb: 2048,
-        net: Some(Net {
-            up: 111_000,
-            down: 22_000,
-        }),
-    });
-    run.set_overview(cx, OAK, overview);
     let spoken = |cx: &mut TestAppContext| {
-        let node = run.node(cx, "CPU 최근 10분");
+        let node = run.node(cx, "CPU 최근 5분");
         node["value"].as_str().unwrap_or_default().to_string()
     };
-
-    // With nothing pointed at, the reading of now.
-    run.says(cx, "cpu-now", "23%");
-    run.says(cx, "memory-now", "4.1 GB");
-    run.says(cx, "net-up", "640 KB/s");
-    run.says(cx, "cpu-note", "최근 10분");
     assert_eq!(spoken(cx), "지금, 23%");
-
-    // The last dot is a step of the history, and says so.
-    let at = run.at(cx, "perf-cpu-oak", 59);
-    run.move_to(cx, at);
-    run.says(cx, "cpu-now", "50%");
-    run.says(cx, "cpu-note", "최근 10초 평균");
-    assert_eq!(spoken(cx), "최근 10초 평균, 50%");
-    let at = run.at(cx, "perf-memory-oak", 59);
-    run.move_to(cx, at);
-    run.says(cx, "memory-now", "2.0 GB");
-    run.says(cx, "memory-note", "최근 10초 평균");
-    let at = run.at(cx, "perf-net-oak", 59);
-    run.move_to(cx, at);
-    run.says(cx, "net-up", "111 KB/s");
-    run.says(cx, "net-down", "22 KB/s");
-    run.says(cx, "net-note", "이 서버, 최근 10초 평균");
-    run.move_to(cx, point(px(0.), px(0.)));
-    run.says(cx, "cpu-now", "23%");
-
-    // Where the history has nothing of it, there is a dash, and no dot.
-    let mut overview = run.overview(cx, OAK);
-    overview.history[59] = None;
-    run.set_overview(cx, OAK, overview);
-    for (curve, id) in [
-        ("perf-memory-oak", "memory-now"),
-        ("perf-net-oak", "net-up"),
-        ("perf-net-oak", "net-down"),
-        ("perf-cpu-oak", "cpu-now"),
+    for (curve, id, value, note) in [
+        ("perf-cpu-oak", "cpu-now", "23%", "cpu-note"),
+        ("perf-memory-oak", "memory-now", "4.1 GB", "memory-note"),
     ] {
         let at = run.at(cx, curve, 59);
         run.move_to(cx, at);
-        run.says(cx, id, "—");
+        run.says(cx, id, value);
+        run.says(cx, note, "최근 5분");
     }
-    assert_eq!(spoken(cx), "최근 10초 평균, 값 없음");
-    run.move_to(cx, point(px(0.), px(0.)));
-    run.says(cx, "cpu-now", "23%");
     assert_eq!(spoken(cx), "지금, 23%");
+}
+
+/// The curve goes on below the mouse, which stays at its time before now.
+#[gpui_kit::test]
+fn what_is_pointed_at_changes_as_the_curve_goes_on(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let at = run.at(cx, "perf-cpu-oak", 40);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-now", "92%");
+    let overview = read_on(run.overview(cx, OAK), 5, |_| ());
+    run.set_overview(cx, OAK, overview);
+    run.says(cx, "cpu-now", "80%");
+    run.says(cx, "cpu-note", "1분 35초 전");
 }
 
 #[gpui_kit::test]
@@ -889,17 +894,17 @@ fn the_keyboard_and_the_mouse_point_at_their_own_curves(cx: &mut TestAppContext)
     let at = run.at(cx, "perf-memory-oak", 40);
     run.move_to(cx, at);
     run.says(cx, "cpu-note", "10초 전");
-    run.says(cx, "memory-note", "3분 10초 전");
+    run.says(cx, "memory-note", "1분 35초 전");
     run.says(cx, "net-note", "이 서버");
     // The keys go on from where their own curve is.
     run.press(cx, "left");
     run.says(cx, "cpu-note", "20초 전");
-    run.says(cx, "memory-note", "3분 10초 전");
+    run.says(cx, "memory-note", "1분 35초 전");
     run.press(cx, "escape");
-    run.says(cx, "cpu-note", "최근 10분");
-    run.says(cx, "memory-note", "3분 10초 전");
+    run.says(cx, "cpu-note", "최근 5분");
+    run.says(cx, "memory-note", "1분 35초 전");
     run.move_to(cx, point(px(0.), px(0.)));
-    run.says(cx, "memory-note", "최근 10분");
+    run.says(cx, "memory-note", "최근 5분");
 }
 
 #[gpui_kit::test]
@@ -956,19 +961,17 @@ fn the_curve_takes_the_height_left_in_its_card(cx: &mut TestAppContext) {
 fn a_step_without_the_network_has_the_rest(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let mut overview = run.overview(cx, OAK);
-    if let Some(usage) = &mut overview.history[40] {
-        usage.net = None;
-    }
+    Arc::make_mut(&mut overview.history)[BEFORE + 42].usage.net = None;
     run.set_overview(cx, OAK, overview);
     run.tab_to(cx, "perf-net-oak");
-    for _ in 0..19 {
+    for _ in 0..9 {
         run.press(cx, "left");
     }
-    run.says(cx, "net-note", "이 서버, 3분 10초 전");
+    run.says(cx, "net-note", "이 서버, 1분 30초 전");
     run.says(cx, "net-up", "—");
     run.says(cx, "net-down", "—");
-    let node = run.node(cx, "네트워크 최근 10분");
-    assert_eq!(node["value"].as_str(), Some("3분 10초 전, 값 없음"));
+    let node = run.node(cx, "네트워크 최근 5분");
+    assert_eq!(node["value"].as_str(), Some("1분 30초 전, 값 없음"));
 }
 
 #[gpui_kit::test]
@@ -976,7 +979,7 @@ fn why_nothing_is_measured_has_no_time(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::unsupported_mockup());
     let at = run.at(cx, "perf-cpu-oak", 40);
     run.move_to(cx, at);
-    run.says(cx, "cpu-note", "3분 10초 전");
+    run.says(cx, "cpu-note", "1분 35초 전");
     run.says(cx, "net-note", "이 서버");
 }
 
@@ -1004,12 +1007,12 @@ fn the_mouse_chooses_again_what_escape_left(cx: &mut TestAppContext) {
     run.move_to(cx, at);
     run.press(cx, "escape");
     // It stays left as long as the mouse rests.
-    run.says(cx, "cpu-note", "최근 10분");
+    run.says(cx, "cpu-note", "최근 5분");
     // A move, though still within that step.
     run.move_to(cx, at + point(px(1.), px(0.)));
-    run.says(cx, "cpu-note", "3분 10초 전");
+    run.says(cx, "cpu-note", "1분 35초 전");
     run.move_to(cx, point(px(0.), px(0.)));
-    run.says(cx, "cpu-note", "최근 10분");
+    run.says(cx, "cpu-note", "최근 5분");
 }
 
 #[gpui_kit::test]
@@ -1039,4 +1042,110 @@ fn no_page_draws_again_while_nothing_moves(cx: &mut TestAppContext) {
         }
         assert!(!run.asks_for_frames(cx), "{page:?} at rest");
     }
+}
+
+/// As far as the chosen pace says, also where it was changed: each part has the
+/// values it was read with.
+#[gpui_kit::test]
+fn the_curves_go_back_as_far_as_the_pace_says(cx: &mut TestAppContext) {
+    use Pace::*;
+    for (paces, minutes, least) in [
+        (vec![HalfSecond], 2, 240),
+        (vec![Second], 5, 300),
+        (vec![TwoSeconds], 10, 300),
+        (vec![FiveSeconds], 30, 360),
+        (vec![FiveSeconds, Second], 5, 180),
+    ] {
+        let run = launch(cx, DemoBackend::read_mockup(&paces));
+        let pace = *paces.last().unwrap();
+        assert_eq!(pace.span(), Duration::from_secs(minutes * 60));
+        let overview = run.overview(cx, OAK);
+        let count = overview.lately(pace.span()).count();
+        assert!((least..=least + 2).contains(&count), "{paces:?}: {count}");
+        run.says(cx, "cpu-note", &format!("최근 {minutes}분"));
+        // The highest is that of what is shown.
+        let shown = overview.lately(pace.span()).map(|of| of.usage.cpu);
+        let highest = shown.fold(0., f32::max);
+        let name = format!("CPU 최근 {minutes}분");
+        let node = run.node(cx, &name).to_string();
+        assert!(node.contains(&format!("최고 {highest:.0}%")), "{node}");
+        // The newest is told of, and so is one of long ago.
+        let at = run.at(cx, "perf-cpu-oak", 2);
+        run.move_to(cx, at);
+        let ago = overview.history_now - pace.span().mul_f64(0.95);
+        let then = overview.history.iter().min_by_key(|of| of.at.abs_diff(ago));
+        run.says(cx, "cpu-now", &format!("{:.0}%", then.unwrap().usage.cpu));
+        run.move_to(cx, point(px(0.), px(0.)));
+        run.backend.read_again(OAK, 20_000, pace.interval());
+        cx.run_until_parked();
+        let newest = *run.overview(cx, OAK).history.last().unwrap();
+        run.says(cx, "cpu-now", &format!("{:.0}%", newest.usage.cpu));
+    }
+}
+
+/// What was read before is there at once, whatever it was read at.
+#[gpui_kit::test]
+fn another_pace_shows_at_once_what_there_is(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::read_mockup(&[Pace::HalfSecond]));
+    let before = run.overview(cx, OAK);
+    for (pace, words) in [
+        ("5초", "30분"),
+        ("0.5초", "2분"),
+        ("2초", "10분"),
+        ("1초", "5분"),
+    ] {
+        run.click(cx, "구동기 설정");
+        run.click(cx, pace);
+        run.click(cx, "참나무 마을, 켜짐");
+        run.to_performance(cx);
+        run.says(cx, "cpu-note", &format!("최근 {words}"));
+        run.tab_to(cx, "perf-cpu-oak");
+        run.press(cx, "home");
+        run.says(cx, "cpu-note", &format!("{words} 전"));
+        let value = run.text(cx, "cpu-now").unwrap();
+        assert!(value.ends_with('%'), "{pace}: {value}");
+        run.press(cx, "escape");
+    }
+    assert_eq!(run.overview(cx, OAK).history, before.history);
+}
+
+/// The agent may have told of a newer rate since the last reading.
+#[gpui_kit::test]
+fn the_rate_above_is_that_of_the_last_point(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let mut overview = read_on(run.overview(cx, OAK), 5, |usage| {
+        usage.net = Some(Net {
+            up: 2_000_000,
+            down: 100_000,
+        });
+    });
+    if let NetState::Measuring { rate, .. } = &mut overview.net {
+        *rate = Some(Net {
+            up: 10_000_000,
+            down: 900_000,
+        });
+    }
+    run.set_overview(cx, OAK, overview);
+    run.says(cx, "net-up", "2.0 MB/s");
+    run.says(cx, "net-down", "100 KB/s");
+}
+
+/// Until the next reading the last one stands, so the curve goes on to now.
+#[gpui_kit::test]
+fn a_reading_stands_until_the_next(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let mut overview = run.overview(cx, OAK);
+    overview.history_now += Duration::from_secs(4);
+    run.set_overview(cx, OAK, overview.clone());
+    let at = run.at(cx, "perf-cpu-oak", 59);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-now", "23%");
+    run.says(cx, "cpu-note", "최근 5분");
+    // Overdue: nothing is known of the time since.
+    overview.history_now += Duration::from_secs(20);
+    overview.history_holds = false;
+    run.set_overview(cx, OAK, overview);
+    let at = run.at(cx, "perf-cpu-oak", 57);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-now", "—");
 }

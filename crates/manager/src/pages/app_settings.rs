@@ -61,7 +61,7 @@ const JAVA: [(JavaVendor, &str, &str); 2] = [
 
 const PACE_TITLE: &str = "성능 정보를 읽는 간격";
 /// In the order of [`Pace::ALL`].
-const PACES: [&str; 3] = ["1초", "5초", "10초"];
+const PACES: [&str; 4] = ["0.5초", "1초", "2초", "5초"];
 
 /// Where Java and the cache are if the user chose nothing. Not as it is on the disk,
 /// which can name the user.

@@ -1,12 +1,12 @@
-//! The last ten minutes of CPU, memory or network use.
+//! The last minutes of CPU, memory or network use.
 
-use std::{rc::Rc, time::Instant};
+use std::{ops::Range, rc::Rc, time::Duration, time::Instant};
 
 use gpui_kit::{
     App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Entity, EntityId,
     Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, LineJoin,
     MouseExitEvent, MouseMoveEvent, ParentElement as _, Path, PathBuilder, PathStyle, Pixels,
-    Point, RenderOnce, Rgba, Role, ShapedLine, SharedString, StatefulInteractiveElement as _,
+    Point, RenderOnce, Rgba, Role, ShapedLine, SharedString, Size, StatefulInteractiveElement as _,
     StrokeOptions, Styled as _, Subscription, TestSupportExt as _, TextAlign, TruncateFrom,
     WeakEntity, Window, canvas, div, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, quad, size, transparent_black,
@@ -15,79 +15,241 @@ use gpui_kit::{
 use crate::{
     controls::{focus_mark, keyed_focus},
     curve::{
-        BLEND_STEPS, Shape, auto_top, between, blend, ease_out, nearest, on_scale, over,
-        place_labels, runs, slope_at, strips, tangents, value_at,
+        BLEND, Column, STRIP, Smooth, auto_top, blend, columns, ease_out, on_scale, place_labels,
+        runs, strips,
     },
     tokens::{
-        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, motion, radius,
-        size as sizes, text,
+        CURVE_BAND_OPACITY, CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color,
+        motion, radius, size as sizes, text,
     },
 };
 
-const STEPS: usize = 60;
-const LAST: usize = STEPS - 1;
-/// Length of the pieces that a change of color is made of.
-const STRIP_STEPS: f32 = 0.25;
+/// How far back a curve of plain values reaches, in seconds.
+pub const SPAN: f64 = 300.;
+/// How far one press of an arrow key goes, and one of a page key.
+const KEY_STEP: f64 = 10.;
+const PAGE_STEP: f64 = 60.;
+/// The part of a curve's width within which a mark says its name when that place is
+/// pointed at. A reading is pointed at from half of it, where nothing is known.
+const NEAR: f64 = 0.01;
 /// Ends a name that was cut.
 const ELLIPSIS: &str = "…";
-/// How many steps a curve glides at once. More have passed only where it was
+/// How many seconds a curve glides on at once. More have passed only where it was
 /// not looked at.
-const MOST_STEPS: u64 = 2;
+const MOST: f64 = 11.;
+/// Two times that are no further apart are the same.
+const SAME: f64 = 1e-3;
+/// Points that are nearer than this are joined by a straight line, which looks the
+/// same.
+const STRAIGHT: Pixels = px(2.);
 
-type Values = [Option<f32>; STEPS];
-type HoverHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
-type Say = Rc<dyn Fn(usize) -> SharedString>;
+/// What the time that a curve of `span` seconds shows is called: "최근 5분".
+pub fn recent(span: f64) -> String {
+    format!("최근 {:.0}분", span / 60.)
+}
 
-/// The step that is pointed at, by the mouse or by the keyboard.
+type HoverHandler = Rc<dyn Fn(Option<f64>, &mut Window, &mut App)>;
+type Say = Rc<dyn Fn(Option<Pointing>) -> SharedString>;
+
+/// A value of a curve and when it was read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurvePoint {
+    /// In seconds, from any moment that is the same for all of the curve.
+    pub at: f64,
+    /// `None` if there was a reading, but nothing of this.
+    pub value: Option<f32>,
+    /// Whether nothing is known of the time before it.
+    pub after_gap: bool,
+}
+
+/// What a curve shows: the time before `now`, which is counted as that of the points
+/// is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Past {
+    pub now: f64,
+    /// How far back it reaches, in seconds.
+    pub span: f64,
+    /// The oldest first. There may be some that are older than what is shown.
+    pub points: Rc<[CurvePoint]>,
+}
+
+/// A time that is pointed at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pointing {
+    /// How many seconds before now: when the reading there was, if there is one.
+    pub ago: f64,
+    /// Which of the points it is.
+    pub point: Option<usize>,
+}
+
+impl Past {
+    pub fn new(now: f64, span: f64, points: impl IntoIterator<Item = CurvePoint>) -> Past {
+        Past {
+            now,
+            span,
+            points: points.into_iter().collect(),
+        }
+    }
+
+    /// The reading that was `ago` seconds before now: the nearest one. There is none
+    /// where the server was off.
+    pub fn pointing(&self, ago: f64) -> Pointing {
+        let ago = ago.clamp(0., self.span);
+        let at = self.now - ago;
+        let from = self.shown().start;
+        let next = from + self.points[from..].partition_point(|of| of.at < at);
+        let before = next.checked_sub(1).filter(|ix| *ix >= from);
+        let after = self.points.get(next);
+        let away = |ix: usize| (self.points[ix].at - at).abs();
+        let both = before.is_some() && after.is_some_and(|after| !after.after_gap);
+        let nearest = before
+            .into_iter()
+            .chain(after.map(|_| next))
+            .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+            .filter(|ix| both || away(*ix) <= self.span * NEAR / 2.);
+        Pointing {
+            ago: nearest.map_or(ago, |ix| (self.now - self.points[ix].at).max(0.)),
+            point: nearest,
+        }
+    }
+
+    /// Those that are not older than what is shown.
+    fn shown(&self) -> Range<usize> {
+        let from = self.now - self.span - SAME;
+        self.points.partition_point(|of| of.at < from)..self.points.len()
+    }
+
+    fn values(&self) -> impl Iterator<Item = f32> {
+        let shown = self.points[self.shown()].iter();
+        let finite = |of: &CurvePoint| of.value.filter(|value| value.is_finite());
+        shown.filter_map(finite)
+    }
+
+    /// The value of now.
+    fn last(&self) -> Option<f32> {
+        let last = self.points.last()?;
+        last.value
+            .filter(|value| last.at >= self.now - SAME && value.is_finite())
+    }
+
+    /// About how high it was at `at`, for telling whether something moves.
+    fn near(&self, at: f64) -> Option<f32> {
+        let next = self.points.partition_point(|of| of.at < at);
+        let after = self.points.get(next).filter(|of| !of.after_gap)?;
+        let before = &self.points[next.checked_sub(1)?];
+        let (from, to) = (before.value?, after.value?);
+        let part = (at - before.at) / (after.at - before.at).max(SAME);
+        Some(from + (to - from) * part as f32)
+    }
+
+    /// Whether it looks the same as it goes on: there is nothing, or one level line.
+    fn is_even(&self) -> bool {
+        let shown = &self.points[self.shown()];
+        let Some(first) = shown.first() else {
+            return true;
+        };
+        let is_whole = first.at <= self.now - self.span + SAME || first.value.is_none();
+        let level = |of: &CurvePoint| of.value == first.value;
+        let joined = || shown[1..].iter().all(|of| !of.after_gap);
+        is_whole && shown.iter().all(level) && (first.value.is_none() || joined())
+    }
+}
+
+/// Values as far from each other as they can be: the first is as old as [`SPAN`] and the
+/// last is now. `None` is a gap.
+impl<const N: usize> From<[Option<f32>; N]> for Past {
+    fn from(values: [Option<f32>; N]) -> Past {
+        let step = SPAN / N.saturating_sub(1).max(1) as f64;
+        let point = |(ix, value)| CurvePoint {
+            at: ix as f64 * step,
+            value,
+            after_gap: false,
+        };
+        Past::new(SPAN, SPAN, values.into_iter().enumerate().map(point))
+    }
+}
+
+/// The time that is pointed at, by the mouse or by the keyboard.
 #[derive(Default)]
 struct Pointed {
-    step: Option<usize>,
+    /// In seconds before now.
+    ago: Option<f64>,
     by_keys: bool,
     /// What hears of it, as of the last frame.
     handler: Option<HoverHandler>,
-    /// Lets the keyboard's step go with the focus.
+    /// Lets the keyboard's time go with the focus.
     _blur: Option<Subscription>,
 }
 
-/// Points at `step` and tells whoever wants to know, if that is new.
+/// Points at the time `ago` and tells whoever wants to know, if that is new.
 fn point_at(
     pointed: &Entity<Pointed>,
-    step: Option<usize>,
+    ago: Option<f64>,
     by_keys: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     let handler = pointed.update(cx, |pointed, cx| {
         // A mouse that is elsewhere says nothing of where the keyboard is.
-        if !by_keys && step.is_none() && pointed.by_keys {
+        if !by_keys && ago.is_none() && pointed.by_keys {
             return None;
         }
-        pointed.by_keys = by_keys && step.is_some();
-        if pointed.step == step {
+        pointed.by_keys = by_keys && ago.is_some();
+        if pointed.ago == ago {
             return None;
         }
-        pointed.step = step;
+        pointed.ago = ago;
         cx.notify();
         pointed.handler.clone()
     });
     if let Some(handler) = handler {
-        handler(step, window, cx);
+        handler(ago, window, cx);
     }
 }
 
-/// A curve on its way from what it showed to what it is told.
+/// Where a key takes the keyboard from the time `now`, in seconds ago: the arrows go
+/// to the next whole step, and none past `span`. `None` if the key is not one for it.
+fn walk_to(key: &str, now: Option<f64>, span: f64) -> Option<Option<f64>> {
+    // It is shown at the left edge if there is less to see now than there was.
+    let from = now.unwrap_or(0.).min(span);
+    let steps = from / KEY_STEP;
+    let to = match key {
+        "left" => ((steps + 1e-6).floor() + 1.) * KEY_STEP,
+        "right" => ((steps - 1e-6).ceil() - 1.) * KEY_STEP,
+        // As with every slider, up is on to the end.
+        "pagedown" => from + PAGE_STEP,
+        "pageup" => from - PAGE_STEP,
+        "home" => span,
+        "end" => 0.,
+        // Only when there is something to leave: else it is for whatever is around.
+        "escape" if now.is_some() => return Some(None),
+        _ => return None,
+    };
+    Some(Some(to.clamp(0., span)))
+}
+
+/// What a curve is told to show, but for its values: which time is at its right edge,
+/// and the top of its scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct View {
+    now: f64,
+    top: f32,
+}
+
+/// A curve on its way from what it showed to what it is told. It goes on in time: its
+/// values stay where they were read, and what is new comes in from the right.
 #[derive(Default)]
 struct Motion {
     /// What the values it has are of. `None` before it was told of any.
     of: Option<SharedString>,
-    /// The step of the history that `to` is of.
-    step: u64,
-    from: Shape,
-    to: Shape,
-    /// How many steps of the history passed between the two.
-    steps: usize,
+    from: View,
+    to: View,
+    /// How long the way takes.
+    takes: Duration,
     /// When it set off; `None` while it stands.
     since: Option<Instant>,
+    /// How large the curve was drawn last.
+    size: Option<Size<Pixels>>,
     /// When the curve was drawn last.
     drawn_at: Option<Instant>,
     /// Whether a refresh of the screen is waited for, to draw the next frame.
@@ -102,57 +264,49 @@ impl Motion {
     fn part(&self, now: Instant) -> f32 {
         self.since.map_or(1., |since| {
             let passed = now.saturating_duration_since(since);
-            (passed.as_secs_f32() / motion::CURVE.as_secs_f32()).min(1.)
+            (passed.as_secs_f32() / self.takes.as_secs_f32().max(1e-3)).min(1.)
         })
     }
 
     /// What is drawn at `now`.
-    fn at(&self, now: Instant) -> Shape {
-        between(&self.from, &self.to, self.steps, ease_out(self.part(now)))
+    fn at(&self, now: Instant) -> View {
+        let part = ease_out(self.part(now));
+        if part >= 1. {
+            return self.to;
+        }
+        View {
+            now: self.from.now + (self.to.now - self.from.now) * f64::from(part),
+            top: mix(self.from.top, self.to.top, part),
+        }
     }
 
-    /// Takes what the curve is told: it moves there from what it shows, unless
-    /// that is to be shown `at_once`. `marked` tells of names below the curve,
-    /// which move with its steps.
+    /// Takes what the curve is told: it moves there from what it shows, unless that
+    /// is to be shown `at_once`. `can_be_seen` tells whether the way between two views
+    /// can be seen at all: frames are asked for only where something moves.
     fn tell(
         &mut self,
-        to: Shape,
+        to: View,
         of: SharedString,
-        step: u64,
         at_once: bool,
-        marked: bool,
+        can_be_seen: impl FnOnce(View, View) -> bool,
         now: Instant,
     ) {
         let same = self.of.as_ref() == Some(&of);
-        let steps = step
-            .checked_sub(self.step)
-            .filter(|steps| same && !at_once && *steps <= MOST_STEPS);
-        match steps {
-            Some(0) if self.to == to => {}
-            Some(steps) => {
-                let steps = steps as usize;
-                let from = self.at(now);
-                // Frames are asked for only where something moves. A curve that
-                // looks the same a step later does not.
-                let still = if steps == 0 {
-                    between(&from, &to, 0, 0.) == between(&from, &to, 0, 1.)
-                } else {
-                    !marked && self.since.is_none() && self.to == to
-                };
-                self.from = from;
-                self.to = to;
-                self.steps = steps;
-                self.since = (!still).then_some(now);
+        let passed = to.now - self.to.now;
+        if !same || at_once || !(0. ..=MOST).contains(&passed) {
+            self.since = None;
+        } else if to != self.to {
+            let from = self.at(now);
+            // It stands for at least as long as it moved before the next reading comes:
+            // a curve that never stood would be drawn anew all the time.
+            if passed > 0. {
+                self.takes = motion::CURVE.min(Duration::from_secs_f64(passed / 2.));
             }
-            None => {
-                self.from = to.clone();
-                self.to = to;
-                self.steps = 0;
-                self.since = None;
-            }
+            self.since = can_be_seen(from, to).then_some(now);
+            self.from = from;
         }
+        self.to = to;
         self.of = Some(of);
-        self.step = step;
     }
 }
 
@@ -186,8 +340,8 @@ fn next_frame(state: WeakEntity<Motion>, view: EntityId, window: &Window) {
 /// Something that happened, written below the curve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveMark {
-    /// Index of the value at that time; 59 is now.
-    pub step: usize,
+    /// When, counted as the times of the values are.
+    pub at: f64,
     pub label: SharedString,
 }
 
@@ -202,29 +356,29 @@ pub enum Scale {
 #[derive(IntoElement)]
 pub struct UsageCurve {
     id: ElementId,
-    values: Values,
-    second: Option<Values>,
+    past: Past,
+    second: Option<Past>,
     scale: Scale,
     limit: Option<f32>,
     marks: Vec<CurveMark>,
     on_hover: Option<HoverHandler>,
     walk: Option<(SharedString, Say)>,
-    moves: Option<(SharedString, u64)>,
+    moves: Option<SharedString>,
     fill: bool,
 }
 
-/// One value per ten seconds, the last one is now. `None` is a gap: the server
-/// was off. Where the curve is above `limit`, the whole column below it changes
-/// its color. Without `marks` there is no row for them.
+/// The time that `past` is of, now at the right edge. The line is broken where nothing is
+/// known, such as while the server was off. Where the curve is above `limit`, the
+/// whole column below it changes its color. Without `marks` there is no row for them.
 pub fn usage_curve(
     id: impl Into<ElementId>,
-    values: [Option<f32>; 60],
+    past: impl Into<Past>,
     limit: Option<f32>,
     marks: Vec<CurveMark>,
 ) -> UsageCurve {
     UsageCurve {
         id: id.into(),
-        values,
+        past: past.into(),
         second: None,
         scale: Scale::Percent,
         limit,
@@ -237,9 +391,10 @@ pub fn usage_curve(
 }
 
 impl UsageCurve {
-    /// Another curve on the same scale: a gray line without fill.
-    pub fn second(mut self, values: [Option<f32>; 60]) -> Self {
-        self.second = Some(values);
+    /// Another curve on the same scale and of the same times: a gray line without
+    /// fill.
+    pub fn second(mut self, past: impl Into<Past>) -> Self {
+        self.second = Some(past.into());
         self
     }
 
@@ -255,86 +410,86 @@ impl UsageCurve {
         self
     }
 
-    /// Lets the keyboard walk the curve: left and right from step to step,
-    /// home and end to the ends, escape back to now, each from the step the
-    /// curve points at. It is then read as `name`, with what `say` tells of the
-    /// step that is pointed at.
+    /// Lets the keyboard walk the curve: left and right by ten seconds, with the page
+    /// keys by a minute, home and end to the ends, escape back to now, each from the
+    /// time the curve points at. It is then read as `name`, with what `say` tells of
+    /// what is pointed at, or of now.
     pub fn walk(
         mut self,
         name: impl Into<SharedString>,
-        say: impl Fn(usize) -> SharedString + 'static,
+        say: impl Fn(Option<Pointing>) -> SharedString + 'static,
     ) -> Self {
         self.walk = Some((name.into(), Rc::new(say)));
         self
     }
 
-    /// Lets the curve move to new values instead of jumping to them. `of` names
-    /// what the values are of: those of another are shown at once. `step` grows
-    /// by one with each step of ten seconds that is over.
-    pub fn moves(mut self, of: impl Into<SharedString>, step: u64) -> Self {
-        self.moves = Some((of.into(), step));
+    /// Lets the curve glide on to new values instead of jumping to them. `of` names
+    /// what the values are of: those of another are shown at once.
+    pub fn moves(mut self, of: impl Into<SharedString>) -> Self {
+        self.moves = Some(of.into());
         self
     }
 
-    /// Called with the index of the value under the mouse or the keyboard
-    /// whenever it changes, and with `None` when they leave.
+    /// Called with how many seconds ago the mouse or the keyboard points at,
+    /// whenever that changes, and with `None` when they leave. [`Past::pointing`]
+    /// tells of it.
     pub fn on_hover(
         mut self,
-        handler: impl Fn(Option<usize>, &mut Window, &mut App) + 'static,
+        handler: impl Fn(Option<f64>, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_hover = Some(Rc::new(handler));
         self
     }
 
-    fn top(&self) -> f32 {
-        match self.scale {
-            Scale::Percent => 100.,
-            Scale::Auto { min_top } => auto_top(
-                &self.values,
-                self.second.as_ref().map_or(&[], |v| v),
-                min_top,
-            ),
-        }
+    fn lines(&self) -> impl Iterator<Item = &Past> {
+        [Some(&self.past), self.second.as_ref()]
+            .into_iter()
+            .flatten()
     }
 
-    /// What the curve is told to show.
-    fn shape(&self, top: f32) -> Shape {
-        let line = |values: &Values| {
-            let finite = values.map(|value| value.filter(|value| value.is_finite()));
-            finite.to_vec()
+    fn top(&self) -> f32 {
+        let top = match self.scale {
+            Scale::Percent => 100.,
+            Scale::Auto { min_top } => auto_top(self.lines().flat_map(Past::values), min_top),
         };
-        let lines = [Some(&self.values), self.second.as_ref()];
-        Shape {
-            lines: lines.into_iter().flatten().map(line).collect(),
-            // One that is no number would never be the same as the last.
-            top: if top.is_finite() { top } else { 0. },
-            shift: 0.,
-        }
+        // One that is no number would never be the same as the last.
+        if top.is_finite() { top } else { 0. }
+    }
+
+    /// Whether anything moves by a pixel or more on the way between two views, of a
+    /// curve that is `size` large.
+    fn can_be_seen(&self, from: View, to: View, size: Size<Pixels>) -> bool {
+        let by = (to.now - from.now) / self.past.span * f64::from(f32::from(size.width));
+        let is_even = self.marks.is_empty() && self.lines().all(Past::is_even);
+        let height = f32::from(size.height);
+        let up = |value: Option<f32>, top| on_scale(value, top).map(|y| y / 100. * height);
+        let mut dots = self.lines().filter_map(|line| {
+            let was = up(line.near(from.now), from.top)?;
+            Some((up(line.last(), to.top)? - was).abs())
+        });
+        from.top != to.top || (by >= 1. && !is_even) || dots.any(|by| by >= 1.)
     }
 
     /// What is drawn this frame: on the way to the values, if the curve moves.
     /// Asks for the next one as long as it does.
-    fn drawn(&self, to: Shape, window: &mut Window, cx: &mut App) -> Shape {
-        let Some((of, step)) = self.moves.clone() else {
+    fn drawn(&self, motion: Option<&Entity<Motion>>, window: &mut Window, cx: &mut App) -> View {
+        let to = View {
+            now: self.past.now,
+            top: self.top(),
+        };
+        let Some((state, of)) = motion.zip(self.moves.as_ref()) else {
             return to;
         };
-        let state = window.use_keyed_state((self.id.clone(), "motion"), cx, |window, cx| {
-            let _hidden =
-                cx.observe_window_visibility(window, |motion: &mut Motion, visibility, _, _| {
-                    motion.was_hidden |= !visibility.is_visible();
-                });
-            Motion {
-                _hidden: Some(_hidden),
-                ..Motion::default()
-            }
-        });
+        // One that reaches further back is another curve.
+        let of = format!("{of} {}", self.past.span).into();
         let now = cx.background_executor().now();
         let seen = window.is_visible();
         let still = cx.reduce_motion();
-        let marked = !self.marks.is_empty();
         let (drawn, asks) = state.update(cx, |motion, _| {
             let at_once = still || !seen || std::mem::take(&mut motion.was_hidden);
-            motion.tell(to, of, step, at_once, marked, now);
+            let size = motion.size;
+            let can_be_seen = |from, to| size.is_none_or(|size| self.can_be_seen(from, to, size));
+            motion.tell(to, of, at_once, can_be_seen, now);
             let drawn = motion.at(now);
             if motion.part(now) >= 1. {
                 motion.since = None;
@@ -351,11 +506,11 @@ impl UsageCurve {
     }
 
     fn spoken(&self) -> String {
-        let one = |values: &Values| {
-            let values = values.map(|value| match self.scale {
-                Scale::Percent => on_scale(value, 100.),
-                Scale::Auto { .. } => value.filter(|value| value.is_finite()),
-            });
+        let one = |past: &Past| {
+            let shown = |value: f32| match self.scale {
+                Scale::Percent => on_scale(Some(value), 100.),
+                Scale::Auto { .. } => Some(value),
+            };
             let say = |value: f32| match self.scale {
                 Scale::Percent => format!("{value:.0}"),
                 Scale::Auto { .. } => {
@@ -363,14 +518,15 @@ impl UsageCurve {
                     text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
                 }
             };
-            let highest = values.into_iter().flatten().reduce(f32::max)?;
-            let now = values[LAST].map_or("값 없음".into(), say);
+            let highest = past.values().filter_map(shown).reduce(f32::max)?;
+            let now = past.last().and_then(shown).map_or("값 없음".into(), say);
             Some(format!("지금 {now}, 최고 {}", say(highest)))
         };
-        let first = one(&self.values).unwrap_or("기록 없음".into());
+        let first = one(&self.past).unwrap_or("기록 없음".into());
+        let recent = recent(self.past.span);
         match self.second.as_ref().and_then(one) {
-            Some(second) => format!("최근 10분, {first}, 둘째 선은 {second}"),
-            None => format!("최근 10분, {first}"),
+            Some(second) => format!("{recent}, {first}, 둘째 선은 {second}"),
+            None => format!("{recent}, {first}"),
         }
     }
 }
@@ -382,13 +538,13 @@ impl RenderOnce for UsageCurve {
                 .tab_index(0)
                 .tab_stop(true)
         });
-        let pointed = window.use_keyed_state((self.id.clone(), "step"), cx, |window, cx| {
+        let pointed = window.use_keyed_state((self.id.clone(), "pointed"), cx, |window, cx| {
             let _blur = focus.as_ref().map(|focus| {
                 cx.on_blur(focus, window, |pointed: &mut Pointed, window, cx| {
                     if !std::mem::take(&mut pointed.by_keys) {
                         return;
                     }
-                    pointed.step = None;
+                    pointed.ago = None;
                     cx.notify();
                     if let Some(handler) = pointed.handler.clone() {
                         handler(None, window, cx);
@@ -400,28 +556,35 @@ impl RenderOnce for UsageCurve {
                 ..Pointed::default()
             }
         });
-        let shown = pointed.read(cx).step.filter(|step| *step < STEPS);
+        let shown = pointed.read(cx).ago.map(|ago| self.past.pointing(ago));
         let on_hover = self.on_hover.clone();
         pointed.update(cx, |pointed, _| pointed.handler = on_hover);
         let name = match &self.walk {
             Some((name, _)) => name.clone(),
             None => self.spoken().into(),
         };
-        let top = self.top();
-        let drawn = self.drawn(self.shape(top), window, cx);
-        let said = self.walk.map(|(_, say)| say(shown.unwrap_or(LAST)));
-        let (shift, top) = (drawn.shift, drawn.top);
-        let limit = self.limit.map(|limit| limit / top * 100.);
-        // Only the first line is colored by the limit.
-        let lines: Vec<Line> = drawn
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(ix, values)| Line::new(values, shift, top, limit.filter(|_| ix == 0)))
-            .collect();
+        let motion = self.moves.is_some().then(|| {
+            window.use_keyed_state((self.id.clone(), "motion"), cx, |window, cx| {
+                let _hidden = cx.observe_window_visibility(
+                    window,
+                    |motion: &mut Motion, visibility, _, _| {
+                        motion.was_hidden |= !visibility.is_visible();
+                    },
+                );
+                Motion {
+                    _hidden: Some(_hidden),
+                    ..Motion::default()
+                }
+            })
+        });
+        let drawn = self.drawn(motion.as_ref(), window, cx);
+        let said = self.walk.as_ref().map(|(_, say)| say(shown));
+        let limit = self.limit.map(|limit| limit / drawn.top * 100.);
+        let (now, span) = (self.past.now, self.past.span);
+        let lines = [Some(self.past), self.second];
         let mut marks = self.marks;
-        marks.retain(|mark| mark.step < STEPS);
-        marks.sort_by_key(|mark| mark.step);
+        marks.retain(|mark| (now - span - SAME..=now + SAME).contains(&mark.at));
+        marks.sort_by(|a, b| a.at.total_cmp(&b.at));
         let below = if marks.is_empty() {
             Pixels::ZERO
         } else {
@@ -437,20 +600,31 @@ impl RenderOnce for UsageCurve {
                 let marks = marks.clone();
                 move |bounds, window, cx| {
                     let width = bounds.size.width;
+                    if let Some(motion) = motion {
+                        let size = size(width, bounds.size.height - below);
+                        motion.update(cx, |motion, _| motion.size = Some(size));
+                    }
+                    let at = shown.map(|shown| now - shown.ago);
                     let labels = names.update(cx, |names, _| {
-                        names.labels(&marks, shown, shift, width, window)
+                        names.labels(&marks, at, (drawn.now, span), width, window)
                     });
                     (window.insert_hitbox(bounds, HitboxBehavior::Normal), labels)
                 }
             },
             move |bounds, (hitbox, labels): (Hitbox, Vec<Label>), window, cx| {
-                let plot = Plot(Bounds::new(
-                    bounds.origin,
-                    size(bounds.size.width, bounds.size.height - below),
-                ));
+                let size = size(bounds.size.width, bounds.size.height - below);
+                let plot = Plot(Bounds::new(bounds.origin, size), span as f32);
                 if plot.0.size.width <= Pixels::ZERO {
                     return;
                 }
+                let column = span * f64::from(sizes::CURVE_COLUMN / plot.0.size.width);
+                let lines: Vec<Line> = lines
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    // Only the first line is colored by the limit.
+                    .map(|(ix, past)| Line::new(past, drawn, column, limit.filter(|_| ix == 0)))
+                    .collect();
                 // What the fill and the line of the first one are painted in.
                 let own: Vec<(&Run, Vec<Strip>)> = lines[0]
                     .runs
@@ -462,26 +636,28 @@ impl RenderOnce for UsageCurve {
                 }
                 for run in lines.iter().skip(1).flat_map(|line| &line.runs) {
                     let strips = run.strips(plot, window);
+                    run.paint_band(plot, &strips, |_| color::DIM, window);
                     run.paint_line(plot, &strips, |_| color::DIM, window);
                 }
                 for (run, strips) in &own {
+                    run.paint_band(plot, strips, line_color, window);
                     run.paint_line(plot, strips, line_color, window);
                 }
-                paint_step(plot, &lines, shown, shift, window);
-                paint_marks(plot, &marks, shift, labels, window, cx);
+                paint_pointed(plot, &lines, shown, drawn.now, window);
+                paint_marks(plot, &marks, drawn.now, labels, window, cx);
 
-                let report = Rc::new(move |step, window: &mut Window, cx: &mut App| {
-                    point_at(&mouse, step, false, window, cx);
+                let past = lines.into_iter().next().map(|line| line.past);
+                let report = Rc::new(move |ago, window: &mut Window, cx: &mut App| {
+                    point_at(&mouse, ago, false, window, cx);
                 });
                 window.on_mouse_event({
                     let report = report.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble {
-                            let x = event.position.x - bounds.left();
-                            let step = hitbox
-                                .is_hovered(window)
-                                .then(|| nearest(x.into(), bounds.size.width.into(), STEPS));
-                            report(step, window, cx);
+                            let at = drawn.now - span + f64::from(plot.time(event.position.x));
+                            let past = past.as_ref().filter(|_| hitbox.is_hovered(window));
+                            let ago = past.map(|past| past.pointing(past.now - at).ago);
+                            report(ago, window, cx);
                         }
                     }
                 });
@@ -515,8 +691,8 @@ impl RenderOnce for UsageCurve {
             .when_some(said, |this, said| {
                 this.aria_value(said)
                     .aria_min_numeric_value(0.)
-                    .aria_max_numeric_value(LAST as f64)
-                    .aria_numeric_value(shown.unwrap_or(LAST) as f64)
+                    .aria_max_numeric_value(span)
+                    .aria_numeric_value(span - shown.map_or(0., |shown| shown.ago))
             })
             .when_some(focus, |this, focus| {
                 this.track_focus(&focus)
@@ -524,17 +700,9 @@ impl RenderOnce for UsageCurve {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
-                        let now = pointed.read(cx).step;
-                        let from = now.unwrap_or(LAST);
-                        let to = match event.keystroke.key.as_str() {
-                            "left" => Some(from.saturating_sub(1)),
-                            "right" => Some((from + 1).min(LAST)),
-                            "home" => Some(0),
-                            "end" => Some(LAST),
-                            // Only when there is something to leave: else it is
-                            // for whatever is around.
-                            "escape" if now.is_some() => None,
-                            _ => return,
+                        let now = pointed.read(cx).ago;
+                        let Some(to) = walk_to(event.keystroke.key.as_str(), now, span) else {
+                            return;
                         };
                         cx.stop_propagation();
                         point_at(&pointed, to, true, window, cx);
@@ -544,17 +712,18 @@ impl RenderOnce for UsageCurve {
     }
 }
 
-/// From steps and percent to the window.
+/// From seconds since the left edge and percent to the window: where the curve is, and
+/// how many seconds it is wide.
 #[derive(Clone, Copy)]
-struct Plot(Bounds<Pixels>);
+struct Plot(Bounds<Pixels>, f32);
 
 impl Plot {
-    fn x(self, step: f32) -> Pixels {
-        self.0.left() + self.0.size.width * (step / LAST as f32)
+    fn x(self, time: f32) -> Pixels {
+        self.0.left() + self.0.size.width * (time / self.1)
     }
 
-    fn step(self, x: Pixels) -> f32 {
-        (x - self.0.left()) / self.0.size.width * LAST as f32
+    fn time(self, x: Pixels) -> f32 {
+        (x - self.0.left()) / self.0.size.width * self.1
     }
 
     fn y(self, percent: f32) -> Pixels {
@@ -583,40 +752,83 @@ fn fill_color(part: f32) -> Rgba {
     }
 }
 
-/// Where the value of a step is drawn, in steps from the left edge: that far
-/// right of its place on a curve that moves, but never past now.
-fn place(step: usize, shift: f32) -> f32 {
-    (step as f32 + shift).min(LAST as f32)
+/// Where a time is drawn while `now` is at the right edge, in seconds from the left
+/// one, which is `span` before: never past the right one.
+fn place(at: f64, now: f64, span: f64) -> f32 {
+    (span - (now - at)).min(span) as f32
 }
 
 /// A line of the curve as it is drawn, in percent of the scale.
 struct Line {
-    values: Vec<Option<f32>>,
+    past: Past,
+    top: f32,
     /// Its parts without a gap.
     runs: Vec<Run>,
 }
 
 impl Line {
-    fn new(values: &[Option<f32>], shift: f32, top: f32, limit: Option<f32>) -> Self {
-        let at = shift - values.len().saturating_sub(STEPS) as f32;
-        let values: Vec<_> = values.iter().map(|value| on_scale(*value, top)).collect();
-        let runs = Run::all(&values, at, limit);
-        Self { values, runs }
+    /// Of `past` as `view` shows it, where a column is `column` seconds wide.
+    fn new(past: Past, view: View, column: f64, limit: Option<f32>) -> Self {
+        #[cfg(test)]
+        tests::record_made(0);
+        // The one before the left edge says how the curve comes in there.
+        let left = view.now - past.span;
+        let blend = past.span as f32 * BLEND;
+        let strip = past.span as f32 * STRIP;
+        let from = past.points.partition_point(|of| of.at < left);
+        let points = &past.points[from.saturating_sub(1)..];
+        let value = |of: &CurvePoint| on_scale(of.value, view.top);
+        let runs = runs(points.iter().map(|of| (value(of), of.after_gap)))
+            .into_iter()
+            .map(|run| {
+                let own = points[run].iter();
+                let own: Vec<(f64, f32)> = own.filter_map(|of| Some((of.at, value(of)?))).collect();
+                let drawn = columns(&own, left, column);
+                let seen = drawn.partition_point(|of| of.at < left);
+                let line = |columns: &[Column], value: fn(&Column) -> f32| {
+                    let points = columns.iter().map(|of| ((of.at - left) as f32, value(of)));
+                    let (x, v) = points.unzip();
+                    Smooth::new(x, v)
+                };
+                let curve = line(&drawn, |of| of.mean);
+                // What only leads the line in is in no band, and warns of nothing.
+                let seen = &drawn[seen..];
+                let band = seen.iter().any(|of| of.low < of.high);
+                let band = band.then(|| (line(seen, |of| of.low), line(seen, |of| of.high)));
+                // Also where only a peak is.
+                let highest = line(seen, |of| of.high);
+                let over = limit.map_or(Vec::new(), |limit| highest.over(limit, strip));
+                Run {
+                    curve,
+                    band,
+                    over,
+                    blend,
+                }
+            })
+            .collect();
+        Self {
+            past,
+            top: view.top,
+            runs,
+        }
     }
 
-    /// The value of the step `step`.
-    fn value(&self, step: usize) -> Option<f32> {
-        let before = self.values.len().saturating_sub(STEPS);
-        self.values.get(before + step).copied().flatten()
+    /// The height of one of its points.
+    fn value(&self, point: usize) -> Option<f32> {
+        on_scale(self.past.points.get(point)?.value, self.top)
     }
 }
 
-/// A part of the curve without a gap. Steps in here count from its start.
+/// A part of the curve without a gap. Times in here are from the left edge, before
+/// which it can begin.
 struct Run {
-    start: f32,
-    values: Vec<f32>,
-    tangents: Vec<f32>,
+    curve: Smooth,
+    /// The lowest and the highest values, where the curve is their mean.
+    band: Option<(Smooth, Smooth)>,
+    /// Where it is above the limit.
     over: Vec<(f32, f32)>,
+    /// Over how many seconds the color changes beside that.
+    blend: f32,
 }
 
 /// A piece to paint: from one device pixel to another, and how far the color
@@ -627,41 +839,15 @@ struct Strip {
 }
 
 impl Run {
-    /// Of values of which the first is `at` steps from the left edge.
-    fn all(values: &[Option<f32>], at: f32, limit: Option<f32>) -> Vec<Self> {
-        #[cfg(test)]
-        tests::record_made(0);
-        runs(values)
-            .into_iter()
-            .map(|run| {
-                let start = at + run.start as f32;
-                let values: Vec<f32> = values[run].iter().flatten().copied().collect();
-                let tangents = tangents(&values);
-                let over = limit.map_or(Vec::new(), |limit| over(&values, &tangents, limit));
-                Self {
-                    start,
-                    values,
-                    tangents,
-                    over,
-                }
-            })
-            .collect()
+    fn part(&self, time: f32) -> f32 {
+        blend(time, &self.over, self.blend)
     }
 
-    fn len(&self) -> f32 {
-        (self.values.len() - 1) as f32
-    }
-
-    fn part(&self, step: f32) -> f32 {
-        blend(step, &self.over, BLEND_STEPS)
-    }
-
-    /// The height `at` steps from the left edge, if this part is there.
-    fn value(&self, at: f32) -> Option<f32> {
-        let step = at - self.start;
-        (0. ..=self.len())
-            .contains(&step)
-            .then(|| value_at(&self.values, &self.tangents, step))
+    /// The height at a time, if this part is there.
+    fn value(&self, time: f32) -> Option<f32> {
+        (self.curve.start()..=self.curve.end())
+            .contains(&time)
+            .then(|| self.curve.value(time))
     }
 
     /// Edges are whole device pixels, so that no pixel belongs to two strips
@@ -670,15 +856,15 @@ impl Run {
         #[cfg(test)]
         tests::record_made(1);
         // Only what is within the curve: a moving one reaches past its edges.
-        let from = (-self.start).max(0.);
-        let to = (LAST as f32 - self.start).min(self.len());
+        let from = self.curve.start().max(0.);
+        let to = self.curve.end().min(plot.1);
         if from >= to {
             return Vec::new();
         }
-        strips(from, to, &self.over, BLEND_STEPS, STRIP_STEPS)
+        strips(from, to, &self.over, self.blend, plot.1 * STRIP)
             .into_iter()
             .filter_map(|(from, to)| {
-                let snap = |step| window.pixel_snap(plot.x(self.start + step));
+                let snap = |time| window.pixel_snap(plot.x(time));
                 let (left, right) = (snap(from), snap(to));
                 let middle = self.part((from + to) / 2.);
                 let level = self.part(from) == middle && self.part(to) == middle;
@@ -686,7 +872,7 @@ impl Run {
                     if level {
                         middle
                     } else {
-                        self.part(plot.step(x) - self.start)
+                        self.part(plot.time(x))
                     }
                 };
                 (left < right).then(|| Strip {
@@ -699,31 +885,35 @@ impl Run {
 
     /// Adds the curve between two places to a path that is at the first one.
     fn trace(&self, plot: Plot, from: Pixels, to: Pixels, path: &mut PathBuilder) {
-        let start = plot.step(from) - self.start;
-        let end = plot.step(to) - self.start;
-        // Slopes are percent per step here and pixels per pixel there.
-        let steepness = -(plot.0.size.height / 100.) / (plot.0.size.width / LAST as f32);
-        let slope = |x| slope_at(&self.values, &self.tangents, x) * steepness;
-        let mut last = (self.point(plot, from), slope(start));
-        let between = (0..self.values.len())
-            .map(|step| step as f32)
-            .filter(|step| *step > start && *step < end)
-            .map(|step| (plot.x(self.start + step), step));
-        for (x, step) in between.chain([(to, end)]) {
-            let next = (self.point(plot, x), slope(step));
-            let third = (next.0.x - last.0.x) / 3.;
-            path.cubic_bezier_to(
-                next.0,
-                point(last.0.x + third, last.0.y + third * last.1),
-                point(next.0.x - third, next.0.y - third * next.1),
-            );
+        let (start, end) = (plot.time(from), plot.time(to));
+        // Slopes are percent per second here and pixels per pixel there.
+        let steepness = -(plot.0.size.height / 100.) / (plot.0.size.width / plot.1);
+        let slope = |time| self.curve.slope(time) * steepness;
+        let times = &self.curve.x;
+        let first = times.partition_point(|time| *time <= start);
+        let between = times[first..].iter().take_while(|time| **time < end);
+        let mut last = (self.point(plot, from), start);
+        for (x, time) in between
+            .map(|time| (plot.x(*time), *time))
+            .chain([(to, end)])
+        {
+            let next = (self.point(plot, x), time);
+            if next.0.x - last.0.x < STRAIGHT {
+                path.line_to(next.0);
+            } else {
+                let third = (next.0.x - last.0.x) / 3.;
+                path.cubic_bezier_to(
+                    next.0,
+                    point(last.0.x + third, last.0.y + third * slope(last.1)),
+                    point(next.0.x - third, next.0.y - third * slope(next.1)),
+                );
+            }
             last = next;
         }
     }
 
     fn point(&self, plot: Plot, x: Pixels) -> Point<Pixels> {
-        let step = plot.step(x) - self.start;
-        point(x, plot.y(value_at(&self.values, &self.tangents, step)))
+        point(x, plot.y(self.curve.value(plot.time(x))))
     }
 
     fn paint_fill(&self, plot: Plot, strips: &[Strip], window: &mut Window) {
@@ -741,6 +931,46 @@ impl Run {
         }
     }
 
+    fn paint_band(
+        &self,
+        plot: Plot,
+        strips: &[Strip],
+        color: impl Fn(f32) -> Rgba + Copy,
+        window: &mut Window,
+    ) {
+        let Some((low, high)) = &self.band else {
+            return;
+        };
+        let faint = |part| Rgba {
+            a: CURVE_BAND_OPACITY,
+            ..color(part)
+        };
+        for &Strip { x, part } in strips {
+            // There is none on the way in from before the left edge.
+            let (from, to) = (plot.time(x.0).max(low.start()), plot.time(x.1));
+            if from >= to {
+                continue;
+            }
+            let first = low.x.partition_point(|time| *time <= from);
+            let last = low.x.partition_point(|time| *time < to).max(first);
+            let between = low.x[first..last].iter().copied();
+            let times: Vec<f32> = [from].into_iter().chain(between).chain([to]).collect();
+            let at = |of: &Smooth, time: f32| point(plot.x(time), plot.y(of.value(time)));
+            let mut path = PathBuilder::fill();
+            path.move_to(at(high, from));
+            for time in &times[1..] {
+                path.line_to(at(high, *time));
+            }
+            for time in times.iter().rev() {
+                path.line_to(at(low, *time));
+            }
+            path.close();
+            if let Ok(path) = path.build() {
+                paint_path(path, gradient(part, (0., 1.), faint), window);
+            }
+        }
+    }
+
     fn paint_line(
         &self,
         plot: Plot,
@@ -748,18 +978,16 @@ impl Run {
         color: impl Fn(f32) -> Rgba + Copy,
         window: &mut Window,
     ) {
-        if let [value] = self.values[..] {
-            if (0. ..=LAST as f32).contains(&self.start) {
-                let at = point(plot.x(self.start), plot.y(value));
-                paint_dot(at, sizes::CURVE_LONE_DOT, color(self.part(0.)), window);
+        let (start, end) = (self.curve.start(), self.curve.end());
+        if let [value] = self.curve.v[..] {
+            if (0. ..=plot.1).contains(&start) {
+                let at = point(plot.x(start), plot.y(value));
+                paint_dot(at, sizes::CURVE_LONE_DOT, color(self.part(start)), window);
             }
             return;
         }
         let line = sizes::CURVE_LINE;
-        let ends = (
-            plot.x(self.start.max(0.)),
-            plot.x((self.start + self.len()).min(LAST as f32)),
-        );
+        let ends = (plot.x(start.max(0.)), plot.x(end.min(plot.1)));
         for &Strip { x, part } in strips {
             // A stroke ends at a right angle to itself, not at a column of
             // pixels. So each piece is longer than its strip and cut to it.
@@ -824,13 +1052,22 @@ fn paint_dot(center: Point<Pixels>, diameter: Pixels, color: Rgba, window: &mut 
     ));
 }
 
-/// Dots on the values of one step: the one under the mouse, or now. They sit on
-/// the curve as it is drawn.
-fn paint_step(plot: Plot, lines: &[Line], shown: Option<usize>, shift: f32, window: &mut Window) {
-    let step = shown.unwrap_or(LAST);
-    let at = place(step, if step == LAST { 0. } else { shift });
-    let x = plot.x(at);
-    if step != LAST {
+/// Dots on the values of what is pointed at, or on those of now, on a curve with
+/// `now` at its right edge. Those of now sit on the curve as it is drawn.
+fn paint_pointed(
+    plot: Plot,
+    lines: &[Line],
+    shown: Option<Pointing>,
+    now: f64,
+    window: &mut Window,
+) {
+    let shown = shown.filter(|shown| shown.ago > SAME);
+    let time = match (shown, lines.first()) {
+        (Some(shown), Some(line)) => place(line.past.now - shown.ago, now, line.past.span),
+        _ => plot.1,
+    };
+    let x = plot.x(time);
+    if shown.is_some() {
         let line = Bounds::from_corners(
             point(x - sizes::CURVE_POINTER / 2., plot.0.top()),
             point(x + sizes::CURVE_POINTER / 2., plot.0.bottom()),
@@ -839,20 +1076,41 @@ fn paint_step(plot: Plot, lines: &[Line], shown: Option<usize>, shift: f32, wind
     }
     // The first line lies on top, and its dot too.
     for line in lines.iter().rev() {
-        // A step without a value has no dot, whatever is drawn where it would be.
-        let Some(own) = line.value(step) else {
+        // A time without a value has no dot, whatever is drawn where it would be.
+        let own = match shown {
+            Some(shown) => shown.point.and_then(|point| line.value(point)),
+            None => on_scale(line.past.last(), line.top),
+        };
+        let Some(own) = own else {
             continue;
         };
         // A value that is new after a gap has no curve to it yet, and is shown
         // at its height at once.
-        let on_curve = line.runs.iter().find_map(|run| run.value(at));
+        let on_curve = || line.runs.iter().find_map(|run| run.value(time));
+        let height = match shown {
+            Some(_) => own,
+            None => on_curve().unwrap_or(own),
+        };
         paint_dot(
-            point(x, plot.y(on_curve.unwrap_or(own))),
+            point(x, plot.y(height)),
             sizes::CURVE_DOT,
             color::TEXT,
             window,
         );
     }
+}
+
+/// The marks that stand together: a name is of all that are so near that their dots
+/// nearly touch, `near` seconds. They are in the order of time.
+fn together(marks: &[CurveMark], near: f64) -> impl Iterator<Item = &[CurveMark]> {
+    let mut left = marks;
+    std::iter::from_fn(move || {
+        let first = left.first()?.at;
+        let count = left.partition_point(|mark| mark.at <= first + near);
+        let (group, rest) = left.split_at(count);
+        left = rest;
+        Some(group)
+    })
 }
 
 /// A name below the curve, and where it starts.
@@ -866,38 +1124,54 @@ struct Label {
 /// moves.
 #[derive(Default)]
 struct Names {
-    /// What they were shaped of: the marks, the step pointed at and the width.
-    of: Option<(Vec<CurveMark>, Option<usize>, Pixels)>,
-    /// With the step of each, the oldest first.
-    lines: Vec<(usize, ShapedLine)>,
-    /// The one of the step pointed at, which gets its place first.
+    /// What they were shaped of: the marks, which of them are pointed at, the width and
+    /// the seconds in it.
+    of: Option<(Vec<CurveMark>, Option<usize>, Pixels, f64)>,
+    /// With the time of each, the oldest first.
+    lines: Vec<(f64, ShapedLine)>,
+    /// The one of those pointed at, which gets its place first.
     first: Option<usize>,
 }
 
 impl Names {
-    /// Where the names go, of a curve whose steps are drawn `shift` right of
-    /// their places.
+    /// Where the names go, of a curve with `now` at its right edge and `span` seconds
+    /// wide. `at` is the time
+    /// that is pointed at.
     fn labels(
         &mut self,
         marks: &[CurveMark],
-        shown: Option<usize>,
-        shift: f32,
+        at: Option<f64>,
+        (now, span): (f64, f64),
         width: Pixels,
         window: &Window,
     ) -> Vec<Label> {
+        let within = span * NEAR;
+        let shown = at.and_then(|at| {
+            let away = |group: &[CurveMark]| {
+                let each = group.iter().map(|mark| (mark.at - at).abs());
+                each.fold(f64::MAX, f64::min)
+            };
+            let near = together(marks, within)
+                .enumerate()
+                .map(|(ix, of)| (ix, away(of)));
+            let nearest = near.min_by(|a, b| a.1.total_cmp(&b.1));
+            nearest
+                .filter(|(_, away)| *away <= within)
+                .map(|(ix, _)| ix)
+        });
         let is_shaped = self
             .of
             .as_ref()
-            .is_some_and(|of| of.0 == marks && of.1 == shown && of.2 == width);
+            .is_some_and(|of| (&of.0[..], of.1, of.2, of.3) == (marks, shown, width, span));
         if !is_shaped {
-            (self.lines, self.first) = shape_names(marks, shown, width, window);
-            self.of = Some((marks.to_vec(), shown, width));
+            (self.lines, self.first) = shape_names(marks, shown, within, width, window);
+            self.of = Some((marks.to_vec(), shown, width, span));
         }
         let places: Vec<(f32, f32)> = self
             .lines
             .iter()
-            .map(|(step, line)| {
-                let x = width * (place(*step, shift) / LAST as f32) - sizes::CURVE_MARK_DOT / 2.;
+            .map(|(at, line)| {
+                let x = width * (place(*at, now, span) / span as f32) - sizes::CURVE_MARK_DOT / 2.;
                 (x.into(), line.width.into())
             })
             .collect();
@@ -912,19 +1186,20 @@ impl Names {
     }
 }
 
-/// The names that fit, of `marks` in the order of time, each with its step, and
-/// which of them is that of the step `shown`. The step under the mouse shows all
-/// of its names, or as many as fit and how many more there are. A name that does
-/// not fit is shortened. The count tells that more names stand there, so its
-/// room is reserved first, even if the name alone would have fit. If the
-/// shortened name with its count does not fit, try "…" with the count, then "…"
-/// alone. If none of those lines fit, show no name.
+/// The names that fit, of `marks` in the order of time, each with its time, and which
+/// of them is that of those pointed at, the group `shown`. That one says all of its
+/// names, or as many as fit and how many more there are. A name that does not fit is
+/// shortened. The count tells that more names stand there, so its room is reserved
+/// first, even if the name alone would have fit. If the shortened name with its count
+/// does not fit, try "…" with the count, then "…" alone. If none of those lines fit,
+/// show no name.
 fn shape_names(
     marks: &[CurveMark],
     shown: Option<usize>,
+    near: f64,
     width: Pixels,
     window: &Window,
-) -> (Vec<(usize, ShapedLine)>, Option<usize>) {
+) -> (Vec<(f64, ShapedLine)>, Option<usize>) {
     let style = window.text_style();
     let shape = |text: String| {
         #[cfg(test)]
@@ -965,15 +1240,14 @@ fn shape_names(
     };
     let mut lines = Vec::new();
     let mut first = None;
-    for step in marks.chunk_by(|a, b| a.step == b.step) {
+    for (ix, group) in together(marks, near).enumerate() {
         // A line of text cannot hold a line break.
-        let mut names: Vec<String> = step
+        let mut names: Vec<String> = group
             .iter()
             .rev()
             .map(|mark| mark.label.replace(['\r', '\n'], " "))
             .collect();
-        let at = step[0].step;
-        if shown != Some(at) {
+        if shown != Some(ix) {
             names.truncate(1);
         }
         let more = |count| match names.len() - count {
@@ -986,10 +1260,10 @@ fn shape_names(
             .find(|line| line.width <= width)
             .or_else(|| shorten(&names[0], &more(1)));
         if let Some(line) = line {
-            if shown == Some(at) {
+            if shown == Some(ix) {
                 first = Some(lines.len());
             }
-            lines.push((at, line));
+            lines.push((group[group.len() - 1].at, line));
         }
     }
     (lines, first)
@@ -998,7 +1272,7 @@ fn shape_names(
 fn paint_marks(
     plot: Plot,
     marks: &[CurveMark],
-    shift: f32,
+    now: f64,
     labels: Vec<Label>,
     window: &mut Window,
     cx: &mut App,
@@ -1006,9 +1280,16 @@ fn paint_marks(
     let below = plot.0.bottom_left();
     // The dots are on the time they stand for, so the first and the last one
     // reach half over the edge, like the dot on the curve. Only names are cut.
-    for step in marks.chunk_by(|a, b| a.step == b.step) {
+    let mut last = None;
+    for mark in marks {
+        let x = plot.x(place(mark.at, now, f64::from(plot.1)));
+        // Many at one time are one dot.
+        if last.is_some_and(|last| x - last < px(1.)) {
+            continue;
+        }
+        last = Some(x);
         let center = point(
-            plot.x(place(step[0].step, shift)),
+            x,
             below.y + sizes::CURVE_MARK_DOT_TOP + sizes::CURVE_MARK_DOT / 2.,
         );
         paint_dot(center, sizes::CURVE_MARK_DOT, color::DIM, window);
@@ -1089,7 +1370,7 @@ mod tests {
         }
     }
 
-    /// Ten pixels a step.
+    /// Ten pixels a value, of sixty.
     const WIDTH: f32 = 590.;
 
     /// Everything painted in one frame.
@@ -1127,7 +1408,7 @@ mod tests {
                 if let Some(step) = pointed {
                     cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
                         .unwrap();
-                    let at = point(px(width * step as f32 / LAST as f32), px(20.));
+                    let at = point(px(width * step as f32 / 59.), px(20.));
                     VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
                         at,
                         None,
@@ -1170,9 +1451,25 @@ mod tests {
         }
     }
 
+    /// Sixty values that are now `by` values further on.
+    fn past(values: [Option<f32>; 60], by: usize) -> Past {
+        let on = by as f64 * SPAN / 59.;
+        let mut past = Past::from(values);
+        past.now += on;
+        for point in Rc::make_mut(&mut past.points) {
+            point.at += on;
+        }
+        past
+    }
+
     /// Paths and names of each frame of a curve that goes from `from` to `to`, a
-    /// step later, at these times after it was told.
-    fn paint_way(cx: &mut TestAppContext, from: Values, to: Values, times: &[u64]) -> Vec<Painted> {
+    /// value later, at these times after it was told.
+    fn paint_way(
+        cx: &mut TestAppContext,
+        from: [Option<f32>; 60],
+        to: [Option<f32>; 60],
+        times: &[u64],
+    ) -> Vec<Painted> {
         cx.update(crate::init);
         let told = std::rc::Rc::new(std::cell::Cell::new((from, 1)));
         let window = cx.open_window(size(px(800.), px(300.)), {
@@ -1180,9 +1477,9 @@ mod tests {
             move |_, _| {
                 Page(WIDTH, move || {
                     let (values, step) = told.get();
-                    usage_curve("cpu", values, Some(75.), vec![])
-                        .second(values)
-                        .moves("a", step)
+                    usage_curve("cpu", past(values, step), Some(75.), vec![])
+                        .second(past(values, step))
+                        .moves("a")
                 })
             }
         });
@@ -1242,21 +1539,16 @@ mod tests {
     #[gpui_kit::test]
     fn a_frame_makes_each_thing_once(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let told = std::rc::Rc::new(std::cell::RefCell::new((20., "가", WIDTH)));
+        let told = std::rc::Rc::new(std::cell::RefCell::new((0, "가", WIDTH)));
         let window = cx.open_window(size(px(800.), px(300.)), {
             let told = told.clone();
             move |_, _| {
                 Page(WIDTH, move || {
-                    let (value, name, _) = *told.borrow();
-                    let mut values = [Some(50.); 60];
-                    values[59] = Some(value);
-                    let marks = vec![CurveMark {
-                        step: 30,
-                        label: name.into(),
-                    }];
-                    usage_curve("cpu", values, None, marks)
-                        .second(values)
-                        .moves("a", 1)
+                    let (by, name, _) = *told.borrow();
+                    let marks = vec![mark(30, name)];
+                    usage_curve("cpu", past([Some(50.); 60], by), None, marks)
+                        .second(past([Some(50.); 60], by))
+                        .moves("a")
                 })
             }
         });
@@ -1273,7 +1565,7 @@ mod tests {
             .unwrap()
         };
         frame(cx);
-        told.borrow_mut().0 = 80.;
+        told.borrow_mut().0 = 1;
         for _ in 0..3 {
             cx.executor()
                 .advance_clock(std::time::Duration::from_millis(20));
@@ -1289,13 +1581,182 @@ mod tests {
         assert_eq!(frame(cx)[2], 0);
     }
 
+    /// As long as a curve is at `pace` seconds, with all that a server does.
+    fn busy(pace: f64) -> Past {
+        let count = (SPAN / pace) as usize;
+        let point = |ix: usize| CurvePoint {
+            at: ix as f64 * pace,
+            value: Some(30. + (ix * 7 % 23) as f32 + (ix as f32 / 40.).sin() * 25.),
+            after_gap: false,
+        };
+        Past::new(SPAN, SPAN, (0..=count).map(point))
+    }
+
+    #[gpui_kit::test]
+    fn a_curve_of_every_pace_is_painted_whole(cx: &mut TestAppContext) {
+        for pace in [0.5, 1., 2., 5.] {
+            let painted = paint(cx, move || usage_curve("cpu", busy(pace), None, vec![]));
+            // One fill and one line, from edge to edge: there is no hole. And the band
+            // of what is too close for a line.
+            let count = if pace < 0.6 { 3 } else { 2 };
+            assert_eq!(painted.paths.len(), count, "{pace}");
+            for area in &painted.paths {
+                assert!(
+                    area.left() <= px(1.) && area.right() >= px(WIDTH - 1.),
+                    "{area:?}"
+                );
+            }
+        }
+    }
+
+    /// Close together, so that one line stands for many, and far apart.
+    #[test]
+    fn what_was_before_the_left_edge_only_leads_the_line_in() {
+        for (pace, column) in [(0.5, 30.), (5., 5.)] {
+            // The left edge is at 3610, and right before it there was a peak.
+            let count = (1800. / pace) as usize;
+            let points = (0..=count + 1).map(|ix| CurvePoint {
+                at: 3610. + (ix as f64 - 1.) * pace + pace / 4.,
+                value: Some(if ix == 0 { 95. } else { 20. + (ix % 2) as f32 }),
+                after_gap: false,
+            });
+            let now = 5410. + pace / 4.;
+            let past = Past::new(now, 1800., points);
+            let view = View {
+                now: 5410.,
+                top: 100.,
+            };
+            let line = Line::new(past, view, column, Some(75.));
+            let [run] = &line.runs[..] else {
+                panic!("{} parts", line.runs.len());
+            };
+            assert!(run.over.is_empty(), "{pace}: {:?}", run.over);
+            assert!(run.curve.start() < 0. && run.curve.v[0] == 95.);
+            assert!(run.curve.v[1..].iter().all(|value| *value <= 21.));
+            assert_eq!(run.band.is_some(), pace < 1.);
+            if let Some((low, high)) = &run.band {
+                let mut all = low.v.iter().chain(&high.v);
+                assert!(all.all(|value| *value <= 21.), "{pace}: {:?}", high.v);
+            }
+        }
+    }
+
+    /// The same readings and marks, of which less is shown or more.
+    #[gpui_kit::test]
+    fn a_curve_shows_as_much_as_it_is_told_to(cx: &mut TestAppContext) {
+        for (span, names) in [
+            (120., vec!["다"]),
+            (300., vec!["나", "다"]),
+            (1800., vec!["가", "나", "다"]),
+        ] {
+            let painted = paint(cx, move || {
+                let points = (0..=360).map(|ix| CurvePoint {
+                    at: f64::from(ix) * 5.,
+                    value: Some(50.),
+                    after_gap: false,
+                });
+                let marks = [(900., "가"), (1560., "나"), (1740., "다")];
+                let mark = |(at, label): (f64, &'static str)| CurveMark {
+                    at,
+                    label: label.into(),
+                };
+                let past = Past::new(1800., span, points);
+                usage_curve("cpu", past, None, marks.map(mark).to_vec())
+            });
+            let mut seen: Vec<String> = painted.names.iter().map(|name| name.0.clone()).collect();
+            seen.sort();
+            assert_eq!(seen, names, "{span}");
+            // A minute before now is at its own place on each.
+            let last = painted.names.iter().find(|name| name.0 == "다").unwrap();
+            let x = WIDTH * (1. - 60. / span as f32);
+            assert!(
+                (f32::from(last.1.left()) - x).abs() < 6.,
+                "{span}: {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_time_is_that_of_the_nearest_reading() {
+        // Every half a second, five seconds and then a sleep of a minute.
+        let mut points: Vec<CurvePoint> = Vec::new();
+        for at in [400., 400.5, 401., 406., 411., 471., 476.] {
+            points.push(CurvePoint {
+                at,
+                value: Some(at as f32),
+                after_gap: at == 471.,
+            });
+        }
+        let past = Past::new(500., SPAN, points);
+        let at = |time: f64| {
+            let pointing = past.pointing(500. - time);
+            (500. - pointing.ago, pointing.point)
+        };
+        assert_eq!(at(400.6), (400.5, Some(1)));
+        assert_eq!(at(404.), (406., Some(3)));
+        assert_eq!(at(412.), (411., Some(4)));
+        // Where nothing is known it is the time itself.
+        assert_eq!(at(440.), (440., None));
+        assert_eq!(at(470.), (471., Some(5)));
+        assert_eq!(at(490.), (490., None));
+        assert_eq!(at(300.), (300., None));
+        for span in [120., SPAN, 1800.] {
+            assert_eq!(Past::new(5., span, []).pointing(7000.).ago, span);
+        }
+    }
+
+    #[test]
+    fn keys_go_by_ten_seconds_and_by_a_minute() {
+        let from = |key, now| walk_to(key, now, SPAN).unwrap().unwrap();
+        assert_eq!(from("left", None), 10.);
+        assert_eq!(from("left", Some(10.)), 20.);
+        // To the next whole one from where the mouse was.
+        assert_eq!(from("left", Some(187.3)), 190.);
+        assert_eq!(from("right", Some(187.3)), 180.);
+        assert_eq!(from("right", Some(190.)), 180.);
+        assert_eq!(from("right", None), 0.);
+        assert_eq!(from("pagedown", None), 60.);
+        assert_eq!(from("pageup", Some(190.)), 130.);
+        assert_eq!(from("pageup", Some(30.)), 0.);
+        assert_eq!(from("pagedown", Some(290.)), SPAN);
+        assert_eq!((from("home", None), from("end", Some(9.))), (SPAN, 0.));
+        assert_eq!(walk_to("home", None, 120.), Some(Some(120.)));
+        assert_eq!(walk_to("pagedown", Some(90.), 120.), Some(Some(120.)));
+        // From where it is shown, when it was further back than there is now.
+        assert_eq!(walk_to("right", Some(1800.), 120.), Some(Some(110.)));
+        assert_eq!(walk_to("pageup", Some(1800.), 120.), Some(Some(60.)));
+        assert_eq!(walk_to("escape", Some(3.), SPAN), Some(None));
+        let none = |key| walk_to(key, None, SPAN);
+        assert_eq!((none("escape"), none("a")), (None, None));
+    }
+
+    /// No glide lasts longer than half of the time until the next reading.
+    #[test]
+    fn a_glide_is_no_longer_than_half_the_pace() {
+        for (pace, millis) in [(0.5, 250), (1., 500), (5., 600)] {
+            let mut motion = Motion::default();
+            let start = Instant::now();
+            let tell = |motion: &mut Motion, now: f64, at| {
+                let view = View { now, top: 100. };
+                motion.tell(view, "a".into(), false, |_, _| true, at);
+            };
+            tell(&mut motion, 100., start);
+            assert_eq!(motion.at(start).now, 100.);
+            tell(&mut motion, 100. + pace, start);
+            assert_eq!(motion.at(start).now, 100.);
+            let end = start + Duration::from_millis(millis);
+            assert!(motion.at(end - Duration::from_millis(100)).now < 100. + pace);
+            assert_eq!(motion.at(end).now, 100. + pace);
+        }
+    }
+
     const LONG: &str = "아주아주 긴 이름을 가진 사람이 접속해서 이름이 그래프보다 훨씬 더 \
         길어졌습니다. 이 글은 한 줄에 다 들어가지 않으므로 뒤를 잘라서 보여줘야 합니다. \
         그러지 않으면 옆에 있는 다른 카드를 덮어 버리고, 그 카드의 숫자를 읽을 수 없게 됩니다.";
 
     fn mark(step: usize, label: &'static str) -> CurveMark {
         CurveMark {
-            step,
+            at: step as f64 * SPAN / 59.,
             label: label.into(),
         }
     }

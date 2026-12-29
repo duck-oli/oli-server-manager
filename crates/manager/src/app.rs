@@ -82,7 +82,7 @@ use crate::{
     open::Place,
     pages::{
         add_server::{AddForm, Listed as FolderListed, Mode},
-        object,
+        home, object,
         settings::SettingsDemo,
     },
     shell::Shell,
@@ -264,7 +264,7 @@ impl ServerView {
         // the server. What is of a later run than the state knows of stays.
         let is_old = |newest| self.told.history_run < newest;
         if self.newest.is_some_and(is_old) {
-            self.overview.history = Overview::default().history;
+            self.overview.history = Arc::default();
             self.overview.marks.clear();
         }
     }
@@ -781,6 +781,12 @@ impl AppModel {
 
     pub fn settings(&self) -> Option<&AppSettings> {
         self.settings.as_ref()
+    }
+
+    /// How far back the curves reach, by the pace that is chosen.
+    pub fn span(&self) -> Duration {
+        let pace = self.settings.as_ref().map(|settings| settings.look_pace);
+        pace.unwrap_or_default().span()
     }
 
     pub fn folded(&self) -> bool {
@@ -1593,6 +1599,7 @@ impl AppModel {
                     self.hidden = true;
                     // The next window is not the minimized one.
                     self.minimized = false;
+                    self.tell_what_is_seen();
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
@@ -2215,8 +2222,17 @@ impl AppModel {
         item
     }
 
+    /// Tells the backend which server the user sees now: none while the window is
+    /// minimized or in the notification area. One behind another window counts as
+    /// seen.
+    fn tell_what_is_seen(&self) {
+        let seen = !self.hidden && !self.minimized && self.page.of_a_server();
+        let id = self.selected().filter(|item| seen && item.view().is_some());
+        self.backend.sees(id.map(|item| item.id.as_str()));
+    }
+
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
-        // No one sees it while there is no window, and it is read less often then.
+        self.tell_what_is_seen();
         if self.hidden {
             self.overview = None;
             self.home_overviews.clear();
@@ -2277,17 +2293,21 @@ impl AppModel {
             loop {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
-                    // Readings come as often as every second. What a page does not
+                    // Readings come as often as twice a second. What a page does not
                     // show, or shows already, is no reason to draw anything anew.
-                    let shows = matches!(
-                        model.page,
-                        Page::Overview | Page::Performance | Page::Users | Page::Home
-                    );
+                    let page = model.page;
                     if let Some(view) = model.view_of(&of) {
                         let before = view.overview.clone();
                         view.told = now;
                         view.show_told();
-                        if shows && view.overview != before {
+                        let now = &view.overview;
+                        let is_new = match page {
+                            Page::Overview | Page::Performance => *now != before,
+                            Page::Users => now.players != before.players,
+                            Page::Home => home::shown_of(now) != home::shown_of(&before),
+                            _ => false,
+                        };
+                        if is_new {
                             cx.notify();
                         }
                     }

@@ -30,7 +30,7 @@ pub use controls::{
     with_margin_scrollbar, with_scrollbar,
 };
 pub use controls::{focus_mark, focus_mark_within, keyed_focus, tip};
-pub use curve::{BLEND_STEPS, FULL_AT, WARN_AT};
+pub use curve::{BLEND, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use motion::{
@@ -46,7 +46,7 @@ pub use ring::{RingArc, RingState, progress_ring, ring_arc, spinner, turning};
 pub use title_bar::{
     WindowButtons, WindowState, title_bar, title_bar_in, title_bar_with_actions, window_options,
 };
-pub use usage_curve::{CurveMark, Scale, usage_curve};
+pub use usage_curve::{CurveMark, CurvePoint, Past, Pointing, Scale, recent, usage_curve};
 pub use words::whole_words;
 
 /// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
