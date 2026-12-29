@@ -503,6 +503,7 @@ pub const VARIANTS: &[&str] = &[
     "home",
     "ready",
     "set",
+    "set-long",
     "app",
     "login",
     "browser",
@@ -565,6 +566,7 @@ pub const VARIANTS: &[&str] = &[
     "mine-only",
     "mine-many",
     "mine-crash",
+    "listing",
     "find",
     "find-adding",
     "find-none",
@@ -687,6 +689,12 @@ fn of_variant(variant: &str) -> Shown {
             of(it).mine = my_mods();
             failed(it, Failed::Crash);
         }
+        "set-long" => {
+            let folder = r"D:\게임\마인크래프트\오래된 것과 새 것 모두\친구들과 함께 하는 서버\2026년 겨울에 새로 시작한 것\모드 실험실의 게임 폴더";
+            of(it).own.folder = Some(folder.into());
+        }
+        // The list of the server is still to come.
+        "listing" => (of(it).pack, of(it).files) = (None, Files::Unknown),
         "find-adding" => {
             of(it).mine = my_mods();
             of(it).adding = Some("xaeros-minimap".into());
@@ -750,7 +758,7 @@ impl Demo {
                 launcher.open(Page::Home, cx);
             }
             "app" | "app-out" | "updated" => launcher.open(Page::Settings, cx),
-            "set" => launcher.choose(Tab::Settings, cx),
+            "set" | "set-long" => launcher.choose(Tab::Settings, cx),
             "quit" => launcher.quit_requested(cx),
             "find" | "find-adding" | "find-none" | "find-fail" | "find-down" => {
                 launcher.ask_to_find(Find::Modrinth);
@@ -1051,6 +1059,7 @@ mod tests {
             let elsewhere = [
                 "home",
                 "set",
+                "set-long",
                 "app",
                 "app-out",
                 "quit",
@@ -1068,6 +1077,7 @@ mod tests {
                 "mine-off",
                 "mine-only",
                 "mine-many",
+                "listing",
             ];
             !elsewhere.contains(variant) && !variant.starts_with("find")
         };

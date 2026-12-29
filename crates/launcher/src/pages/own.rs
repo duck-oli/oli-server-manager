@@ -5,8 +5,9 @@ use std::path::Path;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    IntoElement, ParentElement as _, PathPromptOptions, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_core::run::split_args;
 use mcsm_ui::{
@@ -16,13 +17,14 @@ use mcsm_ui::{
     fields::InputEvent,
     reveal, reveal_drawn, slider, text_input, toast,
     tokens::{FONT_MONO, StyledText as _, TextStyle, color, size, text},
-    with_scrollbar,
+    whole_words, with_scrollbar,
 };
 
 use crate::{
     app::{Page, Tab},
     desk::Moved,
     line::with,
+    pages::contents::{waiting, waits},
     parts::{caption, cut, said, setting},
     rail::key,
     shell::Shell,
@@ -330,7 +332,7 @@ impl Shell {
         };
         let path = div()
             .text_color(color::DIM)
-            .child(cut("game-folder", folder, PATH, false));
+            .child(cut("game-folder", folder, PATH, false).at_its_front());
         // Of each server its own, so that none closes on another.
         let of_it = |what: &str| SharedString::from(format!("{what}-{}", key(id)));
         let below = [
@@ -363,14 +365,21 @@ impl Shell {
                     .child(folder)
                     .child(take_out),
             );
-        with_scrollbar(
+        let rows = with_scrollbar(
             rows,
             "own-settings-bar",
             &self.server.settings.scroll,
             gpui_kit::Pixels::ZERO,
         )
-        .flex_shrink(1.)
-        .into_any_element()
+        .flex_shrink(1.);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(rows)
+            .when(waits(shown, id), |this| this.child(waiting()))
+            .into_any_element()
     }
 
     fn pick_folder(&mut self, id: &Id, cx: &mut Context<Self>) {
@@ -400,27 +409,40 @@ impl Shell {
     fn ask_to_take_out(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.shown(cx).name(id).to_string();
         // The one that is asked about, whichever it is once it is answered.
-        let folder = self.shown(cx).of.get(id).map(|of| of.folder.clone());
+        let of = self.shown(cx).of.get(id);
+        let folder = of.map(|of| of.folder.clone());
+        let path: SharedString = of.map(shown_folder).unwrap_or_default().into();
         let bin = cx.new(|_| false);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
         dialog(format!("'{name}' 서버를 뺄까요?"))
             .body(move |_, cx| {
                 let ticked = ticked.clone();
-                checkbox(
-                    "folder-to-bin",
-                    "게임 폴더도 휴지통으로 보내기",
-                    *ticked.read(cx),
-                )
-                .on_change(move |on, window, cx| {
-                    ticked.update(cx, |bin, _| *bin = on);
-                    window.refresh();
-                })
+                let goes = *ticked.read(cx);
+                let check = checkbox("folder-to-bin", "게임 폴더도 휴지통으로 보내기", goes)
+                    .on_change(move |on, window, cx| {
+                        ticked.update(cx, |bin, _| *bin = on);
+                        window.refresh();
+                    });
+                // Whole, over as many lines as it takes: it is what goes.
+                let path = goes.then(|| path.clone());
+                let path = reveal("take-out-folder-room", path, |path, _, _| {
+                    div()
+                        .id("take-out-folder")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(path.clone())
+                        .pt(size::CONTROL_GAP)
+                        .text(PATH)
+                        .text_color(color::DIM)
+                        .child(whole_words(path))
+                });
+                div().child(check).child(path)
             })
             .live_action(
                 move |cx| {
                     let word = match *word.read(cx) {
-                        true => "서버 빼고 폴더 보내기",
+                        true => "빼고 휴지통으로 보내기",
                         false => "빼기",
                     };
                     (word.into(), true)

@@ -1,9 +1,12 @@
 //! Small parts that more than one page of the window has.
 
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
 use gpui_kit::{
-    App, Div, ElementId, FontFeatures, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, RenderOnce, Rgba, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, TextOverflow, TextRun, Window, anchored, canvas, deferred, div, font,
+    App, Div, ElementId, Entity, FontFeatures, InteractiveElement as _, IntoElement, LineLayout,
+    ParentElement as _, Pixels, RenderOnce, Rgba, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, TextOverflow, TextRun,
+    Window, anchored, base::ElementExt as _, canvas, deferred, div, font,
     prelude::FluentBuilder as _, px,
 };
 use mcsm_link::State;
@@ -144,6 +147,105 @@ pub(crate) fn caption(what: impl IntoElement) -> Div {
     div().text(text::CAPTION).text_color(color::DIM).child(what)
 }
 
+/// Said in the middle of a place that is empty.
+pub(crate) fn nothing_here(id: &'static str, words: impl Into<SharedString>) -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(size::DIALOG_PAD)
+        .child(div().text(text::SERVER_NAME).child(said(id, words)))
+}
+
+/// How much room there is for a name that something stands beside, once it was laid out.
+pub(crate) type Room = Entity<Option<Pixels>>;
+
+pub(crate) fn room(id: &'static str, window: &mut Window, cx: &mut App) -> Room {
+    window.use_keyed_state(id, cx, |_, _| None)
+}
+
+/// `name`, a [`Cut::within`] of `room`, with `end` right after it, in all the width there is.
+pub(crate) fn beside(
+    room: &Room,
+    gap: Pixels,
+    name: impl IntoElement,
+    end: impl IntoElement,
+) -> Div {
+    let taken = Rc::new(Cell::new(Pixels::ZERO));
+    let (takes, room) = (taken.clone(), room.clone());
+    let end = div().flex_none().child(end);
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(gap)
+        .child(name)
+        .child(end.on_prepaint(move |bounds, _, _| takes.set(bounds.size.width)))
+        // Laid out after the end.
+        .on_prepaint(move |bounds, _, cx| {
+            let now = (bounds.size.width - taken.get() - gap).max(Pixels::ZERO);
+            let was = *room.read(cx);
+            if was.is_none_or(|was| (was - now).abs() > px(0.5)) {
+                // The next frame shows it: none is asked for while one is drawn.
+                cx.defer(move |cx| {
+                    room.update(cx, |room, cx| {
+                        *room = Some(now);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+}
+
+/// `text` in one line of this style.
+fn laid_out(text: &str, style: TextStyle, window: &Window) -> Arc<LineLayout> {
+    let mut face = font(style.family);
+    face.weight = style.weight;
+    face.features = FontFeatures::default();
+    let run = TextRun {
+        len: text.len(),
+        font: face,
+        color: color::TEXT.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let system = window.text_system();
+    system.layout_line(text, style.size, &[run], None)
+}
+
+/// As much of the beginning of `text` as there is room for with `end` after it, or all of it.
+fn shortened(
+    text: &SharedString,
+    end: &str,
+    style: TextStyle,
+    room: Pixels,
+    window: &Window,
+) -> SharedString {
+    let whole = laid_out(text, style, window);
+    if whole.width <= room + px(0.5) {
+        return text.clone();
+    }
+    let left = room - laid_out(end, style, window).width;
+    let mut at = match left > Pixels::ZERO {
+        true => whole.index_for_x(left).unwrap_or(text.len()),
+        false => 0,
+    };
+    loop {
+        at = text.floor_char_boundary(at);
+        let part = format!("{}{end}", text[..at].trim_end());
+        if at == 0 || laid_out(&part, style, window).width <= room {
+            return part.into();
+        }
+        at -= 1;
+    }
+}
+
 /// What hears whether a name is cut.
 type OnCut = Box<dyn Fn(bool, &mut App)>;
 
@@ -157,6 +259,8 @@ pub(crate) struct Cut {
     focused: bool,
     whole: Option<SharedString>,
     end: &'static str,
+    at_front: bool,
+    room: Option<Pixels>,
     on_cut: Option<OnCut>,
 }
 
@@ -173,6 +277,8 @@ pub(crate) fn cut(
         focused,
         whole: None,
         end: "…",
+        at_front: false,
+        room: None,
         on_cut: None,
     }
 }
@@ -191,6 +297,19 @@ impl Cut {
         self
     }
 
+    /// Its beginning is left out, as of a path, whose end tells more.
+    pub(crate) fn at_its_front(mut self) -> Cut {
+        self.at_front = true;
+        self
+    }
+
+    /// It takes only the width of what is drawn of it in this room, so that what is
+    /// [`beside`] it stands near.
+    pub(crate) fn within(mut self, room: &Room, cx: &App) -> Cut {
+        self.room = *room.read(cx);
+        self
+    }
+
     /// Hears whether there is no room for all of it, once that is another than before.
     pub(crate) fn on_cut(mut self, heard: impl Fn(bool, &mut App) + 'static) -> Cut {
         self.on_cut = Some(Box::new(heard));
@@ -206,21 +325,7 @@ impl RenderOnce for Cut {
         // Only the layout knows how much room there is.
         let measured = canvas(
             move |bounds, window, cx| {
-                let mut face = font(style.family);
-                face.weight = style.weight;
-                face.features = FontFeatures::default();
-                let run = TextRun {
-                    len: text.len(),
-                    font: face,
-                    color: color::TEXT.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window
-                    .text_system()
-                    .layout_line(&text, style.size, &[run], None);
-                let now = line.width > bounds.size.width + px(0.5);
+                let now = laid_out(&text, style, window).width > bounds.size.width + px(0.5);
                 if *state.read(cx) != now {
                     // The next frame shows it: none is asked for while one is drawn.
                     cx.defer(move |cx| {
@@ -261,6 +366,14 @@ impl RenderOnce for Cut {
                 .top_full()
                 .child(deferred(over).with_priority(1))
         });
+        let drawn = match self.room {
+            Some(room) => shortened(&self.text, self.end, self.style, room, window),
+            None => self.text.clone(),
+        };
+        let left_out = match self.at_front {
+            true => TextOverflow::TruncateStart(self.end.into()),
+            false => TextOverflow::Truncate(self.end.into()),
+        };
         let is_part = self.whole.is_some();
         let name = self.whole.unwrap_or_else(|| self.text.clone());
         div()
@@ -277,11 +390,11 @@ impl RenderOnce for Cut {
                     .relative()
                     .min_w_0()
                     .truncate()
-                    .text_overflow(TextOverflow::Truncate(self.end.into()))
+                    .text_overflow(left_out)
                     .when(is_cut, |this| {
                         this.tooltip(move |window, cx| tip(name.clone(), window, cx))
                     })
-                    .child(self.text)
+                    .child(drawn)
                     .child(measured),
             )
             .children(whole)

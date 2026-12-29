@@ -1,6 +1,6 @@
-//! What there is of a kind: first what the server has, what the owner sends before all
-//! else, and where the game may be without it with a switch. Then what the friend put in,
-//! which can be turned off all at once.
+//! What there is of a kind: first what the friend put in, which can be turned off all at
+//! once. Then what the server has, what the owner sends before all else, and where the game
+//! may be without it with a switch.
 
 use std::{cell::Cell, collections::HashSet, rc::Rc};
 
@@ -20,11 +20,12 @@ use mcsm_ui::{
 };
 
 use crate::{
+    backend::Reach,
     fit::{self, Ask},
     line::with,
     own::Mine,
     pages::{find::section, server::name_of},
-    parts::{cut, said, tile},
+    parts::{cut, nothing_here, said, tile},
     shell::Shell,
     shown::{Files, Id, Shown},
 };
@@ -35,6 +36,8 @@ pub(crate) struct Contents {
     cursor: usize,
     /// The list that is of.
     of: Option<(Id, Place)>,
+    /// The lines it had last, and where they were.
+    was: Option<(Vec<Line>, Places)>,
     scroll: ScrollHandle,
     /// Below the button of the menu of the line the keyboard stands at.
     below: Below,
@@ -49,11 +52,47 @@ impl Contents {
             focus: cx.focus_handle(),
             cursor: 0,
             of: None,
+            was: None,
             scroll: ScrollHandle::new(),
             below: Rc::default(),
         }
     }
+
+    /// Keeps the lines that are read, and the one of the keyboard, where they are when others
+    /// come or go. A line that went leaves its place to the next. A list at its top stays
+    /// there.
+    fn keep_place(&mut self, rows: &[Row], places: Places, has_focus: bool) {
+        let now: Vec<Line> = rows.iter().map(Row::line).collect();
+        let Some((was, stood)) = self.was.replace((now, places)) else {
+            return;
+        };
+        let now = self.was.as_ref().map_or(&[][..], |(now, _)| now);
+        if was == now {
+            return;
+        }
+        // Of the line `at` before, or of the next that is still there: both places.
+        let goes_on = |at: usize| {
+            let mut left = was.iter().enumerate().skip(at);
+            left.find_map(|(at, line)| Some((at, now.iter().position(|one| one == line)?)))
+        };
+        if (self.cursor > 0 || has_focus)
+            && let Some((_, to)) = goes_on(self.cursor)
+        {
+            self.cursor = to;
+        }
+        let mut offset = self.scroll.offset();
+        let first = (0..was.len()).find(|at| stood.top(*at) + size::CONTENT_ROW > -offset.y);
+        if offset.y < Pixels::ZERO
+            && let Some((from, to)) = first.and_then(goes_on)
+        {
+            offset.y = (offset.y + stood.top(from) - places.top(to)).min(Pixels::ZERO);
+            self.scroll.set_offset(offset);
+        }
+    }
 }
+
+/// What a line is told from the others by: whether it is the friend's own, and its key.
+type Line = (bool, String);
 
 /// A line of the list.
 struct Row {
@@ -72,6 +111,27 @@ struct Row {
     on: Option<bool>,
     /// What the friend put in.
     mine: Option<Mine>,
+}
+
+impl Row {
+    fn line(&self) -> Line {
+        (self.mine.is_some(), self.key.clone())
+    }
+}
+
+/// Whether the list of the server is still to come: its manager is reached, and nothing went
+/// wrong.
+pub(crate) fn waits(shown: &Shown, id: &Id) -> bool {
+    let of = shown.of.get(id);
+    let is_reached = shown
+        .find(id)
+        .is_some_and(|(manager, _)| matches!(manager.reach, Reach::There { .. }));
+    is_reached && of.is_none_or(|of| of.pack.is_none() && matches!(of.files, Files::Unknown))
+}
+
+/// Said in place of what is still to come.
+pub(crate) fn waiting() -> Div {
+    nothing_here("contents-wait", "파일을 확인하는 중")
 }
 
 /// `None` while the list of the server is not known.
@@ -145,54 +205,43 @@ fn rows(shown: &Shown, id: &Id, place: Place) -> Option<Vec<Row>> {
             mine: None,
         }
     });
-    Some(rows.chain(mine).collect())
+    Some(mine.into_iter().chain(rows).collect())
 }
 
 /// How high all of a list is, and where each of its lines begins. Only those that are
 /// seen are drawn.
 #[derive(Clone, Copy)]
 struct Places {
-    servers: usize,
     own: usize,
+    servers: usize,
 }
 
 impl Places {
     fn of(rows: &[Row]) -> Places {
         let own = rows.iter().filter(|row| row.mine.is_some()).count();
         Places {
-            servers: rows.len() - own,
             own,
+            servers: rows.len() - own,
         }
     }
 
-    fn above_servers(self) -> Pixels {
-        match self.servers {
-            0 => Pixels::ZERO,
-            _ => size::LAUNCHER_GROUP,
-        }
-    }
-
-    /// Where the words over the friend's own begin.
+    /// Where the words over what the server has begin.
     fn group(self) -> Pixels {
-        let above = match self.servers {
+        match self.own {
             0 => Pixels::ZERO,
-            _ => size::LAUNCHER_GROUP_ABOVE,
-        };
-        self.above_servers() + size::CONTENT_ROW * self.servers as f32 + above
+            _ => self.top(self.own - 1) + size::CONTENT_ROW + size::LAUNCHER_GROUP_ABOVE,
+        }
     }
 
     fn top(self, at: usize) -> Pixels {
-        match at.checked_sub(self.servers) {
-            None => self.above_servers() + size::CONTENT_ROW * at as f32,
-            Some(at) => self.group() + size::LAUNCHER_GROUP_OWN + size::CONTENT_ROW * at as f32,
+        match at.checked_sub(self.own) {
+            None => size::LAUNCHER_GROUP_OWN + size::CONTENT_ROW * at as f32,
+            Some(at) => self.group() + size::LAUNCHER_GROUP + size::CONTENT_ROW * at as f32,
         }
     }
 
     fn high(self) -> Pixels {
-        match self.own {
-            0 => self.above_servers() + size::CONTENT_ROW * self.servers as f32,
-            _ => self.top(self.servers + self.own),
-        }
+        self.top(self.own + self.servers - 1) + size::CONTENT_ROW
     }
 
     /// Those that lie between these two heights.
@@ -246,27 +295,28 @@ impl Shell {
         if self.server.contents.of != list {
             self.server.contents.of = list;
             self.server.contents.cursor = 0;
+            self.server.contents.was = None;
             self.server.contents.scroll = ScrollHandle::new();
         }
         let name = name_of(place);
         let Some(rows) = rows(self.shown(cx), id, place) else {
-            return div().into_any_element();
+            self.server.contents.was = None;
+            return match waits(self.shown(cx), id) {
+                true => waiting().into_any_element(),
+                false => div().into_any_element(),
+            };
         };
         let count = rows.len();
         if count == 0 {
-            return div()
-                .flex()
-                .justify_center()
-                .py(size::FOUND_NONE_PAD_Y)
-                .text_color(color::DIM)
-                .child(said(
-                    "contents-none",
-                    format!("{} 없습니다", with(name, "이", "가")),
-                ))
-                .into_any_element();
+            self.server.contents.was = None;
+            let words = format!("{} 없습니다", with(name, "이", "가"));
+            return nothing_here("contents-none", words).into_any_element();
         }
-        self.server.contents.cursor = self.server.contents.cursor.min(count - 1);
         let places = Places::of(&rows);
+        let has_focus = self.server.contents.focus.contains_focused(window, cx);
+        let list = &mut self.server.contents;
+        list.keep_place(&rows, places, has_focus);
+        list.cursor = list.cursor.min(count - 1);
         let scroll = self.server.contents.scroll.clone();
         // Until it was laid out once, what the largest window shows.
         let seen = match scroll.bounds().size.height {
@@ -300,19 +350,16 @@ impl Shell {
             .flex_none()
             .w_full()
             .h(places.high())
-            .when(places.servers > 0, |this| {
-                this.child(
-                    group(size::LAUNCHER_GROUP)
-                        .top_0()
-                        .child(said("contents-of-server", "서버")),
-                )
-            })
             .when(places.own > 0, |this| {
                 let (launcher, id) = (self.launcher.clone(), id.clone());
+                let words = match all_off {
+                    true => "내가 넣은 것, 모두 꺼짐",
+                    false => "내가 넣은 것",
+                };
                 this.child(
                     group(size::LAUNCHER_GROUP_OWN)
-                        .top(places.group())
-                        .child(div().flex_1().child(said("contents-own", "내가 넣은 것")))
+                        .top_0()
+                        .child(div().flex_1().child(said("contents-own", words)))
                         .child(
                             switch("contents-all", "내가 넣은 것 모두 켜기", !all_off).on_change(
                                 move |on, _, cx| {
@@ -320,6 +367,13 @@ impl Shell {
                                 },
                             ),
                         ),
+                )
+            })
+            .when(places.servers > 0, |this| {
+                this.child(
+                    group(size::LAUNCHER_GROUP)
+                        .top(places.group())
+                        .child(said("contents-of-server", "서버")),
                 )
             })
             .children(lines);
@@ -344,13 +398,18 @@ impl Shell {
                 shell.contents_key(event, places, window, cx);
             }))
             .child(all);
-        let list = with_scrollbar(list, "contents-bar", &scroll, Pixels::ZERO);
-        card()
+        let area = card()
             .flex()
             .flex_col()
+            .size_full()
             .min_h_0()
             .p(size::FILE_LIST_PAD)
-            .child(list.h(places.high()).flex_shrink(1.))
+            // The scroll bar has its place beside the lines.
+            .pr(size::BAR_ROOM)
+            .child(list);
+        with_scrollbar(area, "contents-bar", &scroll, size::FILE_LIST_PAD)
+            .h(places.high() + size::FILE_LIST_PAD * 2.)
+            .flex_shrink(1.)
             .into_any_element()
     }
 
@@ -378,15 +437,15 @@ impl Shell {
             on,
             mine,
         } = row;
-        // It is off as long as all are, and says still what it is in itself.
+        // It is off as long as all are. What it is in itself is kept, and comes back.
         let rests = mine.is_some() && all_off;
+        let on = on.map(|on| on && !rests);
         let is_bad = mine.as_ref().is_some_and(|one| one.bad.is_some());
         let dimmed = match on {
-            Some(true) if !rests => 1.,
-            Some(_) => tokens::OFF_OPACITY,
-            None => 1.,
+            Some(false) => tokens::OFF_OPACITY,
+            Some(true) | None => 1.,
         };
-        let ground = color::SERVER_TILES[at % color::SERVER_TILES.len()];
+        let ground = color::tile_of(&title);
         let is_on = match on {
             Some(true) => ", 켜짐",
             Some(false) => ", 꺼짐",
@@ -570,14 +629,14 @@ impl Shell {
         let (top, seen) = (places.top(list.cursor), list.scroll.bounds().size.height);
         let above = match list.cursor {
             0 => top,
-            at if at == places.servers => size::LAUNCHER_GROUP_OWN,
+            at if at == places.own => size::LAUNCHER_GROUP,
             _ => Pixels::ZERO,
         };
         let mut offset = list.scroll.offset();
         offset.y = offset
             .y
-            .max(seen - top - size::CONTENT_ROW)
-            .min(above - top);
+            .min(seen - top - size::CONTENT_ROW)
+            .max(above - top);
         list.scroll.set_offset(offset);
         cx.stop_propagation();
         cx.notify();

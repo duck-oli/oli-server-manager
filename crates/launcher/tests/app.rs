@@ -37,6 +37,8 @@ use mcsm_ui::{
 };
 use tokio::sync::watch;
 
+#[path = "app/looks.rs"]
+mod looks;
 #[path = "app/motion.rs"]
 mod motion;
 
@@ -559,7 +561,7 @@ fn from_eight_servers_on_home_can_be_searched(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "겨울 서버 1기 열기"));
     assert!(!run.shows(cx, "모드 실험실 플레이"));
     run.input(cx, "zz");
-    assert!(run.shows(cx, "맞는 서버가 없습니다"));
+    assert!(run.shows(cx, "찾는 서버가 없습니다"));
     run.press(cx, "escape");
     assert!(run.shows(cx, "모드 실험실 플레이"));
     run.click(cx, "켜짐");
@@ -971,28 +973,28 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             "'참나무 마을'에서 게임 중",
             "게임 중",
             false,
-            &["서버 열기"],
+            &["참나무 마을 서버 열기"],
         ),
         (
             "elsewhere-down",
             "'참나무 마을' 받는 중",
             "받는 중",
             false,
-            &["서버 열기"],
+            &["참나무 마을 서버 열기"],
         ),
         (
             "elsewhere-check",
             "'참나무 마을' 확인 중",
             "확인하는 중",
             false,
-            &["서버 열기"],
+            &["참나무 마을 서버 열기"],
         ),
         (
             "elsewhere-start",
             "'참나무 마을' 게임 켜는 중",
             "켜는 중",
             false,
-            &["서버 열기"],
+            &["참나무 마을 서버 열기"],
         ),
         (
             "crash",
@@ -1133,7 +1135,7 @@ fn the_keyboard_presses_the_big_button_and_stays_on_it(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn what_another_server_does_leads_there(cx: &mut TestAppContext) {
     let run = launch(cx, "elsewhere-down");
-    run.click(cx, "서버 열기");
+    run.click(cx, "참나무 마을 서버 열기");
     assert_eq!(run.page(cx), Page::Server(id("oak")));
     assert!(run.shows(cx, "228 / 598 MB"));
 }
@@ -1360,7 +1362,7 @@ fn a_server_goes_with_its_folder_only_by_a_button_that_says_so(cx: &mut TestAppC
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().folder = "X:/new".into();
     });
-    run.click(cx, "서버 빼고 폴더 보내기");
+    run.click(cx, "빼고 휴지통으로 보내기");
     assert_eq!(run.asked(), ["take out lab 01010101-lab"]);
     assert!(run.shows(cx, "게임 폴더를 휴지통으로 보냈습니다"));
     assert!(!run.shows(cx, "되돌리기"));
@@ -1487,7 +1489,7 @@ fn what_came_is_told_until_it_was_seen(cx: &mut TestAppContext) {
     run.press(cx, "escape");
     assert!(!run.shows(cx, "다운로드 완료"));
     run.click_id(cx, "downloads");
-    assert!(run.shows(cx, "받는 것이 없습니다"));
+    assert!(run.shows(cx, "받는 파일이 없습니다"));
 }
 
 #[gpui_kit::test]
@@ -1986,13 +1988,13 @@ fn describes(run: &Run, cx: &mut TestAppContext, text: &str) -> bool {
 }
 
 #[gpui_kit::test]
-fn ones_own_stands_below_what_the_server_has_and_says_why_it_is_off(cx: &mut TestAppContext) {
+fn ones_own_stands_above_what_the_server_has_and_says_why_it_is_off(cx: &mut TestAppContext) {
     let run = launch(cx, "mine");
     run.resize(cx, 1100., 1400.);
     let names = run.names(cx);
     let at = |name: &str| names.iter().position(|one| one == name).expect(name);
-    assert!(at("Mod Menu") < at("미니맵.jar"));
-    assert!(at("서버") < at("내가 넣은 것"));
+    assert!(at("미니맵.jar") < at("Mod Menu"));
+    assert!(at("내가 넣은 것") < at("서버"));
     for reason in [
         "Forge용이라 쓸 수 없습니다",
         "서버에 이미 있습니다",
@@ -2015,8 +2017,7 @@ fn one_switch_turns_all_of_ones_own_off_and_none_of_the_servers(cx: &mut TestApp
     assert_eq!(run.asked(), ["turn all Mod false"]);
     assert!(run.disabled(cx, "미니맵.jar 켜기"));
     assert!(!run.disabled(cx, "Mod Menu 켜기"));
-    // Each says still what it is in itself.
-    assert!(describes(&run, cx, "25.2, 직접 넣음, 켜짐"));
+    assert!(describes(&run, cx, "25.2, 직접 넣음, 꺼짐"));
     run.click(cx, "내가 넣은 것 모두 켜기");
     assert_eq!(run.asked(), ["turn all Mod true"]);
     assert!(!run.disabled(cx, "미니맵.jar 켜기"));
@@ -2049,7 +2050,7 @@ fn the_keyboard_opens_the_menu_of_a_file(cx: &mut TestAppContext) {
             break;
         }
     }
-    run.press(cx, "end");
+    run.press(cx, "home");
     run.press(cx, "shift-f10");
     assert!(run.shows(cx, "빼기"), "{:?}", run.names(cx));
 }
@@ -2063,7 +2064,7 @@ fn of_a_long_list_only_what_is_seen_is_drawn(cx: &mut TestAppContext) {
         (servers.count(), own.count())
     };
     let (servers, own) = lines(&run.names(cx));
-    assert!(servers > 0 && servers < 60 && own == 0, "{servers} {own}");
+    assert!(own > 3 && own < 60 && servers == 0, "{servers} {own}");
     for _ in 0..16 {
         run.press(cx, "tab");
         if run.has_focus(cx, "모드 목록") {
@@ -2072,7 +2073,7 @@ fn of_a_long_list_only_what_is_seen_is_drawn(cx: &mut TestAppContext) {
     }
     run.press(cx, "end");
     let (servers, own) = lines(&run.names(cx));
-    assert!(own > 3 && own < 30 && servers == 0, "{servers} {own}");
+    assert!(servers > 3 && servers < 30 && own == 0, "{servers} {own}");
 }
 
 #[gpui_kit::test]

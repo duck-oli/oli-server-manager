@@ -18,13 +18,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 impl Shell {
     pub(crate) fn settings_page(&self, arrived: f32, cx: &mut Context<Self>) -> AnyElement {
         let title = div().text(text::TITLE).child(said("title", "설정"));
-        let rows = |row| {
-            card()
-                .flex_none()
-                .px(size::FORM_PAD_X)
-                .py(size::FORM_PAD_Y)
-                .child(row)
-        };
+        let row = |row: gpui_kit::Div| row.min_h(size::APP_ROW).py(size::APP_ROW_PAD);
+        let rows = card()
+            .flex_none()
+            .px(size::FORM_PAD_X)
+            .py(size::APP_ROWS_PAD_Y)
+            .child(row(self.account_row(cx)))
+            .child(row(self.version_row(cx)));
         div()
             .flex()
             .flex_col()
@@ -35,8 +35,7 @@ impl Shell {
                     .flex_col()
                     .gap(size::CARD_GAP)
                     .risen(arrived, size::ARRIVE)
-                    .child(rows(self.account_row(cx)))
-                    .child(rows(self.version_row(cx)))
+                    .child(rows)
                     .child(
                         caption(said("not-official", "마인크래프트의 공식 제품이 아닙니다"))
                             .px(size::FORM_PAD_X),

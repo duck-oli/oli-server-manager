@@ -21,7 +21,7 @@ use crate::{
     app::{Page, Tab},
     line::{Act, Big, Line, Mark, line, so_far},
     pages::{contents::Contents, find::Finding, own::Settings},
-    parts::{chip, cut, header, state_of},
+    parts::{beside, chip, cut, header, room, state_of},
     rail::key,
     shell::{Shell, go_on_at},
     shown::Id,
@@ -86,7 +86,7 @@ impl Shell {
     ) -> AnyElement {
         let now = line(self.shown(cx), id);
         let head = self.server_head(id, now.big, window, cx);
-        let line = self.server_line(id, now, cx);
+        let line = self.server_line(id, now, window, cx);
         let tab = self.launcher.read(cx).tab();
         // What is found has the place of the tabs. The line stays where it is.
         let finding = self.finding_view(window, cx);
@@ -126,7 +126,7 @@ impl Shell {
         &self,
         id: &Id,
         big: Big,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let shown = self.shown(cx);
@@ -137,7 +137,9 @@ impl Shell {
         let focus = &self.server.title;
         let shell = cx.entity().downgrade();
         let shown_whole = focus.is_focused(window) && window.last_input_was_keyboard();
-        let title = cut("server-name", name, text::TITLE, shown_whole).on_cut(move |is_cut, cx| {
+        let room = room("title-room", window, cx);
+        let title = cut("server-name", name, text::TITLE, shown_whole).within(&room, cx);
+        let title = title.on_cut(move |is_cut, cx| {
             let _ = shell.update(cx, |shell, cx| {
                 shell.server.title_cut = is_cut;
                 cx.notify();
@@ -176,14 +178,21 @@ impl Shell {
                 launcher.press(offer.clone(), began, again)
             });
         }));
+        let state = chip("server-state", state.0, state.1);
         header(
-            title,
-            Some(chip("server-state", state.0, state.1)),
+            beside(&room, size::TITLE_GAP, title, state),
+            None::<AnyElement>,
             Some(self.watch_press(go)),
         )
     }
 
-    fn server_line(&self, id: &Id, now: Line, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn server_line(
+        &self,
+        id: &Id,
+        now: Line,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let first_is_main = now.first_is_main();
         let whole = match now.aside.is_empty() {
             true => now.text.clone(),
@@ -217,6 +226,18 @@ impl Shell {
             true => "…'",
             false => "…",
         };
+        let name = cut("line-name", first, style, false)
+            .of(now.text.clone())
+            .ending(end);
+        // Of a sentence that begins with a name only that is cut.
+        let sentence = match rest.is_empty() {
+            true => div().min_w_0().child(name),
+            false => {
+                let room = room("line-room", window, cx);
+                let rest = div().id("line-end").test_support().child(rest);
+                beside(&room, Pixels::ZERO, name.within(&room, cx), rest)
+            }
+        };
         let text = div()
             .id("line")
             .test_support()
@@ -230,18 +251,7 @@ impl Shell {
             .text(style)
             .tabular()
             .children(mark)
-            .child(
-                // Of a sentence that begins with a name only that is cut.
-                div()
-                    .flex()
-                    .min_w_0()
-                    .child(
-                        cut("line-name", first, style, false)
-                            .of(now.text.clone())
-                            .ending(end),
-                    )
-                    .child(div().id("line-end").test_support().flex_none().child(rest)),
-            );
+            .child(sentence);
         let acts = now.acts.into_iter().enumerate().map(|(at, act)| {
             let is_main = at == 0 && first_is_main;
             self.line_button(id, act, is_main, cx)
@@ -294,6 +304,13 @@ impl Shell {
         let shown = button(part, act.word(), style)
             .compact()
             .disabled(act == Act::CannotUpdate);
+        // The line may not have room for the whole name.
+        let shown = match &act {
+            Act::OpenServer(other) => {
+                shown.name(format!("{} {}", self.shown(cx).name(other), act.word()))
+            }
+            _ => shown,
+        };
         let shown = match sign {
             Some(sign) => shown.icon(sign),
             None => shown,

@@ -15,7 +15,7 @@ use mcsm_ui::{
     fields::InputEvent,
     reveal, text_input,
     title_bar::TitleActions,
-    title_bar_with_actions, toast,
+    title_bar_with_actions, toast, toast_room,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -114,7 +114,7 @@ impl Shell {
         }
         let launcher = self.launcher.clone();
         dialog("서버 접속이 끊깁니다. 끝낼까요?")
-            .careful_action("끝내기", BtnStyle::Primary, move |_, cx| {
+            .careful_action("끝내기", BtnStyle::Secondary, move |_, cx| {
                 launcher.update(cx, |launcher, cx| launcher.quit(cx));
                 true
             })
@@ -205,6 +205,9 @@ impl Shell {
         // Home without a server is another page than with one.
         let is_empty = is_home && self.shown(cx).servers().next().is_none();
         let arrived = arriving("page", (page.clone(), is_empty), window, cx);
+        // What scrolls ends above a notice.
+        let has_list = !is_empty && page != Page::Settings;
+        let notice = toast_room(window, cx).filter(|_| has_list);
         let page = match page {
             Page::Home => self.home_page(arrived, window, cx),
             Page::Server(id) => self.server_page(&id, arrived, window, cx),
@@ -227,6 +230,9 @@ impl Shell {
             })
             .child(warning("unsaved", NOT_KEPT, unsaved))
             .child(page)
+            .child(reveal("notice-room", notice, |room, _, _| {
+                div().flex_none().h(room)
+            }))
             .into_any_element()
     }
 }
@@ -258,7 +264,7 @@ impl Render for Shell {
                     shell.close_downloads(window, cx);
                 } else if event.keystroke.key == "escape" && shell.server.finding.is_some() {
                     cx.stop_propagation();
-                    shell.close_finding(window, cx);
+                    shell.leave_finding(window, cx);
                 }
             }))
             .child(bar)

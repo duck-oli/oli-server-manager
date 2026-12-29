@@ -335,7 +335,7 @@ fn the_downloads_come_up_and_go_with_what_they_showed(cx: &mut TestAppContext) {
     assert_eq!(first, end + sizes::OPENING);
     run.press(cx, "escape");
     assert!(run.shows(cx, "다운로드 완료"));
-    assert!(!run.shows(cx, "받는 것이 없습니다"));
+    assert!(!run.shows(cx, "받는 파일이 없습니다"));
     // What was under it can be pressed already.
     run.click_id(cx, "home");
     assert_eq!(run.page(cx), Page::Home);

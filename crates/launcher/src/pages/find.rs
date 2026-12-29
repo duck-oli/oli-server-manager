@@ -22,7 +22,7 @@ use mcsm_core::{
 };
 use mcsm_link::{LoaderKind, Place};
 use mcsm_ui::{
-    BtnStyle, IconName, Rise as _, Surface, arriving_in, button, dialog,
+    BtnStyle, IconName, Rise as _, Surface, arriving_in, button, clearing, dialog,
     find::{
         CONTENT_CATEGORIES, Marks, PACK_CATEGORIES, Pressed, Results, SHADER_CATEGORIES, SearchBox,
         Searched, Typed, Words,
@@ -262,6 +262,17 @@ impl Shell {
         if self.server.finding.take().is_some() {
             self.server.find.focus(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Esc: takes the words out of the box first, and closes the finding once there are none.
+    pub(crate) fn leave_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // CurseForge's side has no box.
+        let finding = self.server.finding.as_ref().filter(|it| !it.curseforge);
+        let clear = finding.and_then(|it| clearing(&it.search.read(cx).input(), cx));
+        match clear {
+            Some(clear) => clear(window, cx),
+            None => self.close_finding(window, cx),
         }
     }
 

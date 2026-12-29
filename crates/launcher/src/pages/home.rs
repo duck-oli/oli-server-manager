@@ -9,9 +9,10 @@ use gpui_kit::{
 };
 use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card,
+    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, clearing,
     fields::InputEvent,
-    focus_mark, icon, keyed_focus, newcomers, reveal_drawn, segmented, status_dot, text_input,
+    focus_mark, icon, keyed_focus, newcomers, nothing_found, reveal_drawn, segmented, status_dot,
+    text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -20,7 +21,7 @@ use crate::{
     app::Page,
     backend::Reach,
     line::{AWAY, Big, OFFLINE, OLD_LAUNCHER, OLD_MANAGER, REFUSED, kind_and_version, line},
-    parts::{chip, colour_of, cut, header, said, state_of, tile},
+    parts::{chip, colour_of, cut, header, nothing_here, said, state_of, tile},
     rail::key,
     shell::{Shell, go_on_at},
     shown::{Id, Shown},
@@ -184,13 +185,8 @@ impl Shell {
             })
             .collect();
         let list = if lines.is_empty() {
-            div()
-                .py(size::FOUND_NONE_PAD_Y)
-                .flex()
-                .justify_center()
-                .text_color(color::DIM)
-                .child(said("home-none", "맞는 서버가 없습니다"))
-                .into_any_element()
+            let clear = clearing(&self.home.search, cx);
+            nothing_found("home-none", "찾는 서버가 없습니다", clear).into_any_element()
         } else {
             let list = div()
                 .id("home-list")
@@ -198,13 +194,15 @@ impl Shell {
                 .overflow_y_scroll()
                 .track_scroll(&self.home.scroll)
                 .children(lines);
-            let list = with_scrollbar(list, "home-scroll", &self.home.scroll, Pixels::ZERO);
-            card()
+            let area = card()
                 .flex()
                 .flex_col()
                 .min_h_0()
                 .p(size::HOME_LIST_PAD)
-                .child(list)
+                // The scroll bar has its place beside the rows.
+                .pr(size::BAR_ROOM)
+                .child(list);
+            with_scrollbar(area, "home-scroll", &self.home.scroll, size::HOME_LIST_PAD)
                 .into_any_element()
         };
         div()
@@ -244,15 +242,8 @@ impl Shell {
         arrived: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(size::DIALOG_PAD)
+        nothing_here("empty", text)
             .risen(arrived, size::ARRIVE)
-            .child(div().text(text::SERVER_NAME).child(said("empty", text)))
             .when(offers, |this| {
                 this.child(
                     button("home-add", "링크로 추가", BtnStyle::Primary)
@@ -381,7 +372,17 @@ impl Shell {
                     .child(state)
                     .child(players),
             )
-            .children(focus_mark(&focus, radius::CONTROL, window))
+            .child({
+                // Inside the row above and below, where it lies against the others.
+                let out = size::FOCUS_LINE + size::FOCUS_GAP;
+                div()
+                    .absolute()
+                    .top(out)
+                    .bottom(out)
+                    .left_0()
+                    .right_0()
+                    .children(focus_mark(&focus, radius::CONTROL, window))
+            })
             .on_click(cx.listener(move |shell, event, window, cx| {
                 shell.open(Page::Server(to.clone()), cx);
                 go_on_at(&shell.server.go, event, window, cx);
@@ -417,9 +418,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(size::HOME_ROW_GAP)
-            .pl(size::HOME_ROW_PAD_X)
-            // The scroll bar lies beside the button.
-            .pr(size::HOME_ROW_GAP)
+            .px(size::HOME_ROW_PAD_X)
             .rounded(radius::CONTROL)
             .hover(|row| row.bg(color::RAIL))
             .risen(came, Pixels::ZERO)

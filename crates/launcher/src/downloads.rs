@@ -285,7 +285,7 @@ impl Shell {
                             div()
                                 .py(size::DOWNLOAD_PAD)
                                 .opacity(tokens::POPUP_CAPTION_OPACITY)
-                                .child(said("no-downloads", "받는 것이 없습니다")),
+                                .child(said("no-downloads", "받는 파일이 없습니다")),
                         )
                     })
                     .children(entries),
