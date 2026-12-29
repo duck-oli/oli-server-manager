@@ -28,7 +28,7 @@ use crate::files::handles::{Identity, failed, hold, identity, is_sharing_violati
 use crate::files::{RelPath, Staging};
 use crate::level::{LevelVersion, level_version};
 use crate::model::{Server, ServerKind};
-use crate::paths::dir_name;
+use crate::paths::{dir_name, may_look_at};
 use crate::{Error, Result};
 use source::Source;
 use started::StartedFrom;
@@ -315,7 +315,9 @@ fn opened(server_dir: &Path, level_names: &[String]) -> Result<Vec<PathBuf>> {
 
 /// Where what is `written` as a `level-name` really is, if anything is there.
 fn real_place(server_dir: &Path, written: &str) -> Result<Option<PathBuf>> {
-    let path = written_path(server_dir, written);
+    let Some(path) = written_path(server_dir, written) else {
+        return Ok(None);
+    };
     match std::fs::canonicalize(&path) {
         Ok(real) => Ok(Some(real)),
         Err(error) if is_nothing(&error) => Ok(None),
@@ -326,7 +328,9 @@ fn real_place(server_dir: &Path, written: &str) -> Result<Option<PathBuf>> {
 /// Whether the folder of the world `level` is there. What cannot be looked at
 /// may be it: that is an error.
 fn is_made(server_dir: &Path, level: &str) -> Result<bool> {
-    let path = written_path(server_dir, level);
+    let Some(path) = written_path(server_dir, level) else {
+        return Ok(false);
+    };
     match std::fs::symlink_metadata(&path) {
         // A link is there, wherever it leads: a backup says that it takes none.
         Ok(meta) => Ok(!meta.is_file()),
@@ -335,12 +339,13 @@ fn is_made(server_dir: &Path, level: &str) -> Result<bool> {
     }
 }
 
-/// The path of what is `written` as a `level-name`.
-fn written_path(server_dir: &Path, written: &str) -> PathBuf {
+/// The path of what is `written` as a `level-name`, unless it is one that is not
+/// looked at: then nothing is taken to be there.
+fn written_path(server_dir: &Path, written: &str) -> Option<PathBuf> {
     match world_path(written) {
-        Some(place) => path_of(server_dir, &place),
+        Some(place) => Some(path_of(server_dir, &place)),
         // It leads elsewhere, maybe back.
-        None => server_dir.join(written),
+        None => Some(server_dir.join(written)).filter(|path| may_look_at(path, server_dir)),
     }
 }
 
@@ -655,4 +660,49 @@ fn arranged(this: &Backups, dir: &Path, to: ServerKind) -> Result<Option<Why>> {
         std::fs::rename(&from, &to).map_err(|error| failed(&from, error))?;
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path of the space of devices stands for one of the network here: it is
+    /// on no drive of this PC either, and there is something at it to be found.
+    fn by_no_drive(path: &Path) -> String {
+        let named = format!(r"\\.\{}", path.display());
+        assert!(Path::new(&named).exists(), "{named}");
+        named
+    }
+
+    /// The settings of a folder of somebody else's can name any computer, which
+    /// would be told who asks when a folder of its is looked at.
+    #[test]
+    fn a_level_name_that_leads_off_the_drives_of_this_pc_is_not_looked_at() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = temp.path().join("server");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&server).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let named = by_no_drive(&other);
+
+        assert_eq!(real_place(&server, &named).unwrap(), None);
+        assert!(!is_made(&server, &named).unwrap());
+        // One that leaves the folder on a drive of this PC is looked at.
+        assert!(real_place(&server, r"..\other").unwrap().is_some());
+        assert!(is_made(&server, r"..\other").unwrap());
+    }
+
+    /// A server that is kept on a share goes on as it did.
+    #[test]
+    fn what_lies_in_the_server_folder_is_looked_at_wherever_that_is() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("server/world")).unwrap();
+        let server = PathBuf::from(by_no_drive(&temp.path().join("server")));
+        let full = server.join("World").display().to_string();
+
+        for written in ["world", full.as_str()] {
+            assert!(real_place(&server, written).unwrap().is_some(), "{written}");
+            assert!(is_made(&server, written).unwrap(), "{written}");
+        }
+    }
 }
