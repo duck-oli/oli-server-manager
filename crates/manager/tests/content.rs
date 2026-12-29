@@ -3580,3 +3580,19 @@ fn while_the_server_is_off_the_blue_button_is_that_of_the_page(cx: &mut TestAppC
     });
     assert_eq!(blue, [false, true]);
 }
+
+#[gpui_kit::test]
+fn the_source_switch_ends_at_the_same_edge_on_the_page_of_modpacks(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let end = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find_by_label("CurseForge").bounds().right())
+    };
+    let here = end(cx);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::AddServer, cx))
+    });
+    cx.run_until_parked();
+    run.click(cx, "모드팩");
+    assert_eq!(end(cx), here);
+}

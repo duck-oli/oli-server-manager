@@ -1442,6 +1442,23 @@ fn downloaded(cx: &mut TestAppContext) -> Run {
 }
 
 #[gpui_kit::test]
+fn the_source_switch_is_at_the_end_of_the_head_and_stays_there(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let place = |cx: &mut TestAppContext, name: &'static str| {
+        run.step(cx, |window, _| window.find_by_label(name).bounds())
+    };
+    let before = ["Modrinth", "CurseForge"].map(|name| place(cx, name));
+    // In the row of the ways of adding, after the way to a file.
+    assert_eq!(before[1].center().y, place(cx, "새로 만들기").center().y);
+    assert!(place(cx, "파일로 만들기").right() < before[0].left());
+    for chosen in ["CurseForge", "Modrinth"] {
+        run.click(cx, chosen);
+        let now = ["Modrinth", "CurseForge"].map(|name| place(cx, name));
+        assert_eq!(now, before, "{chosen}");
+    }
+}
+
+#[gpui_kit::test]
 fn curseforge_has_only_the_way_to_its_modpacks(cx: &mut TestAppContext) {
     let run = finding(cx, DemoBackend::pack_mockup());
     assert!(run.has(cx, "모드팩 이름으로 찾기"));
@@ -1596,8 +1613,9 @@ fn a_pack_from_curseforge_is_chosen_with_the_keyboard_alone(cx: &mut TestAppCont
     let run = finding(cx, DemoBackend::pack_mockup());
     run.tab_to(cx, "Modrinth");
     run.press(cx, "right");
-    // The switch moved with the search box gone: the focus is on what is next.
-    assert!(run.focused(cx, "CurseForge 열기"));
+    // The switch stays where it is, and the focus with it.
+    assert!(run.focused(cx, "CurseForge"));
+    run.tab_to(cx, "CurseForge 열기");
     run.press(cx, "enter");
     assert_eq!(cx.opened_url().as_deref(), Some(PACKS_PAGE));
     run.backend.set_came(vec![server_pack()]);

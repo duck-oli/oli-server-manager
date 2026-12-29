@@ -115,10 +115,6 @@ impl PackView {
             icon: None,
         };
         let results = cx.new(|cx| Results::new(backend, words, &PACK_CATEGORIES, cx));
-        let page = cx.entity().downgrade();
-        search.update(cx, |search, _| {
-            search.set_between(move || source_switch(page.clone(), false));
-        });
         let name = cx.new(|cx| InputState::new(window, cx));
         let typed = cx.subscribe(
             &name,
@@ -312,8 +308,6 @@ impl AddServerPage {
             });
             (web, chosen)
         });
-        // The switch is drawn elsewhere now: the focus goes to what comes next.
-        self.focus_pack_finding(window, cx);
         cx.notify();
     }
 
@@ -432,19 +426,13 @@ impl AddServerPage {
         let Some(view) = &self.packs else {
             return div().into_any_element();
         };
+        let curseforge = view.web.is_some();
         let body = match &view.web {
             Some((web, _)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .gap(size::CONTENT_GAP)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .child(source_switch(cx.entity().downgrade(), true)),
-                )
                 .child(div().flex_1().min_h_0().child(web.clone())),
             None => self.narrowed_view(view, cx),
         };
@@ -454,7 +442,14 @@ impl AddServerPage {
         let note = reveal("no-picker", view.no_picker.then_some(()), |(), _, _| {
             warning("no-picker", NO_PICKER)
         });
-        let top = self.mode_line(Some(pick.into_any_element()), window, cx);
+        // Where the page of contents has it, and not moved by being pressed.
+        let end = div()
+            .flex()
+            .items_center()
+            .gap(size::CONTENT_GAP)
+            .child(pick)
+            .child(source_switch(cx.entity().downgrade(), curseforge));
+        let top = self.mode_line(Some(end.into_any_element()), window, cx);
         div()
             .size_full()
             .min_h_0()
