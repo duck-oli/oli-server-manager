@@ -3,7 +3,7 @@
 //! it all when the app ends.
 
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, RefCell},
     io,
     os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
 };
@@ -30,16 +30,18 @@ trait Power {
     /// Keeps the PC from sleeping until [`Power::release`].
     fn hold(&self) -> io::Result<()>;
     fn release(&self) -> io::Result<()>;
+    /// Ends the request whatever it was asked for: the next hold makes another.
+    fn close(&self);
 }
 
 /// The request of Windows, made when it is first needed and closed with this. It
 /// keeps the system awake and leaves the screen alone.
 #[derive(Default)]
-struct Request(OnceCell<OwnedHandle>);
+struct Request(RefCell<Option<OwnedHandle>>);
 
 impl Request {
     fn handle(&self) -> io::Result<HANDLE> {
-        if let Some(made) = self.0.get() {
+        if let Some(made) = self.0.borrow().as_ref() {
             return Ok(made.as_raw_handle());
         }
         let mut why = wide(WHY);
@@ -58,7 +60,7 @@ impl Request {
         }
         // SAFETY: a handle that was just made and is this value's own.
         let made = unsafe { OwnedHandle::from_raw_handle(made) };
-        Ok(self.0.get_or_init(|| made).as_raw_handle())
+        Ok(self.0.borrow_mut().insert(made).as_raw_handle())
     }
 }
 
@@ -83,6 +85,11 @@ impl Power for Request {
         // SAFETY: the request is open as long as this value is.
         done(unsafe { PowerClearRequest(request, PowerRequestSystemRequired) })
     }
+
+    fn close(&self) {
+        // Windows ends what was asked with the handle.
+        self.0.take();
+    }
 }
 
 pub struct Awake {
@@ -103,8 +110,8 @@ impl Awake {
         }
     }
 
-    /// Keeps the PC awake, or lets it sleep again. What Windows refuses is left
-    /// as it was and is not in the way of anything.
+    /// Keeps the PC awake, or lets it sleep again. What Windows refuses is in
+    /// nobody's way, and a request it will not end is closed.
     pub fn set(&self, on: bool) {
         // Windows counts what is asked: it is asked only for what it does not
         // have, so that one off is enough.
@@ -118,11 +125,17 @@ impl Awake {
         };
         match asked {
             Ok(()) => self.held.set(on),
-            Err(error) => tracing::warn!(
-                on,
-                code = error.raw_os_error(),
-                "Windows does not keep the PC awake as asked"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    on,
+                    code = error.raw_os_error(),
+                    "Windows does not keep the PC awake as asked"
+                );
+                if !on {
+                    self.power.close();
+                    self.held.set(false);
+                }
+            }
         }
     }
 }
@@ -175,6 +188,10 @@ mod tests {
         fn release(&self) -> io::Result<()> {
             self.answer(-1)
         }
+
+        fn close(&self) {
+            self.holds.set(0);
+        }
     }
 
     fn awake() -> (Awake, Rc<Windows>) {
@@ -203,6 +220,10 @@ mod tests {
         let request = Request::default();
         request.hold().unwrap();
         request.release().unwrap();
+        // One that was closed is made anew.
+        request.close();
+        request.hold().unwrap();
+        request.release().unwrap();
     }
 
     #[test]
@@ -223,6 +244,21 @@ mod tests {
         awake.set(true);
         assert_eq!(windows.holds.get(), 1);
         drop(awake);
+        assert_eq!(windows.holds.get(), 0);
+    }
+
+    #[test]
+    fn a_request_windows_will_not_end_is_closed_and_made_anew() {
+        let (awake, windows) = awake();
+        awake.set(true);
+        windows.refuses.set(true);
+        awake.set(false);
+        assert_eq!(windows.holds.get(), 0, "closing it ends it");
+
+        windows.refuses.set(false);
+        awake.set(true);
+        assert_eq!(windows.holds.get(), 1);
+        awake.set(false);
         assert_eq!(windows.holds.get(), 0);
     }
 

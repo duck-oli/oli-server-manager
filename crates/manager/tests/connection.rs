@@ -482,12 +482,14 @@ fn an_answer_that_comes_after_the_page_was_left_is_dropped(cx: &mut TestAppConte
 fn an_answer_the_site_had_already_is_asked_once_more_after_its_wait(cx: &mut TestAppContext) {
     let backend = agreed();
     let mut old = backend.finds(OAK, Answer::Closed);
-    old.checked.at = SystemTime::now() - Duration::from_secs(20);
+    // The age is read off the wall clock: one counted in hours does not change
+    // however slow the PC is.
+    old.checked.at = SystemTime::now() - Duration::from_secs(2 * 3600);
     old.checked.again_in = Some(Duration::from_secs(40));
     backend.set_finds(old);
     let run = page_of(cx, backend);
     run.click(cx, "확인");
-    assert!(run.said(cx, "20초 전 확인"));
+    assert!(run.said(cx, "2시간 전 확인"));
     assert!(run.said(cx, "40초 뒤 다시 확인"));
     assert!(run.disabled(cx, "다시 확인"));
     run.wait(cx, 1);
