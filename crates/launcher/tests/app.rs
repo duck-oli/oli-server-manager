@@ -22,7 +22,7 @@ use mcsm_launcher::{
     desk::{Desk, Moved},
     line::{Act, Big},
     one::{Answer as Said, Taken},
-    shown::{Goto, Id, Shown, Step},
+    shown::{Consent, Goto, Id, Shown, Step},
 };
 use mcsm_link::{Invite, Place, Secret, State};
 use tokio::sync::watch;
@@ -62,9 +62,9 @@ impl Desk for Asked {
         self.note(format!("look {}", id.server));
     }
 
-    fn press(&self, id: &Id, big: Big) {
+    fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
         self.note(format!("press {} {}", id.server, big.word()));
-        self.demo.press(id, big);
+        self.demo.press(id, big, agreed);
     }
 
     fn act(&self, id: &Id, act: &Act) {
@@ -806,8 +806,8 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         (
             "size",
             "처음 받는 서버입니다, 1개는 서버 주인이 보냄, 파일 크기 확인 중",
-            "받고 플레이",
-            true,
+            "플레이",
+            false,
             &[],
         ),
         (
@@ -887,28 +887,28 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ),
         (
             "elsewhere-play",
-            "‘참나무 마을’에서 게임 중",
+            "'참나무 마을'에서 게임 중",
             "게임 중",
             false,
             &["서버 열기"],
         ),
         (
             "elsewhere-down",
-            "‘참나무 마을’ 받는 중",
+            "'참나무 마을' 받는 중",
             "받는 중",
             false,
             &["서버 열기"],
         ),
         (
             "elsewhere-check",
-            "‘참나무 마을’ 확인 중",
+            "'참나무 마을' 확인 중",
             "확인하는 중",
             false,
             &["서버 열기"],
         ),
         (
             "elsewhere-start",
-            "‘참나무 마을’ 게임 켜는 중",
+            "'참나무 마을' 게임 켜는 중",
             "켜는 중",
             false,
             &["서버 열기"],
@@ -1245,7 +1245,7 @@ fn another_folder_is_taken_if_it_is_empty_and_what_was_left_is_told(cx: &mut Tes
 fn a_server_that_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
     let run = launch(cx, "set");
     run.click_id(cx, "take-out");
-    assert!(run.shows(cx, "‘모드 실험실’ 서버를 뺄까요?"));
+    assert!(run.shows(cx, "'모드 실험실' 서버를 뺄까요?"));
     run.press(cx, "enter");
     assert!(run.asked().is_empty(), "Enter goes to [취소]");
     run.click_id(cx, "take-out");

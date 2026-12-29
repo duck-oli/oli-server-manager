@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
-use mcsm_link::{Pack, Place, State};
+use mcsm_link::{Loader, Pack, Place, State};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -81,6 +81,8 @@ pub struct Doing {
     pub step: Step,
     /// Whether the game is started at the end of it.
     pub plays: bool,
+    /// The game was started, and goes through the launcher to the server.
+    pub by_door: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +125,32 @@ pub struct Known {
     /// known.
     pub game_bytes: Option<u64>,
 }
+
+/// What the friend agrees to by [받고 플레이]: what was shown of it when it was pressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    /// The link of the manager, see [`Shown::links`].
+    pub link: u64,
+    /// The number of the list.
+    pub list: u64,
+    /// The hashes of the files of the owner's own.
+    pub from_host: Vec<[u8; 64]>,
+    /// What the friend turned off.
+    pub off: Vec<(Place, String)>,
+}
+
+impl Consent {
+    /// Whether what is asked for `now` was agreed to by this. That a server is new holds
+    /// for the list that was shown.
+    pub fn covers(&self, now: &Consent, is_new: bool) -> bool {
+        (self.link, &self.off) == (now.link, &now.off)
+            && (!is_new || self.list == now.list)
+            && now.from_host.iter().all(|one| self.from_host.contains(one))
+    }
+}
+
+/// The version of a game and its loader.
+pub type Base = (String, Option<Loader>);
 
 /// What went wrong the last time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +202,8 @@ pub struct Of {
     pub hand: Option<Hand>,
     /// Where its game is.
     pub folder: PathBuf,
+    /// What a game takes beside the files of the server, and which one that is.
+    pub sized: Option<(Base, u64)>,
 }
 
 /// Something that is told once.
@@ -198,6 +228,8 @@ pub enum Goto {
 pub struct Shown {
     /// Without the servers the friend took out.
     pub managers: Vec<Manager>,
+    /// A number for the link of each manager that was put in since the start.
+    pub links: HashMap<[u8; 32], u64>,
     /// The list that was kept could not be read.
     pub set_aside: bool,
     /// This PC is on no net.
@@ -226,6 +258,7 @@ impl Default for Shown {
     fn default() -> Shown {
         Shown {
             managers: Vec::new(),
+            links: HashMap::new(),
             set_aside: false,
             offline: false,
             player: None,
@@ -273,6 +306,33 @@ impl Shown {
     pub fn state(&self, id: &Id) -> Option<State> {
         let (_, server) = self.find(id)?;
         server.card.as_ref().map(|card| card.state)
+    }
+
+    pub fn link(&self, id: &Id) -> u64 {
+        self.links.get(&id.host).copied().unwrap_or(0)
+    }
+
+    /// What a press of [받고 플레이] agrees to now.
+    pub fn consent(&self, id: &Id) -> Option<Consent> {
+        let of = self.of.get(id)?;
+        let Files::Known(known) = &of.files else {
+            return None;
+        };
+        Some(Consent {
+            link: self.link(id),
+            list: of.pack.as_ref()?.list,
+            from_host: known.plan.from_host.clone(),
+            off: of.own.off.clone(),
+        })
+    }
+
+    /// The server to which a game goes through the launcher, also before its window is
+    /// there: its way is cut when the launcher ends.
+    pub fn carried(&self) -> Option<&Id> {
+        let doing = self.doing.as_ref().filter(|doing| doing.by_door);
+        let playing = self.playing.as_ref().filter(|playing| playing.by_door);
+        let playing = playing.and_then(|playing| playing.id.as_ref());
+        playing.or(doing.map(|doing| &doing.id))
     }
 
     pub fn plays(&self, id: &Id) -> bool {

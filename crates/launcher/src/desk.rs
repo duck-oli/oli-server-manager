@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use crate::{
     Result,
     line::{Act, Big},
-    shown::{Id, Shown},
+    shown::{Consent, Id, Shown},
 };
 
 /// What came of another folder for a game.
@@ -31,8 +31,8 @@ pub trait Desk: Send + Sync + 'static {
     /// The page of the server is opened: its files are looked at.
     fn look(&self, id: &Id);
     /// The big button is pressed while it was `big`. Nothing is done if it is another by
-    /// now.
-    fn press(&self, id: &Id, big: Big);
+    /// now, or if [`Big::Get`] would now agree to something else than was shown.
+    fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>);
     /// A button of the line is pressed.
     fn act(&self, id: &Id, act: &Act);
     /// Ends what is done now, unless the game is there already.

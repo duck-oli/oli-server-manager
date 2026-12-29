@@ -227,7 +227,8 @@ impl At<'_> {
         Some(if self.state() == Some(State::Off) {
             Line::new(big, "서버가 꺼졌습니다").mark(Mark::Fail)
         } else if playing.shut_out {
-            Line::new(big, SHUT_OUT).mark(Mark::Fail).acts([Act::Again])
+            // It can be tried again once this one has ended.
+            Line::new(big, SHUT_OUT).mark(Mark::Fail)
         } else if let Some(by) = &playing.taken {
             let by = by.clone().unwrap_or_default();
             Line::new(big, "음성 채팅이 안 될 수 있습니다").aside(by)
@@ -471,7 +472,12 @@ impl At<'_> {
                     0 => String::new(),
                     many => format!("{many}개는 서버 주인이 보냄, "),
                 };
-                Some(Line::new(get, "처음 받는 서버입니다").aside(format!("{sent}{size}")))
+                // Nobody agrees to a size that is not told.
+                let big = match game {
+                    Some(_) => get,
+                    None => Big::Dead,
+                };
+                Some(Line::new(big, "처음 받는 서버입니다").aside(format!("{sent}{size}")))
             }
             Ask::NewFromHost(names) => {
                 let size = new_bytes(&known.plan);
@@ -490,7 +496,7 @@ impl At<'_> {
         if let Some(playing) = &self.shown.playing {
             let big = Big::Busy("게임 중");
             return Some(match &playing.id {
-                Some(id) => Line::new(big, format!("‘{}’에서 게임 중", self.shown.name(id)))
+                Some(id) => Line::new(big, format!("'{}'에서 게임 중", self.shown.name(id)))
                     .acts([Act::OpenServer(id.clone())]),
                 None => Line::new(big, "다른 서버에서 게임 중"),
             });
@@ -505,7 +511,7 @@ impl At<'_> {
             Step::Fetching(_) => ("받는 중", "받는 중"),
             Step::Preparing | Step::Starting => ("켜는 중", "게임 켜는 중"),
         };
-        let text = format!("‘{}’ {what}", self.shown.name(&doing.id));
+        let text = format!("'{}' {what}", self.shown.name(&doing.id));
         Some(Line::new(Big::Busy(big), text).acts([Act::OpenServer(doing.id.clone())]))
     }
 

@@ -21,7 +21,7 @@ use crate::{
     one::Taken,
     paths::APP_NAME,
     shell::Shell,
-    shown::{Goto, Id, Login, Shown},
+    shown::{Consent, Goto, Id, Login, Shown},
 };
 
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다";
@@ -83,8 +83,8 @@ pub struct Launcher {
     /// The last notice that was followed, and the last that was shown.
     followed: u64,
     told: u64,
-    /// What the big button of the page is, and since when.
-    big: Option<Big>,
+    /// What the big button of the page is and agrees to, and since when.
+    big: Option<(Big, Option<Consent>)>,
     since: Instant,
     /// The window is to ask whether the launcher may end.
     asks_to_quit: bool,
@@ -256,7 +256,7 @@ impl Launcher {
     /// Notes since when the big button of the page is what it is.
     fn mark_big(&mut self, cx: &mut Context<Self>) {
         let big = match &self.page {
-            Page::Server(id) => Some(line(&self.shown, id).big),
+            Page::Server(id) => Some(self.offer(id)),
             _ => None,
         };
         if self.big != big {
@@ -265,10 +265,22 @@ impl Launcher {
         }
     }
 
-    /// The big button of the page was pressed while it was `big`. The second of a double
+    /// The big button of a server, and what [받고 플레이] would agree to.
+    pub(crate) fn offer(&self, id: &Id) -> (Big, Option<Consent>) {
+        let big = line(&self.shown, id).big;
+        let consents = matches!(big, Big::Get { .. });
+        (big, consents.then(|| self.shown.consent(id)).flatten())
+    }
+
+    /// The big button of the page was pressed while it was `big` and agreed to `agreed`. The second of a double
     /// click, which is said by `again`, never counts. [받고 플레이] is a yes to what is
     /// fetched: a press of it counts only if it `began` once the button could be read.
-    pub(crate) fn press(&mut self, big: Big, began: Instant, again: bool) {
+    pub(crate) fn press(
+        &mut self,
+        (big, agreed): (Big, Option<Consent>),
+        began: Instant,
+        again: bool,
+    ) {
         let Page::Server(id) = &self.page else {
             return;
         };
@@ -276,13 +288,13 @@ impl Launcher {
         if again || (consents && began < self.since + motion::ARM) {
             return;
         }
-        self.desk.press(id, big);
+        self.desk.press(id, big, agreed.as_ref());
     }
 
     /// Opens a server and plays on it, from home.
     pub(crate) fn play_at(&mut self, id: Id, cx: &mut Context<Self>) {
         self.open(Page::Server(id.clone()), cx);
-        self.desk.press(&id, Big::Play);
+        self.desk.press(&id, Big::Play, None);
     }
 
     /// Adds the manager of a link, however it came.
@@ -367,8 +379,7 @@ impl Launcher {
     /// The launcher is to end. A game that goes through it to the server would lose that:
     /// this is asked first.
     pub fn quit_requested(&mut self, cx: &mut Context<Self>) {
-        let playing = self.shown.playing.as_ref();
-        if !playing.is_some_and(|playing| playing.by_door) {
+        if self.shown.carried().is_none() {
             return self.quit(cx);
         }
         self.asks_to_quit = true;

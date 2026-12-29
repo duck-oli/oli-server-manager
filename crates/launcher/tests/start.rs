@@ -1501,6 +1501,23 @@ async fn an_address_of_the_new_family_is_written_as_each_way_wants_it() {
 }
 
 #[tokio::test]
+async fn where_a_game_goes_can_be_told_after_it_was_made_ready() {
+    let mut world = World::with(&["26.4.1", "1.16.5"]);
+    for (game, told) in [
+        ("26.4.1", "--quickPlayMultiplayer\n10.0.0.7:1234"),
+        ("1.16.5", "--server\n10.0.0.7\n--port\n1234"),
+    ] {
+        world.orders("args\nexit=0");
+        let mut ready = world.ready(&world.launch(game)).await.unwrap();
+        ready.join("10.0.0.7:1234".parse().unwrap());
+        let mut running = world.start().start(&ready, &session()).await.unwrap();
+        assert_eq!(running.ended().await, Ended::Fine);
+        let args = fs::read_to_string(world.game().join("args.txt")).unwrap();
+        assert!(args.ends_with(told), "{args}");
+    }
+}
+
+#[tokio::test]
 async fn without_an_address_no_server_is_joined() {
     let mut world = World::with(&["26.4.1", "1.16.5"]);
     for (game, end) in [

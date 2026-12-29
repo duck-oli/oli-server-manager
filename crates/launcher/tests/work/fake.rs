@@ -21,6 +21,7 @@ use mcsm_launcher::{
     hands::{Came, Coming, Hands, Look, Runs, Set, Site, Way},
     line::{Line, line},
     loaders::LoaderVersion,
+    logs::Ran,
     paths::Paths,
     play::Sizes,
     shown::{Id, Shown},
@@ -122,6 +123,8 @@ pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
 pub struct Managers {
     pub list: watch::Sender<Vec<Manager>>,
     pub added: Mutex<Added>,
+    /// How long a link takes to be added.
+    pub slow: Mutex<Duration>,
     pub calls: Mutex<Vec<String>>,
 }
 
@@ -136,6 +139,8 @@ impl Backend for Managers {
     }
 
     async fn add(&self, _: Invite) -> Result<Added> {
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
         Ok(*self.added.lock().unwrap())
     }
 
@@ -186,6 +191,10 @@ pub struct Told {
     pub signs: VecDeque<Result<Player, Out>>,
     pub sessions: VecDeque<Out>,
     pub packs: VecDeque<NetError>,
+    /// The number of the lists that come, where it is not that of [`pack`].
+    pub list: Option<u64>,
+    /// A fit goes on however it is stopped.
+    pub deaf: bool,
     /// By the id of the server.
     pub plans: HashMap<String, Plan>,
     pub refusals: HashMap<&'static str, Refusal>,
@@ -197,6 +206,12 @@ pub struct Told {
     pub kept: Option<Pack>,
     /// The server whose game runs before the launcher does.
     pub earlier: Option<String>,
+    /// The lists that were kept, by their numbers.
+    pub keeps: Vec<(String, u64)>,
+    /// The modpack is none that is read.
+    pub unread: bool,
+    /// Where the games were sent to.
+    pub went: Vec<SocketAddr>,
     /// The plans that were fitted.
     pub fits: Vec<Plan>,
 }
@@ -210,6 +225,8 @@ pub struct Fake {
     folders: PathBuf,
     /// The door that is open.
     pub door: Arc<()>,
+    /// Held by each request for a list that is under way.
+    pub asking: Arc<()>,
 }
 
 impl Fake {
@@ -296,11 +313,19 @@ impl Hands for Fake {
     }
 
     async fn pack(&self, id: &Id) -> Result<Pack, NetError> {
+        let _asking = self.asking.clone();
         let _ = self.pass("pack", &id.server).await;
-        match self.told(|told| told.packs.pop_front()) {
-            Some(error) => Err(error),
-            None => Ok(pack()),
+        match self.told(|told| (told.packs.pop_front(), told.list)) {
+            (Some(error), _) => Err(error),
+            (None, list) => Ok(Pack {
+                list: list.unwrap_or(pack().list),
+                ..pack()
+            }),
         }
+    }
+
+    fn keep_pack(&self, id: &Id, pack: &Pack) {
+        self.told(|told| told.keeps.push((id.server.clone(), pack.list)));
     }
 
     async fn kept_pack(&self, _: &Id) -> Option<Pack> {
@@ -313,7 +338,7 @@ impl Hands for Fake {
         Ok(plan.unwrap_or_else(|| self::plan(Ask::Nothing, 0, Vec::new())))
     }
 
-    async fn fit(&self, site: &Site, _: &Pack, plan: Plan, job: &fit::Job) -> Result<()> {
+    async fn fit(&self, site: &Site, _: &Pack, plan: Plan, job: &fit::Job) -> Result<fit::Fitted> {
         self.told(|told| told.fits.push(plan.clone()));
         if plan.bytes > 0 {
             (job.on)(plan.bytes / 2, plan.bytes);
@@ -321,7 +346,11 @@ impl Hands for Fake {
             (job.on)(plan.bytes / 4, plan.bytes);
         }
         let passed = self.pass("fit", &site.id.server);
-        match job.cancel.run_until_cancelled(passed).await {
+        let cancel = match self.told(|told| told.deaf) {
+            true => CancellationToken::new(),
+            false => job.cancel.clone(),
+        };
+        match cancel.run_until_cancelled(passed).await {
             None => return Err(mcsm_core::Error::Cancelled.into()),
             Some(passed) => passed?,
         }
@@ -331,7 +360,9 @@ impl Hands for Fake {
             drop(by_hand);
             told.fitted.push(site.id.server.clone());
         });
-        Ok(())
+        Ok(fit::Fitted {
+            pack_unread: self.told(|told| told.unread),
+        })
     }
 
     async fn take(&self, site: &Site, _: &Pack, from: &Path) -> Result<bool> {
@@ -389,7 +420,6 @@ impl Hands for Fake {
         _: &ServerCard,
         _: &Pack,
         _: Option<LoaderVersion>,
-        address: Option<SocketAddr>,
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Set> {
@@ -399,9 +429,7 @@ impl Hands for Fake {
             total: Some(400 * MB),
         };
         let _ = tx.send(bytes(200 * MB));
-        let to = address.map_or("nowhere".to_string(), |address| address.to_string());
-        let of = format!("{} to {to}", site.id.server);
-        let passed = self.pass("ready", &of);
+        let passed = self.pass("ready", &site.id.server);
         let passed = cancel.run_until_cancelled(passed).await;
         passed.unwrap_or(Err(mcsm_core::Error::Cancelled.into()))?;
         let _ = tx.send(Progress::Step(Stage::Finish));
@@ -418,7 +446,8 @@ impl Hands for Fake {
         })
     }
 
-    async fn go(&self, _: Set, session: &Session) -> Result<Box<dyn Runs>> {
+    async fn go(&self, _: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+        self.told(|told| told.went.push(to));
         self.pass("go", &session.player.name).await?;
         Ok(Box::new(Game(self.game.subscribe())))
     }
@@ -428,10 +457,11 @@ impl Hands for Fake {
         Some((folder, Box::new(Game(self.game.subscribe()))))
     }
 
-    async fn log(&self, site: &Site, report: Option<PathBuf>, token: Option<Token>) -> String {
-        let report = report.map(|it| it.display().to_string());
-        let (server, knows) = (&site.id.server, token.is_some());
-        format!("{server} {report:?} {knows}")
+    async fn log(&self, ran: Ran) -> String {
+        let folder = ran.folder.file_name().unwrap().to_string_lossy();
+        let report = ran.report.map(|it| it.display().to_string());
+        let (player, knows) = (ran.player, ran.token.is_some());
+        format!("{folder} {report:?} {knows} {player:?} {:?}", ran.addresses)
     }
 
     async fn to_bin(&self, site: &Site) -> Result<()> {
@@ -516,10 +546,12 @@ pub async fn world_after(
         earlier: Mutex::new(earlier),
         folders: paths.games.clone(),
         door: Arc::default(),
+        asking: Arc::default(),
     });
     let managers = Arc::new(Managers {
         list: watch::Sender::new(list),
         added: Mutex::new(Added::New),
+        slow: Mutex::default(),
         calls: Mutex::default(),
     });
     let mut choices = Choices::open(&paths).unwrap();
@@ -551,7 +583,14 @@ impl World {
 
     /// Presses the big button as it is.
     pub fn press(&self, server: &str) {
-        self.work.press(&id(server), self.line(server).big);
+        self.press_as(server, &self.now());
+    }
+
+    /// The same by who saw what was shown then.
+    pub fn press_as(&self, server: &str, seen: &Shown) {
+        let id = id(server);
+        let agreed = seen.consent(&id);
+        self.work.press(&id, line(seen, &id).big, agreed.as_ref());
     }
 
     /// Waits until what is shown is as asked.

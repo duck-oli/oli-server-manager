@@ -11,13 +11,13 @@ use mcsm_launcher::{
     account::{Account, Ends},
     backend::{Backend, Reach, Real as Managers},
     game::Home,
-    hands::{Hands, Real, Site},
+    hands::{Hands, Real, Site, overlap},
     loaders::Web,
     paths::Paths,
     play::Play,
     shown::{Id, Own},
 };
-use mcsm_link::{Invite, Net, NetError, Port, Proto, State};
+use mcsm_link::{Invite, Net, NetError, Pack, Port, Proto, State};
 use tokio::{net::TcpListener, time::timeout};
 
 struct World {
@@ -156,4 +156,46 @@ async fn each_server_has_its_folder_or_that_of_the_friend() {
     assert!(matches!(pack.map(|_| ()), Err(NetError::NotThere)));
     assert!(world.hands.kept_pack(&world.id).await.is_none());
     world.managers.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_is_kept_is_only_that_of_its_manager() {
+    let world = world().await;
+    let pack = Pack {
+        list: 7,
+        memory_mb: 4096,
+        jvm: Vec::new(),
+        modpack: None,
+        files: Vec::new(),
+        left_out: 0,
+        left_out_needed: false,
+    };
+    world.hands.keep_pack(&world.id, &pack);
+    assert_eq!(world.hands.kept_pack(&world.id).await, Some(pack));
+    // Its number begins alike, and so its file has the same name.
+    let mut other = world.id.clone();
+    other.host[31] ^= 1;
+    assert!(world.hands.kept_pack(&other).await.is_none());
+    world.managers.close().await;
+}
+
+#[test]
+fn a_folder_is_the_same_however_it_is_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let games = temp.path().join("games");
+    fs::create_dir_all(games.join("lab")).unwrap();
+    let lab = games.join("lab");
+    for one in [
+        games.join("LAB"),
+        games.join("lab").join("mods"),
+        games.join("none").join("..").join("lab"),
+        // Its game would come into it.
+        games.clone(),
+    ] {
+        assert!(overlap(&one, &lab) && overlap(&lab, &one), "{one:?}");
+    }
+    // One that is not made yet.
+    assert!(overlap(&games, &games.join("oak")));
+    assert!(!overlap(&lab, &games.join("oak")));
+    assert!(!overlap(&lab, &games.join("lab2")));
 }

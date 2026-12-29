@@ -38,12 +38,12 @@ use windows_sys::Win32::{
 
 use crate::{
     Error, Result,
-    account::{Account, Out, Player, Session, Token},
+    account::{Account, Out, Player, Session},
     backend::Friends,
     fit::{self, Game, Plan},
     game::Ready,
     loaders::LoaderVersion,
-    logs::{self, Listen},
+    logs::{self, Listen, Ran},
     paths::Paths,
     play::{Play, Sizes, Wish},
     shown::{Id, Own},
@@ -112,12 +112,20 @@ pub trait Hands: Send + Sync + 'static {
     /// The folder of the game, whether it is there or not.
     fn folder(&self, site: &Site) -> PathBuf;
     async fn was_fitted(&self, site: &Site) -> bool;
-    /// The list of a server from its manager, which is kept, too.
+    /// The list of a server from its manager.
     async fn pack(&self, id: &Id) -> Result<Pack, NetError>;
-    /// The list as it came last.
+    /// Keeps a list that was taken. Waits for the disk.
+    fn keep_pack(&self, id: &Id, pack: &Pack);
+    /// The list as it was kept last.
     async fn kept_pack(&self, id: &Id) -> Option<Pack>;
     async fn plan(&self, site: &Site, pack: &Pack) -> Result<Plan>;
-    async fn fit(&self, site: &Site, pack: &Pack, plan: Plan, job: &fit::Job) -> Result<()>;
+    async fn fit(
+        &self,
+        site: &Site,
+        pack: &Pack,
+        plan: Plan,
+        job: &fit::Job,
+    ) -> Result<fit::Fitted>;
     async fn take(&self, site: &Site, pack: &Pack, from: &Path) -> Result<bool>;
     /// Whether the file has this hash.
     async fn is_it(&self, file: &Path, sha512: [u8; 64]) -> bool;
@@ -138,27 +146,27 @@ pub trait Hands: Send + Sync + 'static {
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Option<LoaderVersion>>;
-    /// Makes the game ready. Without an address it is only fetched.
-    #[expect(clippy::too_many_arguments, reason = "all that a game is made of")]
+    /// Makes the game ready.
     async fn ready(
         &self,
         site: &Site,
         server: &ServerCard,
         pack: &Pack,
         loader: Option<LoaderVersion>,
-        address: Option<SocketAddr>,
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Set>;
     /// The address of the server if it answers, else a door on this PC.
     async fn way(&self, id: &Id, server: &ServerCard) -> Result<Way, NetError>;
-    async fn go(&self, set: Set, session: &Session) -> Result<Box<dyn Runs>>;
+    /// Starts the game, and has it go to this address.
+    async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>>;
     /// The game that was started before the launcher was, and the folder it runs in.
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)>;
 
-    /// What of the last game is shown to the friend.
-    async fn log(&self, site: &Site, report: Option<PathBuf>, token: Option<Token>) -> String;
-    /// Sends the folder of the game to the Recycle Bin and forgets what was in it.
+    /// What of a game that ended is shown to the friend.
+    async fn log(&self, ran: Ran) -> String;
+    /// Sends the folder of the game to the Recycle Bin and forgets what was in it, unless
+    /// it is another's or a game runs from it.
     async fn to_bin(&self, site: &Site) -> Result<()>;
     /// Whether the folder is one a game can be put into: an empty one that can be
     /// written to.
@@ -220,6 +228,8 @@ impl Real {
         Ok(game)
     }
 
+    /// Where the list of a server is kept. Its name has only the start of the number of
+    /// the manager, so what is there says itself whose it is, see [`whose`].
     fn kept(&self, id: &Id) -> Option<PathBuf> {
         let site = Site {
             id: id.clone(),
@@ -228,6 +238,31 @@ impl Real {
         let name = self.game(&site).ok()?.name;
         Some(self.paths.state.join(LISTS).join(format!("{name}.json")))
     }
+}
+
+/// The first line of a list that is kept: the manager, by all of its number, and its
+/// server.
+fn whose(id: &Id) -> String {
+    let host: String = id.host.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{host} {}\n", id.server)
+}
+
+/// Whether one of two folders is the other or in it, however they are written. Waits for
+/// the disk.
+pub fn overlap(one: &Path, other: &Path) -> bool {
+    let names = |path: &Path| -> Vec<String> {
+        // Of one that is not there yet that counts which it comes into.
+        let whole = path.ancestors().find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(there.canonicalize().ok()?.join(rest))
+        });
+        let whole = whole.unwrap_or_else(|| path.to_path_buf());
+        let names = whole.components().map(|name| name.as_os_str());
+        let names = names.map(|name| mcsm_link::folded_name(&name.to_string_lossy()));
+        names.collect()
+    };
+    let (one, other) = (names(one), names(other));
+    one.starts_with(&other) || other.starts_with(&one)
 }
 
 /// Two folders of this PC, as Windows compares names.
@@ -240,7 +275,6 @@ fn wish<'a>(
     server: &'a ServerCard,
     pack: &'a Pack,
     folder: &'a Path,
-    address: Option<SocketAddr>,
     own: &Own,
     jvm: Option<&'a [String]>,
 ) -> Wish<'a> {
@@ -248,8 +282,8 @@ fn wish<'a>(
         server,
         pack,
         game_dir: folder,
-        // Without a server to go to this is not used: the game is not started.
-        address: address.unwrap_or(([127, 0, 0, 1], 25565).into()),
+        // The one it goes to is told at its start.
+        address: ([127, 0, 0, 1], 25565).into(),
         memory_mb: own.memory_mb,
         jvm,
     }
@@ -263,7 +297,8 @@ fn options(own: &Own) -> Option<Vec<String>> {
 
 struct Started {
     running: Running,
-    listen: Listen,
+    /// Away while it reads.
+    listen: Option<Listen>,
     /// It showed a window once.
     window: bool,
 }
@@ -271,7 +306,7 @@ struct Started {
 impl Started {
     fn new(running: Running) -> Started {
         Started {
-            listen: Listen::to(running.folder()),
+            listen: Some(Listen::to(running.folder())),
             running,
             window: false,
         }
@@ -286,9 +321,15 @@ impl Runs for Started {
             None => None,
         };
         self.window |= self.running.has_window();
+        let mut shut_out = None;
+        if let Some(mut listen) = self.listen.take()
+            && let Some((said, listen)) = blocking(move || (listen.shut_out(), listen)).await
+        {
+            (shut_out, self.listen) = (said, Some(listen));
+        }
         Look {
             window: self.window,
-            shut_out: self.listen.shut_out(),
+            shut_out,
             ended,
         }
     }
@@ -326,25 +367,31 @@ impl Hands for Real {
 
     async fn pack(&self, id: &Id) -> Result<Pack, NetError> {
         let friend = self.friends.of(&id.host).ok_or(NetError::Away)?;
-        let pack = friend.pack(&id.server).await?;
-        drop(friend);
-        if let (Some(file), Ok(frame)) = (self.kept(id), pack.frame()) {
-            let kept = blocking(move || {
-                let folder = file.parent()?;
-                std::fs::create_dir_all(folder).ok()?;
-                // Without the four bytes that say how long it is.
-                write_atomic(&file, frame.get(4..)?).ok()
-            });
-            if kept.await.flatten().is_none() {
-                tracing::warn!("a list is not kept");
-            }
+        friend.pack(&id.server).await
+    }
+
+    fn keep_pack(&self, id: &Id, pack: &Pack) {
+        let keep = || {
+            let (file, frame) = (self.kept(id)?, pack.frame().ok()?);
+            std::fs::create_dir_all(file.parent()?).ok()?;
+            let mut bytes = whose(id).into_bytes();
+            // Without the four bytes that say how long it is.
+            bytes.extend_from_slice(frame.get(4..)?);
+            write_atomic(&file, &bytes).ok()
+        };
+        if keep().is_none() {
+            tracing::warn!("a list is not kept");
         }
-        Ok(pack)
     }
 
     async fn kept_pack(&self, id: &Id) -> Option<Pack> {
         let file = self.kept(id)?;
-        let read = move || Pack::read(&read_up_to(&file, MAX_FRAME as u64).ok()?).ok();
+        let whose = whose(id);
+        let read = move || {
+            let most = (MAX_FRAME + whose.len()) as u64;
+            let bytes = read_up_to(&file, most).ok()?;
+            Pack::read(bytes.strip_prefix(whose.as_bytes())?).ok()
+        };
         blocking(read).await?
     }
 
@@ -352,7 +399,13 @@ impl Hands for Real {
         fit::plan(&self.game(site)?, pack).await
     }
 
-    async fn fit(&self, site: &Site, pack: &Pack, plan: Plan, job: &fit::Job) -> Result<()> {
+    async fn fit(
+        &self,
+        site: &Site,
+        pack: &Pack,
+        plan: Plan,
+        job: &fit::Job,
+    ) -> Result<fit::Fitted> {
         fit::fit(&self.game(site)?, pack, plan, job).await
     }
 
@@ -386,7 +439,7 @@ impl Hands for Real {
         cancel: &CancellationToken,
     ) -> Result<Sizes> {
         let (folder, jvm) = (self.folder(site), options(&site.own));
-        let wish = wish(server, pack, &folder, None, &site.own, jvm.as_deref());
+        let wish = wish(server, pack, &folder, &site.own, jvm.as_deref());
         self.play.need(&wish, cancel).await
     }
 
@@ -405,12 +458,11 @@ impl Hands for Real {
         server: &ServerCard,
         pack: &Pack,
         loader: Option<LoaderVersion>,
-        address: Option<SocketAddr>,
         tx: UnboundedSender<Progress>,
         cancel: &CancellationToken,
     ) -> Result<Set> {
         let (folder, jvm) = (self.folder(site), options(&site.own));
-        let wish = wish(server, pack, &folder, address, &site.own, jvm.as_deref());
+        let wish = wish(server, pack, &folder, &site.own, jvm.as_deref());
         let ready = self.play.game(&wish, loader, tx, cancel).await?;
         Ok(Set(Box::new(ready)))
     }
@@ -434,8 +486,9 @@ impl Hands for Real {
         })
     }
 
-    async fn go(&self, set: Set, session: &Session) -> Result<Box<dyn Runs>> {
-        let ready = set.0.downcast::<Ready>().map_err(|_| Error::NoVersion)?;
+    async fn go(&self, set: Set, to: SocketAddr, session: &Session) -> Result<Box<dyn Runs>> {
+        let mut ready = set.0.downcast::<Ready>().map_err(|_| Error::NoVersion)?;
+        ready.join(to);
         let running = self.play.go(&ready, session).await?;
         Ok(Box::new(Started::new(running)))
     }
@@ -446,28 +499,20 @@ impl Hands for Real {
         Some((folder, Box::new(Started::new(running))))
     }
 
-    async fn log(&self, site: &Site, report: Option<PathBuf>, token: Option<Token>) -> String {
-        let folder = self.folder(site);
-        let read = move || logs::read(&folder, report.as_deref(), token.as_ref());
-        blocking(read).await.unwrap_or_default()
+    async fn log(&self, ran: Ran) -> String {
+        blocking(move || logs::read(&ran)).await.unwrap_or_default()
     }
 
     async fn to_bin(&self, site: &Site) -> Result<()> {
-        let game = self.game(site)?;
-        let folder = game.folder.clone();
-        let turn = fit::turn(&folder).await;
-        let gone = blocking(move || {
-            let _turn = turn;
-            match folder.try_exists() {
-                Ok(false) => Ok(()),
-                // It only ever goes there: what the bin does not take stays.
-                _ => trash::delete(&folder).map_err(|_| mcsm_core::Error::NoRecycleBin {
-                    name: String::new(),
-                }),
-            }
-        });
-        gone.await.ok_or(Error::Closed)??;
-        fit::forget(&game).await
+        let to_bin = |folder: &Path| match folder.try_exists() {
+            Ok(false) => Ok(()),
+            // It only ever goes there: what the bin does not take stays.
+            _ => trash::delete(folder).map_err(|_| {
+                let name = String::new();
+                mcsm_core::Error::NoRecycleBin { name }.into()
+            }),
+        };
+        fit::take_away(&self.game(site)?, to_bin).await
     }
 
     async fn can_hold(&self, folder: &Path) -> bool {

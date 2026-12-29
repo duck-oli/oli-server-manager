@@ -20,8 +20,8 @@ use crate::{
     fit::{Ask, Plan, Web},
     line::{Act, Big},
     shown::{
-        Bytes, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Playing, Shown,
-        Stage, Step, Update,
+        Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Playing,
+        Shown, Stage, Step, Update,
     },
 };
 
@@ -303,6 +303,7 @@ fn doing(shown: &mut Shown, server: &str, step: Step) {
         id: id(server),
         step,
         plays: true,
+        by_door: false,
     });
 }
 
@@ -587,7 +588,7 @@ impl Desk for Demo {
 
     fn look(&self, _: &Id) {}
 
-    fn press(&self, id: &Id, big: Big) {
+    fn press(&self, id: &Id, big: Big, _: Option<&Consent>) {
         self.change(|shown| match big {
             Big::SignIn => shown.login = Login::Asking,
             Big::Get { .. } => doing(shown, &id.server, Step::Fetching(so_much())),

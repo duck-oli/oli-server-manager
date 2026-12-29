@@ -326,7 +326,7 @@ impl Shell {
         let bin = cx.new(|_| false);
         let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
         let (launcher, id) = (self.launcher.clone(), id.clone());
-        dialog(format!("‘{name}’ 서버를 뺄까요?"))
+        dialog(format!("'{name}' 서버를 뺄까요?"))
             .body(move |_, cx| {
                 let ticked = ticked.clone();
                 checkbox(

@@ -39,7 +39,7 @@ pub(super) struct Own {
     from_host: bool,
     /// `false` for a file that is no pack that is read: nothing of it is laid,
     /// and it is not noted as laid.
-    read: bool,
+    pub(super) read: bool,
     /// What it holds and what Modrinth gives of its settings and the like, as
     /// far as nothing is at its place. Laid once for a version of the pack.
     inside: Vec<Inside>,
@@ -108,8 +108,8 @@ pub(super) fn own(
     };
     let read = match for_players(&own.file) {
         Ok(read) => read,
-        // Nothing of such a file is laid, and the game is not kept from
-        // starting over it. The plan tells that something is lacking.
+        // Nothing of such a file is laid, but all else is. Who asked for the fit
+        // is told.
         Err(CoreError::BadPack) => {
             tracing::warn!("the modpack of a server is none that is read for a player");
             return Ok(Some(own));

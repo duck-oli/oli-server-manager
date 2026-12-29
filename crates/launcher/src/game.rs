@@ -106,6 +106,7 @@ pub struct Need {
 }
 
 /// A game that can be started, by [`crate::start::Start`].
+#[derive(Clone)]
 pub struct Ready {
     /// Options for Java that are not given to it.
     pub left_out: Vec<String>,
@@ -120,7 +121,30 @@ pub struct Ready {
     pub(crate) values: HashMap<&'static str, String>,
 }
 
+/// What stands for the address in the arguments of a version that has none of its own.
+const SERVER: &str = "oli_server";
+const PORT: &str = "oli_port";
+
+/// All that stands for the address of a server.
+fn joining(address: Option<SocketAddr>) -> [(&'static str, String); 3] {
+    let told = |tell: fn(SocketAddr) -> String| address.map(tell).unwrap_or_default();
+    [
+        ("quickPlayMultiplayer", told(|it| it.to_string())),
+        (SERVER, told(|it| it.ip().to_string())),
+        (PORT, told(|it| it.port().to_string())),
+    ]
+}
+
+impl Ready {
+    /// Has a game that was made ready with an address go to this one: where a server is
+    /// reached is known for certain only right before the start.
+    pub fn join(&mut self, address: SocketAddr) {
+        self.values.extend(joining(Some(address)));
+    }
+}
+
 /// How Java is told its own arguments.
+#[derive(Clone)]
 pub(crate) enum Jvm {
     /// In its command, for a Java that knows no other way.
     Words(Vec<String>),
@@ -269,7 +293,7 @@ impl Plan {
         } else {
             at(Path::new("assets"))?
         };
-        let values = HashMap::from([
+        let mut values = HashMap::from([
             ("version_name", self.id.clone()),
             ("version_type", version.kind.clone()),
             ("game_directory", game_dir),
@@ -279,10 +303,6 @@ impl Plan {
             ("user_type", "msa".to_owned()),
             // The game reads it as a list.
             ("user_properties", "{}".to_owned()),
-            (
-                "quickPlayMultiplayer",
-                launch.address.map(|it| it.to_string()).unwrap_or_default(),
-            ),
             ("natives_directory", at(&natives_way(&self.id))?),
             ("library_directory", at(Path::new("libraries"))?),
             ("launcher_name", APP_ID.to_owned()),
@@ -291,6 +311,7 @@ impl Plan {
             ("classpath_separator", ";".to_owned()),
             ("primary_jar", jar),
         ]);
+        values.extend(joining(launch.address));
 
         let mut jvm = version.jvm.clone();
         for word in &mut jvm {
@@ -316,14 +337,12 @@ impl Plan {
 
         let mut game = version.game.clone();
         // From 1.20 on the file says how a server is joined.
-        if let Some(address) = launch.address
-            && !game.iter().any(|word| word == "--quickPlayMultiplayer")
-        {
+        if launch.address.is_some() && !game.iter().any(|word| word == "--quickPlayMultiplayer") {
             game.extend([
                 "--server".to_owned(),
-                address.ip().to_string(),
+                format!("${{{SERVER}}}"),
                 "--port".to_owned(),
-                address.port().to_string(),
+                format!("${{{PORT}}}"),
             ]);
         }
 

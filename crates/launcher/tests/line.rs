@@ -198,6 +198,7 @@ impl Put {
             id: id(server),
             step,
             plays: true,
+            by_door: false,
         });
         self
     }
@@ -385,7 +386,12 @@ fn the_first_time_tells_what_comes() {
         known.plan.from_host = vec![[1; 64], [2; 64]];
         known.game_bytes = None;
     });
-    sent.says(GET, text, "2개는 서버 주인이 보냄, 파일 크기 확인 중", &[]);
+    sent.says(
+        Big::Dead,
+        text,
+        "2개는 서버 주인이 보냄, 파일 크기 확인 중",
+        &[],
+    );
     let unknown = put().first().of(|of| of.files = Files::Unknown);
     unknown.says(Big::Dead, "파일 크기 확인 중", "", &[]);
     put()
@@ -493,14 +499,14 @@ fn what_is_done_is_told_and_can_be_stopped_until_the_game_starts() {
 #[test]
 fn the_work_for_another_server_is_named_and_leads_there() {
     for (step, big, text) in [
-        (Step::Checking, "확인하는 중", "‘참나무 마을’ 확인 중"),
+        (Step::Checking, "확인하는 중", "'참나무 마을' 확인 중"),
         (
             Step::Fetching(Bytes::default()),
             "받는 중",
-            "‘참나무 마을’ 받는 중",
+            "'참나무 마을' 받는 중",
         ),
-        (Step::Preparing, "켜는 중", "‘참나무 마을’ 게임 켜는 중"),
-        (Step::Starting, "켜는 중", "‘참나무 마을’ 게임 켜는 중"),
+        (Step::Preparing, "켜는 중", "'참나무 마을' 게임 켜는 중"),
+        (Step::Starting, "켜는 중", "'참나무 마을' 게임 켜는 중"),
     ] {
         for there in [put(), put().first()] {
             let line = there.doing("oak", step).line();
@@ -513,7 +519,7 @@ fn the_work_for_another_server_is_named_and_leads_there() {
 #[test]
 fn a_game_on_another_server_is_named_and_files_can_be_had_early() {
     let playing = put().playing("oak");
-    let text = "‘참나무 마을’에서 게임 중";
+    let text = "'참나무 마을'에서 게임 중";
     playing.says(Big::Busy("게임 중"), text, "", &["서버 열기"]);
     let text = "처음 받는 서버입니다";
     let first = put().first().playing("oak");
@@ -535,7 +541,8 @@ fn the_game_that_runs_tells_what_is_wrong_with_it() {
     taken.says(big, "음성 채팅이 안 될 수 있습니다", "Discord.exe", &[]);
     let text = "서버에 들어가지 못했습니다";
     let shut_out = put().playing("lab").play(|it| it.shut_out = true);
-    shut_out.says(big, text, "", &["다시 시도"]);
+    // One game at a time: it can be tried again once this one has ended.
+    shut_out.says(big, text, "", &[]);
     let off = put().playing("lab").state(State::Off);
     off.says(big, "서버가 꺼졌습니다", "", &[]);
 }

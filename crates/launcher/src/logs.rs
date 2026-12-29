@@ -14,15 +14,34 @@ use crate::{account::Token, start::OUTPUT};
 /// How much of each is shown, from its end and from its beginning.
 const MOST: u64 = 256 * 1024;
 const HIDDEN: &str = "***";
+/// What the game says when it turns to a server, in every version from 1.7 to now, and
+/// what stands before the words of others.
+const JOINS: &str = "Connecting to ";
+const CHAT: &str = "[CHAT]";
 /// So many lines after it turned to a server a game that is sent off did not get in: later
 /// it was in, and left.
 const LINES_OF_JOINING: usize = 400;
 
-/// What is shown of the last game in `folder`, with the report it wrote. Without the
-/// token of that game its report is not shown, as nobody can say that it is not in it.
-pub fn read(folder: &Path, report: Option<&Path>, token: Option<&Token>) -> String {
+/// A game that ended, for what is shown of it, and what of it nobody else is to know.
+#[derive(Clone, Default)]
+pub struct Ran {
+    /// Where it ran, wherever the next one does.
+    pub folder: PathBuf,
+    /// The report it wrote.
+    pub report: Option<PathBuf>,
+    pub token: Option<Token>,
+    /// Who played.
+    pub player: Option<String>,
+    /// Where it was sent to, without the ports.
+    pub addresses: Vec<String>,
+}
+
+/// What is shown of a game. Without its token its report is not shown, as nobody can say
+/// that it is not in it.
+pub fn read(ran: &Ran) -> String {
+    let (folder, token) = (&ran.folder, ran.token.as_ref());
     let mut text = String::new();
-    if let (Some(report), Some(_)) = (report, token) {
+    if let (Some(report), Some(_)) = (&ran.report, token) {
         text.push_str(&some_of(report, false).unwrap_or_default());
         text.push('\n');
     }
@@ -32,7 +51,60 @@ pub fn read(folder: &Path, report: Option<&Path>, token: Option<&Token>) -> Stri
         Some(token) => text.replace(token.expose(), HIDDEN),
         None => text,
     };
-    without_user(&text).trim().to_string()
+    let mut text = without_user(&text);
+    // The folder of the user can be anywhere.
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        text = without_folder(&text, &home);
+    }
+    let joined: Vec<String> = text.lines().filter_map(joined).map(str::to_owned).collect();
+    let words = ran.addresses.iter().chain(&joined).chain(&ran.player);
+    for word in words {
+        text = without_word(&text, word);
+    }
+    text.trim().to_string()
+}
+
+/// The server that a line of the game says it turns to: also of a game that was started
+/// by a launcher before, whose address nobody knows any more.
+fn joined(line: &str) -> Option<&str> {
+    let (before, after) = line.split_once(JOINS)?;
+    let (host, port) = after.split_once(", ")?;
+    let is_one = !host.contains(' ') && port.starts_with(|c: char| c.is_ascii_digit());
+    (is_one && !before.contains(CHAT)).then_some(host)
+}
+
+/// The text without a folder, whichever way its strokes are written.
+fn without_folder(text: &str, folder: &str) -> String {
+    let ways = [
+        folder.to_string(),
+        folder.replace('\\', "/"),
+        folder.replace('\\', r"\\"),
+    ];
+    ways.iter()
+        .fold(text.to_string(), |text, way| without_word(&text, way))
+}
+
+/// The text without a word, where that is not a part of a longer one.
+fn without_word(text: &str, word: &str) -> String {
+    if word.is_empty() {
+        return text.to_string();
+    }
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // With letters of ASCII made small both are as long as before.
+    let (small, word) = (text.to_ascii_lowercase(), word.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in small.match_indices(&word) {
+        let after = at + word.len();
+        if text[..at].ends_with(is_part) || text[after..].starts_with(is_part) {
+            continue;
+        }
+        out.push_str(&text[done..at]);
+        out.push_str(HIDDEN);
+        done = after;
+    }
+    out.push_str(&text[done..]);
+    out
 }
 
 /// So much of a file, from its end or its beginning, by whole lines.
@@ -114,9 +186,12 @@ impl Listen {
         self.read += new.len() as u64;
         self.rest.extend(new);
         let mut said = None;
-        while let Some(end) = self.rest.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.rest.drain(..=end).collect();
-            said = self.hear(&String::from_utf8_lossy(&line)).or(said);
+        if let Some(end) = self.rest.iter().rposition(|byte| *byte == b'\n') {
+            let rest = self.rest.split_off(end + 1);
+            let whole = std::mem::replace(&mut self.rest, rest);
+            for line in whole.split(|byte| *byte == b'\n') {
+                said = self.hear(&String::from_utf8_lossy(line)).or(said);
+            }
         }
         // No line of a game is so long.
         if self.rest.len() as u64 > MOST {
@@ -126,8 +201,10 @@ impl Listen {
     }
 
     fn hear(&mut self, line: &str) -> Option<bool> {
-        // As every version from 1.7 to now writes it.
-        if line.contains("Connecting to ") {
+        if line.is_empty() {
+            return None;
+        }
+        if line.contains(JOINS) {
             self.since = Some(0);
             return Some(false);
         }
@@ -136,7 +213,7 @@ impl Listen {
         let refused = line.contains("Couldn't connect to server")
             || (*since < LINES_OF_JOINING && line.contains("Client disconnected with reason"));
         // What is in the chat is no word of the game's.
-        (refused && !line.contains("[CHAT]")).then(|| {
+        (refused && !line.contains(CHAT)).then(|| {
             self.since = None;
             true
         })
@@ -185,11 +262,49 @@ mod tests {
         fs::write(folder.join("logs").join(OUTPUT), "printed\n").unwrap();
         fs::write(folder.join("logs/latest.log"), "Session ID SECRET-0123").unwrap();
         fs::write(folder.join("hs_err_pid1.log"), "--accessToken SECRET-0123").unwrap();
-        let shown = read(folder, Some(&report), Some(&token()));
+        let mut ran = Ran {
+            folder: folder.into(),
+            report: Some(report),
+            token: Some(token()),
+            ..Ran::default()
+        };
+        let shown = read(&ran);
         assert_eq!(shown, "boom *** in C:\\Users\\***\\mods\nprinted");
         // Nobody knows any more what was the token of that game.
-        assert_eq!(read(folder, Some(&report), None), "printed");
-        assert_eq!(read(&folder.join("none"), None, None), "");
+        ran.token = None;
+        assert_eq!(read(&ran), "printed");
+        ran.folder = folder.join("none");
+        assert_eq!(read(&ran), "");
+    }
+
+    #[test]
+    fn who_played_and_where_is_left_out_and_the_rest_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let printed = "Setting user: oli\nConnecting to 10.1.2.3, 25565\n\
+                       [CHAT] <oli> Connecting to nowhere, ok\n\
+                       /10.1.2.3:25565 oli가 PLAY.example.com에, polite 110.1.2.3\n";
+        fs::write(temp.path().join("logs").join(OUTPUT), printed).unwrap();
+        let mut ran = Ran {
+            folder: temp.path().into(),
+            player: Some("oli".into()),
+            addresses: vec!["play.example.com".into(), "10.1.2.3".into()],
+            ..Ran::default()
+        };
+        let shown = "Setting user: ***\nConnecting to ***, 25565\n\
+                     [CHAT] <***> Connecting to nowhere, ok\n\
+                     /***:25565 ***가 ***에, polite 110.1.2.3";
+        assert_eq!(read(&ran), shown);
+        // Of a game that an earlier launcher has started only its own words tell where.
+        ran.addresses.clear();
+        assert_eq!(read(&ran), shown.replace("***에", "PLAY.example.com에"));
+    }
+
+    #[test]
+    fn the_folder_of_the_user_is_left_out_wherever_it_is() {
+        let text = r"D:\Hong\mods, d:/hong/x, D:\\Hong\\y, D:\Hongdae";
+        let shown = r"***\mods, ***/x, ***\\y, D:\Hongdae";
+        assert_eq!(without_folder(text, r"D:\Hong"), shown);
     }
 
     #[test]
@@ -198,7 +313,10 @@ mod tests {
         fs::create_dir_all(temp.path().join("logs")).unwrap();
         let long = format!("{}the end", "a line\n".repeat(60_000));
         fs::write(temp.path().join("logs").join(OUTPUT), long).unwrap();
-        let shown = read(temp.path(), None, None);
+        let shown = read(&Ran {
+            folder: temp.path().into(),
+            ..Ran::default()
+        });
         assert!(shown.starts_with("a line\n") && shown.ends_with("the end"));
         assert!(shown.len() as u64 <= MOST);
     }

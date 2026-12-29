@@ -134,6 +134,7 @@ impl Shell {
             true => BtnStyle::Primary,
             false => BtnStyle::Secondary,
         };
+        let offer = self.launcher.read(cx).offer(id);
         // What it does is part of its id: a press that began on [확인하는 중] does nothing
         // once [받고 플레이] is there.
         let go = button(
@@ -147,9 +148,9 @@ impl Shell {
         .track_focus(&self.server.go)
         .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
             let (began, again) = (shell.began(event, cx), event.click_count() > 1);
-            shell
-                .launcher
-                .update(cx, |launcher, _| launcher.press(big, began, again));
+            shell.launcher.update(cx, |launcher, _| {
+                launcher.press(offer.clone(), began, again)
+            });
         }));
         header(
             title,

@@ -17,13 +17,16 @@ use mcsm_core::Error as CoreError;
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::http::Artifact;
 use mcsm_launcher::Error;
-use mcsm_launcher::fit::{Ask, Game, Job, OnBytes, Outside, Plan, fit, plan, take, turn};
+use mcsm_launcher::fit::{
+    Ask, Fitted, Game, Job, OnBytes, Outside, Plan, fit, plan, take, take_away, turn, was_fitted,
+};
 use mcsm_launcher::paths::Paths;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -226,7 +229,7 @@ impl World {
     }
 
     /// Plans and fits, as after [받고 플레이].
-    async fn fit(&self, pack: &Pack) -> mcsm_launcher::Result<()> {
+    async fn fit(&self, pack: &Pack) -> mcsm_launcher::Result<Fitted> {
         let game = self.game();
         let planned = plan(&game, pack).await?;
         fit(&game, pack, planned, &job()).await
@@ -1107,7 +1110,7 @@ async fn the_settings_of_a_modpack_are_laid_once_and_never_over_the_friends() {
 }
 
 #[tokio::test]
-async fn a_modpack_that_is_not_read_keeps_the_game_from_nothing() {
+async fn of_a_modpack_that_is_not_read_nothing_is_laid_and_that_is_told() {
     let world = World::new();
     let bytes = zipped(&[("manifest.json", b"{}"), ("overrides/config/a.toml", b"a")]);
     world
@@ -1125,8 +1128,9 @@ async fn a_modpack_that_is_not_read_keeps_the_game_from_nothing() {
         from: Source::Host,
     });
 
-    world.fit(&pack).await.unwrap();
+    let fitted = world.fit(&pack).await.unwrap();
 
+    assert!(fitted.pack_unread);
     assert_eq!(names(&world.files()), ["mods/a.jar", "options.txt"]);
     // It is not noted as laid, and the friend is told that something is
     // lacking. It is neither fetched nor asked about again.
@@ -1398,6 +1402,54 @@ async fn a_folder_is_the_game_of_one_manager_only() {
             .join(format!("{NAME}.json")),
     );
     assert_eq!(now.unwrap(), record.unwrap());
+}
+
+#[tokio::test]
+async fn a_folder_is_taken_away_with_its_record_and_only_by_its_own_server() {
+    let world = World::new();
+    let pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+    world.fit(&pack).await.unwrap();
+    let game = world.game();
+    let away = world.dir.path().join("away");
+    let moved = |away: PathBuf| {
+        move |folder: &Path| {
+            fs::rename(folder, away).unwrap();
+            Ok(())
+        }
+    };
+
+    // That of another manager whose number begins alike.
+    let mut other = world.game();
+    other.manager[31] ^= 1;
+    assert!(take_away(&other, moved(away.clone())).await.is_err());
+    world.fake.runs.store(true, Ordering::SeqCst);
+    let refused = core_error(take_away(&game, moved(away.clone())).await);
+    assert!(matches!(refused, CoreError::AlreadyRunning(_)));
+    world.fake.runs.store(false, Ordering::SeqCst);
+    assert!(game.folder.exists() && !away.exists());
+
+    // Whoever has the turn of the folder is waited for, and nobody has it meanwhile.
+    let first = turn(&game.folder).await;
+    let (folder, to) = (game.folder.clone(), away.clone());
+    let taking = tokio::spawn({
+        let game = world.game();
+        async move {
+            let to_bin = move |_: &Path| {
+                let other = async { timeout(Duration::from_millis(50), turn(&folder)).await };
+                assert!(Handle::current().block_on(other).is_err());
+                fs::rename(&folder, to).unwrap();
+                Ok(())
+            };
+            take_away(&game, to_bin).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(game.folder.exists());
+    drop(first);
+    taking.await.unwrap().unwrap();
+    assert!(away.exists() && !was_fitted(&game));
+    let planned = plan(&game, &pack).await.unwrap();
+    assert_eq!(planned.ask, Ask::First);
 }
 
 #[tokio::test]

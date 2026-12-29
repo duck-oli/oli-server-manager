@@ -30,17 +30,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, Result,
-    account::{Out, Player, Token},
+    account::{Out, Player},
     backend::{Added, Backend, Manager, Reach},
     choices::Choices,
     desk::{Desk, Moved},
     fit::{self, Ask, Plan},
     hands::{self, Hands, Look, Site, lock, same},
     line::{Act, Big, NOT_KEPT, first_by_hand, line, to},
+    logs::Ran,
     play::Sizes,
     shown::{
-        Bytes, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own, Playing, Shown,
-        Stage as HandStage, Step, Update,
+        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own,
+        Playing, Shown, Stage as HandStage, Step, Update,
     },
     start::Ended,
 };
@@ -49,8 +50,8 @@ use crate::{
 /// is waited in between.
 const TRIES: u32 = 10;
 const AGAIN: Duration = Duration::from_secs(2);
-/// How often the size of a game is asked for again.
-const SIZE_AGAIN: Duration = Duration::from_secs(10);
+/// How long one request for a list may take.
+const LIST: Duration = Duration::from_secs(30);
 /// How often a game is looked at.
 const LOOK: Duration = Duration::from_millis(500);
 /// A game that shows no window that is seen counts as there after this.
@@ -94,6 +95,12 @@ struct Inner {
     choices: Mutex<Choices>,
     /// Held while they are written, so that the newest go last.
     saving: Mutex<()>,
+    /// The same for the lists of the servers.
+    keeping: Mutex<()>,
+    /// Held while a manager is added or forgotten.
+    members: tokio::sync::Mutex<()>,
+    /// Held while the folder of a game is changed or sent to the Recycle Bin.
+    folders: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     /// Ends all that goes on by itself.
     stop: CancellationToken,
@@ -110,19 +117,22 @@ struct State {
     signing: Option<(u64, CancellationToken)>,
     /// What goes on once the friend has signed in.
     then: Option<Then>,
-    /// The number of the newest look at the files of each server.
-    looks: HashMap<Id, u64>,
+    /// The number of the newest look at the files of each server, and what ends it.
+    looks: HashMap<Id, (u64, CancellationToken)>,
     /// The server whose page is open.
     open: Option<Id>,
-    /// What the lists were when they were looked at.
-    lists: HashMap<Id, Option<u64>>,
+    /// What the lists and the games were when they were looked at.
+    lists: HashMap<Id, Option<(u64, Base)>>,
     /// The number of the newest wait for a file by hand.
     waits: HashMap<Id, u64>,
     /// The managers of new links, whose servers are told of once they are known.
     awaited: HashSet<[u8; 32]>,
-    /// The managers that are being forgotten.
-    leaving: HashSet<[u8; 32]>,
-    last_game: Option<LastGame>,
+    /// The number of the last time a server of each manager was taken out or put back.
+    hidden: HashMap<[u8; 32], u64>,
+    /// The servers whose folder is on its way to the Recycle Bin.
+    to_bin: HashSet<Id>,
+    /// The game that ended last.
+    last_game: Option<(Id, Ran)>,
 }
 
 struct Job {
@@ -133,21 +143,13 @@ struct Job {
     starts: bool,
 }
 
-/// The game that ended last.
-struct LastGame {
-    id: Id,
-    report: Option<PathBuf>,
-    /// To take it out of what the game wrote.
-    token: Option<Token>,
-}
-
 /// What is to be done for a server.
 #[derive(Clone)]
 struct Then {
     id: Id,
     plays: bool,
     /// What the friend has agreed to, by [받고 플레이].
-    agreed: Option<Plan>,
+    agreed: Option<Consent>,
 }
 
 /// Why work came to its end without a game.
@@ -195,13 +197,16 @@ impl Work {
             shown: watch::Sender::new(shown),
             choices: Mutex::new(choices),
             saving: Mutex::default(),
+            keeping: Mutex::default(),
+            members: tokio::sync::Mutex::default(),
+            folders: tokio::sync::Mutex::default(),
             state: Mutex::default(),
             stop: CancellationToken::new(),
         });
         let mut list = inner.backend.managers();
         let now = list.borrow_and_update().clone();
         inner.merge(&now);
-        inner.forget_the_taken_out(&now);
+        inner.goes_on(|inner| async move { inner.forget_the_taken_out().await });
         inner.find_running();
         inner.goes_on(|inner| async move {
             while list.changed().await.is_ok() {
@@ -339,6 +344,14 @@ impl Inner {
                     !owns.get(&id).is_some_and(|own| own.hidden)
                 });
             }
+            for (id, of) in &mut shown.of {
+                let mut managers = managers.iter().filter(|one| one.host == id.host);
+                if of.failed == Some(Failed::Away)
+                    && managers.any(|one| matches!(one.reach, Reach::There { .. }))
+                {
+                    of.failed = None;
+                }
+            }
             for (id, own) in owns {
                 if !shown.of.contains_key(&id) {
                     let folder = self.hands.folder(&Site {
@@ -419,8 +432,10 @@ impl Inner {
             let card = shown
                 .find(&open)
                 .and_then(|(_, server)| server.card.as_ref());
-            let list = card.map(|card| card.list);
-            if state.lists.insert(open.clone(), list) == Some(list) || list.is_none() {
+            let list = card.map(|card| (card.list, base(card)));
+            if state.lists.insert(open.clone(), list.clone()) == Some(list.clone())
+                || list.is_none()
+            {
                 return;
             }
             open
@@ -453,17 +468,23 @@ impl Inner {
 
     // The files.
 
-    /// Looks at what is to do for a server, for the line.
+    /// Looks at what is to do for a server, for the line. An older look ends.
     fn look_at(self: &Arc<Self>, id: &Id) {
+        let stop = self.stop.child_token();
         let number = {
             let mut state = lock(&self.state);
             state.number += 1;
-            let number = state.number;
-            state.looks.insert(id.clone(), number);
-            number
+            let look = (state.number, stop.clone());
+            if let Some((_, before)) = state.looks.insert(id.clone(), look) {
+                before.cancel();
+            }
+            state.number
         };
         let id = id.clone();
-        self.goes_on(|inner| async move { inner.look_through(&id, number).await });
+        self.goes_on(|inner| async move {
+            let look = inner.look_through(&id, number);
+            stop.run_until_cancelled(look).await;
+        });
     }
 
     /// Writes what a look has found, unless there was another since, or the server is
@@ -471,7 +492,7 @@ impl Inner {
     fn found(&self, id: &Id, number: u64, found: impl FnOnce(&mut Of)) -> bool {
         let state = lock(&self.state);
         let works = state.job.as_ref().is_some_and(|job| job.id == *id);
-        if works || state.looks.get(id) != Some(&number) {
+        if works || state.looks.get(id).is_none_or(|(one, _)| *one != number) {
             return false;
         }
         self.change(|shown| {
@@ -482,7 +503,7 @@ impl Inner {
         true
     }
 
-    async fn look_through(&self, id: &Id, number: u64) {
+    async fn look_through(self: &Arc<Self>, id: &Id, number: u64) {
         let Some(card) = self.card(id) else {
             return;
         };
@@ -492,7 +513,9 @@ impl Inner {
             .of
             .get(id)
             .and_then(|of| of.pack.clone());
-        let pack = match known.filter(|pack| pack.list == card.list) {
+        let known = known.filter(|pack| pack.list == card.list);
+        let is_new = known.is_none();
+        let pack = match known {
             Some(pack) => pack,
             None => match self.pack_of(id).await {
                 Ok(pack) => pack,
@@ -505,45 +528,53 @@ impl Inner {
         };
         let site = self.site(id);
         let plan = self.hands.plan(&site, &pack).await;
-        let Ok(plan) = plan else {
-            self.found(id, number, |of| {
-                of.pack = Some(pack);
-                of.files = Files::Failed;
-            });
-            return;
-        };
-        let asks_size = plan.ask == Ask::First;
+        let is_planned = plan.is_ok();
+        let asks_size = plan.as_ref().is_ok_and(|plan| plan.ask == Ask::First);
+        let of_which = base(&card);
         let mut size = None;
         let found = self.found(id, number, |of| {
-            if let (Files::Known(before), Some(had)) = (&of.files, &of.pack)
-                && had.list == pack.list
-            {
-                size = before.game_bytes;
-            }
             of.pack = Some(pack.clone());
+            let Ok(plan) = plan else {
+                of.files = Files::Failed;
+                return;
+            };
+            of.fitted |= plan.ask != Ask::First;
+            let sized = of.sized.as_ref().filter(|(one, _)| *one == of_which);
+            size = sized.map(|(_, bytes)| *bytes);
             of.files = Files::Known(Known {
                 plan,
                 game_bytes: size,
             });
         });
-        if !found || !asks_size || size.is_some() {
+        if found && is_new {
+            self.keep(id);
+        }
+        if !found || !is_planned || !asks_size || size.is_some() {
             return;
         }
         let cancel = self.stop.child_token();
-        // Whoever goes on to another look ends this one.
-        loop {
-            let sizes = self.hands.sizes(&site, &card, &pack, &cancel).await;
-            let is_there = sizes.is_ok();
-            let found = self.found(id, number, |of| {
-                if let (Files::Known(known), Ok(sizes)) = (&mut of.files, sizes) {
-                    known.game_bytes = Some(sizes.all());
-                }
-            });
-            if is_there || !found {
-                return;
+        let sizes = self.hands.sizes(&site, &card, &pack, &cancel).await;
+        self.found(id, number, |of| match (&mut of.files, sizes) {
+            (Files::Known(known), Ok(sizes)) => {
+                known.game_bytes = Some(sizes.all());
+                of.sized = Some((of_which, sizes.all()));
             }
-            sleep(SIZE_AGAIN).await;
-        }
+            // Nobody agrees to what cannot be told.
+            _ => of.files = Files::Failed,
+        });
+    }
+
+    /// Keeps the list of a server that was taken: the one there is now, so that the newest
+    /// goes last.
+    fn keep(self: &Arc<Self>, id: &Id) {
+        let (inner, id) = (self.clone(), id.clone());
+        self.handle.spawn_blocking(move || {
+            let _one = lock(&inner.keeping);
+            let of = inner.shown.borrow().of.get(&id).cloned();
+            if let Some(pack) = of.and_then(|of| of.pack) {
+                inner.hands.keep_pack(&id, &pack);
+            }
+        });
     }
 
     fn card(&self, id: &Id) -> Option<ServerCard> {
@@ -555,7 +586,12 @@ impl Inner {
     async fn pack_of(&self, id: &Id) -> Result<Arc<Pack>, NetError> {
         let mut tries = 1;
         loop {
-            match self.hands.pack(id).await {
+            // A manager can be there and still not answer.
+            let asked = timeout(LIST, self.hands.pack(id)).await;
+            let Ok(pack) = asked else {
+                return Err(NetError::NotThere);
+            };
+            match pack {
                 Err(NetError::NotThere) if tries < TRIES => {
                     tries += 1;
                     sleep(AGAIN).await;
@@ -570,7 +606,7 @@ impl Inner {
     /// Begins to work for a server, unless something is done already.
     fn begin(self: &Arc<Self>, then: Then) {
         let mut state = lock(&self.state);
-        if state.job.is_some() {
+        if state.job.is_some() || state.to_bin.contains(&then.id) {
             return;
         }
         state.number += 1;
@@ -588,7 +624,10 @@ impl Inner {
                 id: then.id.clone(),
                 step: Step::Checking,
                 plays: then.plays,
+                by_door: false,
             });
+            // Some of it may be there after this.
+            shown.of.values_mut().for_each(|of| of.sized = None);
             if let Some(of) = shown.of.get_mut(&then.id) {
                 of.failed = None;
             }
@@ -619,52 +658,117 @@ impl Inner {
         true
     }
 
+    /// Writes what came of the work of this number, unless it was stopped.
+    fn came(&self, number: u64, came: impl FnOnce(&mut Shown)) -> Result<(), Stop> {
+        let state = lock(&self.state);
+        if state.job.as_ref().is_none_or(|job| job.number != number) {
+            return Err(Stop::Cancelled);
+        }
+        self.change(came);
+        Ok(())
+    }
+
+    /// What the manager says of a server that is worked for.
+    fn card_now(&self, id: &Id) -> Result<ServerCard, Stop> {
+        let shown = self.shown.borrow();
+        // One that is not there any more has nothing to be told of.
+        let (_, server) = shown.find(id).ok_or(Stop::Cancelled)?;
+        server.card.clone().ok_or(Stop::Failed(Failed::Away))
+    }
+
+    /// The same, if the game and the list are still those that were worked with.
+    fn unchanged(&self, id: &Id, card: &ServerCard) -> Result<Option<ServerCard>, Stop> {
+        let now = self.card_now(id)?;
+        let same = base(&now) == base(card) && now.list == card.list;
+        Ok(same.then_some(now))
+    }
+
+    /// What a manager says of a server, with the list that belongs to it: the one can be
+    /// a moment before the other.
+    async fn listed(
+        &self,
+        id: &Id,
+        cancel: &CancellationToken,
+    ) -> Result<(ServerCard, Arc<Pack>), Stop> {
+        for _ in 0..TRIES {
+            let pack = or_stop(cancel, self.pack_of(id)).await?;
+            let pack = pack.map_err(|error| Stop::Failed(not_had(&error)))?;
+            let card = self.card_now(id)?;
+            if card.list == pack.list {
+                return Ok((card, pack));
+            }
+            or_stop(cancel, sleep(AGAIN)).await?;
+        }
+        Err(Stop::Failed(Failed::Files))
+    }
+
     async fn work(
         self: &Arc<Self>,
         then: &Then,
         number: u64,
         cancel: &CancellationToken,
     ) -> Result<Done, Stop> {
-        let Then { id, plays, agreed } = then;
-        let site = self.site(id);
-        if *plays {
+        let site = self.site(&then.id);
+        if then.plays {
             // Now, and not only after minutes of fetching.
             let session = or_stop(cancel, self.hands.session()).await?;
             session.map_err(Stop::Out)?;
         }
-        let pack = or_stop(cancel, self.pack_of(id)).await?;
-        let pack = pack.map_err(|error| Stop::Failed(not_had(&error)))?;
-        let plan = or_stop(cancel, self.hands.plan(&site, &pack)).await?;
+        loop {
+            if let Some(done) = self.work_once(then, &site, number, cancel).await? {
+                return Ok(done);
+            }
+            // The server is another by now.
+            if !self.step(number, Step::Checking) {
+                return Err(Stop::Cancelled);
+            }
+        }
+    }
+
+    /// All of it with one list and one version of the game. `None` if the server has
+    /// others before the game is started.
+    async fn work_once(
+        self: &Arc<Self>,
+        then: &Then,
+        site: &Site,
+        number: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Done>, Stop> {
+        let Then { id, plays, agreed } = then;
+        let (card, pack) = self.listed(id, cancel).await?;
+        let plan = or_stop(cancel, self.hands.plan(site, &pack)).await?;
         let plan = plan.map_err(|error| why(&error, Bytes::default()))?;
-        let new = |sha512| {
-            let agreed = agreed.as_ref();
-            agreed.is_none_or(|agreed| !agreed.from_host.contains(sha512))
+        let now = Consent {
+            link: self.shown.borrow().link(id),
+            list: pack.list,
+            from_host: plan.from_host.clone(),
+            off: site.own.off.clone(),
         };
-        let asks = plan.ask == Ask::First && agreed.is_none() || plan.from_host.iter().any(new);
+        let is_new = plan.ask == Ask::First;
+        let asks = (is_new || !plan.from_host.is_empty())
+            && !agreed
+                .as_ref()
+                .is_some_and(|agreed| agreed.covers(&now, is_new));
         let by_hand = first_by_hand(&plan).is_some();
-        self.change(|shown| {
+        self.came(number, |shown| {
             if let Some(of) = shown.of.get_mut(id) {
-                let game_bytes = match &of.files {
-                    Files::Known(known) => known.game_bytes,
-                    _ => None,
-                };
                 of.pack = Some(pack.clone());
                 of.files = Files::Known(Known {
                     plan: plan.clone(),
-                    game_bytes,
+                    game_bytes: None,
                 });
             }
-        });
+        })?;
+        self.keep(id);
         if asks || by_hand {
             return Err(Stop::Ask);
         }
 
-        let card = self.card(id).ok_or(Stop::Failed(Failed::Away))?;
         // The files of the game are not to be had while one runs.
         let with_game = self.shown.borrow().playing.is_none();
         let sizes = match with_game {
             true => {
-                let sizes = self.hands.sizes(&site, &card, &pack, cancel);
+                let sizes = self.hands.sizes(site, &card, &pack, cancel);
                 let sizes = or_stop(cancel, sizes).await?;
                 sizes.map_err(|error| why(&error, Bytes::default()))?
             }
@@ -673,8 +777,8 @@ impl Inner {
         let meter = Arc::new(Meter::new(plan.bytes, sizes));
         let fetches = meter.bytes().total > 0;
         self.step(number, meter.step(*plays));
-        self.fit(&site, &pack, plan, number, cancel, &meter).await?;
-        self.change(|shown| {
+        let fitted = self.fit(site, &pack, plan, number, cancel, &meter).await?;
+        self.came(number, |shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
                 of.hand = None;
@@ -685,48 +789,69 @@ impl Inner {
                     known.plan.bytes = 0;
                 }
             }
-        });
-        if !with_game {
-            self.fetched(id, fetches);
-            return Ok(Done::Fetched);
+        })?;
+        // The server asks for a pack of which nothing could be laid.
+        if fitted.pack_unread {
+            return Err(Stop::Failed(Failed::Files));
         }
-
-        // It took its time: the server may be off by now, or elsewhere.
-        let card = self.card(id).ok_or(Stop::Failed(Failed::Away))?;
-        let plays = *plays && card.state == Runs::On;
-        let mut way = None;
-        if plays {
-            let found = or_stop(cancel, self.hands.way(id, &card)).await?;
-            way = Some(found.map_err(|error| Stop::Failed(not_had(&error)))?);
+        if with_game {
+            let wrong = |error: Error| why(&error, meter.bytes());
+            let (tx, rx) = unbounded_channel();
+            let loader = self.hands.loader(&card, tx, cancel);
+            let loader = self.hearing(number, &meter, LOADER, rx, loader).await;
+            let loader = loader.map_err(wrong)?;
+            meter.over(LOADER);
+            let (tx, rx) = unbounded_channel();
+            let set = self.hands.ready(site, &card, &pack, loader, tx, cancel);
+            let set = self.hearing(number, &meter, GAME, rx, set).await;
+            let set = set.map_err(wrong)?;
+            // It took its time: the server may be off by now, or another.
+            let Some(now) = self.unchanged(id, &card)? else {
+                return Ok(None);
+            };
+            if *plays && now.state == Runs::On {
+                self.fetched(number, id, fetches)?;
+                return self.play(id, site, &card, set, number, cancel).await;
+            }
         }
-        let wrong = |error: Error| why(&error, meter.bytes());
-        let (tx, rx) = unbounded_channel();
-        let loader = self.hands.loader(&card, tx, cancel);
-        let loader = self.hearing(number, &meter, LOADER, rx, loader).await;
-        let loader = loader.map_err(wrong)?;
-        meter.over(LOADER);
-        let (tx, rx) = unbounded_channel();
-        let address = way.as_ref().map(|way| way.address);
-        let set = self
-            .hands
-            .ready(&site, &card, &pack, loader, address, tx, cancel);
-        let set = self.hearing(number, &meter, GAME, rx, set).await;
-        let set = set.map_err(wrong)?;
-        self.fetched(id, fetches);
-        let Some(way) = way else {
-            return Ok(Done::Fetched);
-        };
+        self.fetched(number, id, fetches)?;
+        Ok(Some(Done::Fetched))
+    }
 
+    /// Starts a game that is ready. The way to the server is chosen only now.
+    async fn play(
+        self: &Arc<Self>,
+        id: &Id,
+        site: &Site,
+        card: &ServerCard,
+        set: hands::Set,
+        number: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Done>, Stop> {
         self.step(number, Step::Preparing);
         // From here until the game runs nobody changes what it reads.
-        let folder = self.hands.folder(&site);
+        let folder = self.hands.folder(site);
         let turn = or_stop(cancel, fit::turn(&folder)).await?;
         let session = or_stop(cancel, self.hands.session()).await?;
         let session = session.map_err(Stop::Out)?;
-        if !self.starts(number) {
+        let Some(now) = self.unchanged(id, card)? else {
+            return Ok(None);
+        };
+        if now.state != Runs::On {
+            return Ok(Some(Done::Fetched));
+        }
+        let way = or_stop(cancel, self.hands.way(id, &now)).await?;
+        let way = way.map_err(|error| Stop::Failed(not_had(&error)))?;
+        // That can take seconds, too.
+        match self.unchanged(id, card)? {
+            Some(last) if last.state != Runs::On => return Ok(Some(Done::Fetched)),
+            Some(last) if last.address == now.address => {}
+            _ => return Ok(None),
+        }
+        if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
         }
-        let game = self.hands.go(set, &session).await;
+        let game = self.hands.go(set, way.address, &session).await;
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
         drop(turn);
         lock(&self.choices).played(id);
@@ -738,8 +863,20 @@ impl Inner {
             shut_out: false,
             taken: way.taken,
         };
-        self.follow(game, playing, way.door, Some(number), Some(session.token));
-        Ok(Done::Started)
+        let named = now.address.as_deref().map(without_port);
+        let ran = Ran {
+            folder,
+            report: None,
+            token: Some(session.token),
+            player: Some(session.player.name),
+            addresses: named
+                .map(str::to_owned)
+                .into_iter()
+                .chain([way.address.ip().to_string()])
+                .collect(),
+        };
+        self.follow(game, playing, way.door, Some(number), ran);
+        Ok(Some(Done::Started))
     }
 
     async fn fit(
@@ -750,7 +887,7 @@ impl Inner {
         number: u64,
         cancel: &CancellationToken,
         meter: &Arc<Meter>,
-    ) -> Result<(), Stop> {
+    ) -> Result<fit::Fitted, Stop> {
         let told = meter.clone();
         let on = move |done, total| {
             told.grow(FILES, total);
@@ -764,9 +901,9 @@ impl Inner {
         let (_tx, unsaid) = unbounded_channel();
         let fitted = self.hands.fit(site, pack, plan, &job);
         let fitted = self.hearing(number, meter, FILES, unsaid, fitted).await;
-        fitted.map_err(|error| why(&error, meter.bytes()))?;
+        let fitted = fitted.map_err(|error| why(&error, meter.bytes()))?;
         meter.over(FILES);
-        Ok(())
+        Ok(fitted)
     }
 
     /// Shows what `work` says of itself meanwhile.
@@ -811,7 +948,7 @@ impl Inner {
     }
 
     /// From here on the work is not stopped any more. `false` if it was.
-    fn starts(&self, number: u64) -> bool {
+    fn starts(&self, number: u64, by_door: bool) -> bool {
         let mut state = lock(&self.state);
         let Some(job) = state.job.as_mut().filter(|job| job.number == number) else {
             return false;
@@ -820,8 +957,11 @@ impl Inner {
             return false;
         }
         job.starts = true;
+        // It may write over the record of that one.
+        state.last_game = None;
         self.change(|shown| {
             if let Some(doing) = &mut shown.doing {
+                doing.by_door = by_door;
                 doing.step = Step::Starting;
             }
         });
@@ -829,13 +969,13 @@ impl Inner {
     }
 
     /// Notes for the downloads that all of a server is there.
-    fn fetched(&self, id: &Id, fetches: bool) {
-        if fetches {
-            self.change(|shown| {
+    fn fetched(&self, number: u64, id: &Id, fetches: bool) -> Result<(), Stop> {
+        self.came(number, |shown| {
+            if fetches {
                 shown.fetched.retain(|one| one != id);
                 shown.fetched.push(id.clone());
-            });
-        }
+            }
+        })
     }
 
     /// The work is over, or has become a game.
@@ -844,7 +984,9 @@ impl Inner {
         {
             let mut state = lock(&self.state);
             if state.job.as_ref().is_none_or(|job| job.number != number) {
-                return;
+                drop(state);
+                // It was stopped, and only now nothing changes there any more.
+                return self.look_at(&id);
             }
             if let Ok(Done::Started) = ended {
                 // Until its window is there.
@@ -873,26 +1015,24 @@ impl Inner {
         self.look_at(&id);
     }
 
-    fn stop_work(self: &Arc<Self>) {
-        let id = {
-            let mut state = lock(&self.state);
-            // A game that is there is not ended by the launcher.
-            let Some(job) = state.job.take_if(|job| !job.starts) else {
-                return;
-            };
-            job.cancel.cancel();
-            self.change(|shown| {
-                let doing = shown.doing.take();
-                let starts = doing.is_some_and(|doing| {
-                    doing.plays && matches!(doing.step, Step::Checking | Step::Preparing)
-                });
-                if starts {
-                    notice(shown, "게임 켜기를 취소했습니다".into(), false, None);
-                }
-            });
-            job.id
+    /// The server is looked at once what was stopped has ended, see [`Inner::end`].
+    fn stop_work(&self) {
+        let mut state = lock(&self.state);
+        state.then = None;
+        // A game that is there is not ended by the launcher.
+        let Some(job) = state.job.take_if(|job| !job.starts) else {
+            return;
         };
-        self.look_at(&id);
+        job.cancel.cancel();
+        self.change(|shown| {
+            let doing = shown.doing.take();
+            let starts = doing.is_some_and(|doing| {
+                doing.plays && matches!(doing.step, Step::Checking | Step::Preparing)
+            });
+            if starts {
+                notice(shown, "게임 켜기를 취소했습니다".into(), false, None);
+            }
+        });
     }
 
     // The game.
@@ -913,7 +1053,12 @@ impl Inner {
             ..Playing::default()
         };
         self.change(|shown| shown.playing = Some(playing.clone()));
-        self.follow(game, playing, None, None, None);
+        let ran = Ran {
+            folder,
+            player: self.now().player.map(|player| player.name),
+            ..Ran::default()
+        };
+        self.follow(game, playing, None, None, ran);
     }
 
     /// Watches a game to its end, and keeps its door open until then. `number` is that
@@ -924,7 +1069,7 @@ impl Inner {
         playing: Playing,
         door: Option<Box<dyn Any + Send + Sync>>,
         number: Option<u64>,
-        token: Option<Token>,
+        ran: Ran,
     ) {
         self.goes_on(|inner| async move {
             let mut number = number;
@@ -949,7 +1094,7 @@ impl Inner {
                 }
                 if let Some(ended) = ended {
                     drop(door);
-                    inner.game_over(playing.id, ended, token);
+                    inner.game_over(playing.id, ended, ran);
                     return;
                 }
                 sleep(LOOK).await;
@@ -966,7 +1111,12 @@ impl Inner {
         });
     }
 
-    fn game_over(self: &Arc<Self>, id: Option<Id>, ended: Ended, token: Option<Token>) {
+    fn game_over(self: &Arc<Self>, id: Option<Id>, ended: Ended, mut ran: Ran) {
+        if let (Some(id), Ended::Failed { report }) = (&id, &ended) {
+            ran.report.clone_from(report);
+            // Before it is told that there is one.
+            lock(&self.state).last_game = Some((id.clone(), ran));
+        }
         self.change(|shown| {
             let playing = shown.playing.take();
             let shut_out = playing.is_some_and(|playing| playing.shut_out);
@@ -978,26 +1128,19 @@ impl Inner {
                 };
             }
         });
-        let Some(id) = id else {
-            return;
-        };
-        let report = match ended {
-            Ended::Failed { report } => report,
-            Ended::Fine => None,
-        };
-        lock(&self.state).last_game = Some(LastGame {
-            id: id.clone(),
-            report,
-            token,
-        });
-        self.look_at(&id);
+        if let Some(id) = id {
+            self.look_at(&id);
+        }
     }
 
     // The account.
 
-    fn begin_sign_in(self: &Arc<Self>) {
+    /// What waits for it goes on after it only if it is of the server `of`, where the
+    /// friend asks for it.
+    fn begin_sign_in(self: &Arc<Self>, of: Option<&Id>) {
         let (number, cancel) = {
             let mut state = lock(&self.state);
+            state.then.take_if(|then| Some(&then.id) != of);
             state.number += 1;
             let number = state.number;
             let cancel = self.stop.child_token();
@@ -1047,9 +1190,10 @@ impl Inner {
         }
     }
 
-    /// Asks once more whether the account is let in, where it could not be told.
-    fn ask_the_account(self: &Arc<Self>) {
-        let then = lock(&self.state).then.take();
+    /// Asks once more whether the account is let in, where it could not be told. What was
+    /// to be done goes on only if it is of the server `of`, where the friend asks.
+    fn ask_the_account(self: &Arc<Self>, of: &Id) {
+        let then = lock(&self.state).then.take().filter(|then| then.id == *of);
         self.change(|shown| shown.login = Login::In);
         if let Some(then) = then {
             return self.begin(then);
@@ -1188,47 +1332,96 @@ impl Inner {
     }
 
     fn hide(self: &Arc<Self>, id: &Id, hidden: bool) {
+        let number = {
+            let mut state = lock(&self.state);
+            if hidden {
+                state.then.take_if(|then| then.id == *id);
+            }
+            state.number += 1;
+            let number = state.number;
+            state.hidden.insert(id.host, number);
+            number
+        };
         self.set(id, |own| own.hidden = hidden);
         let managers = self.backend.managers().borrow().clone();
         self.merge(&managers);
         if hidden {
+            let host = id.host;
             self.goes_on(|inner| async move {
                 sleep(TAKEN_BACK).await;
-                let managers = inner.backend.managers().borrow().clone();
-                inner.forget_the_taken_out(&managers);
+                // The time counts from the last one.
+                if lock(&inner.state).hidden.get(&host) == Some(&number) {
+                    inner.forget_the_taken_out().await;
+                }
             });
         }
     }
 
     /// Forgets the managers of which every server was taken out.
-    fn forget_the_taken_out(self: &Arc<Self>, managers: &[Manager]) {
-        for manager in managers {
+    async fn forget_the_taken_out(self: &Arc<Self>) {
+        let managers = self.backend.managers().borrow().clone();
+        for host in managers.iter().map(|one| one.host) {
+            let _one = self.members.lock().await;
+            // Looked at only now: one of them may be shown again, or the link be put in
+            // anew.
             let all_hidden = {
+                let managers = self.backend.managers().borrow().clone();
                 let choices = lock(&self.choices);
-                let mut ids = ids(manager).peekable();
-                ids.peek().is_some() && ids.all(|id| choices.of(&id).hidden)
+                let mut ids = managers.iter().filter(|one| one.host == host).flat_map(ids);
+                let first = ids.next();
+                first.is_some_and(|first| {
+                    choices.of(&first).hidden && ids.all(|id| choices.of(&id).hidden)
+                })
             };
-            if !all_hidden {
-                continue;
+            if all_hidden && self.backend.remove(host).await.is_ok() {
+                // The next link of theirs shows them all.
+                lock(&self.choices).show_all(&host);
+                self.save();
+                self.change(|shown| shown.of.retain(|id, _| id.host != host));
             }
-            let host = manager.host;
-            if !lock(&self.state).leaving.insert(host) {
-                continue;
-            }
-            self.goes_on(|inner| async move {
-                if inner.backend.remove(host).await.is_ok() {
-                    // The next link of theirs shows them all.
-                    lock(&inner.choices).show_all(&host);
-                    inner.save();
-                    inner.change(|shown| shown.of.retain(|id, _| id.host != host));
-                }
-                lock(&inner.state).leaving.remove(&host);
-            });
         }
+    }
+
+    /// The folders of the games of all other servers, also of those that are out of the
+    /// list.
+    fn folders_of_others(&self, id: &Id) -> Vec<PathBuf> {
+        let shown = self.shown.borrow();
+        let others = shown.of.iter().filter(|(one, _)| *one != id);
+        others.map(|(_, of)| of.folder.clone()).collect()
+    }
+
+    /// Whether another server has its game in this folder.
+    async fn is_of_another(&self, id: &Id, folder: PathBuf) -> bool {
+        let others = self.folders_of_others(id);
+        let is_one = move || others.iter().any(|one| hands::overlap(one, &folder));
+        tokio::task::spawn_blocking(is_one).await.unwrap_or(true)
+    }
+
+    /// Sends the folder of a game to the Recycle Bin, and takes its server out.
+    async fn send_to_bin(self: &Arc<Self>, id: &Id) {
+        let _one = self.folders.lock().await;
+        let site = self.site(id);
+        let is_free = !self.is_of_another(id, self.hands.folder(&site)).await;
+        if !is_free || self.hands.to_bin(&site).await.is_err() {
+            return self.tell("게임 폴더를 휴지통으로 보내지 못했습니다");
+        }
+        // The next time it is a folder of the launcher's own again.
+        self.set(id, |own| *own = Own::default());
+        self.change(|shown| {
+            if let Some(of) = shown.of.get_mut(id) {
+                of.fitted = false;
+                of.files = Files::Unknown;
+                of.failed = None;
+                of.sized = None;
+            }
+        });
+        self.hide(id, true);
+        self.tell("게임 폴더를 휴지통으로 보냈습니다");
     }
 
     async fn add(self: &Arc<Self>, invite: Invite) -> Result<()> {
         let host = invite.host;
+        let _one = self.members.lock().await;
         // Before it is added: it can answer at once.
         let was_awaited = !lock(&self.state).awaited.insert(host);
         let added = self.backend.add(invite).await;
@@ -1239,8 +1432,16 @@ impl Inner {
         let before: HashSet<Id> = self.now().servers().map(|(id, ..)| id).collect();
         lock(&self.choices).show_all(&host);
         self.save();
+        let number = {
+            let mut state = lock(&self.state);
+            state.number += 1;
+            state.number
+        };
         let managers = self.backend.managers().borrow().clone();
         self.change(|shown| {
+            if added != Added::Same {
+                shown.links.insert(host, number);
+            }
             for (id, of) in &mut shown.of {
                 if id.host == host {
                     of.own.hidden = false;
@@ -1282,26 +1483,19 @@ impl Desk for Work {
         self.0.follow_the_list();
     }
 
-    fn press(&self, id: &Id, big: Big) {
+    fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>) {
         let shown = self.0.now();
         if !big.can_be_pressed() || line(&shown, id).big != big {
             return;
         }
-        let agreed = match shown.of.get(id).map(|of| &of.files) {
-            Some(Files::Known(known)) => Some(known.plan.clone()),
-            _ => None,
-        };
         match big {
-            Big::SignIn => {
-                let mut state = lock(&self.0.state);
-                state.then.take_if(|then| then.id != *id);
-                drop(state);
-                self.0.begin_sign_in();
-            }
+            Big::SignIn => self.0.begin_sign_in(Some(id)),
+            // Nobody has agreed to what was not on the screen.
+            Big::Get { .. } if shown.consent(id).as_ref() != agreed => {}
             Big::Get { early } => self.0.begin(Then {
                 id: id.clone(),
                 plays: !early,
-                agreed,
+                agreed: agreed.cloned(),
             }),
             _ => self.0.begin(Then {
                 id: id.clone(),
@@ -1317,7 +1511,7 @@ impl Desk for Work {
             Act::Update => self.update(),
             Act::Cancel => self.cancel(),
             Act::StopSignIn => self.stop_sign_in(),
-            Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(),
+            Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(Some(id)),
             Act::OpenProfile | Act::OpenXbox => {
                 inner.hands.browse(match act {
                     Act::OpenXbox => XBOX,
@@ -1373,7 +1567,11 @@ impl Desk for Work {
     async fn set_folder(&self, id: &Id, folder: PathBuf) -> Moved {
         let (inner, id) = (self.0.clone(), id.clone());
         let set = self.0.handle.spawn(async move {
-            if inner.is_busy(&id) || !inner.hands.can_hold(&folder).await {
+            let _one = inner.folders.lock().await;
+            if inner.is_busy(&id)
+                || !inner.hands.can_hold(&folder).await
+                || inner.is_of_another(&id, folder.clone()).await
+            {
                 return Moved::No;
             }
             let before = inner.hands.folder(&inner.site(&id));
@@ -1398,30 +1596,23 @@ impl Desk for Work {
     }
 
     fn take_out(&self, id: &Id, bin: bool) {
-        if self.0.is_busy(id) {
+        if !bin {
+            if !self.0.is_busy(id) {
+                self.0.hide(id, true);
+            }
             return;
         }
-        if !bin {
-            return self.0.hide(id, true);
+        {
+            // Nothing is begun there from here on.
+            let mut state = lock(&self.0.state);
+            if self.0.is_busy(id) || !state.to_bin.insert(id.clone()) {
+                return;
+            }
         }
         let id = id.clone();
         self.0.goes_on(|inner| async move {
-            let gone = inner.hands.to_bin(&inner.site(&id)).await;
-            if gone.is_err() {
-                inner.tell("게임 폴더를 휴지통으로 보내지 못했습니다");
-                return;
-            }
-            // The next time it is a folder of the launcher's own again.
-            inner.set(&id, |own| *own = Own::default());
-            inner.change(|shown| {
-                if let Some(of) = shown.of.get_mut(&id) {
-                    of.fitted = false;
-                    of.files = Files::Unknown;
-                    of.failed = None;
-                }
-            });
-            inner.hide(&id, true);
-            inner.tell("게임 폴더를 휴지통으로 보냈습니다");
+            inner.send_to_bin(&id).await;
+            lock(&inner.state).to_bin.remove(&id);
         });
     }
 
@@ -1440,20 +1631,21 @@ impl Desk for Work {
     }
 
     async fn log(&self, id: &Id) -> String {
-        let (report, token) = {
+        let ran = {
             let state = lock(&self.0.state);
-            match state.last_game.as_ref().filter(|game| game.id == *id) {
-                Some(game) => (game.report.clone(), game.token.clone()),
-                None => (None, None),
-            }
+            let last = state.last_game.as_ref().filter(|(one, _)| one == id);
+            last.map(|(_, ran)| ran.clone())
         };
-        let (hands, site) = (self.0.hands.clone(), self.0.site(id));
-        let read = async move { hands.log(&site, report, token).await };
+        let Some(ran) = ran else {
+            return String::new();
+        };
+        let hands = self.0.hands.clone();
+        let read = async move { hands.log(ran).await };
         self.0.handle.spawn(read).await.unwrap_or_default()
     }
 
     fn sign_in(&self) {
-        self.0.begin_sign_in();
+        self.0.begin_sign_in(None);
     }
 
     fn stop_sign_in(&self) {
@@ -1471,6 +1663,7 @@ impl Desk for Work {
         if shown.playing.is_some() || shown.doing.is_some() {
             return;
         }
+        lock(&self.0.state).then = None;
         // Not ended with the launcher: what it began is to be ended.
         let inner = self.0.clone();
         self.0.handle.spawn(async move {
@@ -1521,22 +1714,16 @@ impl Work {
             let host = id.host;
             // The door of a game that runs would be shut for good. It is looked for the
             // manager by itself, too.
-            let playing = shown.playing.as_ref();
-            let carried = playing.is_some_and(|playing| {
-                playing.by_door && playing.id.as_ref().is_some_and(|id| id.host == host)
-            });
-            if !carried {
+            if shown.carried().is_none_or(|id| id.host != host) {
                 inner.goes_on(|inner| async move { inner.backend.again(host).await });
             }
             return;
         }
         if shown.login == Login::Out(Some(Out::NoNet)) {
-            return inner.ask_the_account();
-        }
-        if shown.playing.is_some() {
-            return;
+            return inner.ask_the_account(id);
         }
         match shown.of.get(id).and_then(|of| of.failed.as_ref()) {
+            Some(Failed::ShutOut) if shown.playing.is_some() => {}
             Some(Failed::ShutOut) => inner.begin(Then {
                 id: id.clone(),
                 plays: true,
@@ -1552,6 +1739,19 @@ impl Work {
                 inner.look_at(id);
             }
         }
+    }
+}
+
+/// Which game a server has.
+fn base(card: &ServerCard) -> Base {
+    (card.game.clone(), card.loader.clone())
+}
+
+/// The address of a server without its port.
+fn without_port(address: &str) -> &str {
+    match address.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => address,
     }
 }
 
