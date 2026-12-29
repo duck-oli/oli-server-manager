@@ -114,6 +114,8 @@ pub struct SettingsPage {
     open: Open,
     /// The names of the server's worlds, in small letters, once they are read.
     worlds: Option<Vec<String>>,
+    /// Number of the latest look for them.
+    looked: u64,
     /// Number of the latest refresh. Starting a save invalidates it.
     reading: u64,
     /// Some settings files are behind links, which are not followed.
@@ -176,6 +178,7 @@ impl SettingsPage {
             tabs: Vec::new(),
             open: Open::Common,
             worlds: None,
+            looked: 0,
             reading: 0,
             linked: false,
             visit: 0,
@@ -330,11 +333,13 @@ impl SettingsPage {
             return;
         };
         let visit = self.visit;
+        self.looked += 1;
+        let asked = self.looked;
         let worlds = self.model.read(cx).backend().worlds(&id);
         cx.spawn_in(window, async move |page, cx| {
             let worlds = worlds.await;
             let _ = page.update(cx, |page, cx| {
-                if page.visit == visit {
+                if page.visit == visit && page.looked == asked {
                     // Without them nothing is said of a name.
                     page.worlds = worlds.ok().map(|worlds| {
                         let names = worlds.into_iter().map(|world| world.name);

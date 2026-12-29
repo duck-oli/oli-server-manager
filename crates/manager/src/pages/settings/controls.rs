@@ -85,6 +85,9 @@ impl SettingsPage {
                     return div().into_any_element();
                 };
                 let was = shown(&row.value);
+                // Which words it goes by for a type of world.
+                let game = self.config(cx).map(|config| config.game);
+                let game = game.unwrap_or_default();
                 // What the file has can be none of them. It stays to be
                 // chosen again, as it is written.
                 let mut own: Vec<String> = Vec::new();
@@ -110,7 +113,7 @@ impl SettingsPage {
                     .track_focus(&main)
                     .on_select(move |ix, _, cx| {
                         let picked = match choices.get(ix) {
-                            Some((value, _)) => schema::choice_to_stored(field, value, &was),
+                            Some((value, _)) => schema::choice_to_stored(field, value, &was, &game),
                             None => match own.get(ix - choices.len()) {
                                 Some(value) => value.clone(),
                                 None => return,

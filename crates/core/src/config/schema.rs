@@ -370,8 +370,52 @@ pub fn choice_label(field: &Field, stored: &str) -> Option<&'static str> {
     chosen(field, stored).map(|at| choices[at].1)
 }
 
+/// Whether a server of this version of the game goes by the old words for a
+/// type of world: the releases before 1.19.
+fn takes_old_words(game: &str) -> bool {
+    let mut parts = game.split(['.', '-', ' ', '_']);
+    let mut number = || parts.next().and_then(|part| part.parse::<u32>().ok());
+    matches!(number().zip(number()), Some((1, ..19)))
+}
+
+/// The picked type of world, at `at`, in the form `current` has: with its
+/// namespace, bare, or as an old word.
+fn level_type_to_store(
+    field: &Field,
+    (at, picked): (usize, &str),
+    current: &str,
+    game: &str,
+) -> String {
+    if current.contains(':') {
+        return picked.to_string();
+    }
+    let old = match current {
+        // Words of both forms.
+        "flat" | "amplified" => takes_old_words(game),
+        _ if old_level_type(current).is_some() => true,
+        // A bare word of the newer form.
+        _ if chosen(field, current).is_some() => false,
+        // None of them, or nothing.
+        _ => takes_old_words(game),
+    };
+    if old {
+        let word = OLD_LEVEL_TYPES[at];
+        let capitals = current.bytes().any(|byte| byte.is_ascii_uppercase())
+            && !current.bytes().any(|byte| byte.is_ascii_lowercase());
+        return if capitals {
+            word.to_ascii_uppercase()
+        } else {
+            word.to_string()
+        };
+    }
+    let bare = chosen(field, current).is_some();
+    let word = picked.strip_prefix("minecraft:").filter(|_| bare);
+    word.unwrap_or(picked).to_string()
+}
+
 /// What to store for the picked choice, in the form the file already uses.
-pub fn choice_to_stored(field: &Field, picked: &str, current: &str) -> String {
+/// `game` is the version of the server.
+pub fn choice_to_stored(field: &Field, picked: &str, current: &str, game: &str) -> String {
     let Choice(choices) = field.kind else {
         return picked.to_string();
     };
@@ -382,14 +426,8 @@ pub fn choice_to_stored(field: &Field, picked: &str, current: &str) -> String {
     if chosen(field, current) == Some(at) {
         return current.to_string();
     }
-    if field.key == "level-type" && old_level_type(current).is_some() {
-        let word = OLD_LEVEL_TYPES[at];
-        let capitals = !current.bytes().any(|byte| byte.is_ascii_lowercase());
-        return if capitals {
-            word.to_ascii_uppercase()
-        } else {
-            word.to_string()
-        };
+    if field.key == "level-type" {
+        return level_type_to_store(field, (at, picked), current, game);
     }
     if numbered(field) && current.parse::<usize>().is_ok() {
         return at.to_string();
@@ -400,6 +438,9 @@ pub fn choice_to_stored(field: &Field, picked: &str, current: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version that goes by the newer words.
+    const NEW: &str = "26.4.1";
 
     const KEYS_26_4_1: &str = include_str!("../../tests/fixtures/server-properties-26.4.1.txt");
 
@@ -456,18 +497,18 @@ mod tests {
             .unwrap();
         assert_eq!(choice_label(d, "1"), Some("쉬움"));
         assert_eq!(choice_label(d, "easy"), Some("쉬움"));
-        assert_eq!(choice_to_stored(d, "hard", "1"), "3");
-        assert_eq!(choice_to_stored(d, "hard", "easy"), "hard");
+        assert_eq!(choice_to_stored(d, "hard", "1", NEW), "3");
+        assert_eq!(choice_to_stored(d, "hard", "easy", NEW), "hard");
         let g = common("gamemode");
         assert_eq!(choice_label(g, "3"), Some("관전"));
-        assert_eq!(choice_to_stored(g, "creative", "0"), "1");
+        assert_eq!(choice_to_stored(g, "creative", "0", NEW), "1");
     }
 
     #[test]
     fn only_difficulty_and_gamemode_have_numbers() {
         let compression = field("region-file-compression").unwrap();
         assert_eq!(choice_label(compression, "1"), None);
-        assert_eq!(choice_to_stored(compression, "lz4", "1"), "lz4");
+        assert_eq!(choice_to_stored(compression, "lz4", "1", NEW), "lz4");
         assert_eq!(choice_label(common("difficulty"), "4"), None);
         assert_eq!(choice_label(common("motd"), "1"), None);
     }
@@ -511,8 +552,51 @@ mod tests {
             ("minecraft:large_biomes", "LargeBiomes", "LargeBiomes"),
             ("minecraft:normal", "normal", "normal"),
         ] {
-            let got = choice_to_stored(field, picked, current);
+            let got = choice_to_stored(field, picked, current, NEW);
             assert_eq!(got, stored, "{picked} over {current}");
+        }
+    }
+
+    #[test]
+    fn a_changed_type_of_the_world_keeps_the_form_the_file_has() {
+        let field = field("level-type").unwrap();
+        // What the file has, what is picked, the version and what is written.
+        for (current, picked, game, written) in [
+            (
+                "minecraft:normal",
+                "minecraft:flat",
+                "1.20.1",
+                "minecraft:flat",
+            ),
+            ("normal", "minecraft:large_biomes", NEW, "large_biomes"),
+            ("large_biomes", "minecraft:normal", NEW, "normal"),
+            ("default", "minecraft:flat", "1.16.5", "flat"),
+            ("DEFAULT", "minecraft:flat", "1.16.5", "FLAT"),
+            ("largeBiomes", "minecraft:normal", "1.16.5", "default"),
+            // Words both forms have: the version says which form it is.
+            ("flat", "minecraft:normal", "1.16.5", "default"),
+            ("flat", "minecraft:normal", NEW, "normal"),
+            (
+                "amplified",
+                "minecraft:large_biomes",
+                "1.18.2",
+                "largeBiomes",
+            ),
+            (
+                "amplified",
+                "minecraft:large_biomes",
+                "1.19",
+                "large_biomes",
+            ),
+            // None of the four, or nothing: by the version, but a namespace
+            // stays.
+            ("", "minecraft:flat", "1.12.2", "flat"),
+            ("", "minecraft:flat", NEW, "minecraft:flat"),
+            ("buffet", "minecraft:normal", "1.16.5", "default"),
+            ("mod:sky", "minecraft:normal", "1.16.5", "minecraft:normal"),
+        ] {
+            let got = choice_to_stored(field, picked, current, game);
+            assert_eq!(got, written, "{picked} over {current:?} of {game}");
         }
     }
 

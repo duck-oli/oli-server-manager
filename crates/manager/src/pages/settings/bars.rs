@@ -20,36 +20,48 @@ impl SettingsPage {
         if !self.query(cx).is_empty() {
             return None;
         }
-        let tab = self.tab(self.open_path()?)?;
-        let path = tab.file.path.clone();
         let not_ready = self.config(cx).is_some_and(|config| !config.settings_ready);
-        let said = if not_ready {
-            NOT_READY.to_string()
-        } else {
-            path.clone()
+        let tab = match self.open_path() {
+            Some(path) => Some(self.tab(path)?),
+            // The start is what is seen first while the file holds nothing
+            // of the often used.
+            None if not_ready && !self.has_common() => None,
+            None => return None,
         };
-        let text = self.raws.contains_key(&path);
-        let shown = tab.file.format != Format::Raw && tab.document.is_some() && !tab.gone;
-        let why = (!text).then(|| self.no_text(tab)).flatten();
-        let view = shown.then(|| {
-            let label = if text {
-                "목록으로 보기"
-            } else {
-                "원문 보기"
-            };
-            // One button for both ways, so that the focus stays on it.
-            button("view-toggle", label, BtnStyle::Secondary)
-                .small()
-                .disabled(why.is_some())
-                .when_some(why, |button, why| button.reason(why))
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    if text {
-                        page.leave_raw(path.clone(), window, cx);
+        let (said, view) = match tab {
+            Some(tab) => {
+                let path = tab.file.path.clone();
+                let said = if not_ready {
+                    NOT_READY.to_string()
+                } else {
+                    path.clone()
+                };
+                let text = self.raws.contains_key(&path);
+                let shown = tab.file.format != Format::Raw && tab.document.is_some() && !tab.gone;
+                let why = (!text).then(|| self.no_text(tab)).flatten();
+                let view = shown.then(|| {
+                    let label = if text {
+                        "목록으로 보기"
                     } else {
-                        page.open_raw(path.clone(), false, window, cx);
-                    }
-                }))
-        });
+                        "원문 보기"
+                    };
+                    // One button for both ways, so that the focus stays on it.
+                    button("view-toggle", label, BtnStyle::Secondary)
+                        .small()
+                        .disabled(why.is_some())
+                        .when_some(why, |button, why| button.reason(why))
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            if text {
+                                page.leave_raw(path.clone(), window, cx);
+                            } else {
+                                page.open_raw(path.clone(), false, window, cx);
+                            }
+                        }))
+                });
+                (said, view)
+            }
+            None => (NOT_READY.to_string(), None),
+        };
         Some(
             div()
                 .flex()

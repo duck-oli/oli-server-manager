@@ -10,6 +10,7 @@ use super::{
     PROPERTIES, SettingsPage,
     file::{FileTab, Row},
     list::{self, Item},
+    raw::Raw,
 };
 
 /// The id of the section the entries go to which the app does not know.
@@ -147,6 +148,37 @@ impl SettingsPage {
         }
     }
 
+    /// Whether the often used hold an entry.
+    pub(super) fn has_common(&self) -> bool {
+        let first = self.sections().into_iter().next();
+        first.is_some_and(|(open, _)| open == Open::Common)
+    }
+
+    /// The sections that are marked for a draft whose entry is gone: its own,
+    /// or the first there is where those went with it.
+    fn marked_for(&self, key: &[String]) -> Vec<Open> {
+        let key = key.join(".");
+        let often = schema::common_fields().iter().any(|field| field.key == key);
+        let own = [often.then_some(Open::Common), Some(Open::section_of(&key))];
+        let sections = self.sections();
+        let listed = |open: &Open| sections.iter().any(|(section, _)| section == open);
+        let mut marked: Vec<Open> = own.into_iter().flatten().filter(listed).collect();
+        if marked.is_empty() {
+            marked.extend(sections.into_iter().next().map(|(open, _)| open));
+        }
+        marked
+    }
+
+    /// Whether this section of the game is the one that shows its text: the
+    /// open one, or else the first.
+    fn shows_text(&self, open: &Open) -> bool {
+        if self.open.of_game() {
+            return self.open == *open;
+        }
+        let first = self.sections().into_iter().next();
+        first.is_some_and(|(first, _)| first == *open)
+    }
+
     /// The path of the file that is seen, if one is.
     pub(super) fn open_path(&self) -> Option<&str> {
         match &self.open {
@@ -184,7 +216,11 @@ impl SettingsPage {
             Open::Common | Open::Section(_) => self.tab(PROPERTIES).is_some_and(|tab| {
                 let rows = groups(tab, open).into_iter().flat_map(|(_, rows)| rows);
                 let mut typed = rows.filter(|row| tab.edits.contains_key(&row.key));
+                let gone = |row: &Row| self.marked_for(&row.key).contains(open);
+                let text = self.raws.get(PROPERTIES).is_some_and(Raw::wrong);
                 typed.any(|row| tab.converted(row).is_err())
+                    || tab.missing.iter().any(gone)
+                    || text && self.shows_text(open)
             }),
             Open::File(path) => self.tab(path).is_some_and(|tab| {
                 let text = self.raws.get(path);

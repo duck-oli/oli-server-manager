@@ -268,6 +268,10 @@ impl SettingsPage {
         if self.open_path() != Some(path.as_str()) {
             return;
         }
+        // Asked in another selection: it is not wanted in this one.
+        if matches!(asked.to, Wanted::Open { .. }) && self.picked != asked.picked {
+            return;
+        }
         // The text that was to be read over is closed.
         if let Wanted::Anew { editor, .. } = &asked.to
             && !self
@@ -317,6 +321,8 @@ impl SettingsPage {
                     let lost = tab.take(document);
                     self.note(lost);
                 }
+                // What was open may hold nothing any more.
+                self.settle();
                 self.changed(cx);
             }
         }

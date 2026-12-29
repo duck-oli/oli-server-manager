@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    config::{Change, Document, Format, Value, schema},
+    config::{Change, Document, Format, ParseError, Value, schema},
     content::worlds::World,
     install::Step,
     jobs::{JobState, JobView},
@@ -4076,29 +4076,74 @@ fn every_entry_of_the_file_is_somewhere(cx: &mut TestAppContext) {
         .collect();
     assert!(expected.len() > 40, "{expected:?}");
 
-    let mut seen = Vec::new();
-    for section in ["접속과 보안", "월드", "몹과 플레이", "성능", MORE] {
-        click_tab(&run, cx, section);
-        let names = run.names(cx);
-        seen.extend(
-            expected
-                .iter()
-                .filter(|name| names.contains(*name))
-                .cloned(),
+    // What the file holds, and what each section draws of it: those very
+    // lines, none twice.
+    let keys: Vec<String> = document
+        .entries()
+        .iter()
+        .map(|entry| entry.path.join("."))
+        .collect();
+    let named = |key: &str| schema::field(key).map_or(key.to_string(), |f| f.label.to_string());
+    let mut all = Vec::new();
+    for section in schema::sections() {
+        let mut lines: Vec<String> = section
+            .groups
+            .iter()
+            .flat_map(|group| group.keys)
+            .filter(|key| keys.iter().any(|there| there == *key))
+            .map(|key| named(key))
+            .collect();
+        if section.id == "more" {
+            let unknown = keys.iter().filter(|key| schema::field(key).is_none());
+            lines.extend(unknown.map(|key| named(key)));
+        }
+        click_tab(&run, cx, section.title);
+        assert_eq!(
+            sorted(drawn_controls(&run, cx)),
+            sorted(lines.clone()),
+            "{}",
+            section.title
         );
-        // What the app does not know is at the end of the last section only.
-        let other = names.iter().any(|name| name == "custom.key");
-        assert_eq!(other, section == MORE, "{section}");
         let heading = groups(&run, cx).last().cloned();
         assert_eq!(
             heading.as_deref() == Some(OTHERS_HEADING),
-            section == MORE,
-            "{section}: {heading:?}"
+            section.id == "more",
+            "{}: {heading:?}",
+            section.title
         );
+        all.extend(lines);
     }
-    for name in &expected {
-        assert!(seen.contains(name), "{name} is nowhere");
-    }
+    assert_eq!(sorted(all), sorted(expected));
+
+    let often = schema::common_fields().iter();
+    let often = often.filter(|field| keys.iter().any(|there| there == field.key));
+    click_tab(&run, cx, COMMON);
+    assert_eq!(
+        sorted(drawn_controls(&run, cx)),
+        sorted(often.map(|field| field.label.to_string()).collect())
+    );
+}
+
+/// The names of the controls of the entries that are drawn.
+fn drawn_controls(run: &Run, cx: &mut TestAppContext) -> Vec<String> {
+    let kinds = [
+        Role::Switch,
+        Role::TextInput,
+        Role::PasswordInput,
+        Role::ComboBox,
+        Role::Slider,
+    ];
+    let mut names: Vec<String> = kinds
+        .into_iter()
+        .flat_map(|role| controls_of(run, cx, role))
+        .collect();
+    names.retain(|name| name != "설정 찾기");
+    names
+}
+
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names
 }
 
 #[gpui_kit::test]
@@ -4276,7 +4321,8 @@ fn what_is_gone_from_the_file_is_seen_in_every_section(cx: &mut TestAppContext) 
         .put_file(OAK, PROPERTIES, "motd=a\nspawn-protection=3\n");
     run.set_state(cx, OAK, running());
 
-    for section in [COMMON, "접속과 보안", "월드"] {
+    // Its own section went with it: the first one has the dot.
+    for section in ["자주 쓰는 것, 확인 필요", "접속과 보안", "월드"] {
         click_tab(&run, cx, section);
         assert_eq!(groups(&run, cx)[0], GONE_HEADING, "{section}");
         assert!(run.has(cx, "custom 버리기"), "{section}");
@@ -4511,4 +4557,199 @@ fn the_save_bar_stands_at_the_bottom_in_every_section(cx: &mut TestAppContext) {
     }
     run.fill(cx, "설정 찾기", "qqqq");
     assert_eq!(bounds(&run, cx, "저장"), at);
+}
+
+/// The file is blank or nearly so before the server was ever started, and the
+/// page opens on the start.
+fn says_on_the_start_that_the_rest_comes(cx: &mut TestAppContext, text: &str) {
+    let backend = stopped_demo();
+    backend.change_config(OAK, |config| config.settings_ready = false);
+    backend.put_file(OAK, PROPERTIES, text);
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    assert_eq!(chosen_tabs(&run, cx), [START]);
+    assert!(run.shows(cx, NOT_READY), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_blank_file_says_on_the_start_that_the_first_start_brings_the_rest(cx: &mut TestAppContext) {
+    says_on_the_start_that_the_rest_comes(cx, "");
+}
+
+#[gpui_kit::test]
+fn a_nearly_blank_file_says_the_same_on_the_start(cx: &mut TestAppContext) {
+    says_on_the_start_that_the_rest_comes(cx, "allow-nether=true\n");
+}
+
+#[gpui_kit::test]
+fn a_server_that_was_started_says_nothing_of_a_first_start(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    click_tab(&run, cx, START);
+    assert!(!run.shows(cx, NOT_READY), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_section_left_empty_by_reading_the_text_anew_is_left(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    click_tab(&run, cx, "성능");
+    run.click(cx, "원문 보기");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# mine\n");
+    // Written by another one meanwhile, the section still there.
+    run.backend
+        .put_file(OAK, PROPERTIES, "view-distance=10\nmotd=a\n");
+    run.click(cx, "저장");
+    assert_eq!(chosen_tabs(&run, cx), ["성능"]);
+    // And once more, without anything of the section.
+    run.backend
+        .put_file(OAK, PROPERTIES, "motd=a\nmax-players=20\n");
+    // A draft of another thing, which is to stay.
+    click_tab(&run, cx, START);
+    run.fill(cx, "서버 이름", "떡갈나무 마을");
+    click_tab(&run, cx, "성능");
+    run.click(cx, "새로 불러오기");
+
+    assert_eq!(chosen_tabs(&run, cx), [COMMON]);
+    let text = run.value(cx, "원문");
+    assert!(text.starts_with("motd=a"), "{text:?}");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    click_tab(&run, cx, START);
+    assert_eq!(run.value(cx, "서버 이름"), "떡갈나무 마을");
+}
+
+#[gpui_kit::test]
+fn an_answer_for_the_text_counts_only_where_it_was_asked(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.backend.hold_config_reads();
+    run.click(cx, "원문 보기");
+    click_tab(&run, cx, "성능");
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+
+    assert!(!run.has(cx, "원문"), "it was asked for elsewhere");
+    assert_eq!(chosen_tabs(&run, cx), ["성능"]);
+    assert!(!run.shows(cx, CHANGING), "{:?}", run.names(cx));
+    // Asked here it opens, and the other sections share it.
+    run.click(cx, "원문 보기");
+    assert!(run.has(cx, "원문"));
+    click_tab(&run, cx, "월드");
+    assert!(run.has(cx, "원문"));
+}
+
+#[gpui_kit::test]
+fn a_draft_whose_entry_is_gone_marks_the_sections_it_was_of(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.fill(cx, "최대 인원", "30");
+    click_tab(&run, cx, "월드");
+    run.fill(cx, "월드 폴더 이름", "새것");
+    let text = run.text_of(OAK, PROPERTIES);
+    let without: String = text
+        .lines()
+        .filter(|line| !line.starts_with("max-players=") && !line.starts_with("level-name="))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    run.backend.put_file(OAK, PROPERTIES, &without);
+    run.set_state(cx, OAK, running());
+
+    for marked in [COMMON, "접속과 보안", "월드"] {
+        let item = format!("{marked}, 확인 필요");
+        assert!(run.has(cx, &item), "{item}: {:?}", run.tabs(cx));
+    }
+    assert!(!run.has(cx, "성능, 확인 필요"));
+    // Dropped, they hold nothing back.
+    run.click(cx, "최대 인원 버리기");
+    run.click(cx, "월드 폴더 이름 버리기");
+    assert!(!run.shows(cx, "확인 필요"), "{:?}", run.tabs(cx));
+}
+
+/// The section went with its entry, so that the first one says it.
+#[gpui_kit::test]
+fn a_draft_whose_section_went_with_it_marks_the_first_one(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, PROPERTIES, "motd=a\ncustom=abc\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    click_tab(&run, cx, MORE);
+    run.fill(cx, "custom", "def");
+    run.backend.put_file(OAK, PROPERTIES, "motd=a\n");
+    run.set_state(cx, OAK, running());
+
+    assert!(run.has(cx, "자주 쓰는 것, 확인 필요"), "{:?}", run.tabs(cx));
+}
+
+#[gpui_kit::test]
+fn a_text_of_the_game_that_cannot_be_saved_marks_what_is_open(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    click_tab(&run, cx, "성능");
+    run.click(cx, "원문 보기");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# mine\n");
+    run.backend.fail_next_save(
+        OAK,
+        PROPERTIES,
+        Error::Parse {
+            file: PROPERTIES.to_string(),
+            source: ParseError {
+                line: 1,
+                message: String::new(),
+            },
+        },
+    );
+    run.click(cx, "저장");
+
+    assert!(run.shows(cx, "1번째 줄의 형식이 맞지 않습니다"));
+    assert!(run.has(cx, "성능, 확인 필요"), "{:?}", run.tabs(cx));
+    assert!(!run.has(cx, "월드, 확인 필요"));
+    click_tab(&run, cx, "월드");
+    assert!(run.has(cx, "월드, 확인 필요"), "{:?}", run.tabs(cx));
+    // From the start it is found under the first section.
+    click_tab(&run, cx, START);
+    assert!(run.has(cx, "자주 쓰는 것, 확인 필요"), "{:?}", run.tabs(cx));
+}
+
+#[gpui_kit::test]
+fn a_bare_word_of_both_forms_is_written_as_the_version_reads_it(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.change_config(OAK, |config| config.game = "1.16.5".to_string());
+    backend.put_file(OAK, PROPERTIES, "motd=a\nlevel-type=flat\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    click_tab(&run, cx, "월드");
+    run.click(cx, "월드 종류");
+    run.click(cx, "기본");
+    run.click(cx, "저장");
+
+    assert!(
+        run.text_of(OAK, PROPERTIES).contains("level-type=default"),
+        "{}",
+        run.text_of(OAK, PROPERTIES)
+    );
+}
+
+#[gpui_kit::test]
+fn the_latest_look_for_worlds_counts(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.set_worlds(OAK, vec![(world("world", true), 1)]);
+    backend.hold_worlds();
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    // Another is made, and looked at before the first answer came.
+    run.backend.set_worlds(
+        OAK,
+        vec![(world("world", true), 1), (world("Old", false), 1)],
+    );
+    run.backend.pass_worlds();
+    run.set_state(cx, OAK, running());
+    run.backend.release_worlds();
+    cx.run_until_parked();
+
+    click_tab(&run, cx, "월드");
+    run.fill(cx, "월드 폴더 이름", "old");
+    assert!(
+        run.shows(cx, "다시 시작하면 'old' 월드를 엽니다."),
+        "{:?}",
+        run.names(cx)
+    );
 }
