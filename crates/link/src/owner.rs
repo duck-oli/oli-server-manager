@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsString,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -14,12 +14,14 @@ use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
-        UDP_TABLE_OWNER_PID,
+        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
+        TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
     },
     Networking::WinSock::{AF_INET, AF_INET6},
+    Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
     System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     },
 };
 
@@ -39,7 +41,95 @@ pub(crate) struct Unknown;
 pub(crate) fn of(port: Port) -> Result<Option<Owner>, Unknown> {
     // One that listens for both families is listed for each of them, so the old one is
     // enough.
-    find(listed(port.proto, AF_INET), port.number)
+    find(listed(port.proto, AF_INET, false), port.number)
+}
+
+/// Whether the program that has the port `from` of this PC, and came from there to a
+/// port of the launcher, runs as the Windows user the launcher runs as. Another
+/// account of the PC gets into 127.0.0.1 as well, and would go on to the friend's
+/// server with what this user was let in for. `false` also where Windows does not
+/// tell whose the port is.
+pub(crate) fn is_ours(from: SocketAddr, proto: Proto) -> bool {
+    // A program that speaks both families, as Java does, is listed with the new one.
+    let listed = |family| listed(proto, family, true);
+    same_user(from, listed(AF_INET), listed(AF_INET6), user_of)
+}
+
+/// The SID of the user of a process, as bytes. `None` if Windows does not tell.
+type UserOf = fn(u32) -> Option<Vec<u8>>;
+
+fn same_user(from: SocketAddr, old: Listed, new: Listed, user_of: UserOf) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    let there = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => ip.is_unspecified() || IpAddr::V4(ip) == from.ip(),
+        IpAddr::V6(ip) => {
+            let mapped = ip.to_ipv4_mapped().map(IpAddr::V4);
+            ip.is_unspecified() || ip == Ipv6Addr::LOCALHOST || mapped == Some(from.ip())
+        }
+    };
+    let owners = old.into_iter().chain(new);
+    let mut owners = owners.filter(|(at, _)| at.port() == from.port() && there(at.ip()));
+    let Some(own) = user_of(std::process::id()) else {
+        return false;
+    };
+    // Each that could be it: where two have the number, both are to be the user's.
+    let mut any = false;
+    let all = owners.all(|(_, pid)| {
+        any = true;
+        pid == std::process::id() || user_of(pid).as_ref() == Some(&own)
+    });
+    any && all
+}
+
+/// The SID of the user that the process `pid` runs as.
+fn user_of(pid: u32) -> Option<Vec<u8>> {
+    // SAFETY: takes no pointers. The handle of this process itself needs no closing,
+    // and is not closed: it is a number that means it.
+    let process = unsafe {
+        if pid == std::process::id() {
+            GetCurrentProcess()
+        } else {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        }
+    };
+    if process.is_null() {
+        return None;
+    }
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the process is open, and `token` outlives the call.
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    if pid != std::process::id() {
+        // SAFETY: the handle is new and belongs to no one else.
+        drop(unsafe { OwnedHandle::from_raw_handle(process) });
+    }
+    if opened == 0 {
+        return None;
+    }
+    // SAFETY: as above.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // A SID has at most 68 bytes. Of `u64` to be aligned.
+    let mut user = [0u64; 32];
+    let mut size = 0;
+    // SAFETY: the room is as large as is said. What is filled in is a `TOKEN_USER`
+    // whose SID lies in the same room, and is valid.
+    unsafe {
+        let told = GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut size,
+        );
+        if told == 0 {
+            return None;
+        }
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        // Its length: eight bytes and four for each of the numbers it counts.
+        let length = 8 + 4 * usize::from(*sid.cast::<u8>().add(1));
+        Some(std::slice::from_raw_parts(sid.cast::<u8>(), length).to_vec())
+    }
 }
 
 /// Where something listens, with the number of the process that does. `None` if
@@ -53,7 +143,9 @@ fn find(owners: Listed, port: u16) -> Result<Option<Owner>, Unknown> {
     Ok(owner.map(|(_, pid)| Owner(pid)))
 }
 
-fn listed(proto: Proto, family: u16) -> Listed {
+/// What listens, or with `connected` the TCP connections there are. For UDP it is
+/// the same.
+fn listed(proto: Proto, family: u16, connected: bool) -> Listed {
     const TCP4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
     const TCP6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
     const UDP4: usize = size_of::<MIB_UDPROW_OWNER_PID>() / 4;
@@ -61,14 +153,20 @@ fn listed(proto: Proto, family: u16) -> Listed {
     // The rows are made of numbers of four bytes: here are the places of the address
     // and the port, and the process is the last.
     match (proto, family) {
-        (Proto::Tcp, AF_INET6) => rows::<TCP6>(proto, family, 0, 5),
-        (Proto::Udp, AF_INET6) => rows::<UDP6>(proto, family, 0, 5),
-        (Proto::Tcp, _) => rows::<TCP4>(proto, family, 1, 2),
-        (Proto::Udp, _) => rows::<UDP4>(proto, family, 0, 1),
+        (Proto::Tcp, AF_INET6) => rows::<TCP6>(proto, family, connected, 0, 5),
+        (Proto::Udp, AF_INET6) => rows::<UDP6>(proto, family, connected, 0, 5),
+        (Proto::Tcp, _) => rows::<TCP4>(proto, family, connected, 1, 2),
+        (Proto::Udp, _) => rows::<UDP4>(proto, family, connected, 0, 1),
     }
 }
 
-fn rows<const N: usize>(proto: Proto, family: u16, address: usize, port: usize) -> Listed {
+fn rows<const N: usize>(
+    proto: Proto,
+    family: u16,
+    connected: bool,
+    address: usize,
+    port: usize,
+) -> Listed {
     let new = family == AF_INET6;
     let mut table: Vec<u32> = vec![0; 4096];
     // It can grow between two calls.
@@ -79,7 +177,11 @@ fn rows<const N: usize>(proto: Proto, family: u16, address: usize, port: usize) 
         let result = unsafe {
             match proto {
                 Proto::Tcp => {
-                    let kind = TCP_TABLE_OWNER_PID_LISTENER;
+                    let kind = if connected {
+                        TCP_TABLE_OWNER_PID_CONNECTIONS
+                    } else {
+                        TCP_TABLE_OWNER_PID_LISTENER
+                    };
                     GetExtendedTcpTable(to, &mut size, 0, family, kind, 0)
                 }
                 Proto::Udp => GetExtendedUdpTable(to, &mut size, 0, family, UDP_TABLE_OWNER_PID, 0),
@@ -116,7 +218,7 @@ fn rows<const N: usize>(proto: Proto, family: u16, address: usize, port: usize) 
 /// Whether this program still has any of these UDP ports. `Unknown` also where another
 /// program has one by now.
 pub(crate) fn has_any(sockets: &[SocketAddr]) -> Result<bool, Unknown> {
-    let listed = |family| listed(Proto::Udp, family);
+    let listed = |family| listed(Proto::Udp, family, false);
     any(sockets, std::process::id(), listed)
 }
 
@@ -211,6 +313,92 @@ mod tests {
         let old = |family| if family == AF_INET { none() } else { None };
         assert_eq!(any(&both[..1], 1, old), Ok(false));
         assert_eq!(any(&[], 1, |_| none()), Err(Unknown));
+    }
+
+    #[test]
+    fn only_a_program_of_the_same_user_is_let_in() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let from = at("127.0.0.1:5");
+        let me = std::process::id();
+        // The process 7 is another account's, 8 is this user's, and of 9 nothing is told.
+        let user_of: UserOf = |pid| match pid {
+            7 => Some(vec![1, 1, 7]),
+            9 => None,
+            _ => Some(vec![1, 1, 8]),
+        };
+        let let_in = |old: &[(&str, u32)], new: &[(&str, u32)]| {
+            let rows = |rows: &[(&str, u32)]| {
+                Some(rows.iter().map(|(text, pid)| (at(text), *pid)).collect())
+            };
+            same_user(from, rows(old), rows(new), user_of)
+        };
+        assert!(let_in(&[("127.0.0.1:5", me)], &[]));
+        assert!(let_in(&[("0.0.0.0:5", 8)], &[]));
+        // As Java has its sockets.
+        assert!(let_in(&[], &[("[::]:5", 8)]));
+        assert!(let_in(&[], &[("[::ffff:127.0.0.1]:5", 8)]));
+        // Another port, or another address of this PC, is not what came.
+        assert!(let_in(&[("127.0.0.1:6", 7), ("127.0.0.2:5", 7), ("0.0.0.0:5", 8)], &[]));
+        for (old, new) in [
+            (&[("127.0.0.1:5", 7)][..], &[][..]),
+            (&[("0.0.0.0:5", 7)], &[]),
+            (&[], &[("[::]:5", 7)]),
+            (&[], &[("[::1]:5", 7)]),
+            (&[("127.0.0.1:5", 9)], &[]),
+            // It could be either.
+            (&[("0.0.0.0:5", 8)], &[("[::]:5", 7)]),
+            // Nobody has it.
+            (&[], &[]),
+        ] {
+            assert!(!let_in(old, new), "{old:?} {new:?}");
+        }
+        // Windows does not tell.
+        assert!(!same_user(from, None, Some(vec![(from, me)]), user_of));
+        assert!(!same_user(from, Some(vec![(from, me)]), None, user_of));
+    }
+
+    #[test]
+    fn windows_tells_whose_a_port_is_that_something_came_from() {
+        // As a game written in Java comes: one socket for both families.
+        let both = |kind| {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, kind, None).unwrap();
+            socket.set_only_v6(false).unwrap();
+            socket
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let plain = std::net::TcpStream::connect(to).unwrap();
+        let (_, from) = listener.accept().unwrap();
+        assert!(is_ours(from, Proto::Tcp));
+        // To such a socket the old addresses are written as new ones.
+        let mapped = |at: SocketAddr| match at.ip() {
+            IpAddr::V4(ip) => SocketAddr::from((ip.to_ipv6_mapped(), at.port())).into(),
+            IpAddr::V6(_) => socket2::SockAddr::from(at),
+        };
+        let game = both(socket2::Type::STREAM);
+        game.connect(&mapped(to)).unwrap();
+        let (_, from) = listener.accept().unwrap();
+        assert!(is_ours(from, Proto::Tcp), "{from}");
+        // Nobody has the port any more.
+        let gone = plain.local_addr().unwrap();
+        drop((plain, listener));
+        assert!(!is_ours(gone, Proto::Tcp));
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let voice = both(socket2::Type::DGRAM);
+        voice.bind(&at_any()).unwrap();
+        voice.send_to(b"x", &mapped(to)).unwrap();
+        let (_, from) = socket.recv_from(&mut [0; 1]).unwrap();
+        assert!(is_ours(from, Proto::Udp), "{from}");
+        assert!(is_ours(to, Proto::Udp));
+        assert_eq!(user_of(std::process::id()).unwrap().len() % 4, 0);
+        // The process that is none.
+        assert_eq!(user_of(0), None);
+    }
+
+    fn at_any() -> socket2::SockAddr {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()
     }
 
     #[test]
