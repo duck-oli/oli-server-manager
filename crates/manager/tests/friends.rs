@@ -4,7 +4,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    App, AppContext as _, Entity, TestAppContext, Window,
+    App, AppContext as _, Entity, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+    TestAppContext, Window,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -104,6 +105,27 @@ impl Run {
                 .unwrap_or_else(|| panic!("nothing is called {name}"));
             let id = found.path().last().unwrap().clone();
             window.click(id, cx);
+        });
+    }
+
+    /// The second click of a double click.
+    fn click_second(&self, cx: &mut TestAppContext, name: &str) {
+        self.step(cx, |window, cx| {
+            let position = window.find_by_label(name).bounds().center();
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 2,
+                ..Default::default()
+            };
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 2,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(PlatformInput::MouseUp(up), cx);
         });
     }
 
@@ -294,6 +316,12 @@ fn the_end_is_asked_about_once_more_if_a_friend_has_just_come(cx: &mut TestAppCo
 
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
     assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    // What was pressed for the one before is no answer to this one.
+    run.click_second(cx, "취소하고 끝내기");
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::ARM);
+    run.click_second(cx, "취소하고 끝내기");
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
     run.click(cx, "취소하고 끝내기");
     assert_eq!(run.question(cx), None, "only once more");
 }
