@@ -286,8 +286,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 impl Real {
     pub fn new(account: Arc<Account>, friends: Friends, paths: &Paths) -> Result<Real> {
-        // All that is fetched is asked for by the launcher's own name.
-        let http = Arc::new(Http::named(&paths.core(), APP_ID)?);
+        // All that is fetched is asked for by the launcher's own name and version.
+        let version = env!("CARGO_PKG_VERSION");
+        let http = Arc::new(Http::named(&paths.core(), APP_ID, version)?);
         own::drop_kept(&paths.state);
         Ok(Real {
             account,

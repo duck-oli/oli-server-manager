@@ -2557,7 +2557,7 @@ impl Backend for CoreBackend {
             move || {
                 if let Ok(places) = own_places() {
                     places.clean_new();
-                    installed::note_version(places.exe());
+                    installed::note_version(places.exe(), Version::own());
                 }
                 clean_leftovers(&paths);
                 places::clean(&paths);

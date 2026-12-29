@@ -59,11 +59,13 @@ struct PackMod {
     url: Option<String>,
 }
 
-/// Whether the place is that of a mod: a jar right in the folder of the mods.
-fn is_mod_at(at: &str) -> bool {
+/// The place of a mod as it is noted and matched, however a pack writes the
+/// folder: `None` for what is no jar right in the folder of the mods.
+fn mod_at(at: &str) -> Option<String> {
     let folder = folder_of(Place::Mod);
-    at.split_once('/')
-        .is_some_and(|(above, name)| above == folder && !name.contains('/') && is_jar(name))
+    let (above, name) = at.split_once('/')?;
+    let is_mod = key(above) == key(folder) && !name.contains('/') && is_jar(name);
+    is_mod.then(|| format!("{folder}/{name}"))
 }
 
 /// Whether the game only reads what is at this place, so that it can be the
@@ -75,8 +77,19 @@ fn is_only_read(at: &str) -> bool {
         ending.is_some_and(|it| it.eq_ignore_ascii_case(".jar") || it.eq_ignore_ascii_case(".zip"))
     };
     at.split_once('/').is_some_and(|(above, name)| {
-        folders.contains(&above) && !name.contains('/') && ending(name)
+        let of_list = folders.iter().any(|folder| key(folder) == key(above));
+        of_list && !name.contains('/') && ending(name)
     })
+}
+
+/// Whether the file of the store can be in this folder under a second name. The
+/// drives are asked: by their letters it cannot be told.
+fn links_go(file: &Path, folder: &Path) -> bool {
+    let mut probe = tempfile::Builder::new();
+    let linked = probe
+        .prefix(".link-")
+        .make_in(folder, |name| std::fs::hard_link(file, name));
+    linked.is_ok()
 }
 
 /// Reads what the modpack has for a player's game beside the files of the list.
@@ -112,7 +125,7 @@ pub(super) fn own(
     for one in mods {
         let (sha512, size) = store::keep(&game.store, &path_of(work.path(), &one.at))?;
         own.mods.push(PackMod {
-            at: one.at,
+            at: mod_at(&one.at).unwrap_or(one.at),
             sha512,
             size,
             url: None,
@@ -158,12 +171,14 @@ fn read(game: &Game, wanted: &Wanted, modpack: &Modpack, new: bool) -> Result<(O
         Err(error) => return Err(error.into()),
     };
     own.read = true;
-    let (mods, inside): (Vec<Inside>, Vec<Inside>) =
-        read.inside.into_iter().partition(|one| is_mod_at(&one.at));
+    let (mods, inside): (Vec<Inside>, Vec<Inside>) = read
+        .inside
+        .into_iter()
+        .partition(|one| mod_at(&one.at).is_some());
     let (listed, downloads): (Vec<PackFile>, Vec<PackFile>) = read
         .downloads
         .into_iter()
-        .partition(|one| is_mod_at(&one.at));
+        .partition(|one| mod_at(&one.at).is_some());
     // What the list names comes by the list, also what is turned off there.
     let free = |at: &str| !wanted.listed.contains(&key(at)) && is_free(&game.folder, at);
     // Settings that are too long to be read are none that are used.
@@ -179,7 +194,7 @@ fn read(game: &Game, wanted: &Wanted, modpack: &Modpack, new: bool) -> Result<(O
     own.mods = listed
         .into_iter()
         .map(|one| PackMod {
-            at: one.at,
+            at: mod_at(&one.at).unwrap_or(one.at),
             sha512: one.sha512,
             size: one.size,
             url: Some(one.url),
@@ -606,9 +621,25 @@ pub(super) fn lay(
         return Err(CoreError::Cancelled.into());
     }
 
-    // What is not in the store by a second name takes room of its own.
-    let copied = downloads.iter().filter(|one| !is_only_read(&one.at));
-    let copied: u64 = copied.map(|one| one.size).sum();
+    // What is not in the store by a second name takes room of its own: also what
+    // no link goes to, as onto another drive.
+    let listed = comes
+        .iter()
+        .map(|one| (one.file.clone(), one.lay.file.size));
+    let (only_read, others): (Vec<&PackFile>, Vec<&PackFile>) = downloads
+        .iter()
+        .copied()
+        .partition(|one| is_only_read(&one.at));
+    let only_read = only_read
+        .into_iter()
+        .map(|one| (store::path(store, &one.sha512), one.size));
+    let unlinked = listed
+        .chain(only_read)
+        .filter(|(file, _)| !links_go(file, root));
+    let copied: u64 = unlinked
+        .map(|(_, size)| size)
+        .chain(others.iter().map(|one| one.size))
+        .sum();
     let held: u64 = inside.iter().map(|one| one.size).sum();
     super::has_room(game, root, held.saturating_add(copied))?;
 
@@ -764,4 +795,16 @@ fn note(game: &Game, next: State, looked: &Looked) -> Result<bool> {
         record::write(game, next, None)?;
     }
     Ok(is_new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_of_the_list_is_known_however_its_name_is_written() {
+        for at in ["ResourcePacks/a.zip", "SHADERPACKS/a.zip", "Mods/a.jar"] {
+            assert!(is_only_read(at), "{at}");
+        }
+    }
 }

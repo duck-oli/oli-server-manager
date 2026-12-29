@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-S1a577LnkRCv227FKVoHJY8GwivqXoxGgQMWNoWQN7E='; style-src 'sha256-anoScqQXNYFCxbtPHPgYSqKX+y0soztMLJXbeWSKf9I='; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-o57N61Fl4xW6BprFjoxqVp2GNo1+tnGhHNXFMU8rm+g='; style-src 'sha256-anoScqQXNYFCxbtPHPgYSqKX+y0soztMLJXbeWSKf9I='; img-src data:; base-uri 'none'; form-action 'none'">
 <!-- One file, nothing from outside, and no request of its own. What stands after # is the link's secret: the
      page hands it to the launcher and to the clipboard only, and neither stores nor sends it. It is shown only
      where it cannot be copied, so that it can be copied by hand.
@@ -8,10 +8,10 @@
 <meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><meta name="color-scheme" content="dark"><title>마인크래프트 서버 초대</title>
 <link rel="icon" href="data:,">
 <script>
-const SETUP = 'https://github.com/duck-oli/oli-server-manager/releases/latest/download/oli-launcher-setup.exe';
+const SETUP = 'https://github.com/duck-oli/oli-launcher/releases/latest/download/oli-launcher-setup.exe';
 // The page as `crates/link/src/invite.rs` writes a link, which the [+] of the launcher reads. Not the address
 // of this tab, which the web server can give a closing slash that the launcher does not take.
-const PAGE = 'https://duck-oli.github.io/oli-server-manager/join#';
+const PAGE = 'https://duck-oli.github.io/oli-launcher/join#';
 // And what it takes for one: 104 letters of base32, the first of which hold the number of the shape, 1.
 const LINK = /^[aA][e-hE-H][a-zA-Z2-7]{102}$/;
 addEventListener('DOMContentLoaded', () => {

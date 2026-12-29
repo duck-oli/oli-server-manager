@@ -1,6 +1,6 @@
 ﻿; Makes the installer of the launcher. `tools/release.py --launcher` calls it:
 ;
-;     ISCC /DVersion=0.3.0 /DExe=<the exe> /O<folder> tools\launcher.iss
+;     ISCC /DVersion=1.0.0 /DExe=<the exe> /O<folder> tools\launcher.iss
 ;
 ; Setup is for the user alone and never asks for an administrator. There is no folder
 ; to choose: the program goes to `%LOCALAPPDATA%\Programs\oli launcher`, and what the
@@ -47,7 +47,7 @@ AppName={#AppName}
 AppVersion={#Version}
 AppVerName={#AppName}
 AppPublisher=duck-oli
-AppPublisherURL=https://github.com/duck-oli/oli-server-manager
+AppPublisherURL=https://github.com/duck-oli/oli-launcher
 VersionInfoVersion={#Version}
 OutputBaseFilename={#SetupName}
 ; As the launcher's exe has it.

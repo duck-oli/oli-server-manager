@@ -5005,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -5037,7 +5037,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-launcher"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -5069,7 +5069,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-link"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5091,7 +5091,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-manager"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "gpui-kit",
@@ -5111,7 +5111,7 @@ dependencies = [
 
 [[package]]
 name = "mcsm-ui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "gpui-kit",
  "mcsm-core",

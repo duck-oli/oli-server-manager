@@ -40,7 +40,8 @@ const ADOPTIUM_API: &str = "https://api.adoptium.net";
 const MAX_UNPACKED: u64 = 2 << 30;
 /// Most files and folders of one Java. The largest JDK has a few thousand.
 const MAX_ENTRIES: usize = 20_000;
-/// The list of its files that a Java is given, so that one that went is missed.
+/// The list of its files that a Java is given, a name and a size on each line, so
+/// that one that went or was cut short is noticed.
 const FILES: &str = "mcsm-files";
 /// How long `java -version` may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
@@ -661,9 +662,10 @@ enum Fault {
 }
 
 /// What is wrong with the Java of the app in the folder `home`, which is to be of
-/// version `major`: it says another one, a file of its list is missing, it ran and
-/// showed no version, or Windows says that its `java.exe` is no program. One that
-/// could not be started just now, or did not answer in time, has shown nothing.
+/// version `major`: it says another one, a file of its list is missing or was cut
+/// short, it ran and showed no version, or Windows says that its `java.exe` is no
+/// program. One that could not be started just now, or did not answer in time, has
+/// shown nothing.
 async fn fault(home: &Path, major: u32) -> Option<Fault> {
     let broken = match version_of(&java_exe(home)).await {
         Ok(Answer::Version(of)) if of != major => return Some(Fault::OtherVersion),
@@ -671,7 +673,7 @@ async fn fault(home: &Path, major: u32) -> Option<Fault> {
         Err(Error::Io { source, .. }) => is_no_program(&source),
         Err(_) => false,
     };
-    (broken || lacks_a_file(home)).then_some(Fault::DoesNotRun)
+    (broken || has_damage(home)).then_some(Fault::DoesNotRun)
 }
 
 /// The folder of the Java whose `java.exe` this is.
@@ -696,12 +698,22 @@ fn is_no_program(error: &io::Error) -> bool {
     )
 }
 
-fn lacks_a_file(home: &Path) -> bool {
+/// Whether a file of the list of the Java in `home` is missing, or is shorter than
+/// the list says. One that is longer was changed on purpose, as `cacerts` with a
+/// certificate of the owner's. Each file is looked at, and none is read.
+fn has_damage(home: &Path) -> bool {
     // A Java that was got before lists were written has none.
     std::fs::read_to_string(home.join(FILES)).is_ok_and(|list| {
-        list.lines().any(|file| {
-            std::fs::metadata(home.join(file))
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        list.lines().any(|line| {
+            // An older list has the names alone. No name has a tab in it.
+            let (file, size) = match line.split_once('\t') {
+                Some((file, size)) => (file, size.parse::<u64>().ok()),
+                None => (line, None),
+            };
+            match std::fs::metadata(home.join(file)) {
+                Ok(found) => size.is_some_and(|size| found.len() < size),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            }
         })
     })
 }
@@ -1078,13 +1090,17 @@ impl Stage {
         Ok(stage)
     }
 
-    /// Writes down which files the Java has, see [`sound`].
+    /// Writes down which files the Java has and how long each is, see
+    /// [`has_damage`].
     fn list_files(&self) -> Result<()> {
         let failed = |source| file_error(&self.home, source);
         let mut list = String::new();
         for file in files_under(&self.home).map_err(failed)? {
             if let Ok(within) = file.strip_prefix(&self.home) {
+                let size = std::fs::metadata(&file).map_err(failed)?.len();
                 list.push_str(&within.to_string_lossy());
+                list.push('\t');
+                list.push_str(&size.to_string());
                 list.push('\n');
             }
         }

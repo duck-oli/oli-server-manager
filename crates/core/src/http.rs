@@ -134,8 +134,8 @@ pub struct Artifact {
 
 #[derive(Debug, Clone)]
 pub struct Http {
-    /// What the requests say they come from.
-    app: String,
+    /// What the requests say they come from: the name and version of the app.
+    agent: String,
     client: reqwest::Client,
     retry_delays: [Duration; 3],
     max_answer: u64,
@@ -147,13 +147,15 @@ pub struct Http {
 
 impl Http {
     pub fn new(paths: &Paths) -> Result<Http> {
-        Http::named(paths, APP_ID)
+        Http::named(paths, APP_ID, env!("CARGO_PKG_VERSION"))
     }
 
-    /// As [`Http::new`], for another app than the server manager: `app` is what its
-    /// requests say they come from.
-    pub fn named(_paths: &Paths, app: &str) -> Result<Http> {
-        let client = client(app)
+    /// As [`Http::new`], for another app than the server manager: `app` and its
+    /// `version` are what its requests say they come from.
+    pub fn named(_paths: &Paths, app: &str, version: &str) -> Result<Http> {
+        // All that a request says of who asks.
+        let agent = format!("{app}/{version}");
+        let client = client(&agent)
             .redirect(Policy::custom(|attempt| {
                 if may_follow(attempt.previous(), attempt.url()) {
                     attempt.follow()
@@ -164,7 +166,7 @@ impl Http {
             .build()
             .map_err(request_error)?;
         Ok(Http {
-            app: app.to_string(),
+            agent,
             client,
             retry_delays: RETRY_DELAYS,
             max_answer: MAX_ANSWER,
@@ -396,15 +398,10 @@ impl Fetch for Http {
     }
 }
 
-/// The name and version of `app`, which is all a request says of who asks.
-fn agent(app: &str) -> String {
-    format!("{app}/{}", env!("CARGO_PKG_VERSION"))
-}
-
-/// A client as every request of `app` is made.
-fn client(app: &str) -> reqwest::ClientBuilder {
+/// A client as every request is made, that says it comes from `agent`.
+fn client(agent: &str) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .user_agent(agent(app))
+        .user_agent(agent)
         // An address is not told to where it sends on: its path or what it asks
         // with may be for its host alone.
         .referer(false)
