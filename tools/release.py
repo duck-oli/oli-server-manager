@@ -108,23 +108,48 @@ def build_setup(compiler, number, out):
     return hashlib.sha256((out / SETUP).read_bytes()).hexdigest()
 
 
-def dll_flags(data):
-    """Where Windows looks for the DLLs that an exe of 64 bits names, as its header
-    says. 0 is everywhere, beside the exe first."""
+def directory(data, entry):
+    """Where in the file one of the directories of an exe of 64 bits begins, as its
+    header says. None if it has none."""
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     sections, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
     optional = pe + 24
     if data[pe:pe + 4] != b"PE\0\0" or data[optional:optional + 2] != b"\x0b\x02":
         sys.exit("this is no exe of 64 bits")
-    # Entry 10 of the directories: the load configuration.
-    config = struct.unpack_from("<I", data, optional + 112 + 10 * 8)[0]
+    found = struct.unpack_from("<I", data, optional + 112 + entry * 8)[0]
     for number in range(sections):
         at = optional + optional_size + number * 40
         size, start, _, raw = struct.unpack_from("<4I", data, at + 8)
-        if config and start <= config < start + size:
-            # Its field `DependentLoadFlags`.
-            return struct.unpack_from("<H", data, config - start + raw + 78)[0]
-    return 0
+        if found and start <= found < start + size:
+            return found - start + raw
+    return None
+
+
+def dll_flags(data):
+    """Where Windows looks for the DLLs that an exe names. 0 is everywhere, beside the
+    exe first."""
+    # Entry 10 is the load configuration, with the field `DependentLoadFlags`.
+    config = directory(data, 10)
+    return 0 if config is None else struct.unpack_from("<H", data, config + 78)[0]
+
+
+def has_manifest(data):
+    """Whether an exe has the manifest that Windows takes for it. Without one, a file
+    that lies beside the exe counts as its manifest and can name other DLLs."""
+    # Entry 2 is the resources: folders in each other, by kind, name and language.
+    resources = directory(data, 2)
+    folder = 0
+    # RT_MANIFEST, and in it CREATEPROCESS_MANIFEST_RESOURCE_ID.
+    for wanted in (24, 1):
+        if resources is None or folder is None:
+            return False
+        named, numbered = struct.unpack_from("<2H", data, resources + folder + 12)
+        entries = (struct.unpack_from("<2I", data, resources + folder + 16 + at * 8)
+                   for at in range(named, named + numbered))
+        # The highest bit says that it is a folder.
+        folder = next((to & 0x7FFFFFFF for number, to in entries
+                       if number == wanted and to >> 31), None)
+    return folder is not None
 
 
 def check(exe):
@@ -132,6 +157,8 @@ def check(exe):
     data = exe.read_bytes()
     if dll_flags(data) != SYSTEM32_ONLY:
         sys.exit("the exe would load a DLL that lies beside it")
+    if not has_manifest(data):
+        sys.exit("the exe has no manifest: one that lies beside it would count")
     if b"mcsm_update_feed" in data.lower():
         sys.exit("this exe takes updates from anywhere: it is for trying out only")
     check_name(exe)
