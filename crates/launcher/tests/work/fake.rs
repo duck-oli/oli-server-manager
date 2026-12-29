@@ -231,6 +231,8 @@ pub struct Told {
     pub offline: bool,
     /// Tells that the net is another.
     pub net: watch::Sender<u64>,
+    /// What the clock tells, and for how long the PC was awake.
+    pub clocks: (Duration, Duration),
     pub kept: Option<Pack>,
     /// The server whose game runs before the launcher does.
     pub earlier: Option<String>,
@@ -662,6 +664,10 @@ impl Hands for Fake {
 
     fn net_changes(&self) -> watch::Receiver<u64> {
         self.told(|told| told.net.subscribe())
+    }
+
+    fn clocks(&self) -> (Duration, Duration) {
+        self.told(|told| told.clocks)
     }
 
     fn browse(&self, address: &str) {

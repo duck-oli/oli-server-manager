@@ -1095,6 +1095,42 @@ async fn a_manager_is_looked_for_at_once_where_the_friend_wants_there_or_the_net
     assert_eq!(world.managers.took_hurried(), [Some(1)]);
 }
 
+/// Nothing tells of either: it is seen at the look that is taken every five seconds.
+#[tokio::test(start_paused = true)]
+async fn a_manager_is_looked_for_at_once_when_the_net_is_back_or_the_pc_has_slept() {
+    let world = world().await;
+    world.fake.told(|told| told.offline = true);
+    world.managers.list.send_modify(|list| {
+        list[0].reach = Reach::Away;
+        for server in &mut list[0].servers {
+            server.card = None;
+        }
+    });
+    world.rest().await;
+    assert_eq!(world.text("lab"), "인터넷에 연결되어 있지 않습니다");
+    world.managers.took_hurried();
+    sleep(Duration::from_secs(6)).await;
+    assert!(world.managers.took_hurried().is_empty());
+    world.fake.told(|told| told.offline = false);
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(world.text("lab"), "서버 주인의 PC에 연결할 수 없습니다");
+    assert_eq!(world.managers.took_hurried(), [None]);
+
+    // The clock went on for a minute, of which the PC was awake for five seconds.
+    let second = Duration::from_secs(1);
+    world
+        .fake
+        .told(|told| told.clocks = (60 * second, 5 * second));
+    sleep(6 * second).await;
+    assert_eq!(world.managers.took_hurried(), [None]);
+    // And then as long as the PC was awake.
+    world
+        .fake
+        .told(|told| told.clocks = (65 * second, 10 * second));
+    sleep(6 * second).await;
+    assert!(world.managers.took_hurried().is_empty());
+}
+
 /// Looking for it anew would shut the door of the game.
 #[tokio::test(start_paused = true)]
 async fn a_manager_that_carries_a_game_is_looked_for_without_ending_what_goes_through() {

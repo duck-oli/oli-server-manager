@@ -236,6 +236,11 @@ pub trait Hands: Send + Sync + 'static {
     fn net_changes(&self) -> watch::Receiver<u64> {
         watch::channel(0).1
     }
+    /// The time as the clock tells it, and for how long this PC has been awake. Where
+    /// the first has gone on further than the second, the PC has slept.
+    fn clocks(&self) -> (Duration, Duration) {
+        (Duration::ZERO, Duration::ZERO)
+    }
     fn browse(&self, address: &str);
     fn open_folder(&self, folder: &Path);
 }
@@ -835,6 +840,10 @@ impl Hands for Real {
 
     fn net_changes(&self) -> watch::Receiver<u64> {
         net::changes()
+    }
+
+    fn clocks(&self) -> (Duration, Duration) {
+        net::clocks()
     }
 
     fn browse(&self, address: &str) {

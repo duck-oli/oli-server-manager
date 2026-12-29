@@ -116,6 +116,13 @@ fn after_a_link(began: Instant, ended: Linked) -> Instant {
     }
 }
 
+/// Until it is asked to look for the manager now.
+async fn asked_for(hurry: &mut watch::Receiver<()>) {
+    if hurry.changed().await.is_err() {
+        pending::<()>().await;
+    }
+}
+
 /// How it stands with the manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linked {
@@ -329,7 +336,7 @@ impl Friend {
 
     /// Looks for a manager that is not reached now, not at the next time, and soon
     /// again from then on: the friend wants to go there, or this PC's net is another.
-    /// An attempt that is being made is made to its end first. Nothing happens to a
+    /// An attempt that is being made gives way to a new one. Nothing happens to a
     /// link there is.
     pub fn hurry(&self) {
         self.hurry.send_replace(());
@@ -407,8 +414,18 @@ impl Dialer {
         let mut linked = false;
         let mut tries = Tries::default();
         loop {
-            let began = Instant::now();
-            let begun = timeout(limit(linked), self.begin()).await;
+            let mut began = Instant::now();
+            // An attempt that is on gives way to one that is asked for: it was begun
+            // on another net, or is not worth being waited for.
+            let begun = loop {
+                tokio::select! {
+                    begun = timeout(limit(linked), self.begin()) => break begun,
+                    () = asked_for(&mut hurry) => {
+                        tries = Tries::default();
+                        began = Instant::now();
+                    }
+                }
+            };
             let (ended, wait) = match begun.unwrap_or(Err(Linked::Away)) {
                 Ok((line, told)) => {
                     linked = true;
@@ -423,15 +440,9 @@ impl Dialer {
             };
             self.line.send_replace(None);
             self.become_(ended);
-            // Also one that was asked for during the attempt.
-            let hurried = async {
-                if hurry.changed().await.is_err() {
-                    pending::<()>().await;
-                }
-            };
             tokio::select! {
                 () = sleep_until(wait) => {}
-                () = hurried => tries = Tries::default(),
+                () = asked_for(&mut hurry) => tries = Tries::default(),
             }
         }
     }
@@ -706,6 +717,26 @@ mod tests {
         common::wait("it is still held", || line.datagrams.count() == 0).await;
         let after = began.elapsed().as_secs();
         assert!((9..12).contains(&after), "{after}");
+    }
+
+    /// Nobody answers at that port, so an attempt takes its ten seconds.
+    #[tokio::test]
+    async fn an_attempt_that_is_on_gives_way_to_one_that_is_asked_for() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host = silent.local_addr().unwrap().port();
+        let way = Way::new(Key::new([2; 32]), Net::Here { host });
+        let secret = crate::Secret::new([9; 32]);
+        let host = common::host_key().id();
+        let friend = way.dial(Invite { host, secret });
+        common::wait("no attempt", || way.0.asked.load(SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(way.0.asked.load(SeqCst), 1);
+        let began = Instant::now();
+        friend.hurry();
+        common::wait("no new one", || way.0.asked.load(SeqCst) == 2).await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        friend.close().await;
     }
 
     /// A relay knows an end by its number: two ends of one number push one another
