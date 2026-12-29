@@ -10,10 +10,10 @@ use std::path::Path;
 
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::{Sha512, sha512_of};
-use mcsm_core::packs::for_players;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
 
 use super::check::{Want, Wanted, folder_of};
+use super::lay::Own;
 use super::record::{self, Brought, Ours, State, is_link, plain_folder, written};
 use super::{Ask, Fetch, Game, OFF, Plan, Web, failed, key, path_of, store};
 use crate::Result;
@@ -477,22 +477,12 @@ impl Looked {
         self.by_hand(store).iter().any(|one| one.must)
     }
 
-    /// Whether the file of the modpack is in the store and is none that is
-    /// read for a player.
-    fn pack_is_unread(&self, store: &Path) -> bool {
-        self.pack.as_ref().is_some_and(|pack| {
-            let sha512 = Sha512(pack.sha512);
-            store::has(store, &sha512, pack.size)
-                && matches!(
-                    for_players(&store::path(store, &sha512)),
-                    Err(CoreError::BadPack)
-                )
-        })
-    }
-
-    /// What is to do, for what the store has now.
-    pub(super) fn plan(&self, store: &Path, pack: &Pack, settled: bool) -> Plan {
+    /// What is to do, for what the store has now. `own` is what the modpack has for a
+    /// player, if its file is there.
+    pub(super) fn plan(&self, store: &Path, pack: &Pack, own: Option<&Own>, settled: bool) -> Plan {
         let fetches = self.fetches(store);
+        let mut of_pack = own.map(|own| own.fetches(store)).unwrap_or_default();
+        of_pack.retain(|one| fetches.iter().all(|other| other.sha512 != one.sha512));
         let fetched = |file: &&File| {
             let mut fetches = fetches.iter();
             fetches.any(|one| one.sha512.0 == file.sha512)
@@ -506,7 +496,11 @@ impl Looked {
         let names = new.iter().map(|(name, _)| name.clone()).collect();
         Plan {
             fetch: files.cloned().collect(),
-            bytes: fetches.iter().map(|one| one.size - one.part).sum(),
+            bytes: fetches
+                .iter()
+                .chain(&of_pack)
+                .map(|one| one.size - one.part)
+                .sum(),
             gone: self.gone.iter().map(|gone| last(&gone.there)).collect(),
             by_hand: self.by_hand(store),
             ask: match (self.first, new.is_empty()) {
@@ -515,7 +509,7 @@ impl Looked {
                 (false, false) => Ask::NewFromHost(names),
             },
             from_host: new.into_iter().map(|(_, sha512)| sha512).collect(),
-            lacking: pack.left_out_needed || self.pack_is_unread(store),
+            lacking: pack.left_out_needed || own.is_some_and(|own| !own.read),
             settled,
         }
     }

@@ -247,7 +247,7 @@ pub struct Plan {
     pub fetch: Vec<File>,
     /// How much is fetched, with the modpack's own file and without what came
     /// already. What that file names for a player beside is only known once it is
-    /// there, and is not counted.
+    /// there, and is counted from then on.
     pub bytes: u64,
     /// The names of the files of the server that go.
     pub gone: Vec<String>,
@@ -326,7 +326,8 @@ pub async fn plan(game: &Game, pack: &Pack, cancel: &CancellationToken) -> Resul
             let looked = look::look(&game, &wanted)?;
             // What stands in the way of a fit is told by that.
             let settled = !runs && lay::is_settled(&game, &wanted, &looked).unwrap_or(false);
-            Ok(looked.plan(&game.store, &pack, settled))
+            let own = lay::known(&game, &wanted, &looked);
+            Ok(looked.plan(&game.store, &pack, own.as_ref(), settled))
         })
         .await
     })
@@ -615,11 +616,7 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
     told.total.fetch_add(need, Ordering::SeqCst);
     let store = game.store.clone();
     blocking(move || store::make(&store)).await?;
-    let free = game.outside.free(&game.store);
-    if let Some(free) = free.filter(|free| *free < need) {
-        let need = Some(need - free);
-        return Err(CoreError::DiskFull { need }.into());
-    }
+    has_room(game, &game.store, need)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let mut tasks = JoinSet::new();
     for file in files {
@@ -664,6 +661,18 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
         }
     }
     failed.map_or(Ok(()), Err)
+}
+
+/// Refuses where the drive of `folder` has less room than `need`, and tells how much is
+/// lacking.
+fn has_room(game: &Game, folder: &Path, need: u64) -> Result<()> {
+    match game.outside.free(folder) {
+        Some(free) if free < need => {
+            let need = Some(need - free);
+            Err(CoreError::DiskFull { need }.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A place in the folder of the game, as Windows compares names.

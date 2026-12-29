@@ -1145,6 +1145,81 @@ async fn the_settings_of_a_modpack_are_laid_once_and_never_over_the_friends() {
     assert_eq!(now["config/sub/b.toml"], b"b = 1");
 }
 
+/// The modpack in these bytes, which the manager sends.
+fn sent_pack(world: &World, bytes: &[u8]) -> Option<Modpack> {
+    let mut host = world.fake.host.lock().unwrap();
+    host.insert(sha(bytes), bytes.to_vec());
+    Some(Modpack {
+        title: "the pack".to_string(),
+        number: None,
+        size: bytes.len() as u64,
+        sha512: sha(bytes),
+        from: Source::Host,
+    })
+}
+
+#[tokio::test]
+async fn a_modpack_is_unpacked_only_where_there_is_room_for_all_of_it() {
+    // A few bytes that become many.
+    let many = vec![0; 100_000];
+    for at in ["overrides/mods/big.jar", "overrides/config/big.toml"] {
+        let world = World::new();
+        let bytes = mrpack(json!([]), &[(at, &many)]);
+        assert!(bytes.len() < 10_000);
+        let mut pack = pack(Vec::new());
+        pack.modpack = sent_pack(&world, &bytes);
+        *world.fake.free.lock().unwrap() = Some(40_000);
+
+        let error = core_error(world.fit(&pack).await);
+
+        assert!(
+            matches!(error, CoreError::DiskFull { need: Some(60_000) }),
+            "{at}: {error:?}"
+        );
+        assert!(world.files().is_empty(), "{at}");
+        let kept = files_below(&world.dir.path().join("cache").join("files"));
+        assert_eq!(kept.len(), 1, "{at}: {:?}", names(&kept));
+        *world.fake.free.lock().unwrap() = Some(100_000);
+        world.fit(&pack).await.unwrap();
+        assert_eq!(world.files()[at.split_once('/').unwrap().1], many);
+    }
+}
+
+#[tokio::test]
+async fn the_plan_names_what_a_modpack_that_is_there_has_downloaded() {
+    let world = World::new();
+    let listed = |at: &str, bytes: &[u8]| {
+        json!({
+            "path": at,
+            "hashes": { "sha512": hex(&sha(bytes)) },
+            "env": { "client": "required", "server": "unsupported" },
+            "downloads": ["https://cdn.modrinth.com/data/proj/versions/ver/a"],
+            "fileSize": bytes.len(),
+        })
+    };
+    let files = json!([
+        listed("mods/map.jar", b"mod map"),
+        listed("resourcepacks/look.zip", b"look"),
+        // The friend has their own there, which stays.
+        listed("shaderpacks/sun.zip", b"the sun"),
+    ]);
+    world.write("shaderpacks/sun.zip", b"another");
+    let bytes = mrpack(files, &[]);
+    let mut pack = pack(Vec::new());
+    pack.modpack = sent_pack(&world, &bytes);
+    let game = world.game();
+    let cancel = CancellationToken::new();
+    let first = plan(&game, &pack, &cancel).await.unwrap();
+    assert_eq!(first.bytes, bytes.len() as u64);
+    // Modrinth has them only later.
+    assert!(world.fit(&pack).await.is_err());
+
+    let planned = plan(&game, &pack, &cancel).await.unwrap();
+
+    assert_eq!(planned.bytes, 11);
+    assert!(!planned.lacking);
+}
+
 #[tokio::test]
 async fn of_a_modpack_that_is_not_read_nothing_is_laid_and_that_is_told() {
     let world = World::new();

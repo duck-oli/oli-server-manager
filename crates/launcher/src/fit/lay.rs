@@ -95,7 +95,48 @@ pub(super) fn own(
     if !store::has(&game.store, &sha512, modpack.size) {
         return Ok(None);
     }
-    let file = store::checked(&game.store, &sha512, &modpack.title)?;
+    store::checked(&game.store, &sha512, &modpack.title)?;
+    let (mut own, mods) = read(game, wanted, modpack, new)?;
+    if mods.is_empty() {
+        return Ok(Some(own));
+    }
+    // Those it holds itself: each is a file of the store from here on. What it has
+    // fetched comes there too.
+    let fetched = own.fetches(&game.store);
+    let fetched: u64 = fetched.iter().map(|one| one.size).sum();
+    let held: u64 = mods.iter().map(|one| one.size).sum();
+    super::has_room(game, &game.store, held.saturating_add(fetched))?;
+    let unwritten = failed(&game.store);
+    let work = tempfile::tempdir_in(&game.store).map_err(unwritten)?;
+    unpack_for_players(&own.file, &mods, work.path(), cancel)?;
+    for one in mods {
+        let (sha512, size) = store::keep(&game.store, &path_of(work.path(), &one.at))?;
+        own.mods.push(PackMod {
+            at: one.at,
+            sha512,
+            size,
+            url: None,
+        });
+    }
+    Ok(Some(own))
+}
+
+/// The same as far as it is known before anything is unpacked, for the plan. `None` where
+/// that cannot be told now.
+pub(super) fn known(game: &Game, wanted: &Wanted, looked: &Looked) -> Option<Own> {
+    let modpack = looked.pack.as_ref()?;
+    if !store::has(&game.store, &Sha512(modpack.sha512), modpack.size) {
+        return None;
+    }
+    let (own, _) = read(game, wanted, modpack, looked.pack_is_new).ok()?;
+    Some(own)
+}
+
+/// Reads the file of a modpack that is in the store: what it has for a player, and the
+/// mods it holds itself.
+fn read(game: &Game, wanted: &Wanted, modpack: &Modpack, new: bool) -> Result<(Own, Vec<Inside>)> {
+    let sha512 = Sha512(modpack.sha512);
+    let file = store::path(&game.store, &sha512);
     let mut own = Own {
         file,
         sha512,
@@ -112,7 +153,7 @@ pub(super) fn own(
         // is told.
         Err(CoreError::BadPack) => {
             tracing::warn!("the modpack of a server is none that is read for a player");
-            return Ok(Some(own));
+            return Ok((own, Vec::new()));
         }
         Err(error) => return Err(error.into()),
     };
@@ -144,22 +185,7 @@ pub(super) fn own(
             url: Some(one.url),
         })
         .collect();
-    // Those it holds itself: each is a file of the store from here on.
-    if !mods.is_empty() {
-        let unwritten = failed(&game.store);
-        let work = tempfile::tempdir_in(&game.store).map_err(unwritten)?;
-        unpack_for_players(&own.file, &mods, work.path(), cancel)?;
-        for one in mods {
-            let (sha512, size) = store::keep(&game.store, &path_of(work.path(), &one.at))?;
-            own.mods.push(PackMod {
-                at: one.at,
-                sha512,
-                size,
-                url: None,
-            });
-        }
-    }
-    Ok(Some(own))
+    Ok((own, mods))
 }
 
 impl Own {
@@ -579,6 +605,12 @@ pub(super) fn lay(
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled.into());
     }
+
+    // What is not in the store by a second name takes room of its own.
+    let copied = downloads.iter().filter(|one| !is_only_read(&one.at));
+    let copied: u64 = copied.map(|one| one.size).sum();
+    let held: u64 = inside.iter().map(|one| one.size).sum();
+    super::has_room(game, root, held.saturating_add(copied))?;
 
     let begun = record::swap(game).new_folder(Purpose::Content)?;
     let new = begun.folder().to_path_buf();
