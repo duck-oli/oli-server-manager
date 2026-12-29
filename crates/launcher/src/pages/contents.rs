@@ -811,6 +811,10 @@ impl Shell {
             .small()
             .tab_stop(cursor)
             .on_click(cx.listener(move |shell, _, window, cx| {
+                // As with Space: what is opened by a key is about a line that is seen.
+                if window.last_input_was_keyboard() && !shell.sees_line(at, cx) {
+                    return;
+                }
                 if let Some(at) = opens.get() {
                     shell.show_menu(&id, &one, at, window, cx);
                 }
@@ -1028,10 +1032,14 @@ impl Shell {
             return;
         };
         let lines = self.lines_in_front(cx);
-        let one = lines.and_then(|(made, here)| made.rows.get(here?)?.mine.clone());
-        if let (Some(one), Some(at)) = (one, self.server.contents.below.get()) {
+        let one = lines.and_then(|(made, here)| Some((here?, made.rows.get(here?)?.mine.clone()?)));
+        if let Some((line, one)) = one {
             cx.stop_propagation();
-            self.show_menu(&id, &one, at, window, cx);
+            if self.sees_line(line, cx)
+                && let Some(at) = self.server.contents.below.get()
+            {
+                self.show_menu(&id, &one, at, window, cx);
+            }
         }
     }
 
