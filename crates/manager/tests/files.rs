@@ -1152,6 +1152,10 @@ fn files_are_found_by_name(cx: &mut TestAppContext) {
             "paper-world-defaults.yml"
         ]
     );
+    // One cross: the one that closes the search.
+    run.step(cx, |window, _| {
+        assert!(window.try_find("clear-search").is_none());
+    });
     // Where each is, also to who only hears it.
     assert!(run.shows(cx, "config"));
     let described = run.step(cx, |window, _| {

@@ -886,7 +886,11 @@ impl FilesPage {
             Some(search) => div()
                 .flex_1()
                 .min_w_0()
-                .child(text_input(&search.input, "찾을 이름", Surface::Main).icon(IconName::Search))
+                .child(
+                    text_input(&search.input, "찾을 이름", Surface::Main)
+                        .icon(IconName::Search)
+                        .no_cross(),
+                )
                 .into_any_element(),
             None => div()
                 .flex_1()
