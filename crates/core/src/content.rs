@@ -572,7 +572,8 @@ impl Contents {
         lock(&self.servers).remove(id);
         if let Some(mark) = self.unlisted_mark(id) {
             let made = mark.parent().map_or(Ok(()), std::fs::create_dir_all);
-            if let Err(error) = made.and_then(|()| std::fs::write(mark, "")) {
+            // Not empty: writing nothing over nothing keeps the time it had.
+            if let Err(error) = made.and_then(|()| std::fs::write(mark, id)) {
                 // Then what is noted stays, which loses nothing.
                 tracing::warn!(server = id, "cannot mark what is kept: {:?}", error.kind());
             }

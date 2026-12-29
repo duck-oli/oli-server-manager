@@ -1566,7 +1566,16 @@ async fn what_is_noted_of_a_server_off_the_list_stays_for_thirty_days() {
     world.contents.expire();
     assert!(world.record().is_file() && next.is_file());
 
+    // Taken off once more, the days count from that time, also where the app
+    // did not look in between.
     take_off();
+    age_all(world.record().parent().unwrap(), 31);
+    fs::remove_file(world.server.join("server.json")).unwrap();
+    world.store.add(&world.server, &config).unwrap();
+    take_off();
+    world.contents.expire();
+    assert!(world.record().is_file() && next.is_file());
+
     age_all(world.record().parent().unwrap(), 31);
     world.contents.expire();
     assert!(!world.record().exists() && !next.exists() && !kept.exists());

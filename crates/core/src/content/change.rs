@@ -80,10 +80,6 @@ impl ChangeId {
 
 /// One thing that is asked to become of the contents of a server.
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a handful are made at a time, and each is taken apart at once"
-)]
 pub enum Edit {
     /// A version of Modrinth's is put in.
     Put(Put),

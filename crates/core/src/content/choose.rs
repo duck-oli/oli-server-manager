@@ -463,10 +463,8 @@ impl Contents {
         let mut comes = Comes::new();
         let steps = self.waiting_steps(id);
         for step in later::coming_of(&steps) {
-            let there = step.was.as_ref().and_then(|was| {
-                let found = here.iter_mut().find(|here| here.place == *was);
-                found
-            });
+            let was = step.was.as_ref();
+            let there = was.and_then(|was| here.iter_mut().find(|here| here.place == *was));
             match there {
                 Some(there) => {
                     there.item.on = step.on == Some(true);

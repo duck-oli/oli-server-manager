@@ -686,7 +686,7 @@ fn a_schedule_that_failed_for_rights_says_so_in_a_few_words() {
 #[test]
 fn a_file_that_is_no_content_says_what_to_choose() {
     let notice = explain(&Error::NotContent);
-    assert_eq!(notice.fix, "jar나 zip 파일, 데이터팩 폴더를 고르세요.");
+    assert_eq!(notice.fix, "jar나 zip 파일을 고르세요.");
 }
 
 #[test]
