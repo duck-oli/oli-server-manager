@@ -119,16 +119,23 @@ const SIZES: &[(&str, u64, u64)] = &[
     ("ReservedCodeCacheSize", 48 * M, G),
     ("SoftMaxHeapSize", 256 * M, 64 * G),
 ];
-/// How the properties of the makers of the loaders begin.
-const LOADERS: &[&str] = &["fml.", "forge.", "neoforge."];
-/// What is in the name, in small letters, of those that load code, turn off a check
-/// or name a file or an address.
-const NOT_IN_PROPERTIES: &[&str] = &[
-    "agent", "class", "command", "debug", "dir", "dump", "file", "host", "ignore", "layer",
-    "librar", "load", "path", "provider", "url",
+/// The properties of the loaders that pass, each looked up in what reads it: how long
+/// they wait, and what they show. Many others load code, answer a question in the
+/// player's place or leave out a backup, so none passes by how its name begins.
+const TIMES: &[(&str, u64, u64)] = &[
+    ("fml.loginTimeout", 1, 72_000),
+    ("fml.readTimeout", 1, 3_600),
+    ("forge.readTimeout", 1, 3_600),
+    ("neoforge.readTimeout", 1, 3_600),
 ];
-/// The longest value of a property.
-const MAX_VALUE: usize = 64;
+const PROPERTIES: &[(&str, &[&str])] = &[
+    ("fml.disableScanTimeout", &["true", "false"]),
+    ("fml.earlyprogresswindow", &["true", "false"]),
+    (
+        "forge.logging.console.level",
+        &["trace", "debug", "info", "warn", "error", "fatal"],
+    ),
+];
 /// `-XX:Name=` with a word, and the words there are.
 const WORDS: &[(&str, &[&str])] = &[
     (
@@ -180,22 +187,12 @@ fn is_allowed_flag(flag: &str) -> bool {
 }
 
 fn is_allowed_property(name: &str, value: &str) -> bool {
-    if name == "fml.readTimeout" {
-        return is_within(count(value), 1, 3_600);
-    }
-    let plain = |text: &str, others: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || others.contains(c))
-    };
-    let small = name.to_ascii_lowercase();
-    LOADERS.iter().any(|start| {
-        name.strip_prefix(start)
-            .is_some_and(|rest| plain(rest, "._-"))
-    }) && !NOT_IN_PROPERTIES.iter().any(|word| small.contains(word))
-        && value.len() <= MAX_VALUE
-        && plain(value, "._-,+")
+    TIMES
+        .iter()
+        .any(|&(one, least, most)| one == name && is_within(count(value), least, most))
+        || PROPERTIES
+            .iter()
+            .any(|&(one, words)| one == name && words.contains(&value))
 }
 
 fn is_within(number: Option<u64>, least: u64, most: u64) -> bool {
@@ -353,7 +350,22 @@ mod tests {
             "-Dfml.earlyWindow",
             "-Dfml.pluginLayerLibraries=a.jar",
             "-Dfml.debugClassPatchManager=true",
-            "-Dforge.modsDir=a",
+            // Answers a question in the player's place, or leaves out the backup of a
+            // world that is changed for good.
+            "-Dfml.queryResult=confirm",
+            "-Dfml.queryResult=cancel",
+            "-Dfml.doNotBackup=true",
+            // Read by one of the loaders too, and none of the manager's business.
+            "-Dfml.modFolders=a",
+            "-Dfml.modStates=a",
+            "-Dfml.skipContainedDeps=a",
+            "-Dfml.enableJsonAnnotations=true",
+            "-Dforge.lib_folder=a",
+            "-Dforge.enable_auto_mod_movement=true",
+            "-Dforge.disableVanillaGameData=false",
+            "-Dforge.enableGameTest=true",
+            "-Dneoforge.disableRenderPearlValidation=true",
+            "-Dneoforge.some_thing=1",
             // Neither tunes the memory nor is one of the loaders'.
             "-Xss1M",
             "-Xmn128M",
@@ -397,8 +409,9 @@ mod tests {
         let others = "-XX:+UseZGC -XX:+ZGenerational -XX:-ZUncommit -XX:+UseShenandoahGC \
             -XX:ShenandoahGCMode=iu -XX:ShenandoahGCHeuristics=compact \
             -XX:ReservedCodeCacheSize=400M -XX:+UseStringDeduplication -XX:ConcGCThreads=2 \
-            -Dfml.readTimeout=180 -Dfml.queryResult=confirm -Dfml.earlyprogresswindow=false \
-            -Dforge.logging.console.level=debug -Dneoforge.some_thing=1.5,a-b";
+            -Dfml.readTimeout=180 -Dfml.loginTimeout=1200 -Dforge.readTimeout=60 \
+            -Dneoforge.readTimeout=60 -Dfml.earlyprogresswindow=false \
+            -Dfml.disableScanTimeout=true -Dforge.logging.console.level=debug";
         for option in aikar.split_whitespace().chain(others.split_whitespace()) {
             assert!(jvm_allowed(option), "{option}");
         }
@@ -406,9 +419,9 @@ mod tests {
             allowed(&[
                 " -XX:+UseG1GC\n".to_string(),
                 "-javaagent:a.jar".to_string(),
-                "-Dfml.queryResult=confirm".to_string(),
+                "-Dfml.readTimeout=180".to_string(),
             ]),
-            ["-XX:+UseG1GC", "-Dfml.queryResult=confirm"]
+            ["-XX:+UseG1GC", "-Dfml.readTimeout=180"]
         );
     }
 
@@ -463,6 +476,8 @@ mod tests {
             "-XX:ShenandoahGCMode=compact",
             "-Dfml.readTimeout=0",
             "-Dfml.readTimeout=999999",
+            "-Dfml.earlyprogresswindow=maybe",
+            "-Dforge.logging.console.level=loud",
         ] {
             assert!(!jvm_allowed(option), "{option}");
         }

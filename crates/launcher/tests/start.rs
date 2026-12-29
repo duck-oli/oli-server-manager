@@ -1452,10 +1452,12 @@ async fn of_a_manager_only_what_is_known_is_given() {
         "-Xlog:gc",
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "-XX:ErrorFile=a",
+        "-Dfml.queryResult=confirm",
+        "-Dfml.doNotBackup=true",
         // The memory is a field of its own.
         "-XX:SoftMaxHeapSize=2G",
     ];
-    let good = ["-XX:+UseZGC", "-Dfml.queryResult=confirm"];
+    let good = ["-XX:+UseZGC", "-Dfml.readTimeout=180"];
     let mut world = World::with(&["26.4.1"]);
     let mut launch = world.launch("26.4.1");
     let all = bad.iter().chain(&good).map(|it| it.to_string());
