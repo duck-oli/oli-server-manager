@@ -316,6 +316,13 @@ impl PeoplePage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        // Not for a page that is not seen: it is read when it is seen again,
+        // and what waited for a reading to end is not begun after it.
+        let model = self.model.read(cx);
+        if model.page() != Page::Users || !model.window_seen() {
+            self.again = false;
+            return;
+        }
         if self.reading {
             self.again = true;
             return;

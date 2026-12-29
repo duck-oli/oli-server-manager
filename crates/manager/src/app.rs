@@ -351,15 +351,22 @@ struct Readings {
     watch: Option<Task<()>>,
 }
 
+/// The most lines that one turn of the window's thread takes over: as many as
+/// the backend lets wait for a listener.
+const MOST_LINES_A_TURN: usize = 1024;
+
 /// Adds the lines that wait behind `lines`. `false` if some were lost.
 fn take_waiting(lines: &mut Vec<ConsoleLine>, new: &mut broadcast::Receiver<ConsoleLine>) -> bool {
-    loop {
+    // A server can print as fast as this takes: what is over stays where it
+    // waits, in its order, for the next turn.
+    while lines.len() < MOST_LINES_A_TURN {
         match new.try_recv() {
             Ok(line) => lines.push(line),
             Err(TryRecvError::Lagged(_)) => return false,
             Err(TryRecvError::Empty | TryRecvError::Closed) => return true,
         }
     }
+    true
 }
 
 pub enum Content {
@@ -1788,6 +1795,16 @@ impl AppModel {
         cx.defer(move |cx| open_main_window(&model, cx));
     }
 
+    /// How many are on a server, if what the model has of it is of the run it
+    /// has now and of now: its page takes the readings and the first have come.
+    /// `None` is not nobody.
+    pub(crate) fn players_known(&self, id: &str) -> Option<u32> {
+        let readings = self.overview.as_ref().filter(|of| of.id == id)?;
+        let view = self.servers.iter().find(|item| item.id == id)?.view()?;
+        let is_now = readings.taken && readings.source.is_some() && view.told.run == view.run;
+        is_now.then_some(view.overview.players.online)
+    }
+
     fn begin_quit(&mut self, cancel_jobs: bool, cx: &mut Context<Self>) {
         self.intent = Intent::Quit;
         self.backend.take_starts(false);
@@ -2410,14 +2427,8 @@ impl AppModel {
             Page::Overview | Page::Performance | Page::Users | Page::Settings
         );
         let taken = shown && !self.minimized;
-        // A minimized window keeps what a server that is on tells, which the
-        // backend reads anyway, to have it when it is back. One that is off is
-        // let go of: the backend looks at it only as long as someone keeps this.
-        let is_on = self.status_of(&id).is_some_and(|state| !state.is_off());
-        if self.minimized && !is_on {
-            self.overview = None;
-            return;
-        }
+        // A minimized window keeps what the backend gave to read them from, also
+        // of a server that is off, to have what there is when it is back.
         if self.overview.as_ref().is_none_or(|of| of.id != id) {
             // What it was told of before is of then, maybe of another run.
             if let Some(view) = self.view_of(&id) {
@@ -2551,6 +2562,8 @@ impl AppModel {
             let is_new = match page {
                 Page::Overview | Page::Performance => *now != before,
                 Page::Users => now.players != before.players,
+                // The question before a server is stopped says how many are on.
+                Page::Settings => now.players.online != before.players.online,
                 Page::Home => home::shown_of(now) != home::shown_of(&before),
                 _ => false,
             };
@@ -2645,9 +2658,7 @@ impl AppModel {
                 }
             }
         }
-        // Which servers the home page reads goes by their states, and so does
-        // what a minimized window keeps of the chosen one.
-        if self.page == Page::Home || self.minimized {
+        if self.page == Page::Home {
             self.watch_overview(cx);
         }
         self.update_live(cx);
@@ -2894,9 +2905,7 @@ impl AppModel {
             }
         }
         self.tell_what_starts_left(cx);
-        // Which servers the home page reads goes by their states, and so does
-        // what a minimized window keeps of the chosen one.
-        if self.page == Page::Home || self.minimized {
+        if self.page == Page::Home {
             self.watch_overview(cx);
         }
         self.update_live(cx);
@@ -3178,6 +3187,30 @@ pub fn open_main_window_then(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many wait, one turn takes so many and leaves the rest as they
+    /// are for the next.
+    #[test]
+    fn one_turn_takes_a_bounded_number_of_the_lines_that_wait() {
+        let line = |seq| ConsoleLine {
+            seq,
+            time: SystemTime::now(),
+            level: mcsm_core::run::Level::Info,
+            text: String::new(),
+        };
+        let (sender, mut new) = broadcast::channel(4096);
+        for seq in 1..=3000 {
+            sender.send(line(seq)).unwrap();
+        }
+        let mut taken = Vec::new();
+        for _ in 0..3 {
+            let mut lines = vec![new.try_recv().unwrap()];
+            assert!(take_waiting(&mut lines, &mut new));
+            assert!(lines.len() <= MOST_LINES_A_TURN, "{}", lines.len());
+            taken.extend(lines.iter().map(|line| line.seq));
+        }
+        assert!(taken.iter().copied().eq(1..=3000), "all of them, in order");
+    }
 
     #[test]
     fn lines_lost_while_the_waiting_ones_are_taken_are_noticed() {
