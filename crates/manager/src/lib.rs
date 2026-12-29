@@ -28,10 +28,10 @@ pub mod update;
 pub mod win;
 
 pub use app::{
-    AppModel, BackupDemo, CloseAction, Content, ContentDemo, CoreDemo, CoreOp, Desktop, HomeDemo,
-    Instead, Notification, PackChange, PackDemo, Page, Part, PeopleDemo, Question, ReachDemo,
-    ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
-    open_main_window_then,
+    AppModel, BackupDemo, CloseAction, Content, ContentDemo, CoreDemo, CoreOp, Desktop,
+    FriendsDemo, HomeDemo, Instead, Notification, PackChange, PackDemo, Page, Part, PeopleDemo,
+    Question, ReachDemo, ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close,
+    open_main_window, open_main_window_then,
 };
 pub use backend::{
     Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreBackend, CoreSeen, FilesApi,
@@ -39,6 +39,7 @@ pub use backend::{
     Template, WayBack,
 };
 pub use lan::lan_address;
+pub use link::chosen::{Choices, Put, Sent};
 // Shared with the launcher.
 pub use mcsm_core::{logfile, single};
 pub use messages::{

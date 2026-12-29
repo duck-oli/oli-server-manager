@@ -53,6 +53,7 @@ gpui_kit::assets::icon_assets!(
         Shield,
         LogOut,
         Ban,
+        Rocket,
     ]
 );
 

@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
-use super::{AddedFrom, Chosen, Friends, order};
+use super::{AddedFrom, Chosen, Friends, may_be_required, order};
 use crate::content::facts::Facts;
 use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
 use crate::files::handles::is_link;
@@ -684,7 +684,7 @@ fn listed_for_players(file: &PlayersFile) -> Option<Entry> {
             number: None,
             size: file.size,
             sha512: file.sha512.0,
-            must: !file.optional,
+            must: !file.optional && may_be_required(place),
             from: at_modrinth(&file.url)?,
         },
         given: None,

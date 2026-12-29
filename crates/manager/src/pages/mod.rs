@@ -30,6 +30,7 @@ pub mod backup;
 pub mod connection;
 pub mod content;
 pub mod files;
+pub mod friends;
 pub mod home;
 pub mod memory;
 pub mod overview;
@@ -44,6 +45,19 @@ fn vendor_name(vendor: JavaVendor) -> &'static str {
         JavaVendor::Mojang => "Mojang",
         JavaVendor::Adoptium => "Adoptium",
     }
+}
+
+/// What stands over a group of lines in a list.
+pub(crate) fn group_head(id: &'static str, words: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .min_h(size::GROUP_HEAD)
+        .pl(size::USER_ROW_PAD_X)
+        .text(text::CAPTION)
+        .text_color(color::DIM)
+        .child(line(id, words.into()))
 }
 
 /// A path, shown the same way wherever it has one line: in the type of the
@@ -149,6 +163,7 @@ pub struct Pages {
     backup: Entity<backup::BackupPage>,
     schedule: Entity<schedule::SchedulePage>,
     connection: Entity<connection::ConnectionPage>,
+    friends: Entity<friends::FriendsPage>,
     add_server: Entity<add_server::AddServerPage>,
     app_settings: Entity<app_settings::AppSettingsPage>,
     home: Entity<home::HomePage>,
@@ -166,6 +181,7 @@ impl Pages {
             backup: cx.new(|cx| backup::BackupPage::new(model.clone(), window, cx)),
             schedule: cx.new(|cx| schedule::SchedulePage::new(model.clone(), window, cx)),
             connection: cx.new(|cx| connection::ConnectionPage::new(model.clone(), window, cx)),
+            friends: cx.new(|cx| friends::FriendsPage::new(model.clone(), window, cx)),
             add_server: cx.new(|cx| add_server::AddServerPage::new(model.clone(), window, cx)),
             app_settings: cx
                 .new(|cx| app_settings::AppSettingsPage::new(model.clone(), window, cx)),
@@ -190,6 +206,7 @@ impl Pages {
             Page::Backup => backup::TITLE,
             Page::Schedule => schedule::TITLE,
             Page::Connection => connection::TITLE,
+            Page::Friends => friends::TITLE,
             Page::AddServer => add_server::TITLE,
             Page::AppSettings => app_settings::TITLE,
             Page::Home => home::TITLE,
@@ -221,6 +238,7 @@ impl Pages {
             Page::Backup => self.backup.clone().into_any_element(),
             Page::Schedule => self.schedule.clone().into_any_element(),
             Page::Connection => self.connection.clone().into_any_element(),
+            Page::Friends => self.friends.clone().into_any_element(),
             Page::AddServer => self.add_server.clone().into_any_element(),
             Page::AppSettings => self.app_settings.clone().into_any_element(),
             Page::Home => self.home.clone().into_any_element(),

@@ -1,14 +1,29 @@
 //! The friends of the demo, which no connection leads to: how many are on is what
-//! a test says.
+//! a test says, and nothing that is chosen for them is on a disk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
-use mcsm_core::{Error, friends::Asked};
-use mcsm_link::{Invite, Secret};
+use mcsm_core::{
+    Error, Result,
+    content::Sha512,
+    friends::{Added, AddedFrom, Asked, Defaults, InTheWay},
+    model::ServerKind,
+    run::RunState,
+};
+use mcsm_link::{File, Invite, Loader, LoaderKind, Pack, Place, Secret, Source};
 use tokio::sync::watch;
 
-use super::DemoBackend;
+use super::{DemoBackend, config, ready};
+use crate::{
+    backend::{Fut, WayBack},
+    link::chosen::{Choices, Put, Sent},
+};
+
+/// The version of the loader of the demo's servers.
+const LOADER: &str = "0.18.4";
 
 #[derive(Default)]
 pub(super) struct DemoLink {
@@ -18,15 +33,113 @@ pub(super) struct DemoLink {
 
 #[derive(Default)]
 struct Kept {
+    /// Whether the app shows nothing of the launcher, as a real build.
+    hidden: bool,
     /// How often the link was made anew.
     renewed: u8,
     asked: HashMap<String, Vec<Asked>>,
     trouble: Option<Error>,
+    servers: HashMap<String, DemoFriends>,
+    /// What the next change of what is chosen answers with.
+    fails: Option<Error>,
+    /// The projects of which nothing fits.
+    unfit: HashSet<String>,
+    /// How often what friends get was asked for.
+    listed: usize,
+    held_lists: Option<watch::Sender<bool>>,
+}
+
+/// What the demo has of friends for one server.
+#[derive(Debug, Clone, Default)]
+struct DemoFriends {
+    hidden: bool,
+    way: InTheWay,
+    own: Vec<Added>,
+    defaults: Defaults,
+    /// What the server itself has for friends.
+    server: Vec<File>,
+    next_start: HashSet<String>,
+}
+
+/// A hash that is another for another name.
+fn hash(name: &str) -> Sha512 {
+    let mut bytes = [0_u8; 64];
+    for (ix, byte) in name.bytes().enumerate() {
+        bytes[ix % 64] = bytes[ix % 64].wrapping_mul(31).wrapping_add(byte);
+    }
+    Sha512(bytes)
+}
+
+const MB: u64 = 1024 * 1024;
+
+/// A file of the server itself, as a friend is told of it.
+pub fn demo_server_file(name: &str, title: &str, number: &str, mb: u64, from: &str) -> File {
+    let source = match from {
+        "host" => Source::Host,
+        "web" => Source::Web {
+            page: "https://www.curseforge.com/minecraft/mc-mods".to_string(),
+        },
+        _ => Source::Modrinth {
+            url: format!("https://cdn.modrinth.com/data/{title}/{name}"),
+            project: title.to_lowercase(),
+            version: number.to_string(),
+        },
+    };
+    File {
+        place: Place::Mod,
+        name: name.to_string(),
+        title: title.to_string(),
+        number: Some(number.to_string()),
+        size: mb * MB,
+        sha512: hash(name).0,
+        must: true,
+        from: source,
+    }
+}
+
+/// A file for friends only.
+pub fn demo_added(
+    place: Place,
+    name: &str,
+    title: &str,
+    number: &str,
+    mb: u64,
+    must: bool,
+) -> Added {
+    Added {
+        place,
+        name: name.to_string(),
+        title: title.to_string(),
+        number: Some(number.to_string()),
+        size: mb * MB,
+        sha512: hash(name),
+        must,
+        from: AddedFrom::Modrinth {
+            url: format!("https://cdn.modrinth.com/data/{title}/{name}"),
+            project: title.to_lowercase().replace(' ', "-"),
+            version: number.to_string(),
+        },
+        mod_id: None,
+    }
 }
 
 impl DemoLink {
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn server<R>(&self, id: &str, f: impl FnOnce(&mut DemoFriends) -> R) -> R {
+        let mut kept = self.kept();
+        f(kept.servers.entry(id.to_string()).or_default())
+    }
+
+    /// A change of what is chosen, which fails once where the test says so.
+    fn change<R>(&self, id: &str, f: impl FnOnce(&mut DemoFriends) -> Result<R>) -> Result<R> {
+        let fails = self.kept().fails.take();
+        match fails {
+            Some(error) => Err(error),
+            None => self.server(id, f),
+        }
     }
 
     pub(super) fn link(&self) -> String {
@@ -42,13 +155,27 @@ impl DemoLink {
         self.link()
     }
 
+    pub(super) fn shown_app(&self) -> bool {
+        !self.kept().hidden
+    }
+
     pub(super) fn asked(&self, id: &str) -> Vec<Asked> {
         self.kept().asked.get(id).cloned().unwrap_or_default()
     }
 
-    pub(super) fn forget(&self, id: &str, name: &str) {
-        if let Some(asked) = self.kept().asked.get_mut(id) {
-            asked.retain(|one| one.name != name);
+    pub(super) fn forget(&self, id: &str, name: &str) -> Option<Asked> {
+        let mut kept = self.kept();
+        let asked = kept.asked.get_mut(id)?;
+        let at = asked.iter().position(|one| one.name == name)?;
+        Some(asked.remove(at))
+    }
+
+    pub(super) fn restore(&self, id: &str, one: Asked) {
+        let mut kept = self.kept();
+        let asked = kept.asked.entry(id.to_string()).or_default();
+        if asked.iter().all(|other| other.name != one.name) {
+            asked.push(one);
+            asked.sort_by_key(|one| std::cmp::Reverse(one.at));
         }
     }
 
@@ -72,4 +199,362 @@ impl DemoBackend {
     pub fn set_link_trouble(&self, error: Error) {
         self.friends.kept().trouble = Some(error);
     }
+
+    /// The app shows nothing of the launcher from now on, as a real build does.
+    pub fn hide_launcher(&self) {
+        self.friends.kept().hidden = true;
+    }
+
+    pub fn set_friends_shown(&self, id: &str, shown: bool) {
+        self.friends.server(id, |server| server.hidden = !shown);
+    }
+
+    pub fn friends_shown(&self, id: &str) -> bool {
+        self.friends.server(id, |server| !server.hidden)
+    }
+
+    pub fn set_in_the_way(&self, id: &str, way: InTheWay) {
+        self.friends.server(id, |server| server.way = way);
+    }
+
+    /// What the server itself has for friends, with the names of what changes at
+    /// the next start.
+    pub fn set_server_files(&self, id: &str, files: Vec<File>, next_start: &[&str]) {
+        self.friends.server(id, |server| {
+            server.server = files;
+            server.next_start = next_start.iter().map(|name| name.to_lowercase()).collect();
+        });
+    }
+
+    pub fn set_own_for_friends(&self, id: &str, own: Vec<Added>) {
+        self.friends.server(id, |server| server.own = own);
+    }
+
+    pub fn own_for_friends(&self, id: &str) -> Vec<Added> {
+        self.friends.server(id, |server| server.own.clone())
+    }
+
+    pub fn friends_defaults(&self, id: &str) -> Defaults {
+        self.friends.server(id, |server| server.defaults.clone())
+    }
+
+    /// The next change of what is chosen for friends fails.
+    pub fn fail_next_choice(&self, error: Error) {
+        self.friends.kept().fails = Some(error);
+    }
+
+    /// Nothing of `project` fits friends from now on.
+    pub fn set_friends_unfit(&self, project: &str) {
+        self.friends.kept().unfit.insert(project.to_string());
+    }
+
+    /// What friends get is not answered until it is let go.
+    pub fn hold_friends_lists(&self) {
+        self.friends.kept().held_lists = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_friends_lists(&self) {
+        if let Some(held) = self.friends.kept().held_lists.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// How often what friends get was asked for.
+    pub fn friends_lists_read(&self) -> usize {
+        self.friends.kept().listed
+    }
+
+    fn loader_of(&self, id: &str, own: &[Added]) -> Option<Loader> {
+        let kind = self.with_server_mut(id, |server| server.config.kind)?;
+        let kind = match kind {
+            ServerKind::Fabric => LoaderKind::Fabric,
+            ServerKind::Quilt => LoaderKind::Quilt,
+            ServerKind::Forge => LoaderKind::Forge,
+            ServerKind::NeoForge => LoaderKind::NeoForge,
+            _ if own.iter().any(|one| one.place == Place::Mod) => LoaderKind::Fabric,
+            _ => return None,
+        };
+        let chosen = self.friends_defaults(id).loader;
+        Some(Loader {
+            kind,
+            version: chosen.or_else(|| Some(LOADER.to_string())),
+        })
+    }
+
+    pub(super) fn choices_of(&self, id: &str) -> Fut<Result<Choices>> {
+        let mut friends = self.friends.server(id, |server| server.clone());
+        // As the core reads it: a shader is never required.
+        for one in &mut friends.own {
+            one.must &= one.place != Place::Shader;
+        }
+        let loader = self.loader_of(id, &friends.own);
+        ready(Ok(Choices {
+            shown: !friends.hidden,
+            own: friends.own,
+            defaults: friends.defaults,
+            loader,
+            way: friends.way,
+        }))
+    }
+
+    pub(super) fn sent_of(&self, id: &str) -> Fut<Result<Sent>> {
+        let (friends, gate) = {
+            let mut kept = self.friends.kept();
+            kept.listed += 1;
+            let gate = kept.held_lists.as_ref().map(watch::Sender::subscribe);
+            (
+                kept.servers.entry(id.to_string()).or_default().clone(),
+                gate,
+            )
+        };
+        let mut files = friends.server;
+        for added in friends.own {
+            if files.iter().any(|file| file.sha512 == added.sha512.0) {
+                continue;
+            }
+            files.push(File {
+                place: added.place,
+                name: added.name,
+                title: added.title,
+                number: added.number,
+                size: added.size,
+                sha512: added.sha512.0,
+                must: added.must,
+                from: match added.from {
+                    AddedFrom::Host { .. } => Source::Host,
+                    AddedFrom::Modrinth {
+                        url,
+                        project,
+                        version,
+                    } => Source::Modrinth {
+                        url,
+                        project,
+                        version,
+                    },
+                    AddedFrom::Web { page } => Source::Web {
+                        page: page.unwrap_or_default(),
+                    },
+                },
+            });
+        }
+        let memory = friends.defaults.memory_mb;
+        let memory = memory.unwrap_or(6144);
+        let pack = Pack {
+            list: 1,
+            memory_mb: memory,
+            jvm: Vec::new(),
+            modpack: None,
+            files,
+            left_out: 0,
+            left_out_needed: false,
+        };
+        let sent = Sent {
+            pack,
+            next_start: friends.next_start,
+        };
+        super::past(gate, Ok(sent))
+    }
+
+    pub(super) fn shown_count(&self) -> Fut<usize> {
+        let ids = self.server_ids();
+        let count = ids.iter().filter(|id| self.friends_shown(id)).count();
+        ready(count)
+    }
+
+    pub(super) fn show(&self, id: &str, shown: bool) -> Fut<Result<()>> {
+        ready(self.friends.change(id, |server| {
+            server.hidden = !shown;
+            Ok(())
+        }))
+    }
+
+    pub(super) fn put_own_file(&self, id: &str, place: Place, file: &Path) -> Fut<Result<Put>> {
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let ending = match place {
+            Place::Mod => ".jar",
+            Place::ResourcePack | Place::Shader => ".zip",
+        };
+        if !name.to_lowercase().ends_with(ending) {
+            return ready(Err(Error::NotContent));
+        }
+        let added = Added {
+            place,
+            name: name.to_string(),
+            title: name.to_string(),
+            number: Some("1.0".to_string()),
+            size: MB,
+            sha512: hash(name),
+            must: place != Place::Shader,
+            from: AddedFrom::Host { modified: 0 },
+            mod_id: None,
+        };
+        ready(
+            self.friends
+                .change(id, |server| Ok(put_over(server, added))),
+        )
+    }
+
+    pub(super) fn put_found(
+        &self,
+        id: &str,
+        place: Place,
+        project: String,
+        title: String,
+    ) -> Fut<Result<Vec<Put>>> {
+        if self.friends.kept().unfit.contains(&project) {
+            return ready(Ok(Vec::new()));
+        }
+        let mut added = demo_added(place, &format!("{project}.jar"), &title, "1.0", 2, true);
+        if place != Place::Mod {
+            added.name = format!("{project}.zip");
+            added.sha512 = hash(&added.name);
+            added.must = place != Place::Shader;
+        }
+        added.from = AddedFrom::Modrinth {
+            url: format!("https://cdn.modrinth.com/data/{project}/{}", added.name),
+            project,
+            version: "1.0".to_string(),
+        };
+        ready(
+            self.friends
+                .change(id, |server| Ok(vec![put_over(server, added)])),
+        )
+    }
+
+    pub(super) fn unput(&self, id: &str, puts: Vec<Put>) -> Fut<Result<()>> {
+        ready(self.friends.change(id, |server| {
+            for put in puts.into_iter().rev() {
+                server.own.retain(|one| one.sha512 != put.added.sha512);
+                server.own.extend(put.replaced);
+            }
+            Ok(())
+        }))
+    }
+
+    pub(super) fn take(&self, id: &str, place: Place, name: &str) -> Fut<Result<Added>> {
+        ready(self.friends.change(id, |server| {
+            let at = position(server, place, name)?;
+            Ok(server.own.remove(at))
+        }))
+    }
+
+    pub(super) fn give_back(&self, id: &str, gone: Added) -> Fut<Result<()>> {
+        ready(self.friends.change(id, |server| {
+            if server.own.iter().all(|one| one.name != gone.name) {
+                server.own.push(gone);
+            }
+            Ok(())
+        }))
+    }
+
+    pub(super) fn set_must(
+        &self,
+        id: &str,
+        place: Place,
+        name: &str,
+        must: bool,
+    ) -> Fut<Result<()>> {
+        ready(self.friends.change(id, |server| {
+            let at = position(server, place, name)?;
+            server.own[at].must = must && place != Place::Shader;
+            Ok(())
+        }))
+    }
+
+    pub(super) fn set_defaults(&self, id: &str, defaults: Defaults) -> Fut<Result<()>> {
+        ready(self.friends.change(id, |server| {
+            server.defaults = defaults;
+            Ok(())
+        }))
+    }
+
+    pub(super) fn lift_proxies(&self, id: &str) -> Fut<Result<()>> {
+        ready(self.friends.change(id, |server| {
+            server.way.refuses_proxies = false;
+            Ok(())
+        }))
+    }
+
+    pub(super) fn forgot_asked(&self, id: &str, name: &str) -> Fut<Result<Option<WayBack>>> {
+        let gone = self.friends.forget(id, name);
+        ready(Ok(gone.map(WayBack::DemoAsked)))
+    }
+
+    pub(super) fn restored_asked(&self, id: &str, one: Asked) {
+        self.friends.restore(id, one);
+    }
+}
+
+fn put_over(server: &mut DemoFriends, added: Added) -> Put {
+    let (replaced, mut stay): (Vec<Added>, Vec<Added>) = std::mem::take(&mut server.own)
+        .into_iter()
+        .partition(|old| old.place == added.place && old.name == added.name);
+    stay.push(added.clone());
+    server.own = stay;
+    Put { added, replaced }
+}
+
+fn position(server: &DemoFriends, place: Place, name: &str) -> Result<usize> {
+    let found = server
+        .own
+        .iter()
+        .position(|one| one.place == place && one.name == name);
+    found.ok_or_else(|| Error::BadName(PathBuf::from(name).display().to_string()))
+}
+
+impl DemoBackend {
+    /// The data of the draft of the page of the launcher: "참나무 마을" and
+    /// "모드 실험실", a Fabric server that sends four files, with two mods, a
+    /// resource pack and a shader for friends only.
+    pub fn launcher_mockup() -> DemoBackend {
+        let demo = DemoBackend::new();
+        demo.add(config("oak", "참나무 마을", ServerKind::Paper, 0));
+        let mut lab = config("lab", "모드 실험실", ServerKind::Fabric, 1);
+        lab.game = "26.4.1".to_string();
+        lab.build = LOADER.to_string();
+        demo.add(lab);
+        demo.lock().auto = true;
+        let since = SystemTime::now() - Duration::from_secs(3 * 3600 + 12 * 60);
+        demo.set_state("oak", RunState::Running { since });
+        demo.set_state("lab", RunState::Running { since });
+        demo.set_server_files("lab", draft_server_files(), &[]);
+        let shader = demo_added(
+            Place::Shader,
+            "complementary.zip",
+            "Complementary",
+            "5.5",
+            14,
+            false,
+        );
+        demo.set_own_for_friends(
+            "lab",
+            vec![
+                demo_added(Place::Mod, "sodium.jar", "Sodium", "0.8.2", 1, true),
+                demo_added(Place::Mod, "modmenu.jar", "Mod Menu", "15.0.0", 1, false),
+                demo_added(
+                    Place::ResourcePack,
+                    "fresh-animations.zip",
+                    "Fresh Animations",
+                    "1.10",
+                    142,
+                    true,
+                ),
+                shader,
+            ],
+        );
+        demo
+    }
+}
+
+/// What the server of [`DemoBackend::launcher_mockup`] sends by itself.
+pub fn draft_server_files() -> Vec<File> {
+    vec![
+        demo_server_file("winter.jar", "겨울도우미.jar", "1.2", 2, "host"),
+        demo_server_file("fabric-api.jar", "Fabric API", "0.141.0", 2, "modrinth"),
+        demo_server_file("create.jar", "Create", "6.2.1", 18, "modrinth"),
+        demo_server_file("voicechat.jar", "Simple Voice Chat", "2.6.6", 4, "modrinth"),
+    ]
 }

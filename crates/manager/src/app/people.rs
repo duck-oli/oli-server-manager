@@ -10,9 +10,11 @@ use std::{collections::HashMap, net::IpAddr, rc::Rc};
 use gpui_kit::Context;
 use mcsm_core::{
     Error,
-    people::{Account, Found, lists::Edit},
+    people::{Account, Found, lists::Edit, offline_uuid},
     run::RunState,
 };
+
+use uuid::Uuid;
 
 use super::{AppModel, Page};
 use crate::{
@@ -89,6 +91,12 @@ pub(crate) enum Act {
         ip: IpAddr,
         reason: Option<String>,
     },
+    /// Puts one on the whitelist who came and is not on it. `claimed` is the
+    /// number their launcher told, which is never put on a list.
+    Admit {
+        name: String,
+        claimed: Uuid,
+    },
     Kick(String),
     Pardon(Account),
     PardonIp(String),
@@ -104,7 +112,9 @@ impl Act {
             | Act::Add { who, .. }
             | Act::Ban { who, .. }
             | Act::Pardon(who) => Line::Player(who.name.clone()),
-            Act::Allow { name, .. } | Act::Kick(name) => Line::Player(name.clone()),
+            Act::Allow { name, .. } | Act::Admit { name, .. } | Act::Kick(name) => {
+                Line::Player(name.clone())
+            }
             Act::BanIp { ip, .. } => Line::Address(ip.to_string()),
             Act::PardonIp(ip) => Line::Address(ip.clone()),
             Act::WhitelistOn(_) => Line::Whitelist,
@@ -127,6 +137,7 @@ impl Act {
             Act::Allow { .. } | Act::Add { .. } => {
                 format!("{name}: 화이트리스트에 넣었습니다")
             }
+            Act::Admit { .. } => format!("{name}님을 화이트리스트에 넣었습니다"),
             Act::Disallow(_) => format!("{name}: 화이트리스트에서 뺐습니다"),
             Act::Ban { .. } | Act::BanIp { .. } => format!("{name}: 밴했습니다"),
             Act::Pardon(_) | Act::PardonIp(_) => format!("{name} 밴을 풀었습니다"),
@@ -203,6 +214,8 @@ enum Came {
     OtherAccount,
     /// The number of the name could not be found out.
     NoNumber,
+    /// The number of the name is not the one that was told.
+    ToldAnother,
     Failed(Error),
 }
 
@@ -216,6 +229,7 @@ impl Came {
             Came::NoSuchPlayer => Some("no such player"),
             Came::OtherAccount => Some("another account"),
             Came::NoNumber => Some("no number"),
+            Came::ToldAnother => Some("another number than told"),
             Came::Failed(error) => Some(kind_of(error)),
         }
     }
@@ -229,7 +243,7 @@ pub(super) struct PeopleState {
     /// the change before the latest one only until that one is begun.
     begun: HashMap<String, u64>,
     /// Counts what was done, for pages that show people.
-    changes: u64,
+    pub(super) changes: u64,
     /// The latest of what was done, until a page takes it.
     said: Option<Said>,
     demo: Option<PeopleDemo>,
@@ -371,6 +385,7 @@ impl AppModel {
             let (ways, came) = make(&backend, &server, act).await;
             let _ = this.update(cx, |model, cx| {
                 model.end(&server, &lines, cx);
+                model.refresh_asked(cx);
                 if model.unseen(&server, &came) {
                     return;
                 }
@@ -446,7 +461,13 @@ impl AppModel {
         .detach();
     }
 
-    fn say(&mut self, server: String, words: Option<String>, line: Line, ways: Vec<WayBack>) {
+    pub(super) fn say(
+        &mut self,
+        server: String,
+        words: Option<String>,
+        line: Line,
+        ways: Vec<WayBack>,
+    ) {
         self.people.said = words.map(|words| Said {
             server,
             words,
@@ -498,6 +519,7 @@ impl AppModel {
             }
             let _ = this.update(cx, |model, cx| {
                 model.end(&server, &lines, cx);
+                model.refresh_asked(cx);
                 if !model.unseen(&server, &came) && came.failure().is_some() {
                     model.not_done(&server, &line, Kind::Undo, came, cx);
                 }
@@ -585,6 +607,10 @@ impl AppModel {
                 title = OTHER_ACCOUNT;
                 Vec::new()
             }
+            Came::ToldAnother => {
+                title = TOLD_ANOTHER;
+                Vec::new()
+            }
             Came::NoSuchPlayer => vec![Notice::new(
                 format!("{NO_SUCH_PLAYER}."),
                 "이름을 확인하세요.",
@@ -622,6 +648,10 @@ const NEW_NAME: &str = "처음 들어오는 이름은 서버를 끈 뒤 추가�
 
 /// Said where what a row gives would go to another one than the row shows.
 pub(crate) const OTHER_ACCOUNT: &str = "이 이름은 이제 다른 계정입니다. 이름으로 다시 추가하세요";
+
+/// Said where the number of a name is not the one the launcher of who came
+/// told.
+const TOLD_ANOTHER: &str = "알려 준 번호와 달라 넣지 않았습니다";
 
 pub(crate) const NO_SUCH_PLAYER: &str = "그런 이름의 계정이 없습니다";
 
@@ -669,6 +699,37 @@ async fn make(backend: &Rc<dyn Backend>, server: &str, act: Act) -> (Vec<WayBack
                 Err(error) => return (Vec::new(), Came::Failed(error)),
             }
         }
+        Act::Admit { name, claimed } => {
+            let found = backend.find_player(server, name.clone()).await;
+            let who = match found {
+                Ok(Found::Account(who)) => who,
+                Ok(Found::NoSuchPlayer) => return (Vec::new(), Came::NoSuchPlayer),
+                Ok(Found::StartFirst) => return (Vec::new(), Came::NoNumber),
+                Err(error) => return (Vec::new(), Came::Failed(error)),
+            };
+            // A server without accounts makes the number of the name, which no
+            // account has.
+            let of_name = [offline_uuid(&who.name), offline_uuid(&name)];
+            if who.uuid != claimed && !of_name.contains(&who.uuid) {
+                return (Vec::new(), Came::ToldAnother);
+            }
+            // Off the list first: on the whitelist they would be dropped from it,
+            // with no way to bring them back.
+            let waited = match backend.forget_asked(server, &name).await {
+                Ok(waited) => waited,
+                Err(error) => return (Vec::new(), Came::Failed(error)),
+            };
+            let (ways, came) = put_on(backend, server, vec![Edit::Allow(who)]).await;
+            return match came.failure() {
+                None => (waited.into_iter().chain(ways).collect(), came),
+                Some(_) => {
+                    if let Some(waited) = waited {
+                        let _ = backend.undo_people(server, waited).await;
+                    }
+                    (ways, came)
+                }
+            };
+        }
         Act::Add { who, allow, op } => {
             let allow = allow.then(|| Edit::Allow(who.clone()));
             let op = op.then_some(Edit::Op(who));
@@ -683,6 +744,12 @@ async fn make(backend: &Rc<dyn Backend>, server: &str, act: Act) -> (Vec<WayBack
         Act::PardonIp(ip) => vec![Edit::PardonIp(ip)],
         Act::WhitelistOn(on) => vec![Edit::WhitelistOn(on)],
     };
+    put_on(backend, server, edits).await
+}
+
+/// Makes these changes of the lists, one after the other until one does not
+/// work.
+async fn put_on(backend: &Rc<dyn Backend>, server: &str, edits: Vec<Edit>) -> (Vec<WayBack>, Came) {
     let mut ways = Vec::new();
     for edit in edits {
         match back(backend.edit_people(server, edit).await) {

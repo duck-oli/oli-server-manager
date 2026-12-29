@@ -823,7 +823,10 @@ fn nav_fold_is_remembered(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn later_pages_are_hidden(cx: &mut TestAppContext) {
-    let run = launch(cx, three());
+    let backend = three();
+    // As a real build is, until the launcher is released.
+    backend.hide_launcher();
+    let run = launch(cx, backend);
     for name in [
         "현황",
         "성능",
