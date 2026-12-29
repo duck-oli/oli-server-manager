@@ -292,7 +292,9 @@ impl Places {
             // A program that runs cannot be replaced while it has one name only.
             let linked = self.set_aside()?;
             handle::rename(&old, &self.exe).map_err(|source| {
-                if !linked && let Err(back) = std::fs::rename(&self.new, &self.exe) {
+                if linked {
+                    gone(&self.new);
+                } else if let Err(back) = std::fs::rename(&self.new, &self.exe) {
                     tracing::error!(kind = ?back.kind(), "the app could not be put back");
                 }
                 io_error(&self.exe, source)
@@ -343,8 +345,8 @@ impl Places {
         }
     }
 
-    /// Removes the version before. `false` if it is still there, such as while it
-    /// runs.
+    /// Removes the version before. Only once the one in its place has come up.
+    /// `false` if it is still there, such as while it runs.
     pub fn clean_old(&self) -> bool {
         self.exe.is_file() && gone(&self.old)
     }
