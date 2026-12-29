@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use mcsm_core::rights::make_private;
+use mcsm_core::rights::{keep_closed, make_private};
 use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::LocalFree;
@@ -99,18 +99,19 @@ impl Place {
         self.0.join(NAME)
     }
 
-    /// Makes the folder, closed to other accounts, before anything in it is touched.
-    /// One that is there has to be a folder and no link.
+    /// Makes the folder, before anything in it is touched. What is there already is
+    /// closed to other accounts, the folder first and then the file; a link, or a file
+    /// that has a second name, is refused.
     fn make(&self) -> Result<(), Out> {
         match make_private(&self.0) {
-            Ok(()) => Ok(()),
-            Err(mcsm_core::Error::Exists { .. })
-                if fs::symlink_metadata(&self.0).is_ok_and(|found| found.is_dir()) =>
-            {
-                Ok(())
-            }
-            Err(_) => Err(Out::Broken),
+            Ok(()) | Err(mcsm_core::Error::Exists { .. }) => {}
+            Err(_) => return Err(Out::Broken),
         }
+        keep_closed(&self.0).map_err(|_| Out::Broken)?;
+        if !self.0.is_dir() {
+            return Err(Out::Broken);
+        }
+        keep_closed(&self.file()).map_err(|_| Out::Broken)
     }
 
     fn sweep(&self) -> io::Result<()> {

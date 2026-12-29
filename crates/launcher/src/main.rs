@@ -14,6 +14,7 @@ use gpui_kit::{AppContext as _, QuitMode};
 use mcsm_core::logfile::LogFile;
 use mcsm_launcher::{
     Error,
+    account::{Account, Ends},
     app::{Launcher, open_window},
     backend::{Backend, Real},
     demo::Demo,
@@ -82,16 +83,22 @@ fn real(link: Option<Invite>) {
     let opened = Paths::detect().and_then(|paths| {
         paths.make()?;
         log = log_to(&paths);
-        runtime.block_on(Real::open(&paths, Net::Real { relay: None }))
+        let backend = runtime.block_on(Real::open(&paths, Net::Real { relay: None }))?;
+        Ok((backend, Account::open(&paths.state, Ends::real())))
     });
     match opened {
-        Ok(backend) => {
+        Ok((backend, account)) => {
             let backend = Arc::new(backend);
             run(backend.clone(), link, heard);
+            // What is still owed to the disk comes before the managers, who may take
+            // their time: Windows can end the launcher meanwhile.
+            account.close();
             // The managers know at once that this friend is gone, and nothing is
             // written any more. Waited for however long the disk takes: only
             // then may the next one read what is kept.
             runtime.block_on(backend.close());
+            // Which tries it once more, if that did not work.
+            drop(account);
         }
         // The kind is enough for the log, and nothing of it has a path.
         Err(error) => {

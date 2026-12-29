@@ -974,6 +974,53 @@ async fn a_folder_that_leads_elsewhere_is_neither_read_nor_written() {
 }
 
 #[tokio::test]
+async fn what_lets_everyone_in_is_closed_again() {
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    let own = fake.file().parent().unwrap().to_path_buf();
+    let let_in = || {
+        for path in [&own, &fake.file()] {
+            let done = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:F", "/Q"])
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+    };
+    let is_closed = || {
+        for path in [&own, &fake.file()] {
+            let (_, access, _) = crate::one::tests::owner_and_access(path);
+            assert!(!access.contains(";;;WD)"), "{path:?}: {access}");
+        }
+    };
+    let_in();
+    let account = fake.open();
+    assert_eq!(account.player(), Some(steve()));
+    is_closed();
+    let_in();
+    sign_in(&account).await.unwrap();
+    is_closed();
+}
+
+/// Through its other name it could be read or changed from a place that is open.
+#[tokio::test]
+async fn a_file_with_a_second_name_is_refused() {
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    let other = fake.paths.root.join("other");
+    fs::hard_link(fake.file(), &other).unwrap();
+    let before = fs::read(&other).unwrap();
+    let account = fake.open();
+    assert_eq!(account.player(), None);
+    assert_eq!(sign_in(&account).await, Err(Out::Broken));
+    assert_eq!(account.sign_out().await, Err(Out::Broken));
+    assert_eq!(fs::read(&other).unwrap(), before);
+    fs::remove_file(&other).unwrap();
+    assert_eq!(fake.open().player(), Some(steve()));
+}
+
+#[tokio::test]
 async fn what_a_broken_write_left_goes_at_the_start_and_at_signing_out() {
     let fake = Fake::new().await;
     fake.signed_in().await;
