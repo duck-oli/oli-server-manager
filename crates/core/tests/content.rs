@@ -950,7 +950,7 @@ async fn what_is_noted_stays_while_a_restore_is_unfinished() {
 }
 
 #[tokio::test]
-async fn a_server_taken_off_the_list_leaves_no_record() {
+async fn a_server_that_is_forgotten_leaves_no_record() {
     let (_server, address) = modrinth(Known::default()).await;
     let world = World::new(ServerKind::Paper, &address);
     world.put("plugins/a.jar", &plugin("A", "1"));
@@ -1510,4 +1510,66 @@ async fn who_needs_another_is_told_as_it_will_be_once_all_that_waits_is_done() {
     );
     let items = world.list(Kind::Mod).await;
     assert_eq!(named(&items, "needed.jar").needed_by, ["Needs"]);
+}
+
+/// Sets when every file below `folder` was written back by so many days.
+fn age_all(folder: &Path, days: u64) {
+    let then = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            age_all(&entry.path(), days);
+        } else {
+            let file = fs::OpenOptions::new().write(true).open(entry.path());
+            file.unwrap().set_modified(then).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_noted_of_a_server_off_the_list_stays_for_thirty_days() {
+    let (_server, address) = modrinth(Known::default()).await;
+    let world = World::new(ServerKind::Paper, &address);
+    let bytes = plugin("A", "1");
+    world.put("plugins/a.jar", &bytes);
+    world.contents.recognise(ID).await.unwrap();
+    let config = config(ServerKind::Paper);
+    // What waits, and the file of the cache that it is to take.
+    let fetched = world.paths.cache.join("content").join(hex(b"new"));
+    fs::create_dir_all(fetched.parent().unwrap()).unwrap();
+    fs::write(&fetched, b"new").unwrap();
+    let then = json!({ "path": "plugins/b.jar", "sha512": hex(b"new") });
+    waits(
+        &world,
+        json!([{ "kind": "plugin", "title": "B", "was": null, "then": then }]),
+    );
+    let next = world.record().with_file_name(format!("{ID}.next.json"));
+    let kept = world.record().with_file_name(ID).join("old");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join(hex(b"old")), b"old").unwrap();
+
+    let take_off = || {
+        world.store.forget(ID).unwrap();
+        world.contents.unlist(ID);
+    };
+    take_off();
+    age_all(&world.paths.cache, 31);
+    world.contents.expire();
+    assert!(world.record().is_file() && next.is_file() && fetched.is_file());
+    assert!(kept.join(hex(b"old")).is_file());
+
+    // Added again, it has what it had, whatever time has passed since. The
+    // app lists the folder by the file that is in it; `add` writes that file.
+    fs::remove_file(world.server.join("server.json")).unwrap();
+    world.store.add(&world.server, &config).unwrap();
+    assert_eq!(world.contents.waiting(ID), 1);
+    age_all(world.record().parent().unwrap(), 31);
+    world.contents.expire();
+    assert!(world.record().is_file() && next.is_file());
+
+    take_off();
+    age_all(world.record().parent().unwrap(), 31);
+    world.contents.expire();
+    assert!(!world.record().exists() && !next.exists() && !kept.exists());
+    let left = fs::read_dir(world.record().parent().unwrap()).unwrap();
+    assert_eq!(left.count(), 0);
 }

@@ -563,7 +563,44 @@ impl Contents {
         self.changed.subscribe()
     }
 
-    /// Drops what is noted of a server that is no longer listed.
+    /// Notes that a server is taken off the list. Its folder stays, and so
+    /// does what the app noted of its contents, what waits and the files that
+    /// were kept, for as long as kept files are: the folder that is added
+    /// again has them. [`Self::expire`] drops them then.
+    pub fn unlist(&self, id: &str) {
+        let _writing = lock(&self.writing);
+        lock(&self.servers).remove(id);
+        if let Some(mark) = self.unlisted_mark(id) {
+            let made = mark.parent().map_or(Ok(()), std::fs::create_dir_all);
+            if let Err(error) = made.and_then(|()| std::fs::write(mark, "")) {
+                // Then what is noted stays, which loses nothing.
+                tracing::warn!(server = id, "cannot mark what is kept: {:?}", error.kind());
+            }
+        }
+        self.tell();
+    }
+
+    /// The file whose time says since when a server is off the list.
+    fn unlisted_mark(&self, id: &str) -> Option<PathBuf> {
+        let name = format!("{id}.unlisted");
+        is_file_name(&name).then(|| self.state.join("content").join(name))
+    }
+
+    /// The servers that are marked as taken off the list, each with its mark.
+    fn unlisted(&self) -> Vec<(String, PathBuf)> {
+        let entries = std::fs::read_dir(self.state.join("content"));
+        let entries = entries.into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = name.strip_suffix(".unlisted")?.to_string();
+                Some((id, entry.path()))
+            })
+            .collect()
+    }
+
+    /// Drops what is noted of a server that is no longer listed, as of one
+    /// that was moved to the Recycle Bin.
     pub fn forget(&self, id: &str) {
         let _writing = lock(&self.writing);
         lock(&self.servers).remove(id);
@@ -581,6 +618,9 @@ impl Contents {
             let _ = std::fs::remove_file(file);
         }
         self.forget_changes(id);
+        if let Some(mark) = self.unlisted_mark(id) {
+            let _ = std::fs::remove_file(mark);
+        }
         self.tell();
     }
 

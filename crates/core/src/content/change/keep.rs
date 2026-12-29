@@ -40,7 +40,20 @@ impl Contents {
         };
         // What waits is not taken away from under it.
         let mut needed = HashSet::new();
-        for id in self.store.ids() {
+        // What is noted of a server that was taken off the list goes after as
+        // long, and waits for it until then.
+        let listed = self.store.ids();
+        let mut off = Vec::new();
+        for (id, mark) in self.unlisted() {
+            if listed.contains(&id) {
+                let _ = std::fs::remove_file(mark);
+            } else if is_old(&mark) {
+                self.forget(&id);
+            } else {
+                off.push(id);
+            }
+        }
+        for id in listed.into_iter().chain(off) {
             let held = self.held(&id);
             let Some(next) = self.read_next(&id, &held) else {
                 continue;
