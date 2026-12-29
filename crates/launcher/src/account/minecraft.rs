@@ -56,7 +56,22 @@ struct Entered {
 #[derive(Deserialize)]
 struct Owned {
     #[serde(default)]
-    items: Vec<IgnoredAny>,
+    items: Vec<Item>,
+}
+
+/// The names are not in any documentation of Mojang, only in what others have seen.
+#[derive(Deserialize)]
+struct Item {
+    name: String,
+}
+
+impl Item {
+    /// The game for this PC, bought or by a subscription. Not the Bedrock edition,
+    /// `product_minecraft_bedrock`, nor another game.
+    fn is_the_game(&self) -> bool {
+        matches!(self.name.as_str(), "product_minecraft" | "game_minecraft")
+            || self.name.starts_with("product_game_pass")
+    }
 }
 
 #[derive(Deserialize)]
@@ -110,12 +125,12 @@ pub(super) async fn enter(asker: &Asker, access: &Token) -> Result<Live, Out> {
     let owned: Owned = said.await?.good()?;
     let said = asker.ask("the name", get("/minecraft/profile")).await?;
     if said.status == StatusCode::NOT_FOUND {
-        // A game that comes with a subscription is not always listed, but then it has
-        // a name.
-        return Err(if owned.items.is_empty() {
-            Out::NotOwned
-        } else {
+        // Only here: a game that comes with a subscription is not always listed, but
+        // whoever has a name may play.
+        return Err(if owned.items.iter().any(Item::is_the_game) {
             Out::NoName
+        } else {
+            Out::NotOwned
         });
     }
     let profile: Profile = said.good()?;
@@ -123,6 +138,7 @@ pub(super) async fn enter(asker: &Asker, access: &Token) -> Result<Live, Out> {
         session: Session {
             player: Player::new(profile.name, &profile.id).ok_or(Out::Broken)?,
             token: entered.access_token,
+            unsaved: false,
         },
         until: asked + life,
     })

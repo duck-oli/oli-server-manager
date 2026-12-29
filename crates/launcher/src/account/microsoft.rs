@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use url::{Url, form_urlencoded};
+use windows_sys::Win32::Networking::WinSock::{WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT};
 use zeroize::Zeroizing;
 
 use super::{Asker, Ends, Out, Token, parse};
@@ -33,7 +34,7 @@ const MAX_LINE: usize = 8 << 10;
 /// How many may stand at the door at a time. Browsers open connections ahead.
 const MAX_GUESTS: usize = 32;
 /// How long one of them has to say what it wants.
-const GUEST_LIMIT: Duration = Duration::from_secs(10);
+const GUEST_LIMIT: Duration = Duration::from_secs(2);
 /// How long the rest of what a browser sends is read after it has its page. If it
 /// were not, Windows would cut the connection, and with it perhaps the page.
 const REST_LIMIT: Duration = Duration::from_secs(1);
@@ -187,16 +188,26 @@ struct Door {
 
 impl Door {
     async fn open() -> io::Result<Door> {
+        Door::with(|port| std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)))
+    }
+
+    /// `six` opens a port of ::1.
+    fn with(six: impl Fn(u16) -> io::Result<std::net::TcpListener>) -> io::Result<Door> {
+        let listen = |listener: std::net::TcpListener| {
+            listener.set_nonblocking(true)?;
+            TcpListener::from_std(listener)
+        };
         let mut tries = 0;
         loop {
             tries += 1;
-            let four = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let four = listen(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)?;
             let port = four.local_addr()?.port();
-            let six = match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            let six = match six(port).and_then(listen) {
                 Ok(six) => Some(six),
                 // The browser would bring the answer to whoever has it.
                 Err(error) if tries < TRIES && is_taken(&error) => continue,
-                Err(_) => None,
+                Err(error) if is_missing(&error) => None,
+                Err(error) => return Err(error),
             };
             return Ok(Door { port, four, six });
         }
@@ -245,6 +256,14 @@ impl Door {
 fn is_taken(error: &io::Error) -> bool {
     use io::ErrorKind::{AddrInUse, PermissionDenied};
     matches!(error.kind(), AddrInUse | PermissionDenied)
+}
+
+/// Whether the PC has no IPv6, so that `localhost` leads nowhere else.
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(WSAEAFNOSUPPORT | WSAEADDRNOTAVAIL)
+    )
 }
 
 /// Reads one request and answers it. `taken` is set by the one that is the answer.
@@ -296,29 +315,33 @@ async fn first_line(stream: &mut TcpStream) -> Option<Zeroizing<Vec<u8>>> {
     }
 }
 
-/// The answer in a request, if it is the one that was asked for: each value there
-/// once, and the right `state`.
+/// The answer in a request, if it is the one that was asked for: with the right
+/// `state` and either a code or an error, all of it once.
 fn read(line: &[u8], state: &Token) -> Option<Answer> {
     let line = std::str::from_utf8(line).ok()?;
     let target = line.trim_end_matches('\r').strip_prefix("GET /?")?;
     let query = target.strip_suffix(" HTTP/1.1")?;
-    let only = |wanted: &str| {
-        let mut found = form_urlencoded::parse(query.as_bytes())
-            .filter(|(name, _)| name == wanted)
-            .map(|(_, value)| Token::new(value.into_owned()));
-        let first = found.next()?;
-        // Twice is not what Microsoft sends.
-        found.next().is_none().then_some(first)?
+    let (mut states, mut results) = (Vec::new(), Vec::new());
+    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+        // Also what is no token is counted.
+        let value = Token::new(value.into_owned());
+        match &*name {
+            "state" => states.push(value),
+            "code" => results.push(value.map(Answer::Code)),
+            "error" => results.push(value.map(|error| match error.expose() {
+                "access_denied" => Answer::Declined,
+                _ => Answer::Failed,
+            })),
+            _ => {}
+        }
+    }
+    let [Some(brought)] = &states[..] else {
+        return None;
     };
-    if only("state")? != *state {
+    if brought != state || results.len() != 1 {
         return None;
     }
-    match (only("code"), only("error")) {
-        (Some(code), None) => Some(Answer::Code(code)),
-        (None, Some(error)) if error.expose() == "access_denied" => Some(Answer::Declined),
-        (None, Some(_)) => Some(Answer::Failed),
-        _ => None,
-    }
+    results.pop()?
 }
 
 #[cfg(test)]
@@ -333,5 +356,55 @@ mod tests {
             challenge(&verifier.unwrap()),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_on_the_other_localhost_opens_no_door() {
+        // Address in use, access denied, and what is none of both.
+        for error in [10048, 10013, 10055] {
+            let door = Door::with(|_| Err(io::Error::from_raw_os_error(error)));
+            assert!(door.is_err(), "{error}");
+        }
+        // Only the first ones are.
+        let tries = std::cell::Cell::new(0);
+        let door = Door::with(|port| {
+            tries.set(tries.get() + 1);
+            match tries.get() {
+                1..=3 => Err(io::Error::from_raw_os_error(10048)),
+                _ => std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)),
+            }
+        });
+        assert!(door.unwrap().six.is_some());
+        // A PC without IPv6.
+        for error in [10047, 10049] {
+            let door = Door::with(|_| Err(io::Error::from_raw_os_error(error)));
+            assert!(door.unwrap().six.is_none(), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_answer_has_one_code_or_one_error() {
+        let state = Token::new("right".into()).unwrap();
+        let taken = |query: &str| {
+            let line = format!("GET /?{query} HTTP/1.1\r");
+            read(line.as_bytes(), &state).is_some()
+        };
+        assert!(taken("code=a&state=right"));
+        assert!(taken("error=a&state=right"));
+        for query in [
+            "state=right",
+            "code=a&error=a&state=right",
+            "code=a&code=a&state=right",
+            "code=a&code=&state=right",
+            "code=&error=a&state=right",
+            "code=a%20b&error=a&state=right",
+            "code=a&code=b&error=a&state=right",
+            "error=a&error=b&code=a&state=right",
+            "error=a&error=&state=right",
+            "code=a&state=right&state=",
+            "code=a&state=wrong",
+        ] {
+            assert!(!taken(query), "{query}");
+        }
     }
 }

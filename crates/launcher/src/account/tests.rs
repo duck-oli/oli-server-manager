@@ -12,7 +12,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::time::Instant;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
@@ -173,8 +174,16 @@ impl Fake {
             .collect()
     }
 
+    /// The names in the account's own folder.
+    fn beside(&self) -> Vec<String> {
+        let folder = fs::read_dir(self.file().parent().unwrap()).unwrap();
+        folder
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
     fn file(&self) -> std::path::PathBuf {
-        self.paths.state.join("account")
+        self.paths.state.join("account").join("account")
     }
 }
 
@@ -434,6 +443,26 @@ async fn a_silent_connection_holds_nobody_up() {
 }
 
 #[tokio::test]
+async fn many_silent_connections_do_not_keep_the_answer_out() {
+    let fake = Fake::new().await;
+    let account = fake.open();
+    let open = |url: &Url| {
+        let (port, state) = way_back(url);
+        tokio::spawn(async move {
+            let mut silent = Vec::new();
+            for _ in 0..40 {
+                silent.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+            }
+            get(port, &good(&state)).await;
+        });
+    };
+    let begun = Instant::now();
+    sign_in_with(&account, open).await.unwrap();
+    // Two rounds of them at the most.
+    assert!(begun.elapsed() < Duration::from_secs(8));
+}
+
+#[tokio::test]
 async fn the_door_is_open_on_the_other_localhost_too() {
     if std::net::TcpListener::bind("[::1]:0").is_err() {
         return;
@@ -572,20 +601,26 @@ async fn every_refusal_is_told_by_its_kind_and_nothing_is_kept() {
 
 #[tokio::test]
 async fn the_game_is_owned_if_it_is_listed_or_there_is_a_name() {
+    let bedrock = &["product_minecraft_bedrock", "game_minecraft_bedrock"][..];
     for (listed, named, out) in [
-        (false, false, Err(Out::NotOwned)),
-        (true, false, Err(Out::NoName)),
+        (&[][..], false, Err(Out::NotOwned)),
+        (bedrock, false, Err(Out::NotOwned)),
+        (&["product_dungeons"], false, Err(Out::NotOwned)),
+        (&["product_minecraft"], false, Err(Out::NoName)),
+        (&["game_minecraft"], false, Err(Out::NoName)),
         // By a subscription.
-        (false, true, Ok(steve())),
+        (&["product_game_pass_pc"], false, Err(Out::NoName)),
+        (&["product_game_pass_ultimate"], false, Err(Out::NoName)),
+        (&[], true, Ok(steve())),
+        (bedrock, true, Ok(steve())),
     ] {
         let fake = Fake::new().await;
-        if !listed {
-            let none = answer(200, json!({"items": []}));
-            fake.mock(OWNED, none)
-                .with_priority(1)
-                .mount(&fake.server)
-                .await;
-        }
+        let items: Vec<_> = listed.iter().map(|name| json!({"name": name})).collect();
+        let list = answer(200, json!({"items": items}));
+        fake.mock(OWNED, list)
+            .with_priority(1)
+            .mount(&fake.server)
+            .await;
         if !named {
             let none = answer(404, json!({}));
             fake.mock(PROFILE, none)
@@ -593,7 +628,7 @@ async fn the_game_is_owned_if_it_is_listed_or_there_is_a_name() {
                 .mount(&fake.server)
                 .await;
         }
-        assert_eq!(sign_in(&fake.open()).await, out);
+        assert_eq!(sign_in(&fake.open()).await, out, "{listed:?}");
     }
 }
 
@@ -757,14 +792,14 @@ async fn the_file_is_closed_to_other_accounts() {
         assert!(access.contains(&format!(";;;{who})")), "{who}: {access}");
     }
     // And nothing is left beside it.
-    assert_eq!(fs::read_dir(&fake.paths.state).unwrap().count(), 1);
+    assert_eq!(fake.beside(), ["account"]);
 }
 
 #[tokio::test]
 async fn a_sign_in_that_cannot_be_kept_is_none() {
     let fake = Fake::new().await;
-    fs::create_dir(fake.file()).unwrap();
     let account = fake.open();
+    fs::create_dir(fake.file()).unwrap();
     assert_eq!(sign_in(&account).await, Err(Out::Broken));
     assert_eq!(account.player(), None);
     assert!(account.sign_out().await.is_err());
@@ -805,11 +840,214 @@ async fn signing_out_leaves_nothing() {
     account.sign_out().await.unwrap();
     assert_eq!(account.player(), None);
     assert_eq!(account.session().await.unwrap_err(), Out::NotSignedIn);
-    assert_eq!(fs::read_dir(&fake.paths.state).unwrap().count(), 0);
+    assert_eq!(fake.beside(), [""; 0]);
     assert_eq!(fake.open().player(), None);
     // Nor is it an error if nobody was.
     account.sign_out().await.unwrap();
     assert_eq!(fake.asked().await, [""; 0]);
+}
+
+/// Signs in at a page that nobody answers, until it is ended. Gives where it is.
+async fn waiting(account: &Arc<Account>) -> (JoinHandle<Result<Player, Out>>, u16, String) {
+    let (tell, mut opened) = unbounded_channel();
+    let account = account.clone();
+    let signing = tokio::spawn(async move {
+        let open = move |url: &Url| tell.send(way_back(url)).unwrap();
+        sign_in_with(&account, open).await
+    });
+    let (port, state) = opened.recv().await.unwrap();
+    (signing, port, state)
+}
+
+const AT_ONCE: Duration = Duration::from_secs(1);
+
+#[tokio::test]
+async fn signing_out_ends_a_page_that_is_open() {
+    let fake = Fake::new().await;
+    let account = Arc::new(fake.open());
+    let (signing, port, state) = waiting(&account).await;
+    account.sign_out().await.unwrap();
+    get(port, &good(&state)).await;
+    let out = timeout(AT_ONCE, signing).await.expect("it goes on");
+    assert_eq!(out.unwrap(), Err(Out::NotSignedIn));
+    assert_eq!(account.player(), None);
+    assert_eq!(fake.beside(), [""; 0]);
+    // It is not signed out for good.
+    sign_in(&account).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_signing_in_ends_the_one_before() {
+    let fake = Fake::new().await;
+    let account = Arc::new(fake.open());
+    let (first, port, state) = waiting(&account).await;
+    let (second, _, _) = waiting(&account).await;
+    get(port, &good(&state)).await;
+    let out = timeout(AT_ONCE, first).await.expect("it goes on");
+    assert_eq!(out.unwrap(), Err(Out::NotSignedIn));
+    assert_eq!(fake.asked().await, [""; 0]);
+    sign_in(&account).await.unwrap();
+    let out = timeout(AT_ONCE, second).await.expect("it goes on");
+    assert_eq!(out.unwrap(), Err(Out::NotSignedIn));
+    assert_eq!(account.player(), Some(steve()));
+}
+
+#[tokio::test]
+async fn signing_out_does_not_wait_for_who_is_asking() {
+    let late = || xbox("live-value").set_delay(Duration::from_secs(5));
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    fake.now(LIVE, late()).await;
+    let account = fake.open();
+    let mut session = Box::pin(account.session());
+    tokio::select! {
+        done = &mut session => panic!("{done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    // Though nobody moves the session on meanwhile.
+    let out = timeout(AT_ONCE, account.sign_out()).await;
+    out.expect("it waits").unwrap();
+    let out = timeout(AT_ONCE, session).await.expect("it goes on");
+    assert_eq!(out.unwrap_err(), Out::NotSignedIn);
+    assert_eq!(account.player(), None);
+    assert_eq!(fake.beside(), [""; 0]);
+
+    // And a signing in that has its answer already.
+    fake.now(LIVE, late()).await;
+    let mut signing = Box::pin(sign_in(&account));
+    tokio::select! {
+        done = &mut signing => panic!("{done:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    let out = timeout(AT_ONCE, account.sign_out()).await;
+    out.expect("it waits").unwrap();
+    let out = timeout(AT_ONCE, signing).await.expect("it goes on");
+    assert_eq!(out, Err(Out::NotSignedIn));
+    assert_eq!(account.player(), None);
+    assert_eq!(fake.beside(), [""; 0]);
+}
+
+#[tokio::test]
+async fn the_account_has_a_closed_folder_of_its_own() {
+    let temp = tempfile::tempdir().unwrap();
+    // Not closed by itself, as this one is not made by the launcher.
+    let account = Account::open(temp.path(), Ends::local(1));
+    let (owner, access, user) = crate::one::tests::owner_and_access(&temp.path().join("account"));
+    assert_eq!(owner, user);
+    assert!(access.starts_with("D:P"), "{access}");
+    assert_eq!(access.matches("(A;").count(), 3, "{access}");
+    drop(account);
+}
+
+#[tokio::test]
+async fn a_folder_that_leads_elsewhere_is_neither_read_nor_written() {
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    let own = fake.file().parent().unwrap().to_path_buf();
+    let elsewhere = fake.paths.root.join("elsewhere");
+    fs::rename(&own, &elsewhere).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&own, &elsewhere])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let before = fs::read(elsewhere.join("account")).unwrap();
+    let account = fake.open();
+    assert_eq!(account.player(), None);
+    assert_eq!(sign_in(&account).await, Err(Out::Broken));
+    assert_eq!(account.sign_out().await, Err(Out::Broken));
+    assert_eq!(fs::read(elsewhere.join("account")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn what_a_broken_write_left_goes_at_the_start_and_at_signing_out() {
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    let left = fake.file().with_file_name(".tmpAbC123");
+    fs::write(&left, "left").unwrap();
+    let account = fake.open();
+    assert_eq!(account.player(), Some(steve()));
+    assert_eq!(fake.beside(), ["account"]);
+    fs::write(&left, "left").unwrap();
+    account.sign_out().await.unwrap();
+    assert_eq!(fake.beside(), [""; 0]);
+}
+
+/// A folder in the place of the file stands for one that cannot be written.
+#[tokio::test]
+async fn a_new_refresh_token_that_cannot_be_written_is_written_later() {
+    let fake = Fake::new().await;
+    for at_the_end in [false, true] {
+        fake.now("", ResponseTemplate::new(200)).await;
+        fake.signed_in().await;
+        fake.now(TOKEN, tokens(Some("refresh-value-2"))).await;
+        let account = fake.open();
+        fs::remove_file(fake.file()).unwrap();
+        fs::create_dir(fake.file()).unwrap();
+        assert!(account.session().await.unwrap().unsaved);
+        // Also where nothing is asked.
+        assert!(account.session().await.unwrap().unsaved);
+        assert_eq!(fake.asked().await, ALL);
+        fs::remove_dir(fake.file()).unwrap();
+        if at_the_end {
+            account.close();
+        } else {
+            assert!(!account.session().await.unwrap().unsaved);
+            assert_eq!(fake.asked().await, ALL);
+        }
+        fake.now(TOKEN, tokens(None)).await;
+        assert!(!fake.open().session().await.unwrap().unsaved);
+        assert_eq!(fake.refreshed_with().await, ["refresh-value-2"]);
+    }
+}
+
+#[tokio::test]
+async fn an_unwritten_token_is_not_written_after_signing_out() {
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    fake.now(TOKEN, tokens(Some("refresh-value-2"))).await;
+    let account = fake.open();
+    fs::remove_file(fake.file()).unwrap();
+    fs::create_dir(fake.file()).unwrap();
+    account.session().await.unwrap();
+    fs::remove_dir(fake.file()).unwrap();
+    account.sign_out().await.unwrap();
+    drop(account);
+    assert_eq!(fake.beside(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_token_that_has_run_out_is_not_handed_out() {
+    let fake = Fake::new().await;
+    fake.signed_in().await;
+    for (seconds, good) in [(0, false), (59, false), (90, true)] {
+        fake.now(GAME, game(seconds)).await;
+        assert_eq!(fake.open().session().await.is_ok(), good, "{seconds}");
+    }
+    // The time the other steps take counts too.
+    fake.now(GAME, game(61)).await;
+    let slow = profile("Steve").set_delay(Duration::from_secs(2));
+    fake.mock(PROFILE, slow)
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    assert_eq!(fake.open().session().await.unwrap_err(), Out::Broken);
+    // Who it is has been seen all the same.
+    fake.now(GAME, game(0)).await;
+    let account = fake.open();
+    assert_eq!(sign_in(&account).await, Ok(steve()));
+    assert_eq!(account.session().await.unwrap_err(), Out::Broken);
+}
+
+#[tokio::test]
+async fn no_debug_text_tells_where_the_file_is() {
+    let fake = Fake::new().await;
+    let account = fake.signed_in().await;
+    let text = format!("{account:?}");
+    for part in ["state", "oli-launcher", "Steve"] {
+        assert!(!text.contains(part), "{text}");
+    }
 }
 
 #[derive(Clone, Default)]

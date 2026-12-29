@@ -4,10 +4,8 @@
 //! text: what goes wrong is told by its kind, see [`Out`].
 
 use std::fmt;
-use std::fs;
 use std::hint::black_box;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,7 +20,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use self::kept::Kept;
+use self::kept::{Kept, Place};
 use crate::Result;
 use crate::paths::APP_ID;
 
@@ -32,9 +30,10 @@ mod minecraft;
 #[cfg(test)]
 mod tests;
 
-const FILE: &str = "account";
 /// How long a session has to be good for still.
 const ENOUGH: Duration = Duration::from_secs(5 * 60);
+/// How long a new one has to be: the game needs a moment to begin.
+const LEAST: Duration = Duration::from_secs(60);
 /// How long a service has for its whole answer.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The longest answer that is read.
@@ -112,12 +111,17 @@ impl<'de> Deserialize<'de> for Token {
 pub struct Session {
     pub player: Player,
     pub token: Token,
+    /// The game can be played, but what signs in the next time could not be written
+    /// yet: if that does not come about until the launcher ends, the user may have to
+    /// sign in again. Every call of [`Account::session`] tries it.
+    pub unsaved: bool,
 }
 
 /// Why there is no session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Out {
-    /// Nobody is, or the user gave up signing in, or took too long for it.
+    /// Nobody is, or the user gave up signing in, took too long for it, began anew or
+    /// signed out meanwhile.
     NotSignedIn,
     /// Microsoft wants the user to sign in again.
     Expired,
@@ -179,38 +183,73 @@ struct Live {
     until: Instant,
 }
 
+impl Live {
+    fn lasts(&self, time: Duration) -> bool {
+        self.until > Instant::now() + time
+    }
+}
+
 /// The one account of the launcher.
-#[derive(Debug)]
 pub struct Account {
-    file: PathBuf,
+    place: Place,
     ends: Ends,
-    kept: Mutex<Option<Kept>>,
-    /// Whoever asks for a session holds it until there is one, so that two at a time
-    /// ask once.
-    live: tokio::sync::Mutex<Option<Live>>,
+    /// Held while the file is written, but never while something is asked.
+    state: Mutex<State>,
+    /// Who is signed in, for the screen, which must not wait for a disk.
+    player: Mutex<Option<Player>>,
+    /// Whoever asks the services holds it, so that two at a time ask once.
+    turn: tokio::sync::Mutex<()>,
+}
+
+struct State {
+    kept: Option<Kept>,
+    /// `kept` is newer than the file.
+    unsaved: bool,
+    live: Option<Live>,
+    /// Cancelled by signing out. What was begun before that changes nothing any more.
+    signed: CancellationToken,
+    /// That of the signing in under way: cancelled by the next one, and with `signed`.
+    signing: CancellationToken,
+}
+
+/// The file has a path with the user's name, and the player is nobody's business.
+impl fmt::Debug for Account {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Account").finish_non_exhaustive()
+    }
 }
 
 impl Account {
-    /// `state` is a folder that no other account of the PC gets into, as
-    /// [`Paths::make`](crate::paths::Paths::make) makes it. If what is kept there
-    /// cannot be read, nobody is signed in.
+    /// The account has a folder of its own in `state`, which is made so that no other
+    /// account of the PC gets into it. If what is kept there cannot be read, nobody is
+    /// signed in.
     pub fn open(state: &Path, ends: Ends) -> Account {
-        let file = state.join(FILE);
+        let place = Place::new(state);
+        let kept = place.read();
+        let signed = CancellationToken::new();
         Account {
-            kept: Mutex::new(kept::read(&file)),
-            file,
+            place,
             ends,
-            live: tokio::sync::Mutex::default(),
+            player: Mutex::new(kept.as_ref().map(|kept| kept.player.clone())),
+            state: Mutex::new(State {
+                kept,
+                unsaved: false,
+                live: None,
+                signing: signed.child_token(),
+                signed,
+            }),
+            turn: tokio::sync::Mutex::default(),
         }
     }
 
     /// Who is signed in, as far as is known here: nobody is asked.
     pub fn player(&self) -> Option<Player> {
-        self.kept().as_ref().map(|kept| kept.player.clone())
+        lock(&self.player).clone()
     }
 
     /// `open` gets the address for the user's browser. Who was signed in before is
-    /// so until this has succeeded, also if it is given up by `cancel`, which is
+    /// so until this has succeeded. One that is under way already is ended by this.
+    /// That one, and one that is given up by `cancel` or ended by signing out, is
     /// [`Out::NotSignedIn`].
     pub async fn sign_in(
         &self,
@@ -220,86 +259,153 @@ impl Account {
         if cancel.is_cancelled() {
             return Err(Out::NotSignedIn);
         }
+        let mine = {
+            let mut state = lock(&self.state);
+            state.signing.cancel();
+            state.signing = state.signed.child_token();
+            state.signing.clone()
+        };
         let work = async {
             let brought = microsoft::page(&self.ends, open).await?;
             // Only now: the user may take minutes for the page.
-            let held = self.live.lock().await;
+            let _turn = self.turn.lock().await;
             let asker = Asker::new(&self.ends)?;
             let tokens = microsoft::begin(&asker, &brought).await?;
             // Without it the user would have to sign in every day.
             let refresh = tokens.refresh.ok_or(Out::Broken)?;
             let live = minecraft::enter(&asker, &tokens.access).await?;
-            Ok((held, live, refresh))
+            let player = live.session.player.clone();
+            let kept = Kept {
+                refresh,
+                player: player.clone(),
+            };
+
+            let mut state = lock(&self.state);
+            if mine.is_cancelled() || cancel.is_cancelled() {
+                return Err(Out::NotSignedIn);
+            }
+            self.place.write(&kept)?;
+            *state = State {
+                kept: Some(kept),
+                unsaved: false,
+                live: live.lasts(LEAST).then_some(live),
+                signed: state.signed.clone(),
+                signing: state.signing.clone(),
+            };
+            *lock(&self.player) = Some(player.clone());
+            Ok(player)
         };
-        let (mut held, live, refresh) = cancel
-            .run_until_cancelled(work)
-            .await
-            .unwrap_or(Err(Out::NotSignedIn))?;
-        let player = live.session.player.clone();
-        let kept = Kept {
-            refresh,
-            player: player.clone(),
-        };
-        kept::write(&self.file, &kept)?;
-        *self.kept() = Some(kept);
-        *held = Some(live);
-        Ok(player)
+        let ended = mine.run_until_cancelled(cancel.run_until_cancelled(work));
+        ended.await.flatten().unwrap_or(Err(Out::NotSignedIn))
     }
 
     /// What the game is started with. Asks the services only if what is in memory is
-    /// not good for five more minutes.
+    /// not good for five more minutes. Signing out ends it with [`Out::NotSignedIn`].
     pub async fn session(&self) -> Result<Session, Out> {
-        let mut held = self.live.lock().await;
-        if let Some(live) = &*held
-            && live.until > Instant::now() + ENOUGH
-        {
-            return Ok(live.session.clone());
-        }
-        *held = None;
-        let mut kept = self.kept().clone().ok_or(Out::NotSignedIn)?;
+        let signed = lock(&self.state).signed.clone();
+        let session = signed.run_until_cancelled(self.ask(&signed)).await;
+        session.unwrap_or(Err(Out::NotSignedIn))
+    }
+
+    async fn ask(&self, signed: &CancellationToken) -> Result<Session, Out> {
+        let _turn = self.turn.lock().await;
+        let mut kept = {
+            let mut state = lock(&self.state);
+            self.save(&mut state);
+            if let Some(live) = &state.live
+                && live.lasts(ENOUGH)
+            {
+                return Ok(state.session(live));
+            }
+            state.live = None;
+            state.kept.clone().ok_or(Out::NotSignedIn)?
+        };
         let asker = Asker::new(&self.ends)?;
         let tokens = microsoft::again(&asker, &kept.refresh).await?;
         if let Some(refresh) = tokens.refresh {
             // Before anything else, as the old one may not be good any more.
             kept.refresh = refresh;
-            self.keep(&kept);
+            self.keep(signed, &kept)?;
         }
         let live = minecraft::enter(&asker, &tokens.access).await?;
         if live.session.player != kept.player {
             kept.player = live.session.player.clone();
-            self.keep(&kept);
+            self.keep(signed, &kept)?;
         }
-        let session = live.session.clone();
-        *held = Some(live);
+        if !live.lasts(LEAST) {
+            tracing::warn!("signing in: the token for the game has run out already");
+            return Err(Out::Broken);
+        }
+        let mut state = lock(&self.state);
+        if signed.is_cancelled() {
+            return Err(Out::NotSignedIn);
+        }
+        self.save(&mut state);
+        let session = state.session(&live);
+        state.live = Some(live);
         Ok(session)
     }
 
-    /// Forgets the account. If that fails, it is signed in still.
-    pub async fn sign_out(&self) -> Result<()> {
-        // What signs in now would write the file again.
-        let mut held = self.live.lock().await;
-        match fs::remove_file(&self.file) {
-            Err(source) if source.kind() != ErrorKind::NotFound => {
-                let path = self.file.clone();
-                return Err(mcsm_core::Error::Io { path, source }.into());
-            }
-            _ => {}
-        }
-        *held = None;
-        *self.kept() = None;
+    /// Forgets the account. What signs in or asks for a session now is ended and not
+    /// waited for. If it fails, the account is signed in still.
+    pub async fn sign_out(&self) -> Result<(), Out> {
+        let mut state = lock(&self.state);
+        state.signed.cancel();
+        state.signed = CancellationToken::new();
+        state.signing = state.signed.child_token();
+        self.place.clear()?;
+        state.kept = None;
+        state.unsaved = false;
+        state.live = None;
+        *lock(&self.player) = None;
         Ok(())
     }
 
-    /// If it cannot be written, which is in the log, the game can be played all the
-    /// same, and it is known until the launcher ends.
-    fn keep(&self, kept: &Kept) {
-        let _ = kept::write(&self.file, kept);
-        *self.kept() = Some(kept.clone());
+    /// Writes what could not be written before, for the end of the launcher. Dropping
+    /// the account does it too.
+    pub fn close(&self) {
+        self.save(&mut lock(&self.state));
     }
 
-    fn kept(&self) -> MutexGuard<'_, Option<Kept>> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Takes what is new of the account, unless it was signed out meanwhile.
+    fn keep(&self, signed: &CancellationToken, kept: &Kept) -> Result<(), Out> {
+        let mut state = lock(&self.state);
+        if signed.is_cancelled() {
+            return Err(Out::NotSignedIn);
+        }
+        state.kept = Some(kept.clone());
+        state.unsaved = true;
+        self.save(&mut state);
+        *lock(&self.player) = Some(kept.player.clone());
+        Ok(())
     }
+
+    fn save(&self, state: &mut State) {
+        if let Some(kept) = &state.kept
+            && state.unsaved
+        {
+            state.unsaved = self.place.write(kept).is_err();
+        }
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl State {
+    fn session(&self, live: &Live) -> Session {
+        Session {
+            unsaved: self.unsaved,
+            ..live.session.clone()
+        }
+    }
+}
+
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Asks the services, for one signing in.
