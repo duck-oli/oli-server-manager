@@ -2446,3 +2446,34 @@ fn the_page_begins_at_a_new_server_when_it_is_opened_from_another(cx: &mut TestA
     run.add_page(cx);
     assert_eq!(way(&run, cx), "서버 불러오기");
 }
+
+/// The tabs of 서버 추가 and the step after a modpack is chosen put what they
+/// have in the same places: the row of ways, the card below it, and between two
+/// cards the room there is between cards everywhere.
+#[gpui_kit::test]
+fn the_tabs_and_their_steps_are_of_one_size(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::pack_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    let ways = bounds(&run, cx, "mode");
+    let new = bounds(&run, cx, "add-form");
+
+    run.click(cx, "서버 불러오기");
+    assert_eq!(bounds(&run, cx, "mode"), ways, "the folder tab");
+    let folder = bounds(&run, cx, "add-form");
+    assert_eq!(folder.origin, new.origin, "the card of the folder tab");
+    assert_eq!(folder.size.width, new.size.width);
+
+    run.click(cx, "모드팩");
+    assert_eq!(bounds(&run, cx, "mode"), ways, "the modpack tab");
+    let filters = bounds(&run, cx, "pack-filters");
+    assert_eq!(filters.origin, new.origin, "the card of the modpack tab");
+
+    run.click(cx, "Cobblemon 고르기");
+    let head = bounds(&run, cx, "pack-head");
+    assert_eq!(head.origin, new.origin, "the card of the chosen modpack");
+    assert_eq!(head.size.width, new.size.width);
+    let form = bounds(&run, cx, "pack-form");
+    assert_eq!(form.left(), new.left());
+    assert_eq!(form.size.width, new.size.width);
+    assert_eq!(form.top() - head.bottom(), sizes::CARD_GAP);
+}
