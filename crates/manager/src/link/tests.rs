@@ -12,14 +12,15 @@ use std::{
 
 use mcsm_core::{
     Error,
-    friends::Friends,
+    friends::{Defaults, Friends},
     model::ServerConfig,
     paths::Paths,
     people::Account,
     run::{RunSnapshot, RunState},
 };
 use mcsm_link::{
-    Friend, Invite, Key, Kind, Linked, Net, NetError, Player, Port, Proto, ServerCard, State, Told,
+    Friend, Invite, Key, Kind, Linked, Net, NetError, Place, Player, Port, Proto, ServerCard,
+    State, Told,
 };
 use tokio::{runtime::Runtime, sync::watch, time::timeout};
 use uuid::Uuid;
@@ -866,4 +867,130 @@ fn a_record_that_cannot_be_read_is_told_and_nothing_opens() {
         assert!(matches!(link, Err(Error::Json { .. })), "{link:?}");
     }
     assert_eq!(std::fs::read_to_string(world.record()).unwrap(), "{");
+}
+
+fn jar_of(temp: &Path, name: &str) -> PathBuf {
+    // A zip with nothing in it, which a jar is.
+    let empty = [
+        0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let file = temp.join(name);
+    std::fs::write(&file, empty).unwrap();
+    file
+}
+
+#[test]
+fn the_app_shows_nothing_of_the_launcher_before_it_is_released() {
+    assert!(!World::new().backend.launcher_shown());
+}
+
+#[test]
+fn what_the_host_chooses_for_friends_is_read_again_and_sent() {
+    let world = World::new();
+    world.add("a", "fabric", "white-list=false\n");
+    world.add("b", "vanilla", "");
+    let file = jar_of(world.temp.path(), "extra.jar");
+
+    let before = world.block(world.backend.choices("a")).unwrap();
+    assert!(before.shown && before.own.is_empty() && before.way.open_to_all);
+    let put = world
+        .block(world.backend.put_for_friends("a", Place::Mod, file))
+        .unwrap();
+    assert!(put.replaced.is_empty() && put.added.must);
+    world
+        .block(
+            world
+                .backend
+                .friends_must("a", Place::Mod, "extra.jar".into(), false),
+        )
+        .unwrap();
+    let defaults = Defaults {
+        memory_mb: Some(3072),
+        jvm: "-XX:+UseZGC".into(),
+        ..Defaults::default()
+    };
+    world
+        .block(world.backend.set_friends_defaults("a", defaults.clone()))
+        .unwrap();
+
+    let chosen = world.block(world.backend.choices("a")).unwrap();
+    assert_eq!(chosen.defaults, defaults);
+    assert!(!chosen.own[0].must);
+    let sent = world.block(world.backend.sent_to_friends("a")).unwrap();
+    assert_eq!(sent.pack.files.len(), 1);
+    assert_eq!(sent.pack.memory_mb, 3072);
+
+    assert_eq!(world.block(world.backend.shown_to_friends()), 2);
+    world
+        .block(world.backend.show_to_friends("b", false))
+        .unwrap();
+    assert_eq!(world.block(world.backend.shown_to_friends()), 1);
+
+    let gone = world
+        .block(
+            world
+                .backend
+                .take_from_friends("a", Place::Mod, "extra.jar".into()),
+        )
+        .unwrap();
+    assert!(
+        world
+            .block(world.backend.choices("a"))
+            .unwrap()
+            .own
+            .is_empty()
+    );
+    world
+        .block(world.backend.give_back_to_friends("a", gone))
+        .unwrap();
+    assert_eq!(
+        world.block(world.backend.choices("a")).unwrap().own.len(),
+        1
+    );
+    world
+        .block(world.backend.unput_for_friends("a", vec![put]))
+        .unwrap();
+    assert!(
+        world
+            .block(world.backend.choices("a"))
+            .unwrap()
+            .own
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_server_that_sends_proxies_away_is_told_to_let_them_in() {
+    let world = World::new();
+    let dir = world.add("a", "paper", "motd=hi\nprevent-proxy-connections=true\n");
+    let choices = world.block(world.backend.choices("a")).unwrap();
+    assert!(choices.way.refuses_proxies);
+
+    world.block(world.backend.allow_proxies("a")).unwrap();
+
+    let now = std::fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert!(now.contains("prevent-proxy-connections=false"), "{now}");
+    assert!(now.contains("motd=hi"), "{now}");
+    let choices = world.block(world.backend.choices("a")).unwrap();
+    assert!(!choices.way.refuses_proxies);
+}
+
+#[test]
+fn one_who_was_taken_off_those_who_came_is_put_back_as_the_way_back_says() {
+    let world = World::new();
+    world.add("a", "vanilla", "white-list=true\n");
+    world.invite();
+    let steve = Account {
+        name: "Steve".to_string(),
+        uuid: STEVE,
+    };
+    Friends::open(&world.paths)
+        .came("a", [2; 32], &steve, SystemTime::now())
+        .unwrap();
+
+    let back = world.block(world.backend.forget_asked("a", "Steve"));
+    assert!(world.asked("a").is_empty());
+    let back = back.unwrap().expect("there was one to take off");
+    world.block(world.backend.undo_people("a", back)).unwrap();
+    assert_eq!(world.asked("a"), ["Steve"]);
 }

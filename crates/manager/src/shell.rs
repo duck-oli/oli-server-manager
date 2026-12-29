@@ -55,10 +55,12 @@ const MENU: [(Page, IconName); 6] = [
 ];
 
 /// The lower group of the menu, separated by `NAV_GROUP_GAP`.
-const LOWER_MENU: [(Page, IconName); 3] = [
+const LOWER_MENU: [(Page, IconName); 4] = [
     (Page::Backup, IconName::Archive),
     (Page::Schedule, IconName::CalendarClock),
     (Page::Connection, IconName::Globe),
+    // Only where the launcher is out.
+    (Page::Friends, IconName::Rocket),
 ];
 
 /// How often the time a server has been running is written anew.
@@ -571,14 +573,16 @@ impl Shell {
 
         let mark = glide("menu-mark", Some(page as usize));
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
-            // What of the server's mods and plugins has something newer.
-            let updates = match to {
+            // What of the server's mods and plugins has something newer, and
+            // who came and is not on its whitelist.
+            let new = match to {
                 Page::Content => {
                     model.backend().content_updates(&item.id) + model.pack_updates(&item.id)
                 }
+                Page::Users => model.asked().len(),
                 _ => 0,
             };
-            let badge = (updates > 0).then_some(Badge::New(updates as u32));
+            let badge = (new > 0).then_some(Badge::New(new as u32));
             let model = self.model.clone();
             nav_item(
                 ("nav", ix),
@@ -594,7 +598,10 @@ impl Shell {
             })
         });
         let server_id = item.id.clone();
-        let lower = LOWER_MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
+        let shown = LOWER_MENU
+            .into_iter()
+            .filter(|(to, _)| *to != Page::Friends || model.launcher_shown());
+        let lower = shown.enumerate().map(|(ix, (to, icon))| {
             let badge = match to {
                 Page::Schedule => {
                     let count = model.active_schedule_count(&server_id);
@@ -705,7 +712,7 @@ impl Shell {
         // One button is blue: on these pages it is the page's own.
         let start = match model.page() {
             Page::Content if self.pages.on_worlds(cx) => BtnStyle::Primary,
-            Page::Users | Page::Content => BtnStyle::Secondary,
+            Page::Users | Page::Content | Page::Friends => BtnStyle::Secondary,
             _ => BtnStyle::Primary,
         };
 

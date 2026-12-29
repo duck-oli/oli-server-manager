@@ -312,6 +312,10 @@ impl DemoBackend {
 
     pub(super) fn take_back_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>> {
         self.call(Call::UndoPeople(id.to_string(), way.clone()));
+        if let WayBack::DemoAsked(one) = way {
+            self.restored_asked(id, one);
+            return ready(Ok(Changed::Done(None)));
+        }
         let WayBack::Demo(edit) = way else {
             return ready(Err(Error::Cancelled));
         };

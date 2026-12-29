@@ -14,6 +14,7 @@ use mcsm_core::{
         modrinth::{Channel, Found, Page, Query, Version, What},
     },
 };
+use mcsm_link::Place;
 use tokio::sync::watch;
 
 use super::{DemoBackend, later};
@@ -247,16 +248,16 @@ fn project_of(item: &Item) -> Option<String> {
 }
 
 fn page(find: &DemoFind, query: &Query) -> Page {
-    let What::Content(kind) = &query.what else {
-        return Page {
-            hits: Vec::new(),
-            total: 0,
-        };
+    let all = match &query.what {
+        What::Content(kind) => {
+            let set = find.results.get(kind).cloned();
+            set.unwrap_or_else(|| mockup(*kind))
+        }
+        What::Friends { place, .. } => players_mockup(*place),
+        What::Pack { .. } => Vec::new(),
     };
-    let all = find.results.get(kind).cloned();
     let text = query.text.to_lowercase();
     let hits: Vec<Found> = all
-        .unwrap_or_else(|| mockup(*kind))
         .into_iter()
         .filter(|hit| hit.title.to_lowercase().contains(&text))
         .filter(|hit| query.with.iter().all(|c| hit.categories.contains(c)))
@@ -401,6 +402,87 @@ fn versions_of(item: &Item) -> Vec<Version> {
 }
 
 /// The results of `docs/design/content.html`.
+/// What is found for friends to be given.
+fn players_mockup(place: Place) -> Vec<Found> {
+    let hit = |project: &str, title: &str, author: &str, description: &str, downloads| Found {
+        project: project.to_string(),
+        slug: project.to_string(),
+        title: title.to_string(),
+        author: author.to_string(),
+        description: description.to_string(),
+        categories: Vec::new(),
+        loaders: Vec::new(),
+        games: Vec::new(),
+        downloads,
+        modified: SystemTime::now() - Duration::from_secs(5 * 24 * 60 * 60),
+        icon: None,
+    };
+    match place {
+        Place::Mod => vec![
+            hit(
+                "sodium",
+                "Sodium",
+                "jellysquid3",
+                "그리기를 빠르게 합니다",
+                98_000_000,
+            ),
+            hit(
+                "iris",
+                "Iris Shaders",
+                "coderbot",
+                "셰이더를 켤 수 있게 합니다",
+                71_000_000,
+            ),
+            hit(
+                "modmenu",
+                "Mod Menu",
+                "Prospector",
+                "모드 목록을 보여줍니다",
+                63_000_000,
+            ),
+            hit(
+                "zoomify",
+                "Zoomify",
+                "isXander",
+                "화면을 당겨 봅니다",
+                9_200_000,
+            ),
+        ],
+        Place::ResourcePack => vec![
+            hit(
+                "fresh-animations",
+                "Fresh Animations",
+                "FreshLX",
+                "몹의 움직임을 다듬습니다",
+                24_000_000,
+            ),
+            hit(
+                "faithful",
+                "Faithful 32x",
+                "Faithful",
+                "원래 모습을 더 곱게 그립니다",
+                8_600_000,
+            ),
+        ],
+        Place::Shader => vec![
+            hit(
+                "complementary",
+                "Complementary",
+                "EminGT",
+                "빛과 그림자를 더합니다",
+                31_000_000,
+            ),
+            hit(
+                "bsl",
+                "BSL Shaders",
+                "capttatsu",
+                "부드러운 빛을 더합니다",
+                19_000_000,
+            ),
+        ],
+    }
+}
+
 fn mockup(kind: Kind) -> Vec<Found> {
     let hit = |project: &str,
                title: &str,

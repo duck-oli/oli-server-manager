@@ -467,3 +467,44 @@ fn nobody_waits_for_a_server_that_is_removed() {
     assert!(names(friends, "a", now()).is_empty());
     assert_eq!(names(friends, "b", now()), ["Steve"]);
 }
+
+#[test]
+fn one_who_was_taken_off_can_be_put_back() {
+    let state = State::new();
+    let friends = &state.friends;
+    friends.invite().unwrap();
+    for (launcher, name, number) in [([1; 32], "Steve", 1), ([2; 32], "Alex", 2)] {
+        friends
+            .came("a", launcher, &player(name, number), now())
+            .unwrap();
+    }
+
+    let gone = friends.take_asked("a", "steve").unwrap().unwrap();
+    assert_eq!(names(friends, "a", now()), ["Alex"]);
+    assert!(friends.take_asked("a", "Steve").unwrap().is_none());
+
+    friends.restore_asked(&gone).unwrap();
+    assert_eq!(names(friends, "a", now()), ["Alex", "Steve"]);
+    // Neither its name nor its launcher gets into a log.
+    assert_eq!(format!("{gone:?}"), "Waited(..)");
+}
+
+#[test]
+fn one_who_came_again_since_is_not_put_back_over_that() {
+    let state = State::new();
+    let friends = &state.friends;
+    friends.invite().unwrap();
+    friends
+        .came("a", [1; 32], &player("Steve", 1), now())
+        .unwrap();
+    let gone = friends.take_asked("a", "Steve").unwrap().unwrap();
+    friends
+        .came("a", [1; 32], &player("Steve", 3), now() + DAY)
+        .unwrap();
+
+    friends.restore_asked(&gone).unwrap();
+
+    let asked = friends.asked("a", now() + DAY).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].claimed, Uuid::from_u128(3));
+}

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
 use mcsm_core::content::{Contents, Edit, Kind, Sha512 as Hash, Told};
-use mcsm_core::friends::{Defaults, Friends, Own, recommended_memory};
+use mcsm_core::friends::{Defaults, Friends, InTheWay, Own, in_the_way, recommended_memory};
 use mcsm_core::http::Http;
 use mcsm_core::model::{ArclightLoader, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
@@ -1769,4 +1769,228 @@ async fn an_own_file_that_cannot_be_read_through_is_not_taken() {
     }
     assert_eq!(world.friends.own(ID).unwrap(), []);
     world.add(Place::Mod, "good.jar", &good);
+}
+
+/// Where the copies of the files for friends of the one server are.
+fn copy_of(world: &World, bytes: &[u8]) -> PathBuf {
+    let copies = world.paths.state.join("friends").join(ID);
+    copies.join(Hash(sha512(bytes)).hex())
+}
+
+#[tokio::test]
+async fn what_was_set_aside_can_be_put_back_as_it_was() {
+    let world = World::new(ServerKind::Fabric).await;
+    let fresh = zipped(&[("pack.mcmeta", "{}")]);
+    world.add(Place::ResourcePack, "fresh.zip", &fresh);
+    let friends = &world.friends;
+    friends
+        .must(ID, Place::ResourcePack, "fresh.zip", false)
+        .unwrap();
+
+    let gone = friends
+        .set_aside(ID, Place::ResourcePack, "fresh.zip")
+        .unwrap();
+    assert!(friends.own(ID).unwrap().is_empty());
+    assert!(copy_of(&world, &fresh).exists(), "the copy waits");
+
+    friends.put_back(ID, gone.clone()).unwrap();
+    assert_eq!(friends.own(ID).unwrap(), [gone]);
+    assert_eq!(names(&world.pack().await), ["fresh.zip"]);
+    assert_eq!(world.bytes(&fresh), Some(fresh.clone()));
+}
+
+#[tokio::test]
+async fn what_is_set_aside_leaves_one_copy_behind_at_most() {
+    let world = World::new(ServerKind::Fabric).await;
+    let one = zipped(&[("pack.mcmeta", "1")]);
+    let two = zipped(&[("pack.mcmeta", "2")]);
+    world.add(Place::ResourcePack, "one.zip", &one);
+    world.add(Place::ResourcePack, "two.zip", &two);
+    let friends = &world.friends;
+
+    friends
+        .set_aside(ID, Place::ResourcePack, "one.zip")
+        .unwrap();
+    friends
+        .set_aside(ID, Place::ResourcePack, "two.zip")
+        .unwrap();
+
+    assert!(!copy_of(&world, &one).exists());
+    assert!(copy_of(&world, &two).exists());
+    // One whose copy is gone is not put back as if it were there.
+    friends
+        .take_out(ID, Place::ResourcePack, "two.zip")
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn what_is_put_back_does_not_take_the_place_of_what_was_put_since() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = zipped(&[("pack.mcmeta", "old")]);
+    let new = zipped(&[("pack.mcmeta", "new")]);
+    world.add(Place::ResourcePack, "a.zip", &old);
+    let friends = &world.friends;
+    let gone = friends.set_aside(ID, Place::ResourcePack, "a.zip").unwrap();
+    world.add(Place::ResourcePack, "a.zip", &new);
+
+    friends.put_back(ID, gone).unwrap();
+
+    let own = friends.own(ID).unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].sha512, Hash(sha512(&new)));
+}
+
+#[tokio::test]
+async fn what_a_new_file_took_the_place_of_can_be_brought_back() {
+    let world = World::new(ServerKind::Fabric).await;
+    let old = fabric("menu", "Old", "client");
+    let new = fabric("menu", "New", "client");
+    world.add(Place::Mod, "menu.jar", &old);
+    let friends = &world.friends;
+
+    let own = Own::File(world.chosen("menu.jar", &new));
+    let (added, replaced) = friends.put_over(ID, Place::Mod, own).unwrap();
+    assert_eq!(replaced.len(), 1);
+    assert!(copy_of(&world, &old).exists(), "it can still come back");
+
+    friends.unput(ID, &added, &replaced).unwrap();
+
+    let own = friends.own(ID).unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].title, "Old");
+}
+
+/// A version of Modrinth's of the project of this id, that needs these.
+fn needing(project: &str, needs: &[&str]) -> Value {
+    let dependencies: Vec<Value> = needs
+        .iter()
+        .map(|need| json!({ "project_id": need, "dependency_type": "required" }))
+        .collect();
+    let mut version = version_json(&of(project.as_bytes(), project, "client_only"));
+    version["dependencies"] = dependencies.into();
+    version
+}
+
+/// A Modrinth that has one version of each of these projects, with what it
+/// needs, and the names of them all.
+async fn has_versions(world: &World, projects: &[(&str, &[&str])]) {
+    for (project, needs) in projects {
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/project/{project}/version")))
+            .respond_with(ResponseTemplate::new(200).set_body_json([needing(project, needs)]))
+            .mount(&world.modrinth)
+            .await;
+    }
+    let listed: Vec<Value> = projects
+        .iter()
+        .map(|(id, _)| json!({ "id": id, "slug": id, "title": format!("Title of {id}"), "categories": [] }))
+        .collect();
+    // In front of the one that knows nothing.
+    Mock::given(method("GET"))
+        .and(path("/v2/projects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(listed))
+        .with_priority(1)
+        .mount(&world.modrinth)
+        .await;
+}
+
+fn chosen_titles(chosen: &[(String, Version)]) -> Vec<&str> {
+    chosen.iter().map(|(title, _)| title.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_mod_for_friends_comes_with_what_it_needs() {
+    let world = World::new(ServerKind::Fabric).await;
+    let needs: &[(&str, &[&str])] = &[
+        ("wanted", &["library"]),
+        ("library", &["deeper"]),
+        ("deeper", &["wanted"]),
+    ];
+    has_versions(&world, needs).await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "wanted", "Wanted")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        chosen_titles(&chosen),
+        ["Wanted", "Title of library", "Title of deeper"]
+    );
+}
+
+#[tokio::test]
+async fn what_the_server_or_friends_have_is_not_brought_along() {
+    let library = jar("library");
+    let known = [of(&library, "library", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    world.put("mods/library.jar", &library);
+    has_versions(&world, &[("wanted", &["library"])]).await;
+    // The list of the server notes what Modrinth knows the file as.
+    world.pack().await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "wanted", "Wanted")
+        .await
+        .unwrap();
+
+    assert_eq!(chosen_titles(&chosen), ["Wanted"]);
+}
+
+#[tokio::test]
+async fn a_project_with_nothing_that_fits_is_not_chosen() {
+    let world = World::new(ServerKind::Fabric).await;
+    Mock::given(method("GET"))
+        .and(path("/v2/project/old/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&world.modrinth)
+        .await;
+
+    let chosen = world
+        .contents
+        .choose_for_friends(ID, Place::Mod, "old", "Old")
+        .await;
+
+    assert!(chosen.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn what_keeps_friends_out_of_a_server_is_read_from_its_settings() {
+    let world = World::new(ServerKind::Fabric).await;
+    let looked = || in_the_way(&world.server, "26.3");
+    // As the game begins: nothing of it, and the whitelist on.
+    assert_eq!(looked(), InTheWay::default());
+
+    world.put(
+        "server.properties",
+        b"white-list=false\nprevent-proxy-connections=TRUE\n",
+    );
+    world.put(
+        "config/voicechat/voicechat-server.properties",
+        b"voice_host=example.org\n",
+    );
+    let found = InTheWay {
+        open_to_all: true,
+        refuses_proxies: true,
+        voice_host: true,
+    };
+    assert_eq!(looked(), found);
+
+    world.put(
+        "server.properties",
+        b"white-list=true\nprevent-proxy-connections=false\n",
+    );
+    world.put(
+        "config/voicechat/voicechat-server.properties",
+        b"voice_host=\n",
+    );
+    assert_eq!(looked(), InTheWay::default());
+    // Where a plugin keeps its settings.
+    world.put(
+        "plugins/voicechat/voicechat-server.properties",
+        b"voice_host=10.0.0.1:24454\n",
+    );
+    assert!(looked().voice_host);
 }

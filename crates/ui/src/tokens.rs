@@ -574,11 +574,23 @@ pub mod size {
     pub const PUT_LABEL_ABOVE: Pixels = px(18.);
     pub const PUT_LABEL_BELOW: Pixels = px(8.);
 
+    /// The page of the launcher: the card of the link, the card of what is in
+    /// the way, and the letter of a file.
+    pub const FRIENDS_INVITE: Pixels = px(56.);
+    pub const FRIENDS_WARN: Pixels = px(52.);
+    pub const FRIENDS_FACE: Pixels = px(36.);
+
+    /// The words over a group of lines in a list.
+    pub const GROUP_HEAD: Pixels = px(26.);
+
     /// A line of the page of players, its face and what stands in it.
     pub const USER_ROW: Pixels = px(52.);
     pub const USER_ROW_PAD_X: Pixels = px(10.);
     pub const USER_ROW_GAP: Pixels = px(14.);
     pub const USER_FACE: Pixels = px(32.);
+    /// As many lines of those who came and are not on the whitelist are seen
+    /// before their card scrolls.
+    pub const ASKED_ROWS: f32 = 3.5;
     pub const USER_BADGE_GAP: Pixels = px(6.);
     pub const USER_BADGE_PAD_X: Pixels = px(8.);
     pub const USER_BADGE_PAD_Y: Pixels = px(2.);

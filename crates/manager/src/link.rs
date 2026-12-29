@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
     config::Properties,
-    friends::{Asked, Friends, Keys, Noted},
+    friends::{Asked, Friends, Keys, Noted, Waited},
     model::{Server, ServerKind},
     people::{Account, Gate, Standing},
     reach::{self, Kept, Proto, ServerSays},
@@ -39,6 +39,7 @@ use crate::{backend::ports_of, lan::lan_ip};
 use asking::Asking;
 
 mod asking;
+pub mod chosen;
 
 /// How often what friends are told is looked at while anybody is on.
 const LOOK: Duration = Duration::from_secs(1);
@@ -367,12 +368,18 @@ impl Link {
         locked(&self.core.notes.waiting).forget(id);
     }
 
-    pub(crate) fn forget_asked(&self, id: &str, name: &str) -> Result<()> {
+    /// Takes one off the list of those who came, and gives what puts them back.
+    pub(crate) fn forget_asked(&self, id: &str, name: &str) -> Result<Option<Waited>> {
         // Not while a batch is written: one that fails is put back.
         let _one = locked(&self.core.notes.writing);
         // What waits goes too, also where the record cannot be written now.
         locked(&self.core.notes.waiting).answered(id, name);
-        self.core.friends().answered(id, &[name.to_string()])
+        self.core.friends().take_asked(id, name)
+    }
+
+    pub(crate) fn restore_asked(&self, waited: &Waited) -> Result<()> {
+        let _one = locked(&self.core.notes.writing);
+        self.core.friends().restore_asked(waited)
     }
 
     /// Takes leave of the friends, so that they know at once.

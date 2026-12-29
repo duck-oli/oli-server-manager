@@ -4,8 +4,10 @@
 //! `state\friends\<id>\`, named by their SHA-512. What a friend needs of a
 //! server as a whole is put together by [`crate::content::Contents::for_friends`].
 
+mod choose;
 mod link;
 mod pack;
+mod way;
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,9 +18,11 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
 
-pub use link::{Asked, Keys, Noted};
+pub use choose::loaders_for;
+pub use link::{Asked, Keys, Noted, Waited};
 pub use pack::recommended_memory;
 pub(crate) use pack::{Listing, calls_server_only};
+pub use way::{InTheWay, in_the_way};
 
 use crate::content::facts::facts_of;
 use crate::content::modrinth::Version;
@@ -188,11 +192,67 @@ impl Friends {
     /// friend could be sent.
     pub fn put(&self, id: &str, place: Place, own: Own) -> Result<Added> {
         let _editing = editing();
+        let (added, gone) = self.put_in(id, place, own)?;
+        self.drop_copies(id, &gone);
+        Ok(added)
+    }
+
+    /// [`Self::put`] that can be taken back with [`Self::unput`]: what it took the
+    /// place of is given too, and its copies are kept until something else is put
+    /// in or set aside.
+    pub fn put_over(&self, id: &str, place: Place, own: Own) -> Result<(Added, Vec<Added>)> {
+        let _editing = editing();
+        self.sweep_copies(id);
+        self.put_in(id, place, own)
+    }
+
+    /// Takes back a [`Self::put_over`]: `added` goes and what it replaced is
+    /// there again.
+    pub fn unput(&self, id: &str, added: &Added, replaced: &[Added]) -> Result<()> {
+        let _editing = editing();
+        self.change(id, |chosen| {
+            // Only the very file that was added: one put since stays.
+            chosen
+                .own
+                .retain(|one| (one.place, one.sha512) != (added.place, added.sha512));
+            for old in replaced {
+                put_among(chosen, old.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// [`Self::take_out`] that can be taken back with [`Self::put_back`]: the copy
+    /// stays until something else is put in or set aside.
+    pub fn set_aside(&self, id: &str, place: Place, name: &str) -> Result<Added> {
+        let _editing = editing();
+        self.sweep_copies(id);
+        self.change(id, |chosen| {
+            let at = position(chosen, place, name)?;
+            Ok(chosen.own.remove(at))
+        })
+    }
+
+    /// Puts back what was set aside, unless the same thing was put in since.
+    pub fn put_back(&self, id: &str, gone: Added) -> Result<()> {
+        let _editing = editing();
+        if matches!(gone.from, AddedFrom::Host { .. })
+            && !self.copies(id).join(gone.sha512.hex()).is_file()
+        {
+            return Err(Error::NotContent);
+        }
+        self.change(id, |chosen| {
+            put_among(chosen, gone);
+            Ok(())
+        })
+    }
+
+    fn put_in(&self, id: &str, place: Place, own: Own) -> Result<(Added, Vec<Added>)> {
         let added = match own {
             Own::File(file) => self.copied(id, place, &file)?,
             Own::Modrinth { title, version } => of_modrinth(place, title, &version)?,
         };
-        let (added, gone) = self.change(id, |chosen| {
+        self.change(id, |chosen| {
             let mut added = added;
             let (gone, mut stay): (Vec<Added>, Vec<Added>) = std::mem::take(&mut chosen.own)
                 .into_iter()
@@ -201,12 +261,25 @@ impl Friends {
                 added.must = old.must;
             }
             stay.push(added.clone());
-            stay.sort_by_cached_key(|one| (order(one.place), folded_name(&one.name)));
+            sort(&mut stay);
             chosen.own = stay;
             Ok((added, gone))
-        })?;
-        self.drop_copies(id, &gone);
-        Ok(added)
+        })
+    }
+
+    /// Removes the copies that nothing added has: of what was set aside before.
+    fn sweep_copies(&self, id: &str) {
+        let _writing = writing();
+        let (Ok(chosen), Ok(entries)) = (self.chosen(id), std::fs::read_dir(self.copies(id)))
+        else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let sha512 = entry.file_name().to_str().and_then(Sha512::from_hex);
+            if sha512.is_some_and(|sha512| chosen.own.iter().all(|one| one.sha512 != sha512)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Takes out the file of this name. [`Error::BadName`] if there is none.
@@ -385,6 +458,19 @@ impl Friends {
             mod_id: facts.id,
         })
     }
+}
+
+/// Puts it in, unless the same thing is there already.
+fn put_among(chosen: &mut Chosen, added: Added) {
+    if !chosen.own.iter().any(|one| is_same_thing(one, &added)) {
+        chosen.own.push(added);
+        sort(&mut chosen.own);
+    }
+}
+
+/// The order in which they are listed.
+fn sort(own: &mut [Added]) {
+    own.sort_by_cached_key(|one| (order(one.place), folded_name(&one.name)));
 }
 
 fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> {

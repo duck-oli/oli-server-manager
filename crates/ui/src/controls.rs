@@ -2392,6 +2392,7 @@ impl RenderOnce for Toggle {
 pub struct Check {
     id: ElementId,
     name: SharedString,
+    read_as: Option<SharedString>,
     note: Option<SharedString>,
     on: bool,
     disabled: bool,
@@ -2405,6 +2406,7 @@ pub fn checkbox(id: impl Into<ElementId>, name: impl Into<SharedString>, on: boo
     Check {
         id: id.into(),
         name: name.into(),
+        read_as: None,
         note: None,
         on,
         disabled: false,
@@ -2413,6 +2415,12 @@ pub fn checkbox(id: impl Into<ElementId>, name: impl Into<SharedString>, on: boo
 }
 
 impl Check {
+    /// What it is read as, where the words beside it do not say of what.
+    pub fn read_as(mut self, name: impl Into<SharedString>) -> Self {
+        self.read_as = Some(name.into());
+        self
+    }
+
     /// A line below the name, which is read after it.
     pub fn note(mut self, note: impl Into<SharedString>) -> Self {
         self.note = Some(note.into());
@@ -2463,7 +2471,7 @@ impl RenderOnce for Check {
         Checkbox::new(self.id)
             .checked(on)
             .disabled(self.disabled)
-            .accessibility_label(self.name)
+            .accessibility_label(self.read_as.unwrap_or(self.name))
             .track_focus(&focus)
             .group(HOVER)
             .relative()

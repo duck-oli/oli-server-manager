@@ -12,6 +12,8 @@ mod versions;
 pub(crate) mod web;
 mod worlds;
 
+pub(crate) use text::added;
+
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::{

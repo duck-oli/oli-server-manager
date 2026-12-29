@@ -16,7 +16,7 @@ use std::{
 };
 
 // The firewall has an `Asked` of its own.
-use mcsm_core::friends::Asked as Unlisted;
+use mcsm_core::friends::{Added, Asked as Unlisted, Defaults};
 use mcsm_core::{
     Error, Result,
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade, keep::Doomed},
@@ -57,6 +57,7 @@ use mcsm_core::{
     update::Release,
     web_files::WebFile,
 };
+use mcsm_link::Place as FilePlace;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +67,7 @@ use crate::{
         Fut, KeptIn, NoAddress, ParentFolder, ScheduleChange, ServerChanges, ServerEntry, Settings,
         WayBack, apply_schedule_change,
     },
+    link::chosen::{Choices, Put, Sent},
     messages::explain,
     open::{OpenError, Place},
 };
@@ -74,6 +76,7 @@ mod config;
 mod content;
 mod files;
 mod link;
+pub use link::{demo_added, demo_server_file, draft_server_files};
 mod own;
 mod packs;
 mod people;
@@ -3941,9 +3944,72 @@ impl Backend for DemoBackend {
         ready(self.friends.asked(id))
     }
 
-    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>> {
-        self.friends.forget(id, name);
-        ready(Ok(()))
+    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<Option<WayBack>>> {
+        self.forgot_asked(id, name)
+    }
+
+    fn launcher_shown(&self) -> bool {
+        self.friends.shown_app()
+    }
+
+    fn shown_to_friends(&self) -> Fut<usize> {
+        self.shown_count()
+    }
+
+    fn choices(&self, id: &str) -> Fut<Result<Choices>> {
+        self.choices_of(id)
+    }
+
+    fn sent_to_friends(&self, id: &str) -> Fut<Result<Sent>> {
+        self.sent_of(id)
+    }
+
+    fn show_to_friends(&self, id: &str, shown: bool) -> Fut<Result<()>> {
+        self.show(id, shown)
+    }
+
+    fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>> {
+        self.put_own_file(id, place, &file)
+    }
+
+    fn put_found_for_friends(
+        &self,
+        id: &str,
+        place: FilePlace,
+        project: String,
+        title: String,
+    ) -> Fut<Result<Vec<Put>>> {
+        self.put_found(id, place, project, title)
+    }
+
+    fn unput_for_friends(&self, id: &str, puts: Vec<Put>) -> Fut<Result<()>> {
+        self.unput(id, puts)
+    }
+
+    fn take_from_friends(&self, id: &str, place: FilePlace, name: String) -> Fut<Result<Added>> {
+        self.take(id, place, &name)
+    }
+
+    fn give_back_to_friends(&self, id: &str, gone: Added) -> Fut<Result<()>> {
+        self.give_back(id, gone)
+    }
+
+    fn friends_must(
+        &self,
+        id: &str,
+        place: FilePlace,
+        name: String,
+        must: bool,
+    ) -> Fut<Result<()>> {
+        self.set_must(id, place, &name, must)
+    }
+
+    fn set_friends_defaults(&self, id: &str, defaults: Defaults) -> Fut<Result<()>> {
+        self.set_defaults(id, defaults)
+    }
+
+    fn allow_proxies(&self, id: &str) -> Fut<Result<()>> {
+        self.lift_proxies(id)
     }
 
     fn link_trouble(&self) -> Fut<Option<Error>> {

@@ -45,6 +45,11 @@ impl Gate {
         })
     }
 
+    /// Whether whoever comes is let in without being on the whitelist.
+    pub fn whitelist_off(&self) -> bool {
+        !self.whitelist
+    }
+
     /// The number the server would know the player by, whose account is of
     /// `account`.
     pub fn number(&self, name: &str, account: Uuid) -> Uuid {
@@ -186,5 +191,18 @@ mod tests {
         assert_eq!(gate.number("Steve", STEVE), offline);
         assert_eq!(gate.standing("Steve", STEVE), Standing::Let);
         assert_eq!(gate.standing("Alex", STEVE), Standing::NotListed);
+    }
+
+    #[test]
+    fn whoever_has_the_link_may_join_where_the_whitelist_is_off() {
+        let off = |properties: &str, game| {
+            let dir = server(properties, &[]);
+            Gate::read(dir.path(), game).unwrap().whitelist_off()
+        };
+        assert!(off("white-list=false\n", "26.3"));
+        assert!(!off("white-list=true\n", "1.21.1"));
+        // Without a word of it, as the version of the game does it.
+        assert!(off("motd=hi\n", "1.21.1"));
+        assert!(!off("motd=hi\n", "26.3"));
     }
 }

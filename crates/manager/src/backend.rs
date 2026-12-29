@@ -20,9 +20,13 @@ use std::{
 };
 
 use crate::{
+    app::friends::RELEASED,
     autostart, installed,
     lan::{join_address, lan_ip},
-    link::{Link, Processes, States},
+    link::{
+        Link, Processes, States,
+        chosen::{self, Choices, Put, Sent},
+    },
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
@@ -32,7 +36,7 @@ use crate::{
 };
 use async_trait::async_trait;
 // The firewall has an `Asked` of its own.
-use mcsm_core::friends::Asked as Unlisted;
+use mcsm_core::friends::{Added, Asked as Unlisted, Defaults, Friends, Waited};
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
@@ -82,6 +86,7 @@ use mcsm_core::{
     update::{Feed, Places, Release, Version},
     web_files::{self, Watching, WebFile},
 };
+use mcsm_link::Place as FilePlace;
 use tokio::{
     runtime::Handle,
     sync::{broadcast, watch},
@@ -331,6 +336,10 @@ pub enum WayBack {
     Lists(lists::Undo),
     /// Of the demo, which touches no files: the change that takes it back.
     Demo(lists::Edit),
+    /// Puts back one who was taken off the list of those who came.
+    Asked(Waited),
+    /// The same of the demo.
+    DemoAsked(Unlisted),
 }
 
 /// What came of changing the lists of a server, or of sending a player away.
@@ -895,8 +904,41 @@ pub trait Backend: 'static {
     /// can say any: `claimed` is never what is put on a list. [화이트리스트에 추가]
     /// looks the number up by the name, as the page of the players does.
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>>;
-    /// Takes one of them off that list.
-    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>>;
+    /// Takes one of them off that list. Gives what puts them back with
+    /// [`Self::undo_people`], if they were on it.
+    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<Option<WayBack>>>;
+    /// Whether the app shows anything of the launcher.
+    fn launcher_shown(&self) -> bool;
+    /// How many servers friends see.
+    fn shown_to_friends(&self) -> Fut<usize>;
+    /// What the host chose of a server for friends, and what is in their way.
+    fn choices(&self, id: &str) -> Fut<Result<Choices>>;
+    /// What friends get of the server now. New files are hashed and asked about
+    /// at Modrinth.
+    fn sent_to_friends(&self, id: &str) -> Fut<Result<Sent>>;
+    fn show_to_friends(&self, id: &str, shown: bool) -> Fut<Result<()>>;
+    /// Puts a file of the host's own in for friends.
+    fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>>;
+    /// Puts in a project of Modrinth's, with what it needs. Nothing where no
+    /// version of it fits.
+    fn put_found_for_friends(
+        &self,
+        id: &str,
+        place: FilePlace,
+        project: String,
+        title: String,
+    ) -> Fut<Result<Vec<Put>>>;
+    /// Takes back what was put in.
+    fn unput_for_friends(&self, id: &str, puts: Vec<Put>) -> Fut<Result<()>>;
+    /// Takes a file out of what is for friends only, to be put back with
+    /// [`Self::give_back_to_friends`].
+    fn take_from_friends(&self, id: &str, place: FilePlace, name: String) -> Fut<Result<Added>>;
+    fn give_back_to_friends(&self, id: &str, gone: Added) -> Fut<Result<()>>;
+    fn friends_must(&self, id: &str, place: FilePlace, name: String, must: bool)
+    -> Fut<Result<()>>;
+    fn set_friends_defaults(&self, id: &str, defaults: Defaults) -> Fut<Result<()>>;
+    /// Sets `prevent-proxy-connections` of the server to `false`.
+    fn allow_proxies(&self, id: &str) -> Fut<Result<()>>;
     /// Why friends cannot come, although a link was made. Told once, after the
     /// start of the app is through with it.
     fn link_trouble(&self) -> Fut<Option<Error>>;
@@ -1954,6 +1996,13 @@ impl Backend for CoreBackend {
     }
 
     fn undo_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>> {
+        if let WayBack::Asked(waited) = way {
+            let link = self.link.clone();
+            return result(&self.runtime, move || {
+                link.restore_asked(&waited)?;
+                Ok(Changed::Done(None))
+            });
+        }
         let WayBack::Lists(back) = way else {
             // Only the demo makes another one.
             return Box::pin(async { Err(Error::Cancelled) });
@@ -3311,9 +3360,106 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, Vec::new, move || link.asked(&id))
     }
 
-    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<()>> {
+    fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<Option<WayBack>>> {
         let (link, id, name) = (self.link.clone(), id.to_string(), name.to_string());
-        result(&self.runtime, move || link.forget_asked(&id, &name))
+        result(&self.runtime, move || {
+            let gone = link.forget_asked(&id, &name)?;
+            Ok(gone.map(WayBack::Asked))
+        })
+    }
+
+    fn launcher_shown(&self) -> bool {
+        RELEASED
+    }
+
+    fn shown_to_friends(&self) -> Fut<usize> {
+        let ctx = self.ctx.clone();
+        blocking(&self.runtime, || 0, move || chosen::shown_count(&ctx))
+    }
+
+    fn choices(&self, id: &str) -> Fut<Result<Choices>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || chosen::choices(&ctx, &id))
+    }
+
+    fn sent_to_friends(&self, id: &str) -> Fut<Result<Sent>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        task(&self.runtime, chosen::sent(ctx, id))
+    }
+
+    fn show_to_friends(&self, id: &str, shown: bool) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || {
+            Friends::open(&ctx.paths).show(&id, shown)
+        })
+    }
+
+    fn put_for_friends(&self, id: &str, place: FilePlace, file: PathBuf) -> Fut<Result<Put>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || {
+            chosen::put_file(&ctx, &id, place, file)
+        })
+    }
+
+    fn put_found_for_friends(
+        &self,
+        id: &str,
+        place: FilePlace,
+        project: String,
+        title: String,
+    ) -> Fut<Result<Vec<Put>>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        task(
+            &self.runtime,
+            chosen::put_found(ctx, id, place, project, title),
+        )
+    }
+
+    fn unput_for_friends(&self, id: &str, puts: Vec<Put>) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || chosen::take_back(&ctx, &id, puts))
+    }
+
+    fn take_from_friends(&self, id: &str, place: FilePlace, name: String) -> Fut<Result<Added>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || {
+            Friends::open(&ctx.paths).set_aside(&id, place, &name)
+        })
+    }
+
+    fn give_back_to_friends(&self, id: &str, gone: Added) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || {
+            Friends::open(&ctx.paths).put_back(&id, gone)
+        })
+    }
+
+    fn friends_must(
+        &self,
+        id: &str,
+        place: FilePlace,
+        name: String,
+        must: bool,
+    ) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || {
+            Friends::open(&ctx.paths).must(&id, place, &name, must)
+        })
+    }
+
+    fn set_friends_defaults(&self, id: &str, defaults: Defaults) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || {
+            Friends::open(&ctx.paths).set_defaults(&id, defaults)
+        })
+    }
+
+    fn allow_proxies(&self, id: &str) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        let supervisor = self.supervisor.clone();
+        result(&self.runtime, move || {
+            chosen::allow_proxies(&ctx, &supervisor, &id)
+        })
     }
 
     fn link_trouble(&self) -> Fut<Option<Error>> {
