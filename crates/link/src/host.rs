@@ -803,8 +803,14 @@ impl Guest {
         socket.connect((way.at, port)).await?;
         // Before the first packet.
         self.reaches(&way, socket.local_addr()?).await?;
-        // Asked again at once, as each of these can take a while: a friend may not even
-        // let the answer through.
+        // Asked again at once, as that can take a while. Then it is taken in for the
+        // flow, before the friend is told so: what they send as soon as they hear it
+        // finds the way open. Until here nothing was taken, whatever they sent.
+        if !self.house.holds(&way) {
+            return Ok(());
+        }
+        flow.allow();
+        // And asked once more, as a friend may not even let the answer through.
         let answer = timeout(PATIENCE, send(&mut stream, &[1]));
         tokio::select! {
             biased;
@@ -814,8 +820,6 @@ impl Guest {
         if !self.house.holds(&way) {
             return Ok(());
         }
-        // Until here nothing was taken for it, whatever the friend sent.
-        flow.allow();
 
         let mut looked = Instant::now();
         let mut more = [0; 1];

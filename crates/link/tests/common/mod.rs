@@ -95,6 +95,8 @@ pub struct TestDoor {
     pub kept: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
     /// How often a port is still named before the server is gone.
     pub asks: AtomicUsize,
+    /// Whether it takes a while to name the ports.
+    pub slow: AtomicBool,
     /// Each look for a file waits for a word from here, if there is one.
     pub hold: Mutex<Option<Arc<Mutex<mpsc::Receiver<()>>>>>,
     /// How many look for a file, and how many did at most.
@@ -118,6 +120,7 @@ impl TestDoor {
             reach: Mutex::default(),
             kept: Mutex::default(),
             asks: AtomicUsize::new(usize::MAX),
+            slow: AtomicBool::new(false),
             hold: Mutex::default(),
             looking: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
@@ -192,6 +195,9 @@ impl Door for TestDoor {
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {
+        if self.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
         let mut reach = self.reach.lock().unwrap();
         let reachable = reach.get(id).cloned();
         if self.asks.fetch_sub(1, Ordering::SeqCst) == 1 {
