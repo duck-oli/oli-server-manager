@@ -43,7 +43,7 @@ pub use words::{
 #[cfg(feature = "net")]
 pub use {
     carry::{Carried, Taken},
-    friend::{Coming, Friend, Linked},
+    friend::{Coming, Friend, Linked, Way},
     host::{Door, Host, MAX_FRIENDS, Reachable, Released, address_of},
     net::{Key, Net, NetError, NetResult, may_log},
 };

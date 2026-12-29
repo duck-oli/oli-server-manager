@@ -113,6 +113,10 @@ pub enum Net {
     /// Only within this PC, for tests: without relay and without looking anybody
     /// up. `host` is the port the manager listens on, and 0 there for a free one.
     Here { host: u16 },
+    /// `Here` for the friend's end with more than one manager: the port of each by
+    /// its number. For tests.
+    #[doc(hidden)]
+    Among(std::sync::Arc<[([u8; 32], u16)]>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,16 +154,15 @@ impl Net {
             Side::Host => builder.alpns(vec![ALPN.to_vec()]),
             Side::Friend => builder,
         };
-        Ok(match self {
-            Net::Real { relay } => real(builder, relay.as_ref(), side),
-            Net::Here { host } => {
-                let port = if side == Side::Host { *host } else { 0 };
-                builder
-                    .clear_ip_transports()
-                    .bind_addr((Ipv4Addr::LOCALHOST, port))
-                    .map_err(|_| NetError::NoNet)?
-            }
-        })
+        let port = match self {
+            Net::Real { relay } => return Ok(real(builder, relay.as_ref(), side)),
+            Net::Here { host } if side == Side::Host => *host,
+            Net::Here { .. } | Net::Among(_) => 0,
+        };
+        builder
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, port))
+            .map_err(|_| NetError::NoNet)
     }
 }
 
