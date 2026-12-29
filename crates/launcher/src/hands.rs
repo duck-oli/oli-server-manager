@@ -98,7 +98,10 @@ pub struct Look {
 /// A game that was started. It goes on when this is let go.
 #[async_trait]
 pub trait Runs: Send {
-    async fn look(&mut self) -> Look;
+    /// How it is now. Its window is looked for only if `window` asks for it.
+    async fn look(&mut self, window: bool) -> Look;
+    /// Comes back once there is something new to look at: it has ended, or said more.
+    async fn changed(&mut self);
 }
 
 /// A file that came into the folder of downloads.
@@ -440,7 +443,8 @@ fn to_bin(what: &Path) -> Result<()> {
     }
 }
 
-struct Started {
+/// A game that was started, as [`Runs`] looks at it.
+pub struct Started {
     running: Running,
     /// Away while it reads.
     listen: Option<Listen>,
@@ -449,7 +453,7 @@ struct Started {
 }
 
 impl Started {
-    fn new(running: Running) -> Started {
+    pub fn new(running: Running) -> Started {
         Started {
             listen: Some(Listen::to(running.folder())),
             running,
@@ -460,14 +464,23 @@ impl Started {
 
 #[async_trait]
 impl Runs for Started {
-    async fn look(&mut self) -> Look {
+    async fn changed(&mut self) {
+        self.running.changed().await;
+    }
+
+    async fn look(&mut self, window: bool) -> Look {
         let ended = match self.running.code() {
             Some(_) => Some(self.running.ended().await),
             None => None,
         };
-        self.window |= self.running.has_window();
+        // Once it was seen there is nothing to look for.
+        if window && !self.window {
+            self.window = self.running.has_window();
+        }
         let mut shut_out = None;
-        if let Some(mut listen) = self.listen.take()
+        // What it printed last is read with its end, told of or not.
+        if (self.running.take_printed() || ended.is_some())
+            && let Some(mut listen) = self.listen.take()
             && let Some((said, listen)) = blocking(move || (listen.shut_out(), listen)).await
         {
             (shut_out, self.listen) = (said, Some(listen));

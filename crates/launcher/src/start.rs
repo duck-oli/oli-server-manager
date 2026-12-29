@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use mcsm_core::install::java_command;
 use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use zeroize::Zeroizing;
@@ -41,8 +43,9 @@ pub(crate) const OUTPUT: &str = "oli-launcher.log";
 const MAX_OUTPUT: u64 = 64 << 20;
 /// What stands there for the token.
 const HIDDEN: &[u8] = b"***";
-/// How often a game is looked after, and how long the last of its output is waited for:
-/// a program that the game has opened may hold it.
+/// How often the end of a game is looked for where Windows cannot be asked to tell of it,
+/// and how long the last of its output is waited for: a program that the game has opened
+/// may hold it.
 const POLL: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 
@@ -97,11 +100,8 @@ impl Inner {
             let text = read_up_to(&self.note, MAX_NOTE).ok()?;
             serde_json::from_slice(&text).ok()
         })?;
-        Some(Running {
-            process: Process::find(note.id)?,
-            note,
-            output: None,
-        })
+        // Nothing takes down what it prints any more: there is what was taken down.
+        Some(Running::new(Process::find(note.id)?, note, None, None))
     }
 
     fn write(&self, note: &Note) -> Result<()> {
@@ -173,15 +173,13 @@ impl Inner {
             tracing::warn!("cannot note that the game runs");
         }
         let secret = session.token.clone();
+        let (tell, printed) = watch::channel(());
+        let log = Told(log, tell);
         // Not one of the runtime's threads, which would be waited for at the end.
         let output = std::thread::spawn(move || {
             copy_without(secret.expose().as_bytes(), from, log, MAX_OUTPUT);
         });
-        Ok(Running {
-            process,
-            note,
-            output: Some(output),
-        })
+        Ok(Running::new(process, note, Some(output), Some(printed)))
     }
 }
 
@@ -205,9 +203,95 @@ pub struct Running {
     note: Note,
     /// What takes down its output, for one that this launcher has started.
     output: Option<JoinHandle<()>>,
+    /// Told of each time something is taken down, for the same.
+    printed: Option<watch::Receiver<()>>,
+    /// There is something that was not taken by [`Running::take_printed`]. What is there
+    /// when the game is first looked at is such.
+    unread: bool,
+    /// Cancelled once it has ended, from when that is first waited for.
+    over: Option<CancellationToken>,
+}
+
+/// What a game prints goes through this, which tells that there is more of it.
+struct Told(File, watch::Sender<()>);
+
+impl Write for Told {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.0.write(bytes)?;
+        // Nothing is written where nothing is left to write, or to tell.
+        if written > 0 {
+            self.1.send_replace(());
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Comes back once the process has ended.
+async fn over(process: &Process, told: &mut Option<CancellationToken>) {
+    while process.ended().is_none() {
+        match told {
+            Some(told) if !told.is_cancelled() => told.cancelled().await,
+            None => match process.watch() {
+                Ok(watch) => *told = Some(watch),
+                Err(_) => tokio::time::sleep(POLL).await,
+            },
+            // Windows does not tell, and is asked now and then.
+            Some(_) => tokio::time::sleep(POLL).await,
+        }
+    }
 }
 
 impl Running {
+    fn new(
+        process: Process,
+        note: Note,
+        output: Option<JoinHandle<()>>,
+        printed: Option<watch::Receiver<()>>,
+    ) -> Running {
+        Running {
+            process,
+            note,
+            output,
+            printed,
+            unread: true,
+            over: None,
+        }
+    }
+
+    /// Comes back once it has ended, or has printed more than was taken. Until then
+    /// nothing is woken for it.
+    pub async fn changed(&mut self) {
+        let printed = self.printed.as_mut();
+        let more = async {
+            // It is closed once nothing more is taken down.
+            if let Some(printed) = printed
+                && printed.changed().await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            () = over(&self.process, &mut self.over) => {}
+            () = more => self.unread = true,
+        }
+    }
+
+    /// Whether it has printed something that was not taken yet, which counts as taken now.
+    pub fn take_printed(&mut self) -> bool {
+        let printed = self.printed.as_mut();
+        let more = printed.is_some_and(|printed| {
+            let more = printed.has_changed().unwrap_or(false);
+            printed.borrow_and_update();
+            more
+        });
+        std::mem::take(&mut self.unread) || more
+    }
+
     /// The number of its process.
     pub fn number(&self) -> u32 {
         self.note.id.number
@@ -233,7 +317,7 @@ impl Running {
         let code = loop {
             match self.process.ended() {
                 Some(code) => break code,
-                None => tokio::time::sleep(POLL).await,
+                None => over(&self.process, &mut self.over).await,
             }
         };
         let began = Instant::now();

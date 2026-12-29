@@ -244,6 +244,8 @@ pub struct Told {
     pub around: Vec<String>,
     /// What the store was tidied with, and whether that was to wait then.
     pub tidied: Vec<(fit::Had, bool)>,
+    /// How often a game was looked at, and for its window among that.
+    pub looks: (u32, u32),
 }
 
 /// A mod of the friend's.
@@ -307,12 +309,19 @@ impl Fake {
 }
 
 /// The game of a test, which is as the test says.
-struct Game(watch::Receiver<Look>);
+struct Game(watch::Receiver<Look>, Arc<Mutex<Told>>);
 
 #[async_trait]
 impl Runs for Game {
-    async fn look(&mut self) -> Look {
-        self.0.borrow().clone()
+    async fn look(&mut self, window: bool) -> Look {
+        let mut told = self.1.lock().unwrap();
+        told.looks.0 += 1;
+        told.looks.1 += u32::from(window);
+        self.0.borrow_and_update().clone()
+    }
+
+    async fn changed(&mut self) {
+        let _ = self.0.changed().await;
     }
 }
 
@@ -518,12 +527,15 @@ impl Hands for Fake {
         self.told(|told| told.around.push("go".to_string()));
         self.told(|told| told.went.push(to));
         self.pass("go", &session.player.name).await?;
-        Ok(Box::new(Game(self.game.subscribe())))
+        Ok(Box::new(Game(self.game.subscribe(), self.told.clone())))
     }
 
     fn running(&self) -> Option<(PathBuf, Box<dyn Runs>)> {
         let folder = self.earlier.lock().unwrap().clone()?;
-        Some((folder, Box::new(Game(self.game.subscribe()))))
+        Some((
+            folder,
+            Box::new(Game(self.game.subscribe(), self.told.clone())),
+        ))
     }
 
     async fn mine(

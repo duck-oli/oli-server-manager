@@ -63,7 +63,7 @@ const AGAIN: Duration = Duration::from_secs(2);
 const ANEW: u32 = 5;
 /// How long one request for a list may take.
 const LIST: Duration = Duration::from_secs(30);
-/// How often a game is looked at.
+/// How often a game is looked at, at the most.
 const LOOK: Duration = Duration::from_millis(500);
 /// A game that shows no window that is seen counts as there after this.
 const NO_WINDOW: Duration = Duration::from_secs(180);
@@ -1463,7 +1463,8 @@ impl Inner {
                     window,
                     shut_out,
                     ended,
-                } = game.look().await;
+                    // Its window counts only until the work that started it is over.
+                } = game.look(number.is_some()).await;
                 if (window || ended.is_some() || began.elapsed() >= NO_WINDOW)
                     && let Some(number) = number.take()
                 {
@@ -1483,6 +1484,11 @@ impl Inner {
                     return;
                 }
                 sleep(LOOK).await;
+                // One whose window was seen, or given up, is left alone until it has
+                // something to say: beside a game the launcher is to cost nothing.
+                if number.is_none() {
+                    game.changed().await;
+                }
             }
         });
     }

@@ -2419,3 +2419,66 @@ async fn the_launcher_does_not_end_under_a_change_of_ones_own_files() {
         assert_eq!(world.now().writes, 0, "{change}");
     }
 }
+
+/// Looks at games since the start: all of them, and those for a window.
+fn looks(world: &World) -> (u32, u32) {
+    world.fake.told(|told| told.looks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn beside_a_running_game_it_is_looked_at_only_when_it_has_something_to_say() {
+    let world = world().await;
+    world.plays("lab").await;
+    world.rest().await;
+    let before = looks(&world);
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(looks(&world), before);
+    // What it says is heard as quickly as ever.
+    let said = Instant::now();
+    world.game(|look| look.shut_out = Some(true));
+    world
+        .until(|shown| shown.playing.as_ref().is_some_and(|it| it.shut_out))
+        .await;
+    assert!(said.elapsed() <= Duration::from_millis(500));
+    // However much it says, it is looked at twice a second at the most.
+    let before = looks(&world);
+    for _ in 0..500 {
+        world.game(|look| look.shut_out = None);
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(looks(&world).0 - before.0 <= 11);
+    // Its end is heard at once, and none of this looked for a window.
+    sleep(Duration::from_secs(1)).await;
+    let ended = Instant::now();
+    world.game(|look| look.ended = Some(Ended::Fine));
+    world.until(|shown| shown.playing.is_none()).await;
+    assert!(ended.elapsed() <= Duration::from_millis(500));
+    assert_eq!(looks(&world).1, before.1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_does_not_come_is_given_up_and_looked_for_no_more() {
+    let world = world().await;
+    world.press("lab");
+    world.called("go oli_friend").await;
+    world.until(|shown| shown.plays(&id("lab"))).await;
+    world.rest().await;
+    let before = looks(&world);
+    // Three minutes of looking, twice a second.
+    assert!((300..=362).contains(&before.1), "{before:?}");
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(looks(&world), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_a_game_of_before_no_window_is_looked_for() {
+    let world = world_with(two(), |told| {
+        told.earlier = Some("oak".into());
+    })
+    .await;
+    sleep(Duration::from_secs(3600)).await;
+    let (all, windows) = looks(&world);
+    assert_eq!(windows, 0);
+    assert!(all <= 2, "{all}");
+    world.ends(Ended::Fine).await;
+}
