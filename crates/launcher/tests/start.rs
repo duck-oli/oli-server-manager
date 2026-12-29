@@ -15,6 +15,7 @@ use mcsm_core::install::Progress;
 use mcsm_launcher::Error;
 use mcsm_launcher::account::{Player, Session};
 use mcsm_launcher::game::{Home, Launch, Need, Options, Ready, need, ready};
+use mcsm_launcher::hands::{Runs as _, Started};
 use mcsm_launcher::loaders::{Job, LoaderVersion, OnBytes, Outside};
 use mcsm_launcher::paths::Paths;
 use mcsm_launcher::play::{Play, Wish};
@@ -1848,4 +1849,40 @@ mod real {
     async fn the_files_of_26_4_1_are_fetched() {
         fetch("26.4.1").await;
     }
+}
+
+/// Beside a game nothing is read and nobody is woken until it prints or ends.
+#[tokio::test]
+async fn a_game_is_read_only_when_it_has_printed_and_tells_its_end_itself() {
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("say=Connecting to here, 1\nwait\nsay=bye");
+    let ready = world.ready(&launch).await.unwrap();
+    let mut game = Started::new(world.start().start(&ready, &session()).await.unwrap());
+    let long = Duration::from_secs(30);
+    let short = Duration::from_millis(600);
+    tokio::time::timeout(long, game.changed()).await.unwrap();
+    assert_eq!(game.look(false).await.shut_out, Some(false));
+    let quiet = tokio::time::timeout(short, game.changed()).await;
+    assert!(quiet.is_err(), "nothing is new");
+    // What another writes there is not read: the launcher was not told of it.
+    let output = world.game().join("logs/oli-launcher.log");
+    let mut other = fs::OpenOptions::new().append(true).open(output).unwrap();
+    other
+        .write_all(b"Client disconnected with reason: x\n")
+        .unwrap();
+    assert_eq!(game.look(false).await.shut_out, None);
+    fs::write(world.game().join("go"), "").unwrap();
+    // It prints and ends, and what it printed last is read with its end.
+    let ended = async {
+        loop {
+            game.changed().await;
+            let look = game.look(false).await;
+            if let Some(ended) = look.ended {
+                return ended;
+            }
+        }
+    };
+    let ended = tokio::time::timeout(long, ended).await.unwrap();
+    assert_eq!(ended, Ended::Fine);
 }

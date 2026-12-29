@@ -84,15 +84,24 @@ impl Place {
             .inspect_err(|_| tracing::warn!("the account cannot be kept"))
     }
 
-    /// Leaves nothing of the account. The file goes last: while it is there, the
-    /// account is signed in.
+    /// Removes the account. It fails only while the file stays, as then the account
+    /// is signed in: what else cannot be tidied stands in nobody's way.
     pub fn clear(&self) -> Result<(), Out> {
-        let cleared = self.make().and_then(|()| {
-            self.sweep()
-                .and_then(|()| gone(fs::remove_file(self.file())))
-                .map_err(|_| Out::Broken)
-        });
-        cleared.inspect_err(|_| tracing::warn!("the account cannot be removed"))
+        // Closed to others before anything in it is touched, where that can be done. A
+        // folder that is a link is another's, and nothing is removed through it.
+        let is_own = || fs::symlink_metadata(&self.0).is_ok_and(|found| found.is_dir());
+        if self.make().is_err() && !is_own() {
+            tracing::warn!("the account cannot be removed");
+            return Err(Out::Broken);
+        }
+        let removed = gone(fs::remove_file(self.file()));
+        // The next start tries what is left once more.
+        if self.sweep().is_err() {
+            tracing::warn!("what is left of the account cannot be cleared away");
+        }
+        removed
+            .map_err(|_| Out::Broken)
+            .inspect_err(|_| tracing::warn!("the account cannot be removed"))
     }
 
     fn file(&self) -> PathBuf {
@@ -114,14 +123,16 @@ impl Place {
         keep_closed(&self.file()).map_err(|_| Out::Broken)
     }
 
+    /// Removes what writes that broke off have left, each as far as it can be.
     fn sweep(&self) -> io::Result<()> {
+        let mut swept = Ok(());
         for entry in fs::read_dir(&self.0)? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with(UNFINISHED) {
-                gone(fs::remove_file(entry.path()))?;
+                swept = swept.and(gone(fs::remove_file(entry.path())));
             }
         }
-        Ok(())
+        swept
     }
 }
 

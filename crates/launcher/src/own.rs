@@ -118,6 +118,16 @@ impl At {
         &self.name
     }
 
+    /// Whether both are of one file, which may have been turned on or off between them.
+    pub(crate) fn is_same_file(&self, other: &At) -> bool {
+        other.is_of(self.place, &self.name, self.stamp)
+    }
+
+    /// What tells it from another of its name.
+    pub(crate) fn mark(&self) -> String {
+        format!("{}.{}", self.stamp.size, self.stamp.written)
+    }
+
     /// Whether that is the file, on or off.
     fn is_of(&self, place: Place, name: &str, stamp: Stamp) -> bool {
         self.place == place && self.stamp == stamp && key(&self.name) == key(name)

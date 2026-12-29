@@ -41,8 +41,10 @@ const REST_LIMIT: Duration = Duration::from_secs(1);
 /// How many ports are tried for one that is free on both addresses.
 const TRIES: usize = 10;
 
+/// The page of who brought an answer. Whether the sign-in comes of it is not known
+/// yet, so it says only where that is told.
 const PAGE: &str = "<!doctype html><html lang=\"ko\"><meta charset=\"utf-8\">\
-    <title>oli launcher</title><p>로그인했습니다. 이 창을 닫아도 됩니다</p></html>";
+    <title>oli launcher</title><p>런처로 돌아가세요</p></html>";
 
 /// What the browser brought, and what else the token is asked for with.
 pub(super) struct Brought {

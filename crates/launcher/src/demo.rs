@@ -52,7 +52,7 @@ pub struct Demo {
     variant: String,
     number: AtomicU64,
     /// What there was of a server before the last change, by its number.
-    before: Mutex<Option<(u64, Id, List)>>,
+    before: Mutex<Option<(u64, Id, Arc<List>)>>,
     /// The folder of downloads, which has nothing new but in one variant.
     came: watch::Sender<Vec<WebFile>>,
 }
@@ -258,7 +258,7 @@ fn plan(ask: Ask, fetch: Vec<File>) -> Files {
     let from_host = fetch.iter().filter(|file| file.from == Source::Host);
     Files::Known(Known {
         game_bytes: Some(428 * MB),
-        plan: Plan {
+        plan: Arc::new(Plan {
             bytes: fetch.iter().map(|file| file.size).sum(),
             gone: Vec::new(),
             by_hand: Vec::new(),
@@ -266,7 +266,7 @@ fn plan(ask: Ask, fetch: Vec<File>) -> Files {
             ask,
             lacking: false,
             fetch,
-        },
+        }),
     })
 }
 
@@ -468,7 +468,7 @@ fn by_hand(shown: &mut Shown, stage: Option<Stage>) {
         stage,
     });
     if let Files::Known(known) = &mut of.files {
-        known.plan.by_hand.push(Web {
+        Arc::make_mut(&mut known.plan).by_hand.push(Web {
             title: boss.title,
             page: String::new(),
             sha512: boss.sha512,
@@ -657,14 +657,14 @@ fn of_variant(variant: &str) -> Shown {
         "elsewhere-check" => doing(it, "oak", Step::Checking),
         "elsewhere-start" => doing(it, "oak", Step::Preparing),
         "fetched" => it.fetched = vec![id("lab")],
-        "mine" | "find" | "find-none" | "find-fail" => of(it).mine = my_mods(),
-        "find-web" | "find-waiting" | "find-came" => of(it).mine = my_mods(),
+        "mine" | "find" | "find-none" | "find-fail" => of(it).mine = my_mods().into(),
+        "find-web" | "find-waiting" | "find-came" => of(it).mine = my_mods().into(),
         "mine-off" => {
-            of(it).mine = my_mods();
-            of(it).mine.all_off = vec![Place::Mod];
+            of(it).mine = my_mods().into();
+            Arc::make_mut(&mut of(it).mine).all_off = vec![Place::Mod];
         }
         "mine-only" => {
-            of(it).mine = my_mods();
+            of(it).mine = my_mods().into();
             of(it).pack = Some(pack(Vec::new(), 4096));
         }
         "mine-many" => {
@@ -674,18 +674,18 @@ fn of_variant(variant: &str) -> Shown {
             };
             let own = |at: usize| mine(&format!("내 모드 {at}.jar"), "1.0", None, at % 4 > 0, None);
             of(it).pack = Some(pack((1..=300).map(server).collect(), 6144));
-            of(it).mine.files = (1..=200).map(own).collect();
+            Arc::make_mut(&mut of(it).mine).files = (1..=200).map(own).collect();
         }
         "mine-crash" => {
-            of(it).mine = my_mods();
+            of(it).mine = my_mods().into();
             failed(it, Failed::Crash);
         }
         "find-adding" => {
-            of(it).mine = my_mods();
+            of(it).mine = my_mods().into();
             of(it).adding = Some("xaeros-minimap".into());
         }
         "find-down" => {
-            of(it).mine = my_mods();
+            of(it).mine = my_mods().into();
             doing(it, "lab", Step::Fetching(so_much()));
         }
         "0" => *it = nobody(),
@@ -782,7 +782,7 @@ impl Demo {
         let number = self.number.fetch_add(1, Ordering::SeqCst);
         self.of(id, |of| {
             *lock(&self.before) = Some((number, id.clone(), of.mine.clone()));
-            change(&mut of.mine.files);
+            change(&mut Arc::make_mut(&mut of.mine).files);
         });
         self.tell_with(said, false, None, Some(number));
         number
@@ -804,6 +804,8 @@ impl Desk for Demo {
     }
 
     fn look(&self, _: &Id) {}
+
+    fn leave(&self, _: bool) {}
 
     fn press(&self, id: &Id, big: Big, _: Option<&Consent>) {
         self.change(|shown| match big {
@@ -840,7 +842,7 @@ impl Desk for Demo {
         self.of(id, |of| {
             of.hand = None;
             if let Files::Known(known) = &mut of.files {
-                known.plan.by_hand.clear();
+                Arc::make_mut(&mut known.plan).by_hand.clear();
             }
         });
     }
@@ -856,7 +858,7 @@ impl Desk for Demo {
 
     fn turn_mine(&self, id: &Id, at: &At, on: bool) {
         self.of(id, |of| {
-            let mut files = of.mine.files.iter_mut();
+            let mut files = Arc::make_mut(&mut of.mine).files.iter_mut();
             if let Some(one) = files.find(|one| one.at == *at) {
                 one.on = on;
             }
@@ -865,9 +867,10 @@ impl Desk for Demo {
 
     fn turn_all(&self, id: &Id, place: Place, on: bool) {
         self.of(id, |of| {
-            of.mine.all_off.retain(|one| *one != place);
+            let mine = Arc::make_mut(&mut of.mine);
+            mine.all_off.retain(|one| *one != place);
             if !on {
-                of.mine.all_off.push(place);
+                mine.all_off.push(place);
             }
         });
     }

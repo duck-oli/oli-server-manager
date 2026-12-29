@@ -45,13 +45,14 @@ pub fn read(ran: &Ran) -> String {
 /// The same for whose profile is `home`.
 fn read_under(ran: &Ran, home: Option<&str>) -> String {
     let (folder, token) = (&ran.folder, ran.token.as_ref());
+    let secret = token.map(Token::expose).unwrap_or_default();
     let mut text = String::new();
     if let (Some(report), Some(_)) = (&ran.report, token) {
-        text.push_str(&some_of(report, false).unwrap_or_default());
+        text.push_str(&some_of(report, false, secret).unwrap_or_default());
         text.push('\n');
     }
     let printed = folder.join("logs").join(OUTPUT);
-    text.push_str(&some_of(&printed, true).unwrap_or_default());
+    text.push_str(&some_of(&printed, true, secret).unwrap_or_default());
     let text = match token {
         Some(token) => text.replace(token.expose(), HIDDEN),
         None => text,
@@ -114,17 +115,39 @@ fn without_word(text: &str, word: &str) -> String {
     out
 }
 
-/// So much of a file, from its end or its beginning, by whole lines.
-fn some_of(path: &Path, end: bool) -> Option<String> {
+/// So much of a file, from its end or its beginning, by whole lines. It is never cut
+/// within `secret`: of half of one nothing would be found to take out.
+fn some_of(path: &Path, end: bool, secret: &str) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let skipped = end && length > MOST;
-    if skipped {
-        file.seek(SeekFrom::Start(length - MOST)).ok()?;
+    // So much more is read than is shown that a secret over the cut is there whole.
+    let over = secret.len() as u64;
+    let start = match end {
+        true => length.saturating_sub(MOST + over),
+        false => 0,
+    };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
     }
     let mut bytes = Vec::new();
-    file.take(MOST).read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
+    file.take(MOST + over).read_to_end(&mut bytes).ok()?;
+    // Where a secret begins that lies over `cut`.
+    let secret = secret.as_bytes();
+    let over_cut = |cut: usize| {
+        let first = cut.saturating_sub(secret.len().saturating_sub(1));
+        (first..cut).find(|at| bytes[*at..].starts_with(secret))
+    };
+    let kept = if end {
+        let cut = (length - start).saturating_sub(MOST) as usize;
+        let cut = cut.min(bytes.len());
+        &bytes[over_cut(cut).unwrap_or(cut)..]
+    } else {
+        let cut = bytes.len().min(MOST as usize);
+        let whole = over_cut(cut).map_or(cut, |at| at + secret.len());
+        &bytes[..whole]
+    };
+    let text = String::from_utf8_lossy(kept);
     // What it begins with is the rest of a line.
     let text = match (skipped, text.split_once('\n')) {
         (true, Some((_, rest))) => rest,
@@ -182,16 +205,34 @@ impl Listen {
     }
 
     /// Whether what has come since the last time says that the game was not let in.
-    /// `None` if it says nothing of that, `Some(false)` when it tries anew.
+    /// `None` if it says nothing of that, `Some(false)` when it tries anew. All that
+    /// is there is read, a piece at a time.
     pub fn shut_out(&mut self) -> Option<bool> {
-        let mut new = Vec::new();
-        if let Ok(mut file) = File::open(&self.file)
-            && file.seek(SeekFrom::Start(self.read)).is_ok()
-        {
-            let _ = file.take(MOST).read_to_end(&mut new);
+        let mut file = File::open(&self.file).ok()?;
+        // What has come while it is read is for the next time.
+        let end = file.metadata().ok()?.len();
+        // A log that became shorter is another, and is read from its beginning.
+        if end < self.read {
+            (self.read, self.since) = (0, None);
+            self.rest.clear();
         }
-        self.read += new.len() as u64;
-        self.rest.extend(new);
+        file.seek(SeekFrom::Start(self.read)).ok()?;
+        let mut left = file.take(end - self.read);
+        let (mut new, mut said) = (Vec::new(), None);
+        loop {
+            new.clear();
+            let piece = left.by_ref().take(MOST).read_to_end(&mut new);
+            if piece.is_err() || new.is_empty() {
+                return said;
+            }
+            self.read += new.len() as u64;
+            self.rest.extend_from_slice(&new);
+            said = self.hear_whole().or(said);
+        }
+    }
+
+    /// Hears the lines that have their end.
+    fn hear_whole(&mut self) -> Option<bool> {
         let mut said = None;
         if let Some(end) = self.rest.iter().rposition(|byte| *byte == b'\n') {
             let rest = self.rest.split_off(end + 1);
@@ -344,6 +385,29 @@ mod tests {
     }
 
     #[test]
+    fn a_token_over_the_cut_of_what_is_shown_is_left_out_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let report = temp.path().join("crash.txt");
+        let ran = Ran {
+            folder: temp.path().into(),
+            report: Some(report.clone()),
+            token: Some(token()),
+            ..Ran::default()
+        };
+        // A report is shown from its beginning: the token lies over the end of that.
+        let most = MOST as usize;
+        let text = format!("{}SECRET-0123 and on", "a".repeat(most - 5));
+        fs::write(&report, text).unwrap();
+        // What was printed is shown from its end: it lies over the beginning of that.
+        let text = format!("before\nSECRET-0123{}", "b".repeat(most - 5));
+        fs::write(temp.path().join("logs").join(OUTPUT), text).unwrap();
+        let shown = read(&ran);
+        assert!(!shown.contains("SECR") && !shown.contains("0123"));
+        assert!(shown.starts_with("aaa") && shown.ends_with("bbb"));
+    }
+
+    #[test]
     fn it_is_heard_that_the_server_was_not_entered() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join("logs")).unwrap();
@@ -369,5 +433,23 @@ mod tests {
         text.push_str("Client disconnected with reason: Server closed\n");
         fs::write(&log, &text).unwrap();
         assert_eq!(listen.shut_out(), Some(false));
+    }
+
+    /// A game can print much at once and then nothing for long.
+    #[test]
+    fn all_that_is_there_is_read_and_a_log_begun_anew_from_its_start() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("logs")).unwrap();
+        let log = temp.path().join("logs").join(OUTPUT);
+        let mut listen = Listen::to(temp.path());
+        let much = "[main/INFO]: a mod says hello\n".repeat(MOST as usize / 8);
+        let turns = "Connecting to 127.0.0.1, 5123\n";
+        let refused = "[Render thread/WARN]: Couldn't connect to server\n";
+        fs::write(&log, format!("{turns}{much}{refused}half a li")).unwrap();
+        assert_eq!(listen.shut_out(), Some(true));
+        // Shorter than what was read: it is another.
+        fs::write(&log, format!("{turns}{refused}")).unwrap();
+        assert_eq!(listen.shut_out(), Some(true));
+        assert_eq!(listen.shut_out(), None);
     }
 }

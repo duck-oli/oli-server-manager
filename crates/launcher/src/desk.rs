@@ -33,8 +33,11 @@ pub enum Moved {
 pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn shown(&self) -> watch::Receiver<Shown>;
 
-    /// The page of the server is opened: its files are looked at.
+    /// The page of the server is seen: its files are looked at.
     fn look(&self, id: &Id);
+    /// No page of a server is seen any more: nothing is asked or looked at for one. The
+    /// window itself is gone if `closed`.
+    fn leave(&self, closed: bool);
     /// The big button is pressed while it was `big`. Nothing is done if it is another by
     /// now, or if [`Big::Get`] would now agree to something else than was shown.
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>);
