@@ -63,6 +63,12 @@ pub struct Paths {
     /// How setup runs on that PC: with administrator rights or without.
     #[cfg(test)]
     pub(crate) elevation: Elevation,
+    /// Whether nobody but the user can sign in on that PC.
+    #[cfg(test)]
+    pub(crate) alone: bool,
+    /// A folder that another account of that PC made: a test cannot make one.
+    #[cfg(test)]
+    pub(crate) of_another: Option<PathBuf>,
 }
 
 /// Trashing a server takes its whole folder along, so these cannot be one.
@@ -155,6 +161,10 @@ impl Paths {
             stand_in: None,
             #[cfg(test)]
             elevation: Elevation::AsUsual,
+            #[cfg(test)]
+            alone: false,
+            #[cfg(test)]
+            of_another: None,
         }
     }
 }

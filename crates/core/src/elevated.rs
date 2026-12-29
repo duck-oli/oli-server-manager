@@ -45,9 +45,12 @@ pub fn note_app() {
     });
 }
 
-/// Holds the file at `path` if it is still the one that was noted.
+/// Holds the file at `path` if it is still the one that was noted, and no other
+/// account can have changed it before.
 fn hold_app(path: &Path, noted: Identity) -> Option<Held> {
-    hold(path).ok().filter(|held| held.id == noted)
+    hold(path)
+        .ok()
+        .filter(|held| held.id == noted && !held.others_may_change())
 }
 
 /// The exit code, if the app was started for one of its uses of administrator
@@ -79,7 +82,9 @@ pub(crate) enum Ended {
 /// What is started is the very file this app runs from: it is held from before the
 /// question until the new process is there, and compared with what
 /// [`note_app`] saw. A program of the user that exchanged it before the app was
-/// started is not found out, as with every app that is installed for one user.
+/// started is not found out, as with every app that is installed for one user. Where
+/// another account of the PC could have done it, nothing is started: it would get
+/// rights by it that it does not have.
 pub(crate) fn run(line: &str, wait: Duration, owner: Option<isize>) -> Ended {
     let Some((app, held)) = own_file() else {
         return Ended::NotStarted;
@@ -137,7 +142,8 @@ pub(crate) fn run(line: &str, wait: Duration, owner: Option<isize>) -> Ended {
     }
 }
 
-/// The file this app runs from, held, if it is still the one that was noted.
+/// The file this app runs from, held, if it is still the one that was noted and
+/// nobody else may change it.
 fn own_file() -> Option<(PathBuf, Held)> {
     let noted = APP.get().copied().flatten()?;
     let app = resolved(&std::env::current_exe().ok()?)?;
@@ -269,5 +275,75 @@ pub(crate) mod tests {
         std::fs::rename(&app, app.with_file_name("before.exe")).unwrap();
         std::fs::rename(&other, &app).unwrap();
         assert!(hold_app(&app, noted).is_none());
+    }
+
+    #[test]
+    fn nothing_is_started_from_where_other_accounts_may_change_it() {
+        use crate::install::private::tests::{folder_for_all, folder_with};
+
+        let temp = tempfile::tempdir().unwrap();
+        let temp = resolved(temp.path()).unwrap();
+        let started = |folder: &Path| {
+            let app = folder.join("app.exe");
+            if !app.exists() {
+                std::fs::write(&app, "app").unwrap();
+            }
+            let noted = hold(&app).unwrap().id;
+            hold_app(&app, noted).is_some()
+        };
+        let folder = |name: &str, entries: &str| {
+            let folder = temp.join(name);
+            folder_with(&folder, entries);
+            folder
+        };
+        // In the user's own profile, and in a folder the app made.
+        let own = temp.join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert!(started(&own));
+        let all = temp.join("all");
+        folder_for_all(&all);
+        assert!(!started(&all));
+        let made = all.join("made");
+        crate::install::private::make_own(&made).unwrap();
+        assert!(started(&made));
+
+        for (at, entries) in [
+            "(A;;0x2;;;WD)",
+            "(A;;0x40;;;BU)",
+            "(A;;SD;;;BU)",
+            "(A;;WD;;;AU)",
+            "(A;OICIIO;GW;;;AU)",
+            // Accounts that are there on every PC: the guest among them.
+            "(A;OICI;0x1301bf;;;BG)",
+            "(A;OICI;0x1301bf;;;LG)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !started(&folder(&format!("bad {at}"), entries)),
+                "{entries}"
+            );
+        }
+
+        // As Windows has its programs: what installs Windows, whoever makes
+        // something, and apps in a box, which get in only where their user does.
+        let programs = "(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)\
+            (A;OICI;0x1200a9;;;BU)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;AC)";
+        assert!(started(&folder("programs", programs)));
+        // No account has this SID, such as one of a Windows that was there before
+        // or one a program made up: nobody gets in by it.
+        let nobody =
+            "(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;S-1-15-3-1024-1-2-3-4-5-6-7-8)";
+        assert!(started(&folder("nobody", nobody)));
+
+        // The file alone, in a folder nobody else may change.
+        let done = std::process::Command::new("icacls")
+            .arg(own.join("app.exe"))
+            .args(["/grant", "*S-1-5-32-545:M", "/Q"])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+        assert!(!started(&own));
     }
 }

@@ -283,6 +283,22 @@ mod tests {
         (exe, of)
     }
 
+    /// The event is named after this process, so that one test would hear what
+    /// another one says: whoever uses it has it alone.
+    fn event_alone() -> std::sync::MutexGuard<'static, ()> {
+        static EVENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        EVENT.lock().unwrap_or_else(|failed| failed.into_inner())
+    }
+
+    /// `places` with a new version that Windows cannot start.
+    fn cannot_run(dir: &Path) -> (PathBuf, Exchange) {
+        let (exe, mut of) = places(dir);
+        std::fs::write(dir.join("app.exe.update-new"), NO_PROGRAM).unwrap();
+        of.release = Release::made_up("9.0.0".parse().unwrap(), NO_PROGRAM);
+        (exe, of)
+    }
+
+    const NO_PROGRAM: &[u8] = b"no program";
     const LIMITS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(1)];
 
     fn first(app: &str) -> Guard {
@@ -293,6 +309,7 @@ mod tests {
     }
 
     fn run(of: &Exchange, name: &str) -> Became {
+        let _alone = event_alone();
         let app = format!("mcsm-test-{}-{name}", std::process::id());
         let became = exchange_within(of, first(&app), &app, LIMITS);
         // It is let go of in the end, for whichever version runs.
@@ -303,9 +320,7 @@ mod tests {
     #[test]
     fn a_program_that_cannot_run_is_taken_back() {
         let dir = tempfile::tempdir().unwrap();
-        let (exe, mut of) = places(dir.path());
-        std::fs::write(dir.path().join("app.exe.update-new"), "no program").unwrap();
-        of.release = Release::made_up("9.0.0".parse().unwrap(), b"no program");
+        let (exe, of) = cannot_run(dir.path());
         assert_eq!(run(&of, "cannot-run"), Became::TakenBack);
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
@@ -322,18 +337,21 @@ mod tests {
 
     #[test]
     fn a_new_version_the_user_has_started_meanwhile_is_left_alone() {
+        let _alone = event_alone();
         let dir = tempfile::tempdir().unwrap();
-        let (exe, of) = places(dir.path());
+        // It is known at once that it did not come up, however busy the PC is.
+        let (exe, of) = cannot_run(dir.path());
         let app = format!("mcsm-test-{}-meanwhile", std::process::id());
         let ours = first(&format!("{app}-before"));
         let _users = first(&app);
         let became = exchange_within(&of, ours, &app, LIMITS);
         assert_eq!(became, Became::Up);
-        assert_ne!(std::fs::read(&exe).unwrap(), b"old");
+        assert_eq!(std::fs::read(&exe).unwrap(), NO_PROGRAM);
     }
 
     #[test]
     fn one_the_user_has_started_that_ends_too_is_taken_back() {
+        let _alone = event_alone();
         let dir = tempfile::tempdir().unwrap();
         let (exe, of) = places(dir.path());
         let app = format!("mcsm-test-{}-ends-too", std::process::id());
@@ -352,6 +370,7 @@ mod tests {
 
     #[test]
     fn one_that_says_it_is_up_is_believed_even_if_it_ends() {
+        let _alone = event_alone();
         let event = Event::new().unwrap();
         Origin::Updated(std::process::id()).say_up();
         let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();

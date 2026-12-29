@@ -32,15 +32,17 @@ use self::bin::{Instead, RecycleBin, Refused, WindowsBin, moved_item, now};
 use self::guard::{Guards, unlocked};
 use self::handles::{
     Copied, Identity, Place, Root, Stamp, copy, erase, failed, held_by_another, hold, identity,
-    is_link, long_name, look, move_new, name_of, open_unwritable, read_bounded, read_start,
-    stage_movable, stamp, take_back,
+    is_link, long_name, look, move_new, name_of, open_unwritable, read_bounded, read_start, stamp,
+    take_back,
 };
 use self::text::{BOM, decode, digest, starts_as_text};
 use crate::config;
 use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
-use crate::store::{folder_key, holds_listed_server, may_remove, persist_if};
+use crate::store::{
+    Expected, folder_key, holds_listed_server, may_remove, persist_unchanged, stage,
+};
 use crate::{Error, Result};
 
 pub(crate) use self::guard::runs_elsewhere;
@@ -999,7 +1001,7 @@ impl ServerFiles {
             compare(read_bounded(&place.path))?;
             return Ok(written);
         }
-        let replacement = stage_movable(&place.path, &bytes)?;
+        let replacement = stage(&place.path, &bytes)?;
         let held = open_unwritable(&place.path).map_err(|error| match error.kind() {
             ErrorKind::NotFound => changed(),
             _ => failed(&place.path, error),
@@ -1011,10 +1013,11 @@ impl ServerFiles {
         if (self.swap)(replacement.as_file(), &place.path).is_ok() {
             return Ok(written);
         }
-        // This file system cannot replace an open file: as close as it gets.
+        // Another program has it open, or this file system cannot replace an open
+        // file.
         drop(held);
         // Compared before every try: the save may wait for another program.
-        persist_if(replacement, &place.path, || {
+        persist_unchanged(replacement, &place.path, Expected::File, || {
             compare(read_bounded(&place.path))
         })
         .map_err(|error| failed(&place.path, error))??;
@@ -1309,7 +1312,7 @@ fn describe(
 
 /// Whether the place `key`, in lowercase names, is one that is not shown.
 fn is_hidden(key: &[String]) -> bool {
-    key == [RESTORE_DIR] || key == [crate::content::CARRIED]
+    key == [RESTORE_DIR]
 }
 
 /// Whether what is at `path` is among the entries that were `shown`, as it was then.

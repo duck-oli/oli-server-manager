@@ -148,7 +148,6 @@ fn tree_widget(key: &[String], value: &Value) -> Widget {
 /// The entries of `server.properties`: the ones used often first, in the
 /// schema's order, then all others as the file has them.
 fn property_rows(entries: Vec<Entry>) -> Vec<Row> {
-    let total = entries.len();
     let mut rest: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
     let mut ordered = Vec::new();
     for field in schema::common_fields() {
@@ -158,14 +157,13 @@ fn property_rows(entries: Vec<Entry>) -> Vec<Row> {
                 .is_some_and(|entry| entry.path.join(".") == field.key)
         });
         if let Some(entry) = at.and_then(|at| rest[at].take()) {
-            ordered.push((entry, false));
+            ordered.push(entry);
         }
     }
-    let common = !ordered.is_empty();
-    ordered.extend(rest.into_iter().flatten().map(|entry| (entry, common)));
+    ordered.extend(rest.into_iter().flatten());
     ordered
         .into_iter()
-        .map(|(entry, others)| {
+        .map(|entry| {
             let key = entry.path.join(".");
             let known = schema::field(&key);
             let value = shown(&entry.value);
@@ -173,7 +171,7 @@ fn property_rows(entries: Vec<Entry>) -> Vec<Row> {
                 widget: property_widget(&key, known, &value),
                 name: known.map_or_else(|| key.clone(), |field| field.label.to_string()),
                 help: known.map(|field| field.help.to_string()).or(entry.help),
-                group: others.then(|| format!("모든 항목 {total}개")),
+                group: None,
                 known,
                 value: entry.value,
                 key: entry.path,
@@ -650,7 +648,7 @@ mod tests {
         );
         let names: Vec<_> = tab.rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["서버 소개 문구", "시야 거리", "포트", "하드코어"]);
-        assert_eq!(tab.rows[3].group.as_deref(), Some("모든 항목 4개"));
+        assert_eq!(tab.rows[3].group, None);
         // One out of the slider's reach stays a number.
         assert_eq!(tab.rows[1].widget, Widget::Number);
     }

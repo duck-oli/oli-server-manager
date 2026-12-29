@@ -16,7 +16,7 @@
 - 돈을 내는 서버나 중계를 거치는 기능.
 - 설치 프로그램과 유료 인증서로 하는 서명. 자동 업데이트는 2026-12-27에 사용자 요청으로 더했다(`2026-12-27-auto-update-design.md`).
 - 웹이나 휴대폰에서 원격 관리.
-- 런처의 뉴스, 여러 서버 목록, 모드 검색.
+- 런처의 뉴스. 받은 서버의 목록과 모드 찾기는 2026-12-28에 사용자가 넣기로 했다.
 
 ### 이러면 실패다
 
@@ -192,9 +192,9 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 
 ### 설정 화면
 
-- **그 서버에 있는 설정 파일과 항목을 모두 고칠 수 있다.** 파일마다 탭 하나다. 있는 파일만 탭이 된다.
+- **그 서버에 있는 설정 파일과 항목을 모두 고칠 수 있다.** 화면 왼쪽에 목록을 둔다. 게임 설정(`server.properties`)은 주제별 분류로 나누고, 나머지 파일은 "서버 파일" 아래에 하나씩 둔다. 있는 파일과 항목만 나온다. 분류는 `2026-12-29-settings-pages-design.md`를 따른다.
 
-| 종류 | 탭이 되는 파일 |
+| 종류 | 목록에 나오는 파일 |
 |---|---|
 | 모두 | `server.properties` |
 | Spigot, Paper, Purpur, Arclight | `bukkit.yml`, `spigot.yml`, `commands.yml` |
@@ -203,7 +203,7 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 | Purpur / Arclight | `purpur.yml` / `arclight.conf` |
 | Forge, NeoForge, 이 둘로 도는 Arclight | `config/fml.toml`과 이름에 forge가 든 `config/*.toml`, `<월드>/serverconfig/*.toml` |
 
-- `server.properties`는 모든 항목에 쉬운 이름과 설명을 붙이고 자주 쓰는 것을 위에 둔다. 다른 파일은 원래 이름을 쓰고, 파일에 적힌 설명을 그대로 보여준다.
+- `server.properties`는 모든 항목에 쉬운 이름과 설명을 붙이고 자주 쓰는 것을 따로 모은다. 다른 파일은 원래 이름을 쓰고, 파일에 적힌 설명을 그대로 보여준다.
 - 칸으로 나타내기 어려운 값과 `arclight.conf`는 "원문 보기"에서 글로 고친다. 형식이 틀리면 저장하지 않고 줄 번호를 알린다.
 - 비밀번호 같은 항목은 가려서 보여준다.
 - 모드와 플러그인이 만든 설정 파일은 3단계에서 다룬다.
@@ -225,7 +225,7 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 - 설치 마지막에 이 옵션으로 목록을 만든다.
 - 서버가 목록을 만들지 않으면 같은 버전의 Vanilla 서버로 만들어 옮긴다. Forge와 NeoForge가 여기에 해당한다.
 - 그래도 안 되면(1.13.2 이하) 포트, 소개 문구, 최대 인원 등 기본 항목만 보여주고 "서버를 처음 켜면 나머지 설정이 나옵니다"라고 알린다. 목록을 못 만들어도 설치는 성공이다.
-- 서버가 켜질 때마다 파일을 다시 살펴 새 탭과 항목을 더한다. 처음 켠 뒤에 새로 생기는 설정 파일을 2026-12-27에 확인했다.
+- 서버가 켜질 때마다 파일을 다시 살펴 새 파일과 항목을 더한다. 처음 켠 뒤에 새로 생기는 설정 파일을 2026-12-27에 확인했다.
 
 | 서버 | 처음 켠 뒤 새로 생긴 설정 파일 |
 |---|---|
@@ -338,7 +338,7 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 |---|---|---|
 | Simple Voice Chat | UDP 24454. `port=-1`이면 서버 포트와 같은 번호 | `config/voicechat/` 또는 `plugins/voicechat/`의 `voicechat-server.properties` |
 | Plasmo Voice | UDP, 서버 포트와 같은 번호(설정값 0) | `config/plasmovoice/config.toml` 또는 `plugins/PlasmoVoice/config.toml` |
-| Geyser | UDP 19132 | `config/Geyser-Fabric/`, `config/Geyser-NeoForge/`, `plugins/Geyser-Spigot/`의 `config.yml` |
+| Geyser | TCP와 UDP 19132(`bedrock.port`). `webrtc-port`가 있으면 NetherNet의 UDP는 그 번호. `transport`가 없는 그 전 버전은 UDP만 | `config/Geyser-Fabric/`, `config/Geyser-NeoForge/`, `plugins/Geyser-Spigot/`의 `config.yml` |
 | 웹 지도(BlueMap, Dynmap) | TCP 8100, TCP 8123 | 4단계 설계의 표 |
 
 - **직접 추가:** 모르는 플러그인은 이름, 번호, TCP/UDP를 적어 넣는다. 목록에서 끄거나 뺄 수 있다.
@@ -351,6 +351,8 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 - **웹 지도는 먼저 묻기:** 주소를 아는 사람은 누구나 볼 수 있으므로 자동으로 열지 않고, 이 점을 알린 뒤 사용자가 켜면 연다.
 
 ### 5단계: 런처
+
+**자세한 설계는 `2026-12-28-launcher-design.md`에 있고, 아래와 다르면 그 문서가 맞다.** 게임은 먼저 마인크래프트 기본 런처로 켠다.
 
 - Microsoft 계정으로만 로그인한다. 로그인 정보는 Windows 자격 증명 관리자에 둔다.
 - 모드팩으로 만든 서버면 런처도 같은 모드팩을 바탕으로 맞춘다.

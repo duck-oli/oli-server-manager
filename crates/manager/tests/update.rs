@@ -15,7 +15,7 @@ use mcsm_core::{
     schedule::Running,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page, Update,
+    AppModel, Desktop, Notification, Page, Part, Update,
     demo::{Call, DemoBackend},
     open_main_window,
     update::Origin,
@@ -82,6 +82,15 @@ impl Run {
             .unwrap();
         cx.run_until_parked();
         result
+    }
+
+    /// Chooses the part of the app's settings that is about the versions.
+    fn about(&self, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let model = &self.model;
+            model.update(cx, |model, cx| model.show_part(Part::About, cx));
+        });
+        cx.run_until_parked();
     }
 
     fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
@@ -162,6 +171,7 @@ fn without_a_new_version_nothing_is_said(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::new());
     assert!(run.has(cx, "구동기 설정"));
     run.click(cx, "구동기 설정");
+    run.about(cx);
     assert!(run.has(cx, "가장 새 버전입니다"));
     // One comes out while the app runs.
     run.backend.set_update(Some(NEW));
@@ -177,6 +187,7 @@ fn only_the_user_is_told_that_looking_did_not_work(cx: &mut TestAppContext) {
     let run = launch(cx, backend);
     assert_eq!(run.state(cx), Update::Unknown);
     run.click(cx, "구동기 설정");
+    run.about(cx);
     run.backend.fail_next_look(Error::Offline);
     run.click(cx, "지금 확인");
     assert!(matches!(run.state(cx), Update::NotFound(_)));
@@ -366,6 +377,7 @@ fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
     };
     tell(cx, Origin::Updated(1));
     run.click(cx, "구동기 설정");
+    run.about(cx);
     assert!(run.has(cx, "새 버전으로 바꿨습니다. 가장 새 버전입니다"));
     tell(cx, Origin::Failed);
     assert!(run.has(cx, "업데이트하지 못했습니다"));

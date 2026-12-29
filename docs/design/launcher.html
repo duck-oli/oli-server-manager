@@ -1,87 +1,279 @@
-<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>런처 시안 2</title><style>@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>친구 런처 시안 6</title><style>@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
 @import url('https://cdn.jsdelivr.net/gh/joungkyun/font-d2coding/d2coding.css');
+body>svg{display:none}
 body{margin:0;background:var(--background,#fff);color:var(--foreground,#171717)}
-.mk{color-scheme:dark;--rail:#27282c;--nav:#1b1c1f;--main:#101113;--card:#1e1f23;--raised:#313238;--over:#3d3e45;
---text:#f3f3f4;--dim:#a0a1a8;--faint:#7c7d85;--accent:#3d5ff0;--bar:#5b7bff;--run:#7fdb92;--wait:#f0b45a;--fail:#ff8a80;
-font:400 14px/1.5 Pretendard,sans-serif;color:var(--text);background:var(--main);border-radius:14px;overflow:hidden;box-sizing:border-box}
-.mk *{box-sizing:border-box}.mk button,.mk input,.mk textarea,.mk select{font:inherit;color:inherit}
-.mk button{cursor:pointer;border:0;background:none;padding:0}
-.mk :focus-visible{outline:2px solid var(--bar);outline-offset:2px}
+/* the buttons above the frame: only of the draft */
+.hint{font:500 13px/1.4 Pretendard,'Malgun Gothic',sans-serif;display:flex;flex-wrap:wrap;gap:6px 18px;padding:0 0 12px}
+.hint div{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.hint span{opacity:.65;margin-right:4px;font-size:12px}
+.hint button{font:inherit;border:0;border-radius:7px;padding:4px 9px;cursor:pointer;background:var(--secondary,#ececec);color:var(--secondary-foreground,#222)}
+.hint button[aria-pressed=true]{background:var(--primary,#222);color:var(--primary-foreground,#fff)}
+.hint button:focus-visible{outline:2px solid #5b7bff;outline-offset:2px}
+/* the app */
+.mk{color-scheme:dark;--rail:#27282c;--nav:#1b1c1f;--main:#101113;--card:#1e1f23;--raised:#313238;--over:#3d3e45;--hov:#26272c;
+--text:#f3f3f4;--dim:#a0a1a8;--faint:#8f9098;--accent:#3d5ff0;--bar:#5b7bff;--bar2:#8fa3f5;--run:#7fdb92;--wait:#f0b45a;--fail:#ff8a80;--failbg:#43272a;
+--quick:120ms;--move:200ms;--ease:cubic-bezier(.2,0,0,1);
+font:400 14px/21px Pretendard,'Malgun Gothic',sans-serif;color:var(--text);-webkit-font-smoothing:antialiased}
+.mk *{box-sizing:border-box}.mk button,.mk input,.mk select{font:inherit;color:inherit}
+.mk button{cursor:pointer;border:0;background:none;padding:0;text-align:left}
+.mk h1,.mk h2,.mk h3,.mk p{margin:0;font:inherit}
+.mk :focus{outline:0}.mk :focus-visible{outline:2px solid var(--bar);outline-offset:2px}.mk .field:focus-visible{outline:0}
+.mk [hidden]{display:none!important}
 .ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none;display:block}
-.mk .btn{height:36px;padding:0 14px;border-radius:9px;background:var(--raised);font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:8px}
-.mk .btn .ic{width:16px;height:16px}.mk .btn:hover{background:var(--over)}
-.mk .btn.main{background:var(--accent);color:#fff;font-weight:600}.mk .btn.main:hover{background:#3352db}
-.mk .btn:disabled{opacity:.45;cursor:default}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
-.dot.run{background:var(--run)}.dot.wait{background:var(--wait)}
-.mk .mono{font-family:'D2 coding',D2Coding,Consolas,monospace;font-size:13px}
-.mk .field{height:36px;border-radius:9px;border:0;background:var(--main);padding:0 12px;width:100%}
-.mk .field:hover{background:#17181b}
-.mk input[type=range]{appearance:none;min-width:0;height:6px;border-radius:3px;margin:0;cursor:pointer;background:linear-gradient(to right,var(--bar) var(--p,50%),var(--raised) var(--p,50%))}
-.mk input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;border-radius:50%;background:var(--text)}
-.head{width:24px;height:24px;border-radius:6px;flex:none;display:block}
-.dim{color:var(--dim)}[hidden]{display:none!important}
-@media (prefers-reduced-motion:reduce){.mk *{transition:none!important}}
-.pair{display:flex;flex-wrap:wrap;gap:20px}
-.tb{height:36px;display:flex;align-items:stretch;font-size:12px;color:var(--dim);user-select:none}
-.tb>span{flex:1;padding-left:16px;align-self:center}
-.mk .tb button{width:46px;display:grid;place-items:center;color:var(--text)}.mk .tb button:hover{background:var(--over)}.mk .tb button.cl:hover{background:#c42b1c;color:#fff}
-.mk .tb button:focus-visible{outline-offset:-2px}
+.ic.dots{stroke-width:3}
+.dim{color:var(--dim)}.wa{color:var(--wait)!important}.num{font-variant-numeric:tabular-nums}
+.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#fit{overflow:hidden}
+.frame{position:relative;overflow:hidden;background:var(--rail);border-radius:8px;display:grid;grid-template-rows:36px minmax(0,1fr)}
+.tb{display:flex;font-size:12px;line-height:18px;color:var(--dim);user-select:none}.tb>span{flex:1;padding-left:16px;align-self:center}
+.mk .tb button{width:46px;display:grid;place-items:center;color:var(--text)}.mk .tb button:hover{background:var(--over)}.mk .tb button.cl:hover{background:#c42b1c;color:#fff}.mk .tb button:focus-visible{outline-offset:-2px}
 .cap{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1;display:block}
-.win .tb{margin:0 -20px 8px}.mk.win{border-radius:8px}
-.win{width:340px;max-width:100%;height:490px;padding:0 20px 20px;display:flex;flex-direction:column;position:relative}
-.mk.win .field{background:var(--card)}.mk.win .field:hover{background:#25262b}
-.top{display:flex;justify-content:space-between;align-items:center;height:36px}.top.bk{justify-content:flex-start;gap:6px}.mk .bk .ib{margin:0 0 0 -9px}.top b{font-weight:600;font-size:16px}
-.mk .acc{display:flex;gap:9px;align-items:center;font-weight:500;height:36px;padding:0 10px 0 6px;margin-left:-6px;border-radius:9px}.mk .acc:hover,.mk .ib:hover{background:var(--raised)}
-.acc .ic{width:15px;height:15px;color:var(--dim)}.mk .ib{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;color:var(--dim);margin-right:-8px}
-.menu{position:absolute;top:84px;left:14px;background:var(--raised);border-radius:12px;padding:5px;z-index:2;display:grid;min-width:200px}
-.mk .menu button{text-align:left;padding:8px 10px;border-radius:8px}.mk .menu button:hover{background:var(--over)}
-.mid{margin-top:auto}h1{font-size:32px;font-weight:700;letter-spacing:-.025em;line-height:1.25;margin:0}
-.state{display:flex;gap:8px;align-items:center;color:var(--dim);margin:8px 0 0}
-.foot{margin-top:auto}.foot p{color:var(--dim);margin:0 0 12px;min-height:40px;font-size:13px}
-.mk .btn.go{width:100%;height:50px;font-size:16px;border-radius:12px}
-.pbar{height:6px;border-radius:3px;background:var(--raised);overflow:hidden}.pbar i{display:block;height:100%;width:0;border-radius:3px;background:var(--bar);transition:width .12s linear}
-.foot .pbar{margin-bottom:16px}
-.form{display:grid;gap:7px;margin-top:14px}.form label{margin-top:9px;display:flex;justify-content:space-between;font-weight:500}.form output{font-weight:400;color:var(--dim)}
-.r{display:flex;justify-content:space-between;align-items:center}.r>span{display:flex;gap:10px;align-items:center;font-weight:500}
-.mk .form input[type=range]{width:100%;margin:8px 0}.mk textarea.field{height:auto;padding:9px 12px;resize:none}
-.mk .btn.sv2{margin-top:auto;height:42px;border-radius:10px}
-.mk.win .field:focus{outline:0;background:#2b2c31}</style></head><body><svg hidden><symbol id="layout-dashboard" viewBox="0 0 24 24">   <rect width="7" height="9" x="3" y="3" rx="1" />   <rect width="7" height="5" x="14" y="3" rx="1" />   <rect width="7" height="9" x="14" y="12" rx="1" />   <rect width="7" height="5" x="3" y="16" rx="1" /> </symbol>
-<symbol id="sliders-horizontal" viewBox="0 0 24 24">   <path d="M10 5H3" />   <path d="M12 19H3" />   <path d="M14 3v4" />   <path d="M16 17v4" />   <path d="M21 12h-9" />   <path d="M21 19h-5" />   <path d="M21 5h-7" />   <path d="M8 10v4" />   <path d="M8 12H3" /> </symbol>
-<symbol id="package" viewBox="0 0 24 24">   <path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z" />   <path d="M12 22V12" />   <polyline points="3.29 7 12 12 20.71 7" />   <path d="m7.5 4.27 9 5.15" /> </symbol>
-<symbol id="archive" viewBox="0 0 24 24">   <rect width="20" height="5" x="2" y="3" rx="1" />   <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />   <path d="M10 12h4" /> </symbol>
-<symbol id="calendar-clock" viewBox="0 0 24 24">   <path d="M16 2v3" />   <path d="M17 15.5v1.7l1 .625" />   <path d="M21 8.936V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.935" />   <path d="M3 9h9.873" />   <path d="M8 2v3" />   <circle cx="17" cy="17" r="5" /> </symbol>
-<symbol id="globe" viewBox="0 0 24 24">   <circle cx="12" cy="12" r="10" />   <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />   <path d="M2 12h20" /> </symbol>
-<symbol id="plus" viewBox="0 0 24 24">   <path d="M5 12h14" />   <path d="M12 5v14" /> </symbol>
-<symbol id="panel-left" viewBox="0 0 24 24">   <rect width="18" height="18" x="3" y="3" rx="2" />   <path d="M9 3v18" /> </symbol>
-<symbol id="copy" viewBox="0 0 24 24">   <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />   <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /> </symbol>
-<symbol id="rotate-cw" viewBox="0 0 24 24">   <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />   <path d="M21 3v5h-5" /> </symbol>
-<symbol id="power" viewBox="0 0 24 24">   <path d="M12 2v10" />   <path d="M18.4 6.6a9 9 0 1 1-12.77.04" /> </symbol>
-<symbol id="chevron-down" viewBox="0 0 24 24">   <path d="m6 9 6 6 6-6" /> </symbol>
-<symbol id="settings" viewBox="0 0 24 24">   <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" />   <circle cx="12" cy="12" r="3" /> </symbol>
-<symbol id="x" viewBox="0 0 24 24">   <path d="M18 6 6 18" />   <path d="m6 6 12 12" /> </symbol>
-<symbol id="users" viewBox="0 0 24 24">   <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />   <path d="M16 3.128a4 4 0 0 1 0 7.744" />   <path d="M22 21v-2a4 4 0 0 0-3-3.87" />   <circle cx="9" cy="7" r="4" /> </symbol>
-<symbol id="play" viewBox="0 0 24 24">   <path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /> </symbol>
-<symbol id="log-out" viewBox="0 0 24 24">   <path d="m16 17 5-5-5-5" />   <path d="M21 12H9" />   <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /> </symbol>
-<symbol id="arrow-up" viewBox="0 0 24 24">   <path d="m5 12 7-7 7 7" />   <path d="M12 19V5" /> </symbol>
-</svg><div class="pair"><div class="mk win"><div class="tb"><span>oli launcher</span><button title="최소화" aria-label="최소화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10"/></svg></button><button class="cl" title="닫기" aria-label="닫기"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button></div>
-  <div class="top"><button class="acc" id="acc" aria-expanded="false" title="계정 바꾸기"><svg class="head" viewBox="0 0 8 8"><path fill="#e3c28b" d="M0 0h8v8H0z"/><path fill="#6b4a2f" d="M0 0h8v2H7v1H1V2H0zM1 4h2v1H1zM5 4h2v1H5zM3 6h2v1H3z"/></svg><span id="an">민들레</span><svg class="ic" aria-hidden="true"><use href="#chevron-down"/></svg></button><button class="ib" aria-label="설정" title="설정"><svg class="ic" aria-hidden="true"><use href="#settings"/></svg></button></div>
-  <div class="menu" id="menu" hidden><button data-a="민들레">민들레</button><button data-a="도토리">도토리</button><button>다른 계정으로 로그인</button></div>
-  <div class="mid"><h1>참나무 마을</h1><p class="state"><i class="dot run"></i>켜짐, 4명 접속 중</p></div>
-  <div class="foot"><p id="msg">이 서버에 맞는 파일이 모두 있는지 접속할 때 확인합니다.</p><div class="pbar" id="blk" hidden><i></i></div><button class="btn main go" id="go">접속</button></div>
-</div><div class="mk win"><div class="tb"><span>oli launcher</span><button title="최소화" aria-label="최소화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10"/></svg></button><button class="cl" title="닫기" aria-label="닫기"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button></div>
-  <div class="top bk"><button class="ib" aria-label="뒤로" title="뒤로"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 19-7-7 7-7M19 12H5"/></svg></button><b>설정</b></div>
-  <div class="form"><div class="r"><span><svg class="head" viewBox="0 0 8 8"><path fill="#e3c28b" d="M0 0h8v8H0z"/><path fill="#6b4a2f" d="M0 0h8v2H7v1H1V2H0zM1 4h2v1H1zM5 4h2v1H5zM3 6h2v1H3z"/></svg>민들레</span><button class="btn">로그아웃</button></div>
-    <label for="a">서버 주소</label><input class="field mono" id="a" value="192.168.0.12:25565">
-    <label for="m">메모리 <output id="mo">6 GB</output></label><input id="m" type="range" min="2" max="12" value="6">
-    <label for="j">JVM 옵션</label><textarea class="field mono" id="j" rows="2">-XX:+UseZGC</textarea></div>
-  <button class="btn main sv2">저장</button>
-</div></div>
-<script>const $=s=>document.querySelector(s);const K=40,B=$('#blk'),I=$('#blk i'),M=$('#msg'),G=$('#go');
-let step=0;G.onclick=()=>{if(step===0){M.textContent='새로 받을 파일이 12개 있습니다. 모드 9개, 리소스팩 2개, 셰이더 1개로 모두 184 MB입니다.';G.textContent='받고 접속';step=1}
-else if(step===1){step=2;G.disabled=true;G.textContent='받는 중';B.hidden=false;let n=0;const t=setInterval(()=>{I.style.width=++n/K*100+'%';M.textContent=`파일 받는 중, ${Math.min(12,Math.ceil(n*12/K))} / 12`;if(n===K){clearInterval(t);M.textContent='마인크래프트를 켜고 서버로 들어갑니다.';setTimeout(()=>{step=0;B.hidden=true;I.style.width=0;G.disabled=false;G.textContent='접속';M.textContent='파일이 모두 최신입니다.'},2200)}},70)}};
-$('#acc').onclick=()=>{const h=$('#menu').hidden=!$('#menu').hidden;$('#acc').setAttribute('aria-expanded',!h)};
-document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>{$('#an').textContent=b.dataset.a;$('#menu').hidden=true});
-$('#m').oninput=e=>$('#mo').textContent=e.target.value+' GB';
-document.querySelectorAll('input[type=range]').forEach(r=>{const u=()=>r.style.setProperty('--p',(r.value-r.min)/(r.max-r.min)*100+'%');r.addEventListener('input',u);u();r._u=u});if(location.hash==='#menu')$('#acc').click();if(location.hash==='#dl'){G.click();G.click()}
+.rail{width:64px;padding:8px 0 14px;display:flex;flex-direction:column;align-items:center;min-height:0}
+.tiles{width:64px;min-height:0;display:flex;flex-direction:column;align-items:center;gap:10px;overflow-y:auto;scrollbar-width:none;padding:6px 0;margin:8px 0 6px;position:relative}
+.tiles::-webkit-scrollbar{display:none}
+.mk .srv{width:42px;height:42px;border-radius:12px;font-weight:700;font-size:17px;line-height:42px;text-align:center;color:var(--nav);position:relative;flex:none}
+.srv .dot{position:absolute;right:-3px;bottom:-3px;width:10px;height:10px;box-shadow:0 0 0 3px var(--rail)}
+.now{position:absolute;left:0;top:0;width:4px;height:24px;border-radius:0 4px 4px 0;background:var(--text);transition:transform var(--move) var(--ease),opacity var(--quick)}
+.mk .rb{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:var(--dim);position:relative;flex:none;transition:background var(--quick),color var(--quick)}
+.mk .rb:hover,.mk .rb.sel{background:var(--raised);color:var(--text)}.mk .rb+.rb{margin-top:6px}.rail .grow{flex:1;min-height:6px}
+.ring{position:absolute;inset:4px;width:34px;height:34px;transform:rotate(-90deg);fill:none;stroke-width:2.5}.ring .t{stroke:var(--over)}.ring .p{stroke:var(--bar);stroke-linecap:round;transition:stroke-dasharray var(--move) var(--ease)}
+.nd{position:absolute;right:4px;top:4px;width:8px;height:8px;border-radius:50%;background:var(--bar)}.nd.fail{background:var(--fail)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}.dot.run{background:var(--run)}.dot.wait{background:var(--wait)}.dot.fail{background:var(--fail)}.dot.no{visibility:hidden}
+main{background:var(--main);border-radius:12px 0 0 0;padding:20px 24px 24px;min-width:0;min-height:0;display:flex;flex-direction:column;position:relative}
+.head{display:flex;align-items:center;gap:16px;height:36px;margin-bottom:18px;flex:none}
+.head h1{font-size:24px;font-weight:700;line-height:31px;letter-spacing:-.02em}.ttl{display:flex;gap:14px;align-items:center;min-width:0;flex:1}
+.chip{display:inline-flex;align-items:center;gap:8px;height:28px;padding:0 10px;border-radius:8px;background:var(--card);font-size:13px;white-space:nowrap;flex:none}
+.acts{display:flex;gap:8px;align-items:center;flex:none}
+.mk .btn{height:36px;padding:0 14px;border-radius:9px;background:var(--raised);font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:8px;flex:none;transition:background var(--quick),color var(--quick),opacity var(--quick)}
+.mk .btn .ic{width:16px;height:16px}.mk .btn:hover{background:var(--over)}.mk .btn.sm{height:32px;padding:0 12px}
+.mk .btn.main{background:var(--accent);color:#fff;font-weight:600}.mk .btn.main:hover{background:#3352db}
+.mk .btn.del{background:var(--failbg);color:var(--fail)}
+.mk .btn[aria-disabled=true],.mk .btn:disabled{opacity:.45;cursor:default;background:var(--raised)}
+.mk .btn.stat{background:var(--raised);color:var(--text);opacity:1;cursor:default}
+.mk .btn.quiet{background:none;color:var(--dim);cursor:default}
+.mk .go{height:44px;min-width:128px;margin:-4px 0;border-radius:9px}
+.mk .ib{width:30px;height:30px;border-radius:7px;display:grid;place-items:center;color:var(--dim);flex:none;transition:background var(--quick)}.mk .ib:hover,.mk .ib[aria-expanded=true]{background:var(--over);color:var(--text)}
+.mk .ib.big{width:36px;height:36px;border-radius:9px;background:var(--raised);color:var(--text)}
+.card{background:var(--card);border-radius:14px;min-width:0}
+.line{display:flex;align-items:center;gap:12px;height:52px;padding:0 10px 0 18px;margin-bottom:12px;flex:none;overflow:hidden}
+.line>.w{display:flex;align-items:center;gap:10px;flex:1;min-width:0}.line b{font-weight:600}.line .r{white-space:nowrap;padding-right:8px}.line .btn+.btn{margin-left:-4px}
+.pbar{height:6px;border-radius:3px;background:var(--raised);overflow:hidden;flex:1;min-width:60px;display:block}.pbar i{display:block;height:100%;border-radius:3px;background:var(--bar);transition:width var(--move) var(--ease)}
+.spin{width:16px;height:16px;border-radius:50%;flex:none;background:conic-gradient(var(--bar) 25%,transparent 0);-webkit-mask:radial-gradient(farthest-side,transparent 5.5px,#000 6px);mask:radial-gradient(farthest-side,transparent 5.5px,#000 6px);animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+.tabs{display:flex;align-items:center;gap:4px;height:36px;margin-bottom:14px;flex:none}.tl{display:flex;gap:4px;position:relative}
+.mk .tl button{height:34px;padding:0 13px;border-radius:9px;color:var(--dim);font-weight:500;white-space:nowrap;position:relative;transition:color var(--quick)}.mk .tl button:hover,.mk .tl [aria-selected=true]{color:var(--text)}
+.tl em{font-style:normal;font-size:12px;font-weight:600;line-height:18px;margin-left:7px;padding:1px 6px;min-width:22px;display:inline-block;text-align:center;border-radius:6px;background:var(--raised);color:var(--text)}.tl [aria-selected=true] em{background:var(--over)}
+.sel{position:absolute;left:0;top:0;border-radius:9px;background:var(--raised);transition:transform var(--move) var(--ease),width var(--move) var(--ease)}
+.tabs .ab{margin-left:auto;display:flex;gap:8px}
+.seg{display:inline-flex;padding:3px;border-radius:10px;background:var(--card);gap:2px;position:relative;flex:none}.seg .sel{border-radius:7px}
+.mk .seg button{height:30px;padding:0 12px;border-radius:7px;color:var(--dim);font-weight:500;white-space:nowrap;position:relative}.mk .seg [aria-checked=true]{color:var(--text)}
+.pg{display:flex;flex-direction:column;flex:1;min-height:0}
+/* a list scrolls inside its card; the bar has 14 of its own at the right */
+.list{padding:6px 0 6px 6px;overflow:hidden;display:flex;flex-direction:column;min-height:0;flex:0 1 auto}
+.sc{overflow-y:auto;scrollbar-gutter:stable;min-height:0;position:relative}
+.sc::-webkit-scrollbar{width:14px}.sc::-webkit-scrollbar-thumb{background:var(--raised);border:4px solid transparent;background-clip:padding-box;border-radius:7px}.sc::-webkit-scrollbar-thumb:hover{background-color:var(--over)}
+.grp{display:flex;align-items:center;gap:14px;min-height:26px;padding:0 2px 0 10px;margin-top:8px;font-size:12px;line-height:18px;color:var(--dim)}.grp:first-child{margin-top:0}
+.cr{display:flex;align-items:center;gap:14px;min-height:56px;padding:0 2px 0 10px;border-radius:9px}
+.cr>.n{flex:1;min-width:0}.cr b,.cr small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.cr b{font-weight:500}.cr small{color:var(--dim);font-size:12px;line-height:18px}
+.cr.off b,.cr.off .tile{opacity:.5}.cr .gap{width:30px;flex:none}
+.cr.hr{min-height:54px;position:relative;transition:background var(--quick)}.cr.hr:hover{background:var(--hov)}.mk .hr .op{display:block;width:100%}.hr .op::after{content:"";position:absolute;inset:0;border-radius:9px}.mk .hr .op:focus-visible{outline:0}.mk .hr .op:focus-visible::after{outline:2px solid var(--bar);outline-offset:-2px}
+.hr .st{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--dim);white-space:nowrap}.hr .st.a{width:132px}.hr .st.b{width:92px}.hr .st .ic{width:15px;height:15px}.mk .hr .btn{position:relative;width:84px;padding:0}
+.tile{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;font-weight:700;color:var(--nav);font-size:15px;flex:none}.tile.b{width:56px;height:56px;border-radius:12px;font-size:23px}.tile.f{width:32px;height:32px;border-radius:8px;font-size:14px}
+.bdg{font-size:12px;font-weight:600;line-height:18px;padding:1px 7px;border-radius:6px;background:var(--accent);color:#fff;flex:none}
+.mk .sw{appearance:none;width:40px;height:24px;border-radius:12px;background:var(--raised);margin:0;position:relative;cursor:pointer;flex:none;transition:background var(--quick)}
+.sw::after{content:"";position:absolute;left:4px;top:4px;width:16px;height:16px;border-radius:50%;background:var(--dim);transition:transform var(--quick) var(--ease),background var(--quick)}
+.mk .sw:checked{background:var(--accent)}.sw:checked::after{transform:translateX(16px);background:#fff}.mk .sw:disabled{opacity:.45;cursor:default}
+.mk .cx{display:inline-flex;gap:8px;align-items:center;cursor:pointer;font-size:13px;white-space:nowrap;min-height:24px;flex:none}
+.mk .cx input{appearance:none;width:18px;height:18px;margin:0;border-radius:6px;background:var(--raised);cursor:pointer;display:grid;place-items:center;flex:none;transition:background var(--quick)}.mk .cx:hover input{background:var(--over)}.mk .cx input:checked{background:var(--accent)}
+.cx input:checked::after{content:"";width:9px;height:5px;border-left:2px solid #fff;border-bottom:2px solid #fff;transform:translateY(-1px) rotate(-45deg)}
+.mk .field{height:36px;border-radius:9px;border:0;background:var(--main);padding:0 12px;width:100%;min-width:0;transition:background var(--quick)}.mk .field:focus{background:var(--rail)}.field::placeholder{color:var(--faint);opacity:1}
+.mk .field.bad{background:var(--failbg)}.err{display:block;color:var(--fail);font-size:12px;line-height:18px;margin-top:4px}
+.mk .mono{font-family:'D2 coding',D2Coding,Consolas,monospace;font-size:13px}
+.q{position:relative;flex:1;min-width:0}.q .ic{position:absolute;left:11px;top:10px;width:16px;height:16px;color:var(--dim);pointer-events:none}.mk .q .field{padding-left:35px;background:var(--card)}.mk .q .field:focus{background:var(--rail)}
+.top{display:flex;gap:12px;margin-bottom:14px;align-items:center;flex:none}
+.mk select.field{appearance:none;cursor:pointer;width:124px;padding-right:30px;background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%23a0a1a8' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 10px center}.mk .set select.field{width:270px;background-color:var(--main)}.mk select.field:focus-visible{outline:2px solid var(--bar)}
+.fh{display:flex;align-items:center;gap:14px;height:36px;margin-bottom:12px;flex:none}.fh .dim{margin-left:auto;font-size:13px}
+.mk .bk{display:inline-flex;align-items:center;gap:8px;font-weight:600;height:36px;padding:0 10px 0 6px;margin-left:-6px;border-radius:9px}.mk .bk:hover{background:var(--card)}
+.rs{margin-right:-18px;flex:1;display:flex;flex-direction:column;gap:12px;padding-right:4px}
+.rc{display:flex;gap:14px;padding:14px;flex:none}.rc .n{flex:1;min-width:0}.rc h3{font-weight:600}.rc h3 small{font-weight:400;font-size:12px;color:var(--dim);margin-left:6px}.rc p{font-size:13px;line-height:19px;color:var(--dim);margin:1px 0 7px}
+.tags{display:flex;flex-wrap:wrap;gap:5px}.tags i{font-style:normal;font-size:12px;line-height:18px;padding:0 8px;border-radius:6px;background:var(--raised)}
+.sd{display:flex;flex-direction:column;align-items:flex-end;justify-content:space-between;gap:8px;flex:none}.sd small{font-size:12px;line-height:18px;color:var(--dim);text-align:right}
+.key{padding:18px 20px;display:flex;flex-direction:column;gap:12px;align-items:flex-start;flex:none}.key b{font-weight:600}
+.none{color:var(--dim);padding:26px 0;text-align:center}
+.set{padding:8px 18px;flex:none}.row{display:flex;align-items:center;gap:24px;min-height:60px;padding:8px 0}.row>.n{flex:1;min-width:0}.row>.n b{font-weight:500;display:block}.row small{display:block;color:var(--dim);font-size:12px;line-height:18px}.row .f{width:270px;flex:none}
+.rng{display:flex;gap:12px;align-items:center;width:270px;flex:none}.rng output{width:48px;text-align:right}
+.mk input[type=range]{appearance:none;flex:1;min-width:0;height:24px;margin:0;cursor:pointer;background:linear-gradient(to right,var(--bar) var(--p,50%),var(--raised) 0) center/100% 6px no-repeat;border-radius:3px}.mk input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;border-radius:50%;background:var(--text)}
+.empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px}.empty b{font-size:16px;font-weight:600}
+/* over the page */
+.pop{position:absolute;left:10px;bottom:14px;width:330px;background:var(--raised);border-radius:14px;padding:16px;z-index:5}.pop h2{font-weight:600;margin-bottom:8px}.dl{display:flex;flex-wrap:wrap;align-items:center;gap:0 10px}.dl .n{flex:1;min-width:0}.dl b{font-weight:500;display:block}.dl small{font-size:12px;line-height:18px;display:block}.dl .pbar{background:var(--nav);flex:0 0 100%;margin-top:8px}
+.mk .x{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;flex:none}.mk .x:hover{background:var(--over)}.x .ic{width:15px;height:15px}
+.menu{position:absolute;width:200px;z-index:9;background:var(--raised);border-radius:9px;padding:6px}.mk .menu button{width:100%;height:36px;border-radius:7px;display:flex;gap:10px;align-items:center;padding:0 10px;white-space:nowrap}.mk .menu button:hover,.mk .menu button:focus-visible{background:var(--over);outline:0}.menu .ic{width:16px;height:16px;color:var(--dim)}.menu .rd,.menu .rd .ic{color:var(--fail)}.menu hr{border:0;height:6px;margin:0}
+.toast{position:absolute;left:50%;bottom:26px;transform:translateX(-50%);max-width:90%;background:var(--raised);border-radius:11px;min-height:44px;padding:7px 16px;display:flex;gap:14px;align-items:center;z-index:6;white-space:nowrap}.mk .toast button{padding:4px 10px;border-radius:7px;background:var(--over);font-weight:500;margin-right:-6px}
+.veil{position:absolute;inset:0;background:rgba(16,17,19,.7);z-index:7;display:grid;place-items:center}.dlg{width:430px;background:var(--card);border-radius:14px;padding:22px 24px 24px}.dlg h2{font-size:16px;font-weight:600;line-height:24px;margin-bottom:10px;overflow-wrap:anywhere}.dlg>p{color:var(--dim);margin-bottom:10px}.dlg .end{display:flex;gap:8px;justify-content:flex-end;margin-top:20px}
+.drop{display:flex;flex-direction:column;align-items:center;gap:12px;padding:26px 16px;border-radius:14px;background:var(--main)}.drop b{font-weight:500}.pl{display:block;margin:18px 0 8px;font-weight:500}.pr{display:flex;gap:8px}
+/* motion: only opacity and place, 200 in and 120 out */
+.in{animation:in var(--move) var(--ease)}.pop.in,.menu.in{animation-name:in4}.veil.in{animation-name:fade}.veil.in .dlg{animation:in var(--move) var(--ease)}.toast.in{animation-name:tin}
+@keyframes in{from{opacity:0;transform:translateY(8px)}}@keyframes in4{from{opacity:0;transform:translateY(4px)}}@keyframes fade{from{opacity:0}}@keyframes tin{from{opacity:0;transform:translate(-50%,8px)}}
+.still *,.still *::after,.still *::before{animation:none!important;transition:none!important}
+@media (prefers-reduced-motion:reduce){.mk *,.mk *::after,.mk *::before{animation:none!important;transition:none!important}}
+.app{display:grid;grid-template-columns:64px minmax(0,1fr);min-height:0}
+.desk{position:absolute;inset:0;background:#39434b;z-index:20}.note{position:absolute;right:16px;bottom:62px;width:330px;background:var(--raised);border-radius:9px;padding:14px 16px}.note small{display:block;font-size:12px;color:var(--dim)}.task{position:absolute;left:0;right:0;bottom:0;height:46px;background:#1b1c1f;display:flex;align-items:center;justify-content:flex-end;padding:0 16px}.mk .tray{width:34px;height:34px;border-radius:7px;display:grid;place-items:center}.mk .tray:hover,.mk .tray[aria-expanded=true]{background:var(--over)}
+</style></head><body><svg hidden><symbol id="back" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol><symbol id="file" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /><path d="M14 2v5a1 1 0 0 0 1 1h5" /></symbol><symbol id="trash" viewBox="0 0 24 24"><path d="M10 11v6" /><path d="M14 11v6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /><path d="M3 6h18" /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol><symbol id="upload" viewBox="0 0 24 24"><path d="M12 3v12" /><path d="m17 8-5-5-5 5" /><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /></symbol><symbol id="download" viewBox="0 0 24 24"><path d="M12 15V3" /><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m7 10 5 5 5-5" /></symbol><symbol id="search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" /><circle cx="11" cy="11" r="8" /></symbol><symbol id="check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol><symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" /></symbol><symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol><symbol id="settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /><circle cx="12" cy="12" r="3" /></symbol><symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></symbol><symbol id="users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><path d="M16 3.128a4 4 0 0 1 0 7.744" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><circle cx="9" cy="7" r="4" /></symbol><symbol id="play" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /></symbol><symbol id="undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol><symbol id="dots" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol><symbol id="house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol><symbol id="out" viewBox="0 0 24 24"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></symbol></svg><div class="hint" id="hint" role="group" aria-label="시안의 상태"></div><div id="fit"><div class="mk frame" id="fr"></div></div><script>
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const I=n=>'<svg class="ic'+(n==='dots'?' dots':'')+'" aria-hidden="true"><use href="#'+n+'"/></svg>';
+const E=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const J=(n,a,b)=>{const s=n.replace(/\.jar$/,'병').replace(/[^가-힣A-Za-z0-9]+$/,''),c=s.charCodeAt(s.length-1);return n+(c>=0xac00&&c<=0xd7a3?((c-0xac00)%28?a:b):/[lmnrLMNR013678]$/.test(s)?a:b)};
+const COL=['#f5e08e','#b9c9ff','#f3b8a5','#bfe3c6','#dcc6f2'];
+const tile=(n,i,c='')=>'<span class="tile '+c+'" aria-hidden="true" style="background:'+COL[i%5]+'">'+E([...n][0])+'</span>';
+const sw=(on,name,a,dead,why)=>'<input type="checkbox" role="switch" class="sw" aria-label="'+E(name)+'" '+a+(on?' checked':'')+(dead?' disabled':'')+(why?' title="'+E(why)+'"':'')+'>';
+const btn=(t,a,o={})=>'<button class="btn '+(o.c||'')+'" data-a="'+a+'"'+(o.k?' data-k="'+o.k+'"':'')+(o.dead?' aria-disabled="true"':'')+(o.t?' title="'+E(o.t)+'"':'')+'>'+(o.i?I(o.i):'')+t+'</button>';
+// Changes what is there into what shall be there and leaves the rest alone, so
+// that the focus, the place of a list and a motion that runs stay.
+const calm=()=>document.body.classList.contains('still')||matchMedia('(prefers-reduced-motion:reduce)').matches;
+const key=n=>n.nodeType===1?n.getAttribute('data-k')||n.id||'':'';
+const alike=(a,b)=>a.nodeName===b.nodeName&&key(a)===key(b);
+const leave=n=>{if(n.nodeType===1&&n.hasAttribute('data-out')&&!calm()){n.gone=true;n.inert=true;n.style.pointerEvents='none';n.style.animation='none';n.animate([{opacity:1},{opacity:0}],{duration:120,fill:'forwards'});setTimeout(()=>n.remove(),120)}else n.remove()};
+const morph=(a,b)=>{
+ if(a.nodeType===3){if(a.data!==b.data)a.data=b.data;return}
+ if(!a.hasAttribute('data-own')){for(const t of[...a.attributes])if(!b.hasAttribute(t.name))a.removeAttribute(t.name);for(const t of b.attributes)if(a.getAttribute(t.name)!==t.value)a.setAttribute(t.name,t.value)}
+ if(a.type==='checkbox'||a.type==='radio')a.checked=b.hasAttribute('checked');
+ kids(a,b)};
+const kids=(a,b)=>{let at=a.firstChild;for(const n of[...b.childNodes]){while(at&&at.gone)at=at.nextSibling;
+ let o=null;for(let x=at;x;x=x.nextSibling)if(!x.gone&&alike(x,n)){o=x;break}
+ if(o&&(key(n)||o===at)){if(o!==at)a.insertBefore(o,at);else at=at.nextSibling;morph(o,n)}else a.insertBefore(n,at)}
+ while(at){const x=at;at=at.nextSibling;if(!x.gone)leave(x)}};
+const put=(el,html)=>{const t=document.createElement('template');t.innerHTML=html;kids(el,t.content)};
+// The mark under what is chosen glides to its new place.
+const marks=r=>$$('[data-mark]',r).forEach(m=>{const on=$('[aria-selected=true],[aria-checked=true]',m.parentNode);if(!on){m.style.opacity=0;return}const first=!m.style.width;if(first)m.style.transition='none';m.style.opacity=1;m.style.width=on.offsetWidth+'px';m.style.height=on.offsetHeight+'px';m.style.transform='translate('+on.offsetLeft+'px,'+on.offsetTop+'px)';if(first){m.offsetWidth;m.style.transition=''}});
+const MARK='<i class="sel" data-mark data-own aria-hidden="true"></i>';
+const tabs=(name,l,now)=>'<div class="tl" role="tablist" aria-label="'+name+'">'+MARK+l.map(([k,t,n])=>'<button role="tab" data-k="t-'+k+'" data-a="tab:'+k+'" aria-selected="'+(k===now)+'" tabindex="'+(k===now?0:-1)+'">'+t+(n==null?'':'<em class="num">'+n+'</em>')+'</button>').join('')+'</div>';
+const seg=(name,a,l,now)=>'<div class="seg" role="radiogroup" aria-label="'+name+'">'+MARK+l.map(([k,t])=>'<button role="radio" data-k="g-'+k+'" data-a="'+a+':'+k+'" aria-checked="'+(k===now)+'" tabindex="'+(k===now?0:-1)+'">'+t+'</button>').join('')+'</div>';
+const CAPS='<button data-a="min" aria-label="최소화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10"/></svg></button><button data-a="max" aria-label="최대화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5h9v9h-9z"/></svg></button><button class="cl" data-a="close" aria-label="닫기"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button>';
+// The frame is never smaller than the window may be; where there is less room it is drawn smaller.
+let zoom=1;const fit=()=>{const w=document.documentElement.clientWidth,f=$('#fr');zoom=Math.min(1,w/940);f.style.zoom=zoom;f.style.width=Math.max(940,w)+'px';f.style.height=(innerWidth>=1100?720:600)+'px';marks(f)};
+// Windows, menus and the list of downloads: Esc closes the uppermost and the focus goes back.
+let over={},back={};
+const show=(k,v)=>{if(!over[k])back[k]=document.activeElement;over[k]=v;draw();const el=$('[data-k="'+k+'"]');const f=el&&($('[data-first]',el)||$('button,input',el));if(f)f.focus({preventScroll:true})};
+const hide=k=>{if(!over[k])return false;delete over[k];draw();const b=back[k];if(b&&b.isConnected&&!b.closest('[inert]'))b.focus({preventScroll:true});return true};
+let tt;const toast=(t,undo)=>{over.toast={t,undo,n:Date.now()};draw();clearTimeout(tt);tt=setTimeout(()=>{delete over.toast;draw()},6000)};
+const ask=(t,p,ok,go,o={})=>show('dlg',{t,p,ok,go,...o});
+const menu=(e,items)=>{const b=e.closest('button')||e,f=$('#fr').getBoundingClientRect(),r=b.getBoundingClientRect(),h=items.reduce((s,x)=>s+(x?36:6),12),x=(r.right-f.left)/zoom-200;let y=(r.bottom-f.top)/zoom+4;if(y+h>$('#fr').clientHeight-8)y=(r.top-f.top)/zoom-4-h;show('menu',{items,x,y})};
+const overs=()=>(over.menu?'<div class="menu in" data-out data-k="menu" role="menu" style="left:'+over.menu.x+'px;top:'+over.menu.y+'px">'+over.menu.items.map((x,i)=>x?'<button role="menuitem" data-a="item:'+i+'" class="'+(x[3]||'')+'">'+I(x[1])+x[0]+'</button>':'<hr>').join('')+'</div>':'')
++(over.dlg?'<div class="veil in" data-out data-k="dlg" data-a="veil"><div class="dlg" role="dialog" aria-modal="true" aria-label="'+E(over.dlg.t)+'"><h2>'+E(over.dlg.t)+'</h2>'+(over.dlg.p?'<p>'+over.dlg.p+'</p>':'')+(over.dlg.body?over.dlg.body():'')+'<div class="end"><button class="btn" data-a="no"'+(over.dlg.body?'':' data-first')+'>'+(over.dlg.no||'취소')+'</button>'+(over.dlg.ok?btn(over.dlg.ok,'yes',{c:'main',dead:over.dlg.dead}):'')+'</div></div></div>':'')
++(over.toast?'<div class="toast in" data-out data-k="toast'+over.toast.n+'" role="status"><span class="cut">'+E(over.toast.t)+'</span>'+(over.toast.undo?'<button data-a="undo">되돌리기</button>':'')+'</div>':'');
+const BASE={veil:(v,e)=>{if(e.target.dataset.a==='veil')hide('dlg')},no:()=>hide('dlg'),yes:()=>{const d=over.dlg;if(d.go()!==false&&over.dlg===d)hide('dlg')},undo:()=>{const u=over.toast.undo;delete over.toast;u();draw()},item:i=>{const x=over.menu.items[i];hide('menu');x[2]()}};
+const listen=A=>{const fr=$('#fr');
+ document.addEventListener('click',e=>{const el=e.target.closest('[data-a]');
+  if(over.menu&&!e.target.closest('.menu')&&!(el&&el.getAttribute('aria-expanded')==='true')){delete over.menu;draw()}
+  if(over.pop&&!e.target.closest('.pop')&&!(el&&el.dataset.a==='pop')){delete over.pop;draw()}
+  if(!el||!fr.contains(el)||el.getAttribute('aria-disabled')==='true'||el.matches('input:not([type=checkbox]),select'))return;const[a,...v]=el.dataset.a.split(':');(A[a]||BASE[a]||(()=>{}))(v.join(':'),e,el)});
+ document.addEventListener('contextmenu',e=>{const m=e.target.closest('.cr')?.querySelector('[data-a^="more"]');if(m){e.preventDefault();m.click()}});
+ document.addEventListener('input',e=>{const el=e.target;if(el.dataset.i){const[a,...v]=el.dataset.i.split(':');A[a](el.value,v.join(':'),el)}});
+ document.addEventListener('keydown',e=>{const el=e.target;
+  if(e.key==='Escape'){if(hide('menu')||hide('dlg')||hide('pop'))e.preventDefault();else if(A.esc)A.esc();return}
+  const g=el.closest('[role=tablist],[role=radiogroup],[role=menu],.rail');if(!g||!fr.contains(g))return;
+  const l=$$('button',g),i=l.indexOf(el),n={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key];let to=n?l[(i+n+l.length)%l.length]:e.key==='Home'?l[0]:e.key==='End'?l[l.length-1]:null;
+  if(!to)return;e.preventDefault();to.focus();to.scrollIntoView({block:'nearest'});if(g.matches('[role=tablist],[role=radiogroup]'))to.click()})};
+// #state,40,still : a state, a number of servers, and nothing that moves (for pictures)
+const HASH=location.hash.slice(1).split(',');if(HASH.includes('still'))document.body.classList.add('still');
+const hints=(groups,isOn,go)=>{const h=$('#hint');put(h,groups.map(([t,l])=>'<div data-k="'+t+'"><span>'+t+'</span>'+l.map(([k,n])=>'<button data-h="'+k+'" aria-pressed="'+isOn(k)+'">'+n+'</button>').join('')+'</div>').join(''));if(!h.on){h.on=1;h.addEventListener('click',e=>{const b=e.target.closest('[data-h]');if(b)go(b.dataset.h)})}};
+// n name, k kind, i colour, st on|off|starting, p in game, m most; content: [name, version, from, MB, choice: 0 must, 1 on, 2 off]
+const lab=()=>({n:'모드 실험실',k:'Fabric 26.4.1',i:1,st:'on',p:3,m:20,got:1,white:1,web:0,fresh:0,fail:'',use:1,mem:6,jvm:'-XX:+UseZGC',dir:'lab',
+ mod:[['겨울도우미.jar','1.2','서버 주인이 보냄',2,0],['Fabric API','0.141.0','Modrinth',2,0],['Create','6.2.1','Modrinth',18,0],['Simple Voice Chat','2.6.6','Modrinth',4,0],['Sodium','0.8.2','Modrinth',1,0],['Mod Menu','15.0.0','Modrinth',1,1]],
+ pack:[['Fresh Animations','1.10','Modrinth',142,1]],shader:[['Complementary','5.5','Modrinth',14,2]],
+ my:{mod:[{n:'미니맵.jar',v:'25.2',on:1},{n:'인벤토리 정리.jar',v:'2.1',on:1},{n:'AppleSkin',v:'3.0.6',s:'M',on:0},{n:'옛날 지도.jar',v:'1.4',on:0,bad:'Forge용이라 쓸 수 없습니다'},{n:'Sodium',v:'0.8.0',s:'M',on:0,bad:'서버에 이미 있습니다'}],pack:[],shader:[]}});
+const oak=()=>({n:'참나무 마을',k:'Paper 26.4.1',i:0,st:'off',p:0,m:20,got:1,white:1,web:0,fresh:0,fail:'',use:1,mem:4,jvm:'',dir:'oak',mod:[],pack:[['마을 간판','1.2','서버 주인이 보냄',3,0]],shader:[],my:{mod:[],pack:[],shader:[]}});
+const K={mod:'모드',pack:'리소스팩',shader:'셰이더'},BASEMB=428;
+const FIND={mod:[['Xaero’s Minimap','xaero96','화면 구석에 지도를 보여줍니다',['지도','편의'],'1.2억','3일 전'],['Sodium','jellysquid3','화면이 더 부드러워집니다',['최적화'],'9,800만','1주 전'],['AppleSkin','squeek502','음식이 채워 주는 양을 보여줍니다',['음식','편의'],'7,400만','2주 전'],['Mouse Tweaks','YaLTeR','인벤토리를 더 편하게 옮깁니다',['편의'],'6,100만','1개월 전']],
+pack:[['Faithful 32x','FaithfulTeam','기본 그림을 더 또렷하게 합니다',['현실적'],'1,900만','3주 전']],shader:[['BSL Shaders','CaptTatsu','빛과 그림자를 부드럽게 합니다',['현실적'],'4,200만','1개월 전']]};
+let S,cur,last,page,tab,find,src,NET,G,HS='ready',N='2',q='',only='all',timers=[];
+const after=(ms,f)=>timers.push(setTimeout(f,ms));
+const some=(n)=>{const a=lab(),b=oak();if(n==='0')return[];if(n==='1')return[a];
+ if(n==='long'){a.n='우리 동네 친구들이 주말마다 모여서 천천히 짓는 아주 커다란 모드 실험실 서버';b.n='참나무마을참나무마을참나무마을참나무마을참나무마을참나무마을';a.mod[1][0]='Fabric API and a very long name of a mod that nobody has ever seen in one line of any list before';a.my.mod[0].n='친구가 카카오톡으로 보내 준 아주 긴 이름의 미니맵 모드 최종 진짜최종 수정본 (3).jar';return[a,b]}
+ if(n==='40'){const w=['생존','건축','겨울 서버','하늘섬','미니게임','마을','탐험','모드 연습'],k=['Paper 26.4.1','Fabric 26.4.1','NeoForge 1.21.1','Paper 1.20.1'];return[a,b,...Array.from({length:38},(_,i)=>({...oak(),n:w[i%8]+' '+(1+(i/8|0))+'기',k:k[i%4],i:(i+2)%5,st:i%5===1?'on':i===7?'starting':'off',p:i%5===1?1+i%7:0,got:i%3?1:0,dir:'s'+i}))]}return[a,b]};
+const X=()=>S[cur],own=s=>[...s.mod,...s.pack,...s.shader],MINE=s=>s.use&&Object.values(s.my).some(l=>l.some(x=>x.on));
+const all=s=>own(s).filter(x=>x[4]!==2),mb=s=>BASEMB+all(s).reduce((a,x)=>a+x[3],0);
+const L=(h,r='',b='')=>({h,r,b}),B=t=>'<b class="cut">'+t+'</b>',D=t=>'<b class="cut">'+t+'</b>',SPIN='<i class="spin" aria-hidden="true"></i>';
+// What blocks first: it alone stands in the line, and the main button says what comes next.
+const plan=s=>{const i=S.indexOf(s),j=G.job,me=j&&j.i===i,cnt='<span class="num" style="display:inline-flex;gap:8px;align-items:center">'+I('users')+s.p+' / '+s.m+'</span>',calm={h:s.st==='on'?cnt:D(s.st==='starting'?'서버가 켜지는 중입니다':'서버가 꺼져 있습니다'),r:E(s.k),b:''};
+ const dead={b:'플레이',dead:1};
+ if(G.play===i)return{b:'게임 중',stat:1,l:calm};
+ if(me&&j.step==='down')return{b:'받는 중',stat:1,l:{h:'<span class="pbar" role="progressbar" aria-label="받는 중" aria-valuenow="'+Math.round(j.mb/j.all*100)+'"><i style="width:'+j.mb/j.all*100+'%"></i></span><span class="num">'+Math.round(j.mb)+' / '+j.all+' MB</span>',r:j.left||'',b:btn('취소','stop',{c:'sm'})}};
+ if(me&&j.step==='check')return{b:'확인하는 중',stat:1,l:{h:SPIN+D('바뀐 파일이 있는지 확인하는 중'),b:btn('취소','stop',{c:'sm'})}};
+ if(me)return{b:'켜는 중',stat:1,l:{h:SPIN+D((s.k.startsWith('Paper')?'마인크래프트':E(s.k.split(' ')[0]))+' 준비하는 중'),b:btn('취소','stop',{c:'sm'})}};
+ if(G.old)return{...dead,l:{h:D(G.old===2?'새 버전을 받는 중':'런처를 업데이트해야 합니다'),b:G.old===2?SPIN+'<span></span>':btn('업데이트','update',{c:'sm main'})}};
+ if(NET==='refused')return{...dead,l:{h:D('이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요'),b:btn('링크로 추가','add',{c:'sm main'})}};
+ if(NET==='away')return{...dead,l:{h:D('서버 주인의 PC에 연결할 수 없습니다'),b:btn('다시 시도','again',{c:'sm main'})}};
+ if(NET==='try')return{...dead,l:{h:SPIN+D('연결하는 중')}};
+ if(G.login==='wait')return{b:'로그인 중',stat:1,l:{h:SPIN+D('브라우저에서 로그인하세요'),b:btn('다시 열기','login',{c:'sm'})+btn('취소','nologin',{c:'sm'})}};
+ if(G.login!=='in')return{b:'로그인',act:'login',l:{h:(G.login==='failed'?'<i class="dot fail"></i>':'')+D(G.login==='failed'?'로그인하지 못했습니다':'마이크로소프트 계정으로 로그인하세요')}};
+ if(!s.white)return{...dead,l:{h:D('아직 화이트리스트에 없습니다. 서버 주인에게 닉네임을 알려 주세요'),b:btn('닉네임 복사','nick',{c:'sm main'})}};
+ if(s.web===3)return{...dead,l:{h:D('BossArena-26.4.1-3.2.jar'),r:'방금 받음',b:btn('넣기','webput',{c:'sm main',i:'plus'})}};
+ if(s.web)return{...dead,l:{h:s.web===2?SPIN+D('BossArena를 기다리는 중'):D('BossArena는 웹 페이지에서 받아야 합니다'),b:btn('CurseForge 열기','web',{c:s.web===2?'sm':'sm main',i:'globe'})}};
+ const later=s.st!=='on'||G.play>=0;
+ if(j&&(!s.got||s.fresh))return{b:'받는 중',stat:1,l:{h:D('‘'+E(S[j.i].n)+'’ 받는 중')}};
+ const get={b:later?'미리 받기':'받고 플레이',act:'get'};
+ if(s.fail==='broken')return{...get,l:{h:'<i class="dot fail"></i>'+D('받다가 끊겼습니다'),r:'228 / '+mb(s)+' MB'}};
+ if(s.fail==='disk')return{...get,l:{h:'<i class="dot fail"></i>'+D('디스크 공간이 1.2 GB 모자랍니다')}};
+ const sent=own(s).filter(x=>x[2]==='서버 주인이 보냄').length;
+ if(!s.got)return{...get,l:{h:D('처음 받는 서버입니다'),r:(sent?sent+'개는 서버 주인이 보냄, ':'')+'모두 '+mb(s)+' MB'}};
+ if(s.fresh)return{...get,l:{h:D('새 모드 1개'),r:'서버 주인이 보냄, 3 MB'}};
+ if(G.play>=0)return{b:'게임 중',stat:1,l:{h:D('‘'+E(S[G.play].n)+'’에서 게임 중')}};
+ if(j)return{b:'받는 중',stat:1,l:{h:D('‘'+E(S[j.i].n)+'’ 받는 중')}};
+ if(s.st!=='on')return{...dead,l:calm};
+ if(s.fail==='crash')return{b:'플레이',act:'play',ok:1,l:{h:'<i class="dot fail"></i>'+D('게임이 오류로 끝났습니다'),b:(MINE(s)?btn('내 모드 끄고 플레이','nomine',{c:'sm'}):'')+btn('기록 복사','logcopy',{c:'sm'})+btn('기록 보기','log',{c:'sm'})}};
+ return{b:'플레이',act:'play',ok:1,l:calm}};
+const state=s=>NET==='try'?['no','연결하는 중']:NET!=='ok'?['no','연결 안 됨']:s.st==='on'?['run','켜짐']:s.st==='starting'?['wait','켜는 중']:['','꺼짐'];
+const rail=()=>{const pct=G.job&&G.job.step==='down'?Math.round(G.job.mb/G.job.all*100):-1,one=page==='srv'?'s'+cur:page,t=k=>' tabindex="'+(k===one?0:-1)+'"',fail=S.some(s=>s.fail==='broken'||s.fail==='disk');
+ return'<button class="rb'+(page==='home'?' sel':'')+'" data-k="home" data-a="home" title="홈" aria-label="홈"'+t('home')+'>'+I('house')+'</button><div class="tiles" data-k="tiles"><i class="now" data-own data-now></i>'+S.map((s,i)=>{const[d,w]=state(s);return'<button class="srv" data-k="s'+i+'" data-a="open:'+i+'"'+t('s'+i)+' title="'+E(s.n)+', '+w+'" aria-label="'+E(s.n)+', '+w+'"'+(page==='srv'&&i===cur?' aria-current="page"':'')+' style="background:'+COL[s.i]+'">'+E([...s.n][0])+(d==='no'?'':'<i class="dot '+d+'"></i>')+'</button>'}).join('')+'</div><button class="rb" data-k="add" data-a="add" title="링크로 추가" aria-label="링크로 추가" tabindex="-1">'+I('plus')+'</button><span class="grow"></span><button class="rb'+(over.pop?' sel':'')+'" data-k="pop" data-a="pop" title="다운로드" aria-expanded="'+!!over.pop+'" aria-label="다운로드'+(pct>=0?', 받는 중 '+pct+'%':fail?', 받지 못함':'')+'" tabindex="-1">'+(pct>=0?'<svg class="ring" viewBox="0 0 34 34" aria-hidden="true"><circle class="t" cx="17" cy="17" r="15.75"/><circle class="p" cx="17" cy="17" r="15.75" pathLength="100" stroke-dasharray="'+pct+' 100"/></svg>':fail?'<i class="nd fail"></i>':'')+I('download')+'</button><button class="rb'+(page==='app'?' sel':'')+'" data-k="app" data-a="app" title="설정" aria-label="설정"'+t('app')+'>'+I('settings')+'</button>'};
+const home=()=>{const big=S.length>=8,l=S.filter(s=>(only==='all'||(NET==='ok'&&s.st==='on'))&&(!q||(s.n+' '+s.k).toLowerCase().includes(q.toLowerCase())));
+ if(!S.length)return'<div class="empty in" data-k="none"><b>아직 서버가 없습니다</b>'+btn('링크로 추가','add',{c:'main',i:'plus'})+'</div>';
+ return'<div class="head" data-k="hh"><div class="ttl"><h1>서버</h1><span class="chip">'+S.length+'개'+(NET==='ok'?', 켜짐 '+S.filter(s=>s.st==='on').length:'')+'</span></div></div><div class="pg in" data-k="home">'+(big?'<div class="top"><div class="q">'+I('search')+'<input class="field" data-i="q" value="'+E(q)+'" placeholder="이름, 종류, 버전으로 찾기" aria-label="서버 찾기"></div>'+seg('보기','only',[['all','전체'],['on','켜짐']],only)+'</div>':'')
+ +(l.length?'<div class="card list"><div class="sc">'+l.map(s=>{const i=S.indexOf(s),p=plan(s),[d,w]=state(s);return'<div class="cr hr" data-k="h'+i+'">'+tile(s.n,s.i)+'<div class="n"><button class="op" data-a="open:'+i+'" title="'+E(s.n)+'"><b>'+E(s.n)+'</b><small>'+E(s.k)+'</small></button></div><span class="st a"><i class="dot '+d+'"></i>'+w+'</span><span class="st b num">'+(NET==='ok'&&s.st==='on'?I('users')+s.p+' / '+s.m:'')+'</span>'+(p.ok&&s.fail!=='crash'?'<button class="btn sm'+(i===last?' main':'')+'" data-k="b" data-a="playat:'+i+'" aria-label="'+E(s.n)+' 플레이">플레이</button>':'<button class="btn sm" data-k="b" data-a="open:'+i+'" aria-label="'+E(s.n)+' 열기">'+(p.stat&&(G.play===i||G.job&&G.job.i===i)?p.b:'열기')+'</button>')+'</div>'}).join('')+'</div></div>':'<p class="none">맞는 서버가 없습니다</p>')+'</div>'};
+const row=(x,i,s)=>'<div class="cr'+(x[4]===2?' off':'')+'" data-k="r'+E(x[0])+'">'+tile(x[0],i)+'<div class="n" title="'+E(x[0])+'"><b>'+E(x[0])+'</b><small'+(x[5]?' class="wa"':'')+'>'+(x[5]?x[5]:x[1]+', '+x[2])+'</small></div>'+(x[6]?'<span class="bdg">새 모드</span>':'')+(x[4]?sw(x[4]===1,x[0]+' 켜기','data-a="opt:'+i+'"'):'')+'<span class="gap"></span></div>';
+const mine=(x,i,s)=>'<div class="cr'+(x.on&&s.use&&!x.bad?'':' off')+'" data-k="m'+E(x.n)+'">'+tile(x.n,i+2)+'<div class="n" title="'+E(x.n)+'"><b>'+E(x.n)+'</b><small'+(x.bad?' class="wa"':'')+'>'+(x.bad||x.v+(x.s?', Modrinth':', 직접 넣음'))+'</small></div>'+sw(x.on&&!x.bad,x.n+' 켜기','data-a="mine:'+i+'"',x.bad||!s.use,x.bad)+'<button class="ib" data-a="more:'+i+'" aria-label="'+E(x.n)+' 메뉴" aria-expanded="false">'+I('dots')+'</button></div>';
+const list=s=>{const l=s[tab],m=s.my[tab];return l.length||m.length?'<div class="card list in" data-k="l-'+tab+cur+'"><div class="sc" tabindex="-1">'+(l.length?'<div class="grp">서버</div>'+l.map((x,i)=>row(x,i,s)).join(''):'')+(m.length?'<div class="grp" style="min-height:32px"><span style="flex:1">내가 넣은 것</span>'+sw(s.use,'내가 넣은 것 모두 켜기','data-a="use"')+'<span class="gap" style="width:30px"></span></div>'+m.map((x,i)=>mine(x,i,s)).join(''):'')+'</div></div>':'<p class="none in" data-k="l-'+tab+cur+'">'+J(K[tab],'이','가')+' 없습니다</p>'};
+const setTab=s=>{const busy=G.play===cur||G.job&&G.job.i===cur,why=G.play===cur?'게임이 끝난 뒤 할 수 있습니다':'받은 뒤 할 수 있습니다';return'<div class="sc in" style="margin-right:-18px;padding-right:4px" data-k="set'+cur+'"><div class="card set"><div class="row"><div class="n"><b>메모리</b><small>추천 6 GB</small></div><span class="rng"><input type="range" min="2" max="12" value="'+s.mem+'" data-i="mem" aria-label="메모리" aria-valuetext="'+s.mem+' GB" style="--p:'+(s.mem-2)*10+'%"><output class="num">'+s.mem+' GB</output></span></div><div class="row"><div class="n"><b>JVM 옵션</b></div><div class="f"><input class="field mono" data-i="jvm" value="'+E(s.jvm)+'" aria-label="JVM 옵션"></div></div><div class="row"><div class="n"><b>게임 폴더</b><small class="mono" style="font-size:12px">%LOCALAPPDATA%\\oli-launcher\\games\\'+s.dir+'</small></div>'+btn('열기','nop')+'<span style="margin-left:-16px">'+btn('바꾸기','nop',{dead:busy,t:busy?why:''})+'</span></div><div class="row"><div class="n"><b>서버 빼기</b></div>'+btn('서버 빼기','out',{dead:busy,t:busy?why:''})+'</div></div></div>'};
+const finder=s=>{const r=FIND[tab].filter(x=>!q||x[0].toLowerCase().includes(q.toLowerCase())),has=n=>s[tab].some(x=>x[0]===n)||s.my[tab].some(x=>x.n===n);return'<div class="pg in" data-k="find'+tab+'"><div class="fh"><button class="bk" data-a="back">'+I('back')+K[tab]+' 찾기</button><span class="dim num">'+(src==='m'?r.length+'개':'')+'</span>'+seg('찾을 곳','src',[['m','Modrinth'],['c','CurseForge']],src)+'</div>'
+ +(src==='c'?'<div class="card key in" data-k="cf"><b>CurseForge는 웹 페이지에서 받습니다</b>'+btn('CurseForge 열기','nop',{i:'globe'})+'</div>':'<div class="top" data-k="ft"><div class="q">'+I('search')+'<input class="field" data-i="q" data-first value="'+E(q)+'" placeholder="'+K[tab]+' 이름으로 찾기" aria-label="'+K[tab]+' 찾기"></div><select class="field" aria-label="정렬"><option>관련도순</option><option>다운로드순</option><option>최근 수정순</option></select></div>'
+ +(r.length?'<div class="rs sc" data-k="rs">'+r.map((x,i)=>'<div class="card rc" data-k="'+x[0]+'">'+tile(x[0],i+1,'b')+'<div class="n"><h3>'+x[0]+'<small>'+x[1]+'</small></h3><p>'+x[2]+'</p><div class="tags">'+x[3].map(t=>'<i>'+t+'</i>').join('')+'</div></div><div class="sd"><small class="num">받은 횟수 '+x[4]+'<br>'+x[5]+' 수정</small>'+(has(x[0])?'<span class="btn sm quiet" data-k="had">'+I('check')+'넣음</span>':btn('넣기','putin:'+x[0],{c:'sm',i:'plus'}))+'</div></div>').join('')+'</div>':'<p class="none">맞는 것이 없습니다</p>'))+'</div>'};
+const server=()=>{const s=X(),p=plan(s),[d,w]=state(s);return'<div class="head" data-k="hs"><div class="ttl"><h1 class="cut" title="'+E(s.n)+'">'+E(s.n)+'</h1><span class="chip">'+(d==='no'?'':'<i class="dot '+d+'"></i>')+w+'</span></div><button class="btn go'+(p.stat?' stat':p.dead?'':' main')+'" id="go" data-a="go"'+(p.stat||p.dead?' aria-disabled="true"':'')+'>'+p.b+'</button></div>'
+ +(find?finder(s):'<div class="pg in" data-k="p'+cur+'"><div class="card line" data-k="line"><div class="w" role="status">'+p.l.h+'</div>'+(p.l.r?'<span class="r dim num">'+p.l.r+'</span>':'')+(p.l.b||'')+'</div><div class="tabs">'+tabs('콘텐츠와 설정',[...Object.keys(K).map(k=>[k,K[k],s[k].length+s.my[k].length]),['set','설정']],tab)+(tab==='set'?'':'<div class="ab">'+btn('파일 넣기','file',{i:'upload',k:'up'})+btn(K[tab]+' 찾기','find',{i:'search',k:'fi'})+'</div>')+'</div>'+(tab==='set'?setTab(s):list(s))+'</div>')};
+const appSet=()=>'<div class="head" data-k="ha"><div class="ttl"><h1>설정</h1></div></div><div class="pg in" data-k="app" style="gap:14px"><div class="card set"><div class="row"><div class="n"><b>계정</b><small>'+(G.login==='in'?'oli_friend':G.login==='wait'?'브라우저에서 로그인하세요':'로그인하지 않음')+'</small></div>'+(G.login==='in'?btn('로그아웃','logout',{dead:G.play>=0,t:G.play>=0?'게임이 끝난 뒤 할 수 있습니다':''}):G.login==='wait'?btn('취소','nologin'):btn('로그인','login',{c:'main'}))+'</div></div><div class="card set"><div class="row"><div class="n"><b>버전 0.3.0</b><small>'+(G.old?'새 버전 0.4.0이 나왔습니다':'가장 새 버전입니다')+'</small></div>'+(G.old?btn('업데이트','update',{c:G.login==='in'?'main':''}):btn('지금 확인','nop'))+'</div></div><p class="dim" style="font-size:12px;padding:0 18px">마인크래프트의 공식 제품이 아닙니다</p></div>';
+const pop=()=>{if(!over.pop)return'';const j=G.job&&G.job.step==='down'?G.job:null,f=S.filter(s=>s.fail==='broken'||s.fail==='disk');return'<div class="pop in" data-out data-k="popw" role="dialog" aria-label="다운로드"><h2>다운로드</h2>'+(j?'<div class="dl"><div class="n"><b class="cut">'+E(S[j.i].n)+'</b><small class="num">받는 중, '+Math.round(j.mb)+' / '+j.all+' MB</small></div><button class="x" data-a="stop" title="취소" aria-label="'+E(S[j.i].n)+' 받기 취소">'+I('x')+'</button><span class="pbar"><i style="width:'+j.mb/j.all*100+'%"></i></span></div>':f.map(s=>'<div class="dl"><div class="n"><b class="cut">'+E(s.n)+'</b><small style="color:var(--fail)">'+(s.fail==='disk'?'디스크 공간이 모자랍니다':'받다가 끊겼습니다')+'</small></div></div>').join('')||'<div class="dim">받는 것이 없습니다</div>')+'</div>'};
+const desk=()=>G.gone?'<div class="desk" data-k="desk">'+(G.gone==='play'&&!over.menu?'<div class="note in"><b>게임하는 동안 런처가 알림 영역에 남습니다</b><small>oli launcher</small></div>':'')+'<div class="task"><button class="tray" data-a="tray" title="oli launcher" aria-label="oli launcher" aria-expanded="'+!!over.menu+'">'+I('play')+'</button></div></div>':'';
+const draw=()=>{const f=$('#fr'),shut=!!(over.dlg||G.gone);put(f,'<div class="tb" data-k="tb"'+(shut?' inert':'')+'><span>oli launcher</span>'+CAPS+'</div><div class="app" data-k="app0"'+(shut?' inert':'')+'><nav class="rail" aria-label="서버">'+rail()+'</nav><main>'+(page==='home'?home():page==='app'?appSet():server())+pop()+'</main></div>'+desk()+'<div style="position:absolute;inset:0;z-index:30;pointer-events:none" data-k="ov"><div style="pointer-events:auto">'+overs()+'</div></div>');
+ marks(f);const n=$('[data-now]',f),t=page==='srv'&&$('.srv[aria-current]',f);n.style.opacity=t?1:0;if(t)n.style.transform='translateY('+(t.offsetTop+9)+'px)';
+ hints(GROUPS,k=>k[0]==='#'?k.slice(1)===N:k===HS,go)};
+const GROUPS=[['화면',[['home','홈'],['ready','서버'],['find','모드 찾기'],['set','서버의 설정 탭'],['app','설정']]],['로그인',[['login','로그인 전'],['browser','브라우저에서 로그인하는 중'],['loginfail','로그인 못 함']]],['받기',[['first','처음 받을 때'],['down','받는 중'],['broken','받다가 끊김'],['disk','디스크 부족'],['web','웹에서 받을 파일'],['new','새 모드가 왔을 때']]],['게임',[['check','확인하는 중'],['start','켜는 중'],['play','게임 중'],['tray','게임 중에 창을 닫음'],['crash','게임 오류']]],['막힐 때',[['off','서버 꺼짐'],['early','꺼진 서버 미리 받기'],['starting','서버 켜는 중'],['away','서버 주인의 PC에 연결 안 됨'],['link','링크가 바뀜'],['white','화이트리스트에 없음'],['update','업데이트 필요']]],['서버',[['#1','1개'],['#2','2개'],['#40','40개'],['#long','긴 이름'],['#0','없음']]]];
+const go=k=>{timers.forEach(clearTimeout);timers=[];over={};if(k[0]==='#'){N=k.slice(1);if(HS!=='home'&&HS!=='ready'&&N!=='long'&&N!=='1')HS=N==='2'?'ready':'home';if(N==='40'||N==='0')HS='home'}else HS=k;if(N==='0'&&HS!=='home'&&HS!=='app')N='2';
+ S=some(N);cur=last=0;page=HS==='home'||HS==='app'?HS:'srv';tab=HS==='set'?'set':'mod';find=HS==='find';src='m';q='';only='all';NET='ok';G={login:'in',play:-1,job:null,old:0,gone:''};const s=S[0];
+ if(s)({login:()=>{G.login='out';s.got=0},browser:()=>{G.login='wait';s.got=0},loginfail:()=>{G.login='failed';s.got=0},first:()=>s.got=0,down:()=>{s.got=0;G.job={i:0,step:'down',mb:228,all:mb(s),left:'2분 남음'}},broken:()=>{s.got=0;s.fail='broken'},disk:()=>{s.got=0;s.fail='disk'},web:()=>{s.got=0;s.web=1;s.mod.unshift(['BossArena','3.2','CurseForge',3,0,'직접 받아야 합니다'])},new:()=>{s.fresh=1;s.mod.unshift(['눈싸움.jar','1.0','서버 주인이 보냄',3,0,'',1])},check:()=>G.job={i:0,step:'check'},start:()=>G.job={i:0,step:'start'},play:()=>G.play=0,tray:()=>{G.play=0;G.gone='play'},crash:()=>s.fail='crash',off:()=>{s.st='off';s.p=0},early:()=>{s.st='off';s.got=0},starting:()=>s.st='starting',away:()=>NET='away',link:()=>NET='refused',white:()=>{s.white=0;s.got=0},update:()=>G.old=1})[HS]?.();if(s&&!s.got)s.my={mod:[],pack:[],shader:[]};
+ draw()};
+let armed=0;// A press that turns the button into [받고 플레이] is not yet a yes to it.
+const step=(i,what,ms,f)=>{G.job={i,step:what};draw();after(ms,f)};
+const fetchAll=i=>{const s=S[i],a=s.got?3:mb(s),from=s.fail==='broken'?228:0;s.fail='';G.job={i,step:'down',mb:from,all:a,left:''};draw();const t=()=>{const j=G.job;if(!j||j.i!==i)return;j.mb=Math.min(a,j.mb+a/24);j.left=a>50?(j.mb<a*.6?'1분 남음':'곧 끝남'):'';if(j.mb<a){draw();after(200,t)}else{s.got=1;s.fresh=0;s.mod.forEach(x=>x[6]=0);if(s.st==='on'&&G.play<0)step(i,'start',2200,()=>{G.job=null;G.play=i;draw()});else{G.job=null;draw()}}};after(200,t)};
+const play=i=>{S[i].fail='';last=i;step(i,'check',900,()=>step(i,'start',2200,()=>{G.job=null;G.play=i;draw()}))};
+const open=i=>{cur=i;page='srv';find=false;q='';if(tab==='set')tab='mod';if(tab!=='set'&&!X()[tab].length&&!X().my[tab].length)tab=Object.keys(K).find(k=>X()[k].length)||'mod';const inMain=document.activeElement?.closest('main');draw();if(inMain)$('#go').focus({preventScroll:true})};
+const saved=()=>{if(G.play===cur)toast('다음 플레이부터 적용됩니다')};
+const login=()=>{G.login='wait';draw();after(2200,()=>{if(G.login==='wait'){G.login='in';armed=Date.now()+500;draw();toast('oli_friend(으)로 로그인했습니다'.replace('(으)',''))}})};
+const addBody=()=>'<input class="field mono'+(over.dlg.bad?' bad':'')+'" data-first data-i="link" placeholder="초대 링크" aria-label="초대 링크">'+(over.dlg.bad?'<span class="err" role="alert">초대 링크가 아닙니다</span>':'');
+const added=n=>{const s={n:n,v:'1.0',on:1};X().my[tab].push(s);draw();toast(J(n,'을','를')+' 넣었습니다',()=>X().my[tab].splice(X().my[tab].indexOf(s),1))};
+listen({go:(v,e)=>{const p=plan(X());if(Date.now()<armed||e.detail>1)return;if(p.act==='login')login();else if(p.act==='get')fetchAll(cur);else if(p.act==='play')play(cur)},
+ home:()=>{page='home';q='';draw()},app:()=>{page='app';draw()},open:v=>open(+v),playat:v=>{open(+v);play(+v)},pop:()=>over.pop?hide('pop'):show('pop',1),
+ login,nologin:()=>{G.login='out';draw()},logout:()=>{G.login='out';draw()},stop:()=>{G.job=null;draw()},
+ again:()=>{NET='try';draw();after(1300,()=>{NET='ok';draw()})},update:()=>{G.old=2;draw();after(2000,()=>{G.old=0;draw()})},
+ nick:()=>toast('닉네임을 복사했습니다'),web:()=>{X().web=2;draw();after(1800,()=>{X().web=3;draw()})},webput:()=>{X().web=0;X().mod[0][5]='';armed=Date.now()+500;draw()},
+ nomine:()=>{X().use=0;play(cur)},logcopy:()=>toast('기록을 복사했습니다'),log:()=>show('dlg',{t:'게임 기록',no:'닫기',body:()=>'<div class="mono" style="background:var(--main);border-radius:9px;padding:12px 14px;font-size:12px;line-height:20px;overflow-wrap:anywhere"><span class="dim">20:14:07</span> Loading 9 mods<br><span class="dim">20:14:12</span> <span style="color:var(--fail)">java.lang.NoSuchMethodError: 인벤토리 정리.jar</span></div>'}),
+ tab:v=>{tab=v;draw()},src:v=>{src=v;draw()},only:v=>{only=v;draw()},q:v=>{q=v;draw()},find:()=>{find=true;q='';draw();$('.pg [data-first]')?.focus({preventScroll:true})},back:()=>{find=false;q='';draw();$('[data-a=find]')?.focus({preventScroll:true})},esc:()=>{if(find&&page==='srv'){find=false;q='';draw();$('[data-a=find]')?.focus({preventScroll:true})}},
+ opt:v=>{const x=X()[tab][+v];x[4]=x[4]===1?2:1;draw();saved()},mine:v=>{const x=X().my[tab][+v];x.on=x.on?0:1;draw();saved()},use:()=>{X().use=X().use?0:1;draw();saved()},
+ more:(v,e,el)=>{const l=X().my[tab],x=l[+v];menu(el,[...(x.s?[['Modrinth에서 보기','globe',()=>{}],null]:[]),['빼기','trash',()=>{l.splice(+v,1);draw();toast(J(x.n,'을','를')+' 뺐습니다',()=>l.splice(+v,0,x))},'rd']])},
+ putin:n=>{const x={n,v:'최신 버전',s:'M',on:1},l=X().my[tab];l.push(x);draw();toast(J(n,'을','를')+' 넣었습니다',()=>l.splice(l.indexOf(x),1))},
+ file:()=>show('dlg',{t:K[tab]+' 파일 넣기',no:'닫기',body:()=>'<div class="drop"><b>파일을 여기에 놓으세요</b><button class="btn" data-first data-a="picked">파일 고르기</button></div>'}),picked:()=>{hide('dlg');added(tab==='mod'?'내 모드.jar':'내 파일.zip')},
+ add:()=>show('dlg',{t:'링크로 추가',ok:'추가',dead:1,body:addBody,go:()=>{if(!/^(https:\/\/|oli-launcher:)\S+/.test(over.dlg.v)){over.dlg.bad=1;draw();$('.dlg input').focus();return false}const was=NET==='refused';NET='ok';if(!S.length){N='2';S=some('2');cur=last=0;hide('dlg');page='home';draw();toast('서버 2개를 추가했습니다')}else{hide('dlg');toast(was?'초대 링크를 바꿨습니다':'이미 있는 서버입니다')}}}),
+ link:v=>{over.dlg.v=v.trim();over.dlg.dead=!over.dlg.v;over.dlg.bad=0;draw()},
+ mem:v=>{X().mem=+v;draw()},jvm:v=>{X().jvm=v},
+ out:()=>{const s=X();show('dlg',{t:'‘'+s.n+'’ 서버를 뺄까요?',ok:'빼기',body:()=>'<label class="cx" style="font-size:14px"><input type="checkbox" data-a="bin"'+(over.dlg.bin?' checked':'')+'>게임 폴더도 휴지통으로 보내기</label>',go:()=>{const i=cur;S.splice(i,1);cur=last=0;hide('dlg');page='home';draw();toast(J(s.n,'을','를')+' 뺐습니다',()=>S.splice(i,0,s))}});$('.dlg [data-a=no]').focus()},bin:()=>{over.dlg.bin=!over.dlg.bin;draw()},
+ close:()=>{G.gone=G.play>=0?'play':'shut';over={};draw()},tray:(v,e,el)=>menu(el,[['열기','play',()=>{G.gone='';draw()}],['끝내기','x',()=>{if(G.play>=0)ask('서버 접속이 끊깁니다. 끝낼까요?','','끝내기',()=>{G.play=-1;G.gone='shut';draw()})}]])});
+new ResizeObserver(fit).observe(document.documentElement);fit();go(HASH.find(h=>['0','1','2','40','long'].includes(h))?(N=HASH.find(h=>['0','1','2','40','long'].includes(h)),HASH[0]||'home'):HASH[0]&&HASH[0]!=='still'?HASH[0]:'ready');fit();document.fonts?.ready.then(()=>{$$('[data-mark]').forEach(m=>m.style.width='');marks(document)});
+const DO={pop:()=>$('[data-a=pop]').click(),menu:()=>{const b=$('[data-a^=more]');b.scrollIntoView({block:'center'});b.click()},out:()=>$('[data-a=out]').click(),add:()=>$('[data-a=add]').click(),file:()=>$('[data-a=file]').click(),tray:()=>$('.tray').click(),scroll:()=>$('.sc').scrollTop=9999};HASH.forEach(h=>h[0]==='+'&&DO[h.slice(1)]?.());
 </script></body></html>

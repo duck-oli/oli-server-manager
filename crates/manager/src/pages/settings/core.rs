@@ -504,7 +504,7 @@ impl SettingsPage {
                 "코어 바꾸기 취소"
             };
             let control = div()
-                .w(size::FORM_CONTROL)
+                .w(size::SETTINGS_CONTROL)
                 .flex_none()
                 .flex()
                 .flex_col()

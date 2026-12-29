@@ -59,6 +59,7 @@ fn whole_with(
         Cause::Manual,
         note,
         at,
+        None,
         &progress,
     )
 }
@@ -321,6 +322,7 @@ fn links_are_named_and_left_out() {
         Cause::Manual,
         "",
         day(1),
+        None,
         &progress,
     );
     assert!(
@@ -993,6 +995,7 @@ fn whole_while(world: &World, home: &Home, running: bool) -> Result<FullMade> {
         Cause::Manual,
         "",
         day(0),
+        None,
         &progress,
     )
 }
