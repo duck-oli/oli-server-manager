@@ -1059,8 +1059,20 @@ fn a_search_is_there_for_more_than_twenty(cx: &mut TestAppContext) {
         "of the tab, not of the search"
     );
 
+    // A search that finds nobody says so, in every list, with the way out of it.
     run.step(cx, |window, cx| window.input("zz", cx));
-    assert!(run.has(cx, "아무도 없습니다"));
+    for tab in ["모두", "OP", "화이트리스트", "밴"] {
+        run.click(cx, tab);
+        assert!(run.has(cx, "찾는 이름이 없습니다"), "{tab}");
+        assert!(!run.has(cx, "아무도 없습니다"), "{tab}");
+        run.step(cx, |window, _| {
+            assert!(window.try_find("found-none-clear").is_some(), "{tab}");
+        });
+    }
+    run.click(cx, "모두");
+    run.step(cx, |window, cx| window.click("found-none-clear", cx));
+    assert!(run.has(cx, "p01"));
+    run.step(cx, |window, cx| window.input("zz", cx));
 
     // The search of one server is not that of the next.
     run.select(cx, "lab");

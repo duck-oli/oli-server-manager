@@ -34,7 +34,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Line, Page, PeopleDemo},
     messages::{Notice, explain, kind_of},
-    pages::nothing_yet,
+    pages::{clearing, nothing_found, nothing_yet},
     shell::line,
 };
 
@@ -751,7 +751,12 @@ impl PeoplePage {
             if self.is_unknown(self.tab()) {
                 return div().into_any_element();
             }
-            return nothing_yet("user-none", "아무도 없습니다", []).into_any_element();
+            let searched = self.has_search().then(|| clearing(&self.search, cx));
+            return match searched.flatten() {
+                Some(clear) => nothing_found("user-none", "찾는 이름이 없습니다", Some(clear))
+                    .into_any_element(),
+                None => nothing_yet("user-none", "아무도 없습니다", []).into_any_element(),
+            };
         }
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen(&lines);
