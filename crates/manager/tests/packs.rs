@@ -1931,3 +1931,31 @@ fn no_pack_can_be_chosen_once_other_words_stand_in_the_field(cx: &mut TestAppCon
     run.click(cx, choose);
     assert!(run.has(cx, "모드팩 이름으로 찾기"), "no form was opened");
 }
+
+#[gpui_kit::test]
+fn the_form_of_a_pack_follows_the_keyboard(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let mut both = pack("Both", ServerKind::NeoForge, "1.21.1", 2, 10 << 20);
+    both.inside.push(Inside {
+        at: "plugins/two.jar".to_string(),
+        entry: 1,
+        size: 10,
+    });
+    run.backend.set_pack_read(Ok(Read::AskKind(both)));
+    run.pick_file(cx, "D:\\packs\\Both-Server.zip");
+    run.click(cx, "Arclight");
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(600.)));
+    cx.run_until_parked();
+
+    // The rows do not all fit. The one the keyboard is in comes into view
+    // whole, not only its control: the note under "메모리" too.
+    run.tab_to(cx, "메모리");
+    let (form, note) = run.step(cx, |window, _| {
+        (
+            window.find("pack-form").bounds(),
+            window.find_by_label("이 PC는 16 GB입니다").bounds(),
+        )
+    });
+    assert!(note.bottom() <= form.bottom(), "{note:?} {form:?}");
+}

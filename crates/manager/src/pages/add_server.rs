@@ -402,8 +402,9 @@ impl AddServerPage {
         }
     }
 
-    /// Scrolls the form to the row the keyboard moved to.
-    fn follow_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Scrolls the form, whose scroll is `scroll`, to the row the keyboard moved
+    /// to.
+    fn follow_focus(&mut self, scroll: ScrollHandle, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self
             .rows
             .iter()
@@ -417,7 +418,7 @@ impl AddServerPage {
             if let Some(row) = focused
                 && window.last_input_was_keyboard()
             {
-                self.scroll.scroll_to_item(row);
+                scroll.scroll_to_item(row);
                 cx.notify();
             }
         }
@@ -1303,7 +1304,7 @@ impl AddServerPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.follow_focus(window, cx);
+        self.follow_focus(self.scroll.clone(), window, cx);
         self.follow_more(cx);
         let arrived = self.arrived;
         let form = self.form.read(cx);
