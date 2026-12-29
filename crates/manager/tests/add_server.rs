@@ -2704,3 +2704,34 @@ fn the_keyboard_goes_through_the_form_row_by_row(cx: &mut TestAppContext) {
     }
     assert_eq!(reached, order);
 }
+
+/// All of the form stands from the start, and the lines take the height there is
+/// to spare evenly, up to a limit.
+#[gpui_kit::test]
+fn the_lines_of_the_form_spread_evenly_up_to_a_limit(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.click(cx, "Paper");
+    let window = run.open(cx);
+    let pitches = [(940., 600.), (2560., 1400.)].map(|(width, height)| {
+        VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let tops = ["버전", "빌드", "Java"].map(|name| {
+            run.step(cx, move |window, _| {
+                assert!(window.try_find_by_label("더 보기").is_none());
+                window
+                    .find(SharedString::from(format!("label-{name}")))
+                    .bounds()
+                    .top()
+            })
+        });
+        let (first, second) = (tops[1] - tops[0], tops[2] - tops[1]);
+        assert!(
+            (first - second).abs() < px(1.),
+            "{width}: {first:?} {second:?}"
+        );
+        first
+    });
+    let spread = pitches[1] - pitches[0];
+    assert!((spread - sizes::FORM_SPREAD).abs() < px(1.), "{pitches:?}");
+}
