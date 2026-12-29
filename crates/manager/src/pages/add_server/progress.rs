@@ -15,7 +15,7 @@ use mcsm_ui::{
     BtnStyle, Reveal, button, card, keyboard_scroll, moving_bar, progress_bar, reveal,
     reveal_drawn,
     tokens::{StyledText as _, color, radius, size, text},
-    with_margin_scrollbar, with_scrollbar,
+    with_scrollbar,
 };
 
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
@@ -219,23 +219,23 @@ pub(super) fn view(
         JobState::Failed(_) => "서버를 만들지 못했습니다".to_string(),
         JobState::Cancelled => explain(&Error::Cancelled).what,
     };
-    // The whole of the page, as the form it takes the place of.
-    let mut body = card()
-        .id("job-card")
-        .test_support()
-        .flex_grow(1.)
-        .flex_shrink_0()
+    // What there is to read of it, which scrolls above the buttons.
+    let mut body = div()
         .flex()
+        .flex_none()
         .flex_col()
         .gap(size::DIALOG_GAP)
-        .p(size::DIALOG_PAD)
         .child(
             div()
                 .text(text::HEADING)
                 .child(line("job-heading", heading)),
         );
     // At the foot of the card.
-    let mut actions = div().flex().justify_end().gap(size::CONTROL_GAP).mt_auto();
+    let mut actions = div()
+        .flex()
+        .flex_none()
+        .justify_end()
+        .gap(size::CONTROL_GAP);
 
     match &job.state {
         JobState::Active => {
@@ -395,17 +395,43 @@ pub(super) fn view(
         );
     }
 
-    let view = div()
+    // It cuts at its edges, and the mark of the focus reaches past a button.
+    let spill = size::FOCUS_LINE + size::FOCUS_GAP;
+    let scrolled = div()
         .id("job-view")
         .test_support()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .p(spill)
+        .pr(size::BAR_ROOM)
+        .overflow_y_scroll()
+        .track_scroll(&page.job_scroll)
+        .child(body);
+    // The bar stands in the padding of the card.
+    let scrolled = with_scrollbar(scrolled, "job-view-bar", &page.job_scroll, Pixels::ZERO)
+        .flex_1()
+        .ml(-spill)
+        .mr(-size::BAR_ROOM)
+        .my(-spill);
+    // The whole of the page, as the form it takes the place of.
+    let card = card()
+        .id("job-card")
+        .test_support()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(size::DIALOG_GAP)
+        .p(size::DIALOG_PAD)
+        .child(scrolled)
+        .child(actions);
+    div()
         .size_full()
         .min_h_0()
         .flex()
         .flex_col()
-        .overflow_y_scroll()
-        .track_scroll(&page.job_scroll)
-        .child(body.child(actions));
-    with_margin_scrollbar(view, "job-view-bar", &page.job_scroll)
-        .flex_1()
+        .child(card)
         .into_any_element()
 }

@@ -26,6 +26,7 @@ use mcsm_core::{
     jobs::JobState,
     model::ServerKind,
     plans::{AUTO_BACKUP, BackupPlan, Plans, TimeOfDay, When},
+    rights::Use,
     run::RunState,
     schedule::{Clock as _, Local, WindowsClock},
 };
@@ -2457,4 +2458,60 @@ fn the_start_in_the_head_is_not_blue_beside_that_of_the_page(cx: &mut TestAppCon
     assert!(blue(&run, cx, "add-schedule"));
     run.click(cx, "현황");
     assert!(blue(&run, cx, "power"));
+}
+
+#[gpui_kit::test]
+fn the_word_on_one_drive_is_of_the_folder_that_is_shown(cx: &mut TestAppContext) {
+    let (inside, plain) = (r"C:\Users\me\OneDrive\백업", r"D:\new");
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.set_parent(
+        inside,
+        ParentFolder {
+            writable: true,
+            one_drive: true,
+            own: false,
+            rights: mcsm_core::rights::Need::Nothing,
+        },
+    );
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    // The second look at a folder that was chosen does not come back yet: what
+    // the choice found out is said of it.
+    for (dir, told) in [(inside, true), (plain, false)] {
+        run.choose_folder(cx, dir);
+        run.backend.hold_check(dir);
+        run.answer(cx, "그대로 두기");
+        assert!(run.shows(cx, dir), "{dir} is shown");
+        assert_eq!(run.shows(cx, ONE_DRIVE), told, "{dir}");
+        run.backend.release_check(dir);
+        cx.run_until_parked();
+        assert_eq!(run.shows(cx, ONE_DRIVE), told, "{dir}");
+    }
+}
+
+/// Grey only while the blue button of the page can be pressed.
+#[gpui_kit::test]
+fn the_start_in_the_head_is_blue_while_that_of_the_page_waits(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.need_rights(r"D:\old", Use::Backups);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    assert!(!blue(&run, cx, "power"));
+    // While something else is done with the backups.
+    run.backend.set_backup_jobs(vec![manual_job()]);
+    cx.run_until_parked();
+    assert!(run.disabled(cx, "지금 백업"));
+    assert!(blue(&run, cx, "power"));
+    run.backend.set_backup_jobs(Vec::new());
+    cx.run_until_parked();
+    assert!(!blue(&run, cx, "power"));
+    // While Windows is asked for the rights of a backup.
+    run.backend.hold_rights();
+    run.click(cx, "지금 백업");
+    run.answer(cx, "백업하기");
+    assert!(blue(&run, cx, "power"));
+    run.backend.release_rights();
 }

@@ -83,6 +83,9 @@ pub struct BackupPage {
     /// The folder of the backups that was last asked about, and whether
     /// OneDrive has a hand in it; `None` before the first answer.
     folder: Option<(PathBuf, Option<bool>)>,
+    /// What the choice of another folder found out of it, said until the look
+    /// at the saved folder is over.
+    chosen: Option<(PathBuf, bool)>,
     /// Counts what was asked of the backend before a dialog or a change: only
     /// the answer to the last counts.
     asked: u64,
@@ -106,6 +109,7 @@ impl BackupPage {
             settings: false,
             limit: LimitField::new(window, cx),
             folder: None,
+            chosen: None,
             asked: 0,
             question: None,
             settings_focus: cx.focus_handle().tab_stop(true),
@@ -175,14 +179,26 @@ impl BackupPage {
         cx.notify();
     }
 
-    /// Whether the page has a blue button of its own: it has none in the
-    /// settings, and none before the backups are there.
+    /// Whether the page has a blue button of its own that can be pressed: it
+    /// has none in the settings and none before the backups are there, and
+    /// [지금 백업] waits while something is done with them.
     pub(crate) fn has_blue(&self, cx: &App) -> bool {
         let model = self.model.read(cx);
-        !self.settings
-            && self.server.as_deref().is_some_and(|server| {
-                model.backups_error(server).is_none() && model.backups_of(server).is_some()
-            })
+        let Some(server) = self.server.as_deref().filter(|_| !self.settings) else {
+            return false;
+        };
+        if model.backups_error(server).is_some() {
+            return false;
+        }
+        let Some(overview) = model.backups_of(server) else {
+            return false;
+        };
+        let busy = model
+            .backup_job_of(server)
+            .is_some_and(|job| matches!(job.state, JobState::Active));
+        // [자동 백업 켜기], which waits for nothing.
+        let turns_on = !busy && is_empty(overview) && automatic_off(model, server);
+        turns_on || !busy && !model.asks_rights(&Wanted::BackUp(server.to_string()))
     }
 
     /// Whether this backup is one of those there are of the server.
@@ -774,6 +790,18 @@ impl BackupPage {
     }
 }
 
+/// Whether the backups of a server are made neither by the time nor at its stop.
+/// Nothing is said before it is known.
+fn automatic_off(model: &AppModel, server: &str) -> bool {
+    let by_time = model
+        .schedules_of(server)
+        .is_some_and(|all| all.iter().any(|one| one.id == AUTO_BACKUP && one.on));
+    !by_time
+        && model
+            .backup_plan_of(server)
+            .is_some_and(|plan| !plan.on_stop)
+}
+
 /// What the place of the card above the list keeps: the card of the work in hand
 /// takes the place of that of what there is, and back.
 #[derive(Default)]
@@ -869,15 +897,7 @@ impl Render for BackupPage {
                 .backup_plan_of(&server)
                 .and_then(|plan| plan.dir.clone())
                 .or_else(|| model.settings().map(|s| s.servers_dir.clone()));
-            // Neither by the time nor at the stop. Nothing is said before it is
-            // known.
-            let by_time = model
-                .schedules_of(&server)
-                .is_some_and(|all| all.iter().any(|one| one.id == AUTO_BACKUP && one.on));
-            let automatic_off = !by_time
-                && model
-                    .backup_plan_of(&server)
-                    .is_some_and(|plan| !plan.on_stop);
+            let automatic_off = automatic_off(model, &server);
             (
                 error,
                 overview,
