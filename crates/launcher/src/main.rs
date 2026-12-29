@@ -264,9 +264,14 @@ fn run(
         cx.spawn(async move |cx| {
             while let Some(event) = asked.recv().await {
                 cx.update(|cx| {
+                    if event == TrayEvent::SettingsChanged {
+                        cx.set_reduce_motion(!animations_enabled());
+                        return;
+                    }
                     of.update(cx, |launcher, cx| match event {
                         TrayEvent::Open | TrayEvent::Lost => launcher.show(cx),
                         TrayEvent::Quit => launcher.quit_requested(cx),
+                        TrayEvent::SettingsChanged => {}
                     });
                 });
             }

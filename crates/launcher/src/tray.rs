@@ -22,7 +22,7 @@ use windows_sys::Win32::{
             LoadIconW, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
             SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NULL,
-            WNDCLASSW, WS_POPUP,
+            WM_SETTINGCHANGE, WNDCLASSW, WS_POPUP,
         },
     },
 };
@@ -34,6 +34,8 @@ use crate::{app::Desktop, paths::APP_NAME, win::wide};
 pub enum TrayEvent {
     Open,
     Quit,
+    /// Windows' own settings changed, such as whether windows may animate.
+    SettingsChanged,
     /// The icon is gone, and there is no other way back.
     Lost,
 }
@@ -172,6 +174,10 @@ unsafe extern "system" fn procedure(
         }
         return 0;
     }
+    if message == WM_SETTINGCHANGE {
+        let _ = state.events.send(TrayEvent::SettingsChanged);
+        return 0;
+    }
     if message == state.taskbar_created && state.wanted.get() {
         if (state.add.get())(window).is_err() {
             state.wanted.set(false);
@@ -301,6 +307,8 @@ mod tests {
         assert_eq!(chosen(OPEN), Some(TrayEvent::Open));
         assert_eq!(chosen(QUIT), Some(TrayEvent::Quit));
         assert_eq!(chosen(0), None, "the menu was dismissed");
+        send(&tray, WM_SETTINGCHANGE, 0);
+        assert_eq!(heard.try_recv(), Ok(TrayEvent::SettingsChanged));
     }
 
     #[test]
