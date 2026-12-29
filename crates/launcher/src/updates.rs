@@ -17,7 +17,7 @@ use gpui_kit::{BackgroundExecutor, Context};
 use mcsm_core::{
     handover::{Origin, STUCK, came_up_well},
     http::Http,
-    update::{Feed, LAUNCHER, Places, Release, Version},
+    update::{Feed, Places, Release, Version},
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -65,6 +65,14 @@ pub fn own_places() -> Option<Places> {
     installed(&std::env::current_exe().ok()?, &PathBuf::from(local))
 }
 
+/// The version that runs: the launcher's own, which is not the server manager's.
+pub fn own_version() -> Version {
+    // What cargo gives a release is three plain numbers.
+    env!("CARGO_PKG_VERSION")
+        .parse()
+        .expect("a version of three numbers")
+}
+
 /// Where new versions of the launcher come from.
 pub fn feed() -> Feed {
     // Never in what is shipped: it lets the environment say whom to believe.
@@ -74,9 +82,9 @@ pub fn feed() -> Feed {
         std::env::var("MCSM_UPDATE_KEY"),
     ) && let Ok(key) = std::fs::read(key).unwrap_or_default().try_into()
     {
-        return Feed::new(&releases, key).for_app(LAUNCHER);
+        return Feed::new(&releases, key).for_app(mcsm_core::update::LAUNCHER);
     }
-    Feed::official().for_app(LAUNCHER)
+    Feed::launcher()
 }
 
 /// The licenses of what others made and is in the exe, which the setup puts beside

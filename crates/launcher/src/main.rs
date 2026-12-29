@@ -11,7 +11,7 @@
 use std::{panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, Context, QuitMode};
-use mcsm_core::{handover, http::Http, installed::note_version, logfile::LogFile, update::Version};
+use mcsm_core::{handover, http::Http, installed::note_version, logfile::LogFile};
 use mcsm_launcher::{
     Error,
     account::{Account, Ends},
@@ -128,13 +128,13 @@ fn real(link: Option<Invite>, came: Came) {
             Some(places) => {
                 // Before any new one can be fetched.
                 places.clean_new();
-                note_version(places.exe());
+                note_version(places.exe(), updates::own_version());
                 updates::keep_notices(places);
                 Some(Updater::new(
                     updates::feed(),
-                    Http::named(&paths.core(), APP_ID)?,
+                    Http::named(&paths.core(), APP_ID, env!("CARGO_PKG_VERSION"))?,
                     places.clone(),
-                    Version::own(),
+                    updates::own_version(),
                     came.origin,
                     runtime.handle().clone(),
                 ))
