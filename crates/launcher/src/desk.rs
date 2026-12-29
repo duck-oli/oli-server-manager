@@ -40,6 +40,11 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn press(&self, id: &Id, big: Big, agreed: Option<&Consent>);
     /// A button of the line is pressed.
     fn act(&self, id: &Id, act: &Act);
+    /// The same for a button that is of the account and of no server, as in the settings.
+    fn act_on_account(&self, act: &Act);
+    /// Looks once more for every manager that is not reached, where there is no server to
+    /// ask it for.
+    fn reach_again(&self);
     /// The window is opened or brought to the front: a manager that is not reached
     /// is looked for now.
     fn window_shown(&self) {}
@@ -91,6 +96,8 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
 
     fn look_for_update(&self);
     fn update(&self);
+    /// Gives up the update that is fetched or waits. It can be had again.
+    fn stop_update(&self);
 
     /// What was fetched has been seen, and is told no longer.
     fn saw_fetched(&self);

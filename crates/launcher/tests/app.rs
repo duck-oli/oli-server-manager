@@ -111,6 +111,16 @@ impl Desk for Asked {
         self.demo.act(id, act);
     }
 
+    fn act_on_account(&self, act: &Act) {
+        self.note(format!("account {act:?}"));
+        self.demo.act_on_account(act);
+    }
+
+    fn reach_again(&self) {
+        self.note("reach again");
+        self.demo.reach_again();
+    }
+
     fn cancel(&self) {
         self.note("cancel");
         self.demo.cancel();
@@ -233,6 +243,11 @@ impl Desk for Asked {
     fn update(&self) {
         self.note("update");
         self.demo.update();
+    }
+
+    fn stop_update(&self) {
+        self.note("stop update");
+        self.demo.stop_update();
     }
 
     fn saw_fetched(&self) {
@@ -597,6 +612,89 @@ fn home_says_why_there_is_no_server_of_a_manager(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "인터넷에 연결되어 있지 않습니다"));
 }
 
+/// The first screen of a friend who came at the wrong time.
+#[gpui_kit::test]
+fn home_without_a_server_has_the_way_on_from_each_failure(cx: &mut TestAppContext) {
+    for (variant, said, button, asked) in [
+        (
+            "none-away",
+            "서버 주인의 PC에 연결할 수 없습니다",
+            "다시 시도",
+            "reach again",
+        ),
+        (
+            "none-offline",
+            "인터넷에 연결되어 있지 않습니다",
+            "다시 시도",
+            "reach again",
+        ),
+        (
+            "none-oldhost",
+            "서버 주인이 업데이트해야 합니다",
+            "다시 시도",
+            "reach again",
+        ),
+        (
+            "none-update",
+            "런처를 업데이트해야 합니다",
+            "업데이트",
+            "update",
+        ),
+        ("none-updating", "업데이트 받는 중", "취소", "stop update"),
+    ] {
+        let run = launch(cx, variant);
+        assert!(run.shows(cx, said), "{variant}");
+        run.click(cx, button);
+        assert_eq!(run.asked(), [asked], "{variant}");
+    }
+    let run = launch(cx, "none-updating");
+    assert!(run.shows(cx, "22 / 55 MB"));
+    let run = launch(cx, "none-cannotupdate");
+    assert!(run.shows(cx, "런처를 다시 설치해야 합니다"));
+    run.click(cx, "설치 파일 받기");
+    assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
+}
+
+const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
+
+#[gpui_kit::test]
+fn home_says_why_each_server_is_not_reached(cx: &mut TestAppContext) {
+    for (variant, word) in [
+        ("away", "연결 안 됨"),
+        ("offline", "인터넷 끊김"),
+        ("link", "새 링크 필요"),
+        ("update", "업데이트 필요"),
+        ("connecting", "연결하는 중"),
+    ] {
+        let run = launch(cx, variant);
+        run.click_id(cx, "home");
+        let row = format!("모드 실험실, Fabric 26.4.1, {word}");
+        assert!(run.shows(cx, &row), "{variant}: {:?}", run.names(cx));
+    }
+}
+
+#[gpui_kit::test]
+fn a_launcher_that_cannot_update_itself_leads_to_its_setup(cx: &mut TestAppContext) {
+    let run = launch(cx, "cannotupdate");
+    run.click(cx, "설치 파일 받기");
+    assert_eq!(cx.opened_url().as_deref(), Some(RELEASES));
+    run.click_id(cx, "settings");
+    assert!(run.shows(cx, "런처를 다시 설치해야 합니다"));
+    assert!(run.shows(cx, "설치 파일 받기"));
+}
+
+#[gpui_kit::test]
+fn another_folder_is_chosen_from_the_line(cx: &mut TestAppContext) {
+    let run = launch_with(cx, "foldertaken", Answer::Added, Moved::No);
+    assert!(run.disabled(cx, "플레이"));
+    run.click(cx, "폴더 바꾸기");
+    cx.simulate_path_prompt_response(|_| Some(vec!["D:/full".into()]));
+    cx.run_until_parked();
+    assert_eq!(run.asked(), ["folder lab D:/full"]);
+    // Why that one cannot be it is told in the settings of the server, which are open now.
+    assert!(run.shows(cx, "빈 폴더를 고르세요"));
+}
+
 #[gpui_kit::test]
 fn what_of_a_manager_could_not_be_saved_is_said_as_long_as_it_is_so(cx: &mut TestAppContext) {
     let run = launch(cx, "home");
@@ -750,10 +848,10 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         ("ready", "3 / 20, Fabric 26.4.1", "플레이", true, &[]),
         (
             "cannotupdate",
-            "런처를 업데이트해야 합니다",
+            "런처를 다시 설치해야 합니다",
             "플레이",
             false,
-            &["업데이트"],
+            &["설치 파일 받기"],
         ),
         (
             "update",
@@ -762,13 +860,27 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             false,
             &["업데이트"],
         ),
-        ("updating", "업데이트 받는 중", "플레이", false, &[]),
+        (
+            "updating",
+            "22 / 55 MB, 업데이트 받는 중",
+            "플레이",
+            false,
+            &["취소"],
+        ),
+        ("restarts", "곧 런처가 다시 켜집니다", "플레이", false, &[]),
+        (
+            "updatewaits",
+            "게임이 끝나면 업데이트합니다",
+            "플레이",
+            false,
+            &["취소"],
+        ),
         (
             "updatefail",
             "업데이트를 받지 못했습니다",
             "플레이",
             false,
-            &["업데이트"],
+            &["다시 시도"],
         ),
         (
             "oldhost",
@@ -798,7 +910,13 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             false,
             &["다시 시도"],
         ),
-        ("connecting", "연결하는 중", "플레이", false, &[]),
+        (
+            "connecting",
+            "서버 주인의 PC에 연결하는 중",
+            "플레이",
+            false,
+            &[],
+        ),
         (
             "login",
             "마이크로소프트 계정으로 로그인하세요",
@@ -826,7 +944,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             "마인크래프트 닉네임을 먼저 정하세요",
             "플레이",
             false,
-            &["열기"],
+            &["minecraft.net 열기"],
         ),
         (
             "xbox",
@@ -861,7 +979,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             "BossArena를 기다리는 중",
             "플레이",
             false,
-            &["CurseForge 열기"],
+            &["파일 고르기", "CurseForge 열기"],
         ),
         (
             "came",
@@ -878,6 +996,27 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             &["파일 고르기", "CurseForge 열기"],
         ),
         (
+            "wrong",
+            "BossArena.jar 파일이 아닙니다",
+            "플레이",
+            false,
+            &["파일 고르기", "CurseForge 열기"],
+        ),
+        (
+            "differs",
+            "fabric-loader-0.19.2.jar을 지우고 다시 플레이하세요",
+            "플레이",
+            true,
+            &["폴더 열기"],
+        ),
+        (
+            "foldertaken",
+            "이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요",
+            "플레이",
+            false,
+            &["폴더 바꾸기"],
+        ),
+        (
             "first",
             "처음 받는 서버입니다, 1개는 서버 주인이 보냄, 모두 612 MB",
             "받고 플레이",
@@ -887,7 +1026,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
         (
             "size",
             "처음 받는 서버입니다, 1개는 서버 주인이 보냄, 파일 크기 확인 중",
-            "플레이",
+            "받고 플레이",
             false,
             &[],
         ),
@@ -934,12 +1073,12 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             &["취소"],
         ),
         ("start", "Fabric 준비하는 중", "켜는 중", false, &["취소"]),
-        ("starts", "Fabric 준비하는 중", "켜는 중", false, &[]),
+        ("starts", "게임 켜는 중", "켜는 중", false, &[]),
         ("play", "3 / 20, Fabric 26.4.1", "게임 중", false, &[]),
         ("relayed", "3 / 20, 중계로 접속 중", "게임 중", false, &[]),
         (
             "voice",
-            "음성 채팅이 안 될 수 있습니다, discord.exe",
+            "discord.exe 때문에 음성 채팅이 안 될 수 있습니다",
             "게임 중",
             false,
             &[],
@@ -999,6 +1138,13 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
             "게임이 오류로 끝났습니다",
             "플레이",
             true,
+            &["기록 복사", "기록 보기"],
+        ),
+        (
+            "crash-off",
+            "게임이 오류로 끝났습니다",
+            "플레이",
+            false,
             &["기록 복사", "기록 보기"],
         ),
         (
@@ -1501,6 +1647,17 @@ fn what_did_not_come_is_told_in_the_downloads(cx: &mut TestAppContext) {
         run.click_id(cx, "home");
         run.click_id(cx, "downloads");
         assert!(run.shows(cx, said), "{said}");
+        // It leads to where the way on is.
+        run.click(cx, &format!("모드 실험실, {said}"));
+        assert_eq!(run.page(cx), Page::Server(id("lab")));
+        assert!(!run.shows(cx, "받는 파일 목록"));
+        // By the keyboard it goes on at the big button.
+        run.click_id(cx, "home");
+        run.click_id(cx, "downloads");
+        run.press(cx, "tab");
+        run.press(cx, "enter");
+        assert_eq!(run.page(cx), Page::Server(id("lab")));
+        assert!(run.has_focus(cx, "받고 플레이"));
     }
 }
 
@@ -1517,7 +1674,64 @@ fn the_account_is_signed_in_and_out_in_the_settings(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "브라우저에서 로그인하세요"));
     run.click(cx, "취소");
     assert!(run.shows(cx, "로그인하지 않음"));
-    assert_eq!(run.asked(), ["sign out", "sign in", "stop sign in"]);
+    assert_eq!(run.asked(), ["sign out", "sign in", "account StopSignIn"]);
+}
+
+/// The same reasons with the same buttons as on the page of a server.
+#[gpui_kit::test]
+fn the_settings_say_why_nobody_is_signed_in(cx: &mut TestAppContext) {
+    for (variant, said, buttons, asked) in [
+        (
+            "app-browser",
+            "브라우저에서 로그인하세요",
+            &["다시 열기", "취소"][..],
+            "account OpenBrowser",
+        ),
+        (
+            "app-loginfail",
+            "로그인하지 못했습니다",
+            &["로그인"],
+            "sign in",
+        ),
+        (
+            "app-notowned",
+            "이 계정에는 마인크래프트가 없습니다. Game Pass면 기본 런처를 한 번 켜세요",
+            &["다른 계정으로 로그인"],
+            "account OtherAccount",
+        ),
+        (
+            "app-noname",
+            "마인크래프트 닉네임을 먼저 정하세요",
+            &["minecraft.net 열기"],
+            "account OpenProfile",
+        ),
+        (
+            "app-xbox",
+            "Xbox에서 이 계정을 막았습니다",
+            &["Xbox 열기"],
+            "account OpenXbox",
+        ),
+        (
+            "app-nonet",
+            "로그인을 확인할 수 없습니다",
+            &["다시 시도"],
+            "account Again",
+        ),
+    ] {
+        let run = launch(cx, variant);
+        let names = run.names(cx);
+        for name in buttons.iter().chain([&said]) {
+            assert!(names.iter().any(|one| one == name), "{variant}: {names:?}");
+        }
+        run.click(cx, buttons[0]);
+        assert_eq!(run.asked(), [asked], "{variant}");
+    }
+    // Once the page was opened, signing in is next.
+    let run = launch(cx, "app-noname");
+    assert!(!run.names(cx).iter().any(|name| name == "로그인"));
+    run.click(cx, "minecraft.net 열기");
+    run.click(cx, "로그인");
+    assert_eq!(run.asked(), ["account OpenProfile", "sign in"]);
 }
 
 #[gpui_kit::test]
@@ -1529,18 +1743,42 @@ fn nobody_signs_out_in_the_middle_of_a_game(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext) {
-    use mcsm_launcher::shown::Update;
+    use mcsm_launcher::shown::{Bytes, Update};
     let run = launch(cx, "app");
+    let far = |total| Bytes {
+        done: 22 << 20,
+        total,
+        left: None,
+    };
     let new = || "0.4.0".to_string();
     for (update, said, button) in [
         (Update::Newest, "가장 새 버전입니다", Some("지금 확인")),
+        (
+            Update::Looking,
+            "새 버전이 있는지 확인하는 중",
+            Some("지금 확인"),
+        ),
+        (
+            Update::NotFound,
+            "새 버전을 확인하지 못했습니다",
+            Some("다시 확인"),
+        ),
         (
             Update::New(new()),
             "새 버전 0.4.0이 나왔습니다",
             Some("업데이트"),
         ),
-        (Update::Fetching(new()), "업데이트 받는 중", None),
-        (Update::Fetched(new()), "업데이트 받는 중", None),
+        (
+            Update::Fetching(new(), far(0)),
+            "업데이트 받는 중",
+            Some("업데이트 취소"),
+        ),
+        (
+            Update::Fetching(new(), far(55 << 20)),
+            "22 / 55 MB",
+            Some("업데이트 취소"),
+        ),
+        (Update::Fetched(new()), "곧 런처가 다시 켜집니다", None),
         (
             Update::Failed(new()),
             "업데이트를 받지 못했습니다",
@@ -1555,17 +1793,27 @@ fn the_settings_tell_how_it_stands_with_a_newer_launcher(cx: &mut TestAppContext
             assert!(names.iter().any(|name| name == button), "{button}");
         }
     }
-    // It waits for a game only: what is fetched for another still says it is fetched.
+    // Nothing is said before anybody has looked.
+    run.change(cx, |shown| shown.update = Update::Unknown);
+    assert!(run.shows(cx, "지금 확인"));
+    assert!(!run.shows(cx, "가장 새 버전입니다"));
+    // It is not looked for twice at once.
+    run.change(cx, |shown| shown.update = Update::Looking);
+    assert!(run.disabled(cx, "지금 확인"));
     let playing = Demo::new("play").shown().borrow().playing.clone();
     run.change(cx, |shown| {
         (shown.update, shown.playing) = (Update::Fetched(new()), playing);
     });
     assert!(run.shows(cx, "게임이 끝나면 업데이트합니다"));
     assert!(!run.shows(cx, "업데이트 받는 중"));
-    run.change(cx, |shown| shown.update = Update::Fetching(new()));
-    assert!(run.shows(cx, "업데이트 받는 중"));
-    // A launcher that cannot update itself says nothing of it.
+    run.change(cx, |shown| shown.update = Update::Fetching(new(), far(0)));
+    run.click(cx, "업데이트 취소");
+    assert_eq!(run.asked(), ["stop update"]);
+    // One that cannot update itself has the way to its setup. That it has to be is said
+    // only where it is too old.
     run.change(cx, |shown| shown.update = Update::Never);
+    assert!(run.shows(cx, "설치 파일 받기"));
+    assert!(!run.shows(cx, "런처를 다시 설치해야 합니다"));
     for word in ["버전입니다", "업데이트", "지금 확인"] {
         assert!(!run.shows(cx, word), "{word}");
     }
@@ -1603,11 +1851,16 @@ fn the_launcher_stays_with_a_game_tells_that_once_and_ends_with_it(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn a_download_goes_on_without_a_window_and_without_a_notice(cx: &mut TestAppContext) {
+fn a_download_goes_on_without_a_window_and_tells_that_once(cx: &mut TestAppContext) {
     let run = launch(cx, "down");
     run.close(cx);
     assert!(!run.quits(cx));
-    assert!(run.corner.notices.borrow().is_empty());
+    let said = "받는 동안 런처가 알림 영역에 남습니다";
+    assert_eq!(*run.corner.notices.borrow(), [said]);
+    // Nor again with the game that follows.
+    let playing = Demo::new("play").shown().borrow().playing.clone();
+    run.change(cx, |shown| (shown.doing, shown.playing) = (None, playing));
+    assert_eq!(run.corner.notices.borrow().len(), 1);
 }
 
 /// A file that is taken in by hand, or what a cancelled download still writes.
@@ -2235,6 +2488,51 @@ fn nothing_can_be_found_for_a_server_nobody_tells_of(cx: &mut TestAppContext) {
     let run = launch(cx, "away");
     run.change(cx, |shown| shown.managers[0].servers[0].card = None);
     assert!(run.disabled(cx, "모드 찾기"));
+}
+
+/// Its reason is that of the line.
+#[gpui_kit::test]
+fn why_nothing_can_be_found_is_what_the_line_says(cx: &mut TestAppContext) {
+    for (variant, why) in [
+        ("away", "서버 주인의 PC에 연결할 수 없습니다"),
+        ("offline", "인터넷에 연결되어 있지 않습니다"),
+        ("link", "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요"),
+        ("update", "런처를 업데이트해야 합니다"),
+    ] {
+        let run = launch(cx, variant);
+        run.names(cx);
+        let tree = run.step(cx, |window, _| window.debug_a11y_tree_json().unwrap());
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let find = told_of(&tree, "모드 찾기")
+            .expect("it is there")
+            .to_string();
+        assert!(find.contains(why), "{variant}: {find}");
+    }
+}
+
+/// The browser can put it into any folder.
+#[gpui_kit::test]
+fn a_file_of_curseforge_can_be_picked_while_and_after_it_is_waited_for(cx: &mut TestAppContext) {
+    let missing = "받은 파일을 찾을 수 없습니다";
+    let run = launch(cx, "find-web");
+    assert!(!run.shows(cx, "파일 고르기"));
+    run.click(cx, "CurseForge 열기");
+    assert!(run.shows(cx, "파일 고르기") && !run.shows(cx, missing));
+    // After half an hour the waiting ends.
+    run.wait(cx, 30 * 60 * 1000 + 1000);
+    assert!(!run.shows(cx, "받은 파일을 기다리는 중"));
+    assert!(run.shows(cx, missing));
+
+    let run = launch(cx, "find-missing");
+    assert!(run.shows(cx, missing));
+    run.click(cx, "파일 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec!["D:/other/boss.jar".into()]));
+    cx.run_until_parked();
+    assert_eq!(run.asked(), ["put mine lab Mod boss.jar"]);
+    assert!(!run.shows(cx, missing), "it is there now");
+    let run = launch(cx, "find-came");
+    run.wait(cx, 30 * 60 * 1000 + 1000);
+    assert!(!run.shows(cx, missing), "something came");
 }
 
 #[gpui_kit::test]

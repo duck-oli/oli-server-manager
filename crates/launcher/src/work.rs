@@ -110,6 +110,8 @@ pub trait Updates: Send + Sync + 'static {
     fn state(&self) -> watch::Receiver<Update>;
     fn look(&self);
     fn fetch(&self);
+    /// Gives up what is fetched or waits.
+    fn stop(&self);
 }
 
 pub struct Work(Arc<Inner>);
@@ -1627,10 +1629,10 @@ impl Inner {
 
     /// Asks once more whether the account is let in, where it could not be told. What was
     /// to be done goes on only if it is of the server `of`, where the friend asks.
-    fn ask_the_account(self: &Arc<Self>, of: &Id) {
+    fn ask_the_account(self: &Arc<Self>, of: Option<&Id>) {
         self.change(|shown| shown.login = Login::In);
         let mut state = lock(&self.state);
-        if let Some(then) = state.then.take().filter(|then| then.id == *of) {
+        if let Some(then) = state.then.take().filter(|then| Some(&then.id) == of) {
             return self.begin_in(state, then);
         }
         drop(state);
@@ -1677,7 +1679,8 @@ impl Inner {
                     return;
                 };
                 coming = again;
-                let mut wrong = look == NOTHING_CAME;
+                // That the friend picked another says more.
+                let mut wrong = look == NOTHING_CAME && !inner.has_picked_another(&id);
                 for file in came {
                     if others.contains(&file.path) {
                         continue;
@@ -1698,6 +1701,12 @@ impl Inner {
                 }
             }
         });
+    }
+
+    fn has_picked_another(&self, id: &Id) -> bool {
+        let shown = self.shown.borrow();
+        let hand = shown.of.get(id).and_then(|of| of.hand.as_ref());
+        hand.is_some_and(|hand| hand.stage == HandStage::Wrong)
     }
 
     /// Writes how far a file by hand is, if it is still waited for by this number.
@@ -1733,12 +1742,13 @@ impl Inner {
         let (Some(pack), Some(file), Some(sha512)) = (pack, file.or(came), sha512) else {
             return;
         };
+        // Until the right one is there the other way to it stays open: a download that is
+        // waited for can still come.
         let number = {
             let mut state = lock(&self.state);
             state.number += 1;
-            let number = state.number;
-            state.waits.insert(id.clone(), number);
-            number
+            let new = state.number;
+            *state.waits.entry(id.clone()).or_insert(new)
         };
         let id = id.clone();
         let inner = self.clone();
@@ -1746,6 +1756,7 @@ impl Inner {
             let site = inner.site(&id);
             match inner.hands.take(&site, &pack, &file).await {
                 Ok(true) => {
+                    lock(&inner.state).waits.remove(&id);
                     inner.change(|shown| {
                         if let Some(of) = shown.of.get_mut(&id) {
                             of.hand = None;
@@ -1753,9 +1764,8 @@ impl Inner {
                     });
                     inner.look_at(&id);
                 }
-                _ => {
-                    inner.hand(&id, number, sha512, HandStage::Missing);
-                }
+                Ok(false) => _ = inner.hand(&id, number, sha512, HandStage::Wrong),
+                Err(_) => _ = inner.hand(&id, number, sha512, HandStage::Missing),
             }
         });
     }
@@ -1988,17 +1998,11 @@ impl Desk for Work {
     fn act(&self, id: &Id, act: &Act) {
         let inner = &self.0;
         match act {
-            Act::Update => self.update(),
+            Act::Update | Act::UpdateAgain => self.update(),
+            Act::StopUpdate => self.stop_update(),
             Act::Cancel => self.cancel(),
-            Act::StopSignIn => self.stop_sign_in(),
             Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(Some(id)),
-            Act::OpenProfile | Act::OpenXbox => {
-                inner.hands.browse(match act {
-                    Act::OpenXbox => XBOX,
-                    _ => PROFILE,
-                });
-                inner.change(|shown| shown.helped = true);
-            }
+            Act::StopSignIn | Act::OpenProfile | Act::OpenXbox => self.act_on_account(act),
             Act::AskAgain => inner.backend.tell_me(inner.now().player),
             Act::OpenPage => inner.open_page(id),
             Act::PutIn => inner.put_in(id, None),
@@ -2010,13 +2014,39 @@ impl Desk for Work {
                 inner.goes_on(|inner| async move { inner.play_without(&id).await });
             }
             // The window sees to these.
-            Act::CannotUpdate
+            Act::GetSetup
+            | Act::ChangeFolder
             | Act::AddLink
             | Act::CopyName
             | Act::PickFile
             | Act::OpenServer(_)
             | Act::CopyLog
             | Act::ShowLog => {}
+        }
+    }
+
+    fn act_on_account(&self, act: &Act) {
+        let inner = &self.0;
+        match act {
+            Act::OpenBrowser | Act::OtherAccount => inner.begin_sign_in(None),
+            Act::StopSignIn => self.stop_sign_in(),
+            Act::OpenProfile | Act::OpenXbox => {
+                inner.hands.browse(match act {
+                    Act::OpenXbox => XBOX,
+                    _ => PROFILE,
+                });
+                inner.change(|shown| shown.helped = true);
+            }
+            Act::Again => inner.ask_the_account(None),
+            _ => {}
+        }
+    }
+
+    fn reach_again(&self) {
+        let managers = self.0.now().managers;
+        let away = |one: &&Manager| matches!(one.reach, Reach::Away | Reach::Outdated(_));
+        for host in managers.iter().filter(away).map(|one| one.host) {
+            self.look_for(host);
         }
     }
 
@@ -2142,6 +2172,15 @@ impl Desk for Work {
                 return Moved::No;
             }
             inner.set(&id, |own| own.folder = Some(folder));
+            // What was wrong was of the one before.
+            inner.change(|shown| {
+                if let Some(of) = shown.of.get_mut(&id) {
+                    let of_folder = |failed: &mut Failed| {
+                        matches!(failed, Failed::Folder | Failed::FolderTaken)
+                    };
+                    of.failed.take_if(of_folder);
+                }
+            });
             inner.look_at(&id);
             match left {
                 true => Moved::LeftSome,
@@ -2257,6 +2296,12 @@ impl Desk for Work {
         }
     }
 
+    fn stop_update(&self) {
+        if let Some(updates) = &self.0.updates {
+            updates.stop();
+        }
+    }
+
     fn saw_fetched(&self) {
         self.0.change(|shown| shown.fetched.clear());
     }
@@ -2323,6 +2368,18 @@ impl Work {
             .goes_on(|inner| async move { _ = inner.do_mine(&id, change).await });
     }
 
+    /// Looks for a manager that is not reached.
+    fn look_for(&self, host: [u8; 32]) {
+        let inner = &self.0;
+        // The door of a game that runs would be shut for good. So it is only looked
+        // for the manager now, which leaves what goes through as it is.
+        if inner.now().carried().is_none_or(|id| id.host != host) {
+            inner.goes_on(|inner| async move { inner.backend.again(host).await });
+        } else {
+            inner.backend.hurry(Some(host));
+        }
+    }
+
     /// Tries what the line says did not work.
     fn again(&self, id: &Id) {
         let inner = &self.0;
@@ -2332,18 +2389,10 @@ impl Work {
             return;
         };
         if matches!(manager.reach, Reach::Away | Reach::Outdated(_)) {
-            let host = id.host;
-            // The door of a game that runs would be shut for good. So it is only looked
-            // for the manager now, which leaves what goes through as it is.
-            if shown.carried().is_none_or(|id| id.host != host) {
-                inner.goes_on(|inner| async move { inner.backend.again(host).await });
-            } else {
-                inner.backend.hurry(Some(host));
-            }
-            return;
+            return self.look_for(id.host);
         }
         if shown.login == Login::Out(Some(Out::NoNet)) {
-            return inner.ask_the_account(id);
+            return inner.ask_the_account(Some(id));
         }
         match shown.of.get(id).and_then(|of| of.failed.as_ref()) {
             Some(Failed::ShutOut) if shown.playing.is_some() => {}

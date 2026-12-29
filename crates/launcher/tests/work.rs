@@ -279,7 +279,7 @@ async fn the_first_time_is_agreed_to_and_told_with_its_whole_size() {
     let line = world.line("lab");
     assert_eq!(
         line.big,
-        Big::Dead,
+        Big::Sizing { early: false },
         "nobody agrees to a size that is not told"
     );
     assert_eq!(line.aside, format!("{sent}파일 크기 확인 중"));
@@ -622,8 +622,8 @@ async fn a_port_of_another_program_is_told_by_its_name() {
         .told(|told| told.taken = Some(Some("Discord.exe".into())));
     world.plays("lab").await;
     let line = world.line("lab");
-    assert_eq!(line.text, "음성 채팅이 안 될 수 있습니다");
-    assert_eq!(line.aside, "Discord.exe");
+    let text = "Discord.exe 때문에 음성 채팅이 안 될 수 있습니다";
+    assert_eq!(line.text, text);
 }
 
 #[tokio::test(start_paused = true)]
@@ -765,6 +765,14 @@ async fn what_goes_wrong_is_told_by_its_kind() {
         assert_eq!(world.line("lab").mark, Mark::Fail);
         // Pressed again it is tried again, and the room is looked at again.
         world.fake.told(|told| told.refusals.clear());
+        if world.line("lab").acts == [Act::ChangeFolder] {
+            // The same one would fail the same way.
+            assert_eq!(world.line("lab").big, Big::Dead);
+            let other = PathBuf::from("X:/empty");
+            let moved = world.work.set_folder(&id("lab"), other).await;
+            assert_ne!(moved, Moved::No);
+            world.rest().await;
+        }
         if world.line("lab").acts == [Act::Again] {
             world.work.act(&id("lab"), &Act::Again);
             world.rest().await;
@@ -848,10 +856,75 @@ async fn a_file_by_hand_that_does_not_come_can_be_picked() {
     assert_eq!(world.text("lab"), "받은 파일을 찾을 수 없습니다");
     world.work.put_in(&id("lab"), Some("X:/wrong.jar".into()));
     world.rest().await;
-    assert_eq!(stage(&world), Some(Stage::Missing));
+    assert_eq!(stage(&world), Some(Stage::Wrong));
     world.work.put_in(&id("lab"), Some("X:/right.jar".into()));
     world.rest().await;
     assert_eq!(world.line("lab").big, Big::Play);
+}
+
+/// The friend may have it in another folder already, or pick another by mistake.
+#[tokio::test(start_paused = true)]
+async fn a_file_can_be_picked_while_it_is_waited_for_and_the_waiting_goes_on() {
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(5)).await;
+    world.work.put_in(&id("lab"), Some("X:/wrong.jar".into()));
+    world.rest().await;
+    assert_eq!(stage(&world), Some(Stage::Wrong));
+    // That says more than that nothing came.
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(stage(&world), Some(Stage::Wrong));
+    world
+        .fake
+        .told(|told| told.came.push(came("X:/right.jar", 30)));
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(stage(&world), Some(Stage::Came("X:/right.jar".into())));
+
+    let world = by_hand().await;
+    world.work.act(&id("lab"), &Act::OpenPage);
+    sleep(Duration::from_secs(5)).await;
+    world.work.put_in(&id("lab"), Some("X:/right.jar".into()));
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(stage(&world), None);
+    assert_eq!(world.line("lab").big, Big::Play);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_account_is_seen_to_without_a_server_and_starts_nothing() {
+    let world = world().await;
+    world
+        .fake
+        .told(|told| told.sessions.extend([Out::NoNet, Out::XboxRefused]));
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    assert_eq!(world.now().login, Login::Out(Some(Out::NoNet)));
+    world.fake.took();
+    world.work.act_on_account(&Act::Again);
+    world.rest().await;
+    assert_eq!(world.now().login, Login::Out(Some(Out::XboxRefused)));
+    world.work.act_on_account(&Act::OpenXbox);
+    world.rest().await;
+    assert!(world.now().helped);
+    world.work.act_on_account(&Act::OtherAccount);
+    world.until(|shown| shown.login == Login::In).await;
+    world.rest().await;
+    let took = world.fake.took();
+    assert!(took.contains(&"browse https://www.xbox.com/".to_string()));
+    assert!(!took.iter().any(|call| call.starts_with("go ")), "{took:?}");
+}
+
+/// There is no server yet by which it could be asked.
+#[tokio::test(start_paused = true)]
+async fn a_manager_of_which_nothing_is_known_is_looked_for_again() {
+    for reach in [Reach::Away, Reach::Outdated(mcsm_link::Who::Manager)] {
+        let mut list = vec![manager(1, Vec::new()), manager(2, Vec::new())];
+        list[0].reach = reach;
+        let world = world_with(list, |_| {}).await;
+        world.managers.took();
+        world.work.reach_again();
+        world.rest().await;
+        assert_eq!(world.managers.took(), ["again 1"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1393,7 +1466,7 @@ async fn a_size_is_that_of_the_version_it_was_asked_for() {
     world.rest().await;
     assert_eq!(count(&world, "sizes lab"), 2);
     assert_eq!(world.line("lab").aside, "파일 크기 확인 중");
-    assert_eq!(world.line("lab").big, Big::Dead);
+    assert_eq!(world.line("lab").big, Big::Sizing { early: false });
 }
 
 #[tokio::test(start_paused = true)]
@@ -1920,7 +1993,7 @@ async fn the_size_of_a_game_is_gone_with_it_also_where_nobody_looks() {
     assert_eq!(world.line("lab").big, GET);
     has_game(&world.managers, "26.4.2");
     world.rest().await;
-    assert_eq!(world.line("lab").big, Big::Dead);
+    assert_eq!(world.line("lab").big, Big::Sizing { early: false });
     assert_eq!(world.line("lab").aside, "파일 크기 확인 중");
     assert_eq!(world.line("oak").big, GET);
     world.work.look(&id("lab"));
@@ -2098,7 +2171,8 @@ async fn a_download_of_a_game_that_broke_is_sized_for_the_game_there_is_now() {
         has_game(&world.managers, "26.4.2");
         world.rest().await;
         let line = world.line("lab");
-        assert_eq!((line.big, &*line.aside), (Big::Dead, ""), "{at}");
+        let sizing = Big::Sizing { early: false };
+        assert_eq!((line.big, &*line.aside), (sizing, ""), "{at}");
         assert!(!line.text.contains("5 B"), "{}", line.text);
         world.fake.let_on();
         world.rest().await;

@@ -9,6 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
+use mcsm_core::update::RELEASES;
 use mcsm_link::Place;
 use mcsm_ui::{
     BtnStyle, Dot, IconName, Rise as _, TabItem, arriving_in, button, card, dialog, focus_mark,
@@ -72,6 +73,8 @@ fn stays(act: &Act) -> bool {
             | Act::ShowLog
             | Act::PickFile
             | Act::OpenFolder
+            | Act::ChangeFolder
+            | Act::GetSetup
             | Act::AddLink
     )
 }
@@ -131,7 +134,10 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         let shown = self.shown(cx);
         let (name, state) = match shown.find(id) {
-            Some((manager, server)) => (server.name.clone(), state_of(manager, server)),
+            Some((manager, server)) => {
+                let state = state_of(shown.offline, manager, server);
+                (server.name.clone(), state)
+            }
             None => (String::new(), (None, "")),
         };
         let focus = &self.server.title;
@@ -168,7 +174,7 @@ impl Shell {
         )
         .large()
         .says(matches!(big, Big::Busy(_)))
-        .disabled(big == Big::Dead)
+        .disabled(matches!(big, Big::Dead | Big::Sizing { .. }))
         .track_focus(&self.server.go)
         .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
             let (began, again) = (shell.began(event, cx), event.click_count() > 1);
@@ -291,9 +297,7 @@ impl Shell {
         // What it does and for whom is part of its id, so a press that began on another
         // does nothing.
         let part = SharedString::from(format!("act-{}-{}", key(id), act.word()));
-        let shown = button(part, act.word(), style)
-            .compact()
-            .disabled(act == Act::CannotUpdate);
+        let shown = button(part, act.word(), style).compact();
         let shown = match sign {
             Some(sign) => shown.icon(sign),
             None => shown,
@@ -325,7 +329,13 @@ impl Shell {
                 toast("기록을 복사했습니다").show(window, cx);
             }),
             Act::ShowLog => self.read_log(id, window, cx, show_log),
-            Act::CannotUpdate => {}
+            Act::GetSetup => cx.open_url(RELEASES),
+            Act::ChangeFolder => {
+                // Where it is told why a folder cannot be the one.
+                self.launcher
+                    .update(cx, |launcher, cx| launcher.choose(Tab::Settings, cx));
+                self.pick_folder(id, cx);
+            }
             other => self.launcher.read(cx).desk().act(id, other),
         }
     }

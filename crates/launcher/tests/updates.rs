@@ -25,7 +25,7 @@ use mcsm_launcher::{
     demo::Demo,
     desk::Desk as _,
     paths::{APP_ID, APP_NAME},
-    shown::{Doing, Id, Login, Playing, Shown, Step, Update},
+    shown::{Bytes, Doing, Id, Login, Playing, Shown, Step, Update},
     updates::{self, Came, Updater, attend, holds, installed},
     work::Updates as _,
 };
@@ -187,7 +187,8 @@ fn it_looks_at_its_start_and_again_later_and_fetches_nothing() {
     let site = Site::new();
     site.release("1.2.0", NEW);
     let updater = site.updater(Origin::User);
-    assert_eq!(now(&updater), Update::Newest);
+    // Before anybody has looked it is not known.
+    assert_eq!(now(&updater), Update::Unknown);
     updater.follow(Duration::from_millis(100));
     until("it is there", || {
         now(&updater) == Update::New("1.2.0".into())
@@ -277,11 +278,11 @@ fn only_a_release_of_the_launcher_by_the_maker_is_found() {
         updater.follow(Duration::from_secs(3600));
         until("it has looked", || site.looked() == 1);
         a_while();
-        // Nothing is said of a look nobody asked for.
-        assert_eq!(now(&updater), Update::Newest, "{forged}");
+        // Nothing is said of a look nobody asked for, nor that this is the newest.
+        assert_eq!(now(&updater), Update::Unknown, "{forged}");
         // One the friend asked for, by either button, is said to have failed.
         updater.look();
-        until("it says so", || matches!(now(&updater), Update::Failed(_)));
+        until("it says so", || now(&updater) == Update::NotFound);
         updater.fetch();
         until("it has looked again", || site.looked() == 3);
         a_while();
@@ -333,8 +334,8 @@ fn a_new_exe_that_cannot_be_written_beside_the_old_one_is_a_failure() {
     assert_eq!(std::fs::read(site.places().exe()).unwrap(), b"old");
 }
 
-#[test]
-fn the_end_of_the_launcher_ends_the_download() {
+/// A release whose exe takes too long.
+fn slow() -> Site {
     let site = Site::new();
     let manifest = manifest_of(LAUNCHER, version("1.2.0"), NEW);
     site.offer(LAUNCHER, &manifest, site.key.sign(&manifest).as_ref());
@@ -346,6 +347,77 @@ fn the_end_of_the_launcher_ends_the_download() {
                 .set_delay(LONG),
         );
     site.runtime.block_on(slow.mount(&site.server));
+    site
+}
+
+#[test]
+fn while_it_is_looked_for_that_is_told_and_what_was_found_stays() {
+    let site = Site::new();
+    let manifest = manifest_of(LAUNCHER, version("1.0.0"), NEW);
+    let late = Mock::given(method("GET"))
+        .and(path(format!("/latest/download/{}", LAUNCHER.manifest)))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(manifest.clone())
+                .set_delay(Duration::from_millis(300)),
+        );
+    site.runtime.block_on(late.mount(&site.server));
+    let signed = site.key.sign(&manifest);
+    let at = format!("/latest/download/{}", LAUNCHER.signature);
+    site.put(&at, signed.as_ref());
+    let updater = site.updater(Origin::User);
+    updater.look();
+    assert_eq!(now(&updater), Update::Looking);
+    until("it has looked", || now(&updater) == Update::Newest);
+
+    site.reset();
+    site.release("1.2.0", NEW);
+    updater.look();
+    let new = Update::New("1.2.0".into());
+    until("it is there", || now(&updater) == new);
+    // The next look, of which nobody is told, takes nothing away.
+    site.reset();
+    updater.follow(Duration::from_secs(3600));
+    assert_eq!(now(&updater), new);
+    updater.close();
+}
+
+#[test]
+fn an_update_can_be_given_up_and_had_again() {
+    let site = slow();
+    let updater = site.updater(Origin::User);
+    updater.fetch();
+    until("it is asked for", || site.asked_for_the_exe());
+    let nothing = Bytes {
+        total: NEW.len() as u64,
+        ..Bytes::default()
+    };
+    assert_eq!(now(&updater), Update::Fetching("1.2.0".into(), nothing));
+    updater.stop();
+    let new = Update::New("1.2.0".into());
+    assert_eq!(now(&updater), new);
+    until("nothing is left", || site.names() == ["app.exe"]);
+    a_while();
+    assert_eq!(now(&updater), new, "the end of it is not told");
+
+    site.reset();
+    site.release("1.2.0", NEW);
+    updater.fetch();
+    until("it is fetched", || updater.waits());
+    // Also while it waits, but not once the launcher ends for it.
+    updater.stop();
+    assert!(!updater.waits());
+    assert_eq!(now(&updater), new);
+    updater.fetch();
+    until("it is fetched", || updater.waits());
+    updater.leave(&Page::Home);
+    updater.stop();
+    assert!(updater.waits());
+}
+
+#[test]
+fn the_end_of_the_launcher_ends_the_download() {
+    let site = slow();
     let updater = site.updater(Origin::User);
     updater.fetch();
     until("it is asked for", || site.asked_for_the_exe());
@@ -664,7 +736,7 @@ fn a_window_closed_in_a_game_does_not_lose_the_update(cx: &mut TestAppContext) {
     // What is shown of it lags: the updater has its new version already.
     window.demo.change(|shown| {
         shown.playing = Some(playing());
-        shown.update = Update::Fetching("1.2.0".into());
+        shown.update = Update::Fetching("1.2.0".into(), Bytes::default());
     });
     cx.run_until_parked();
     let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();

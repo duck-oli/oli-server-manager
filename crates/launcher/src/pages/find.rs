@@ -31,12 +31,12 @@ use mcsm_ui::{
     numbers::grouped,
     pointer_is_back, segmented,
     tokens::{StyledText as _, color, radius, size, text},
-    web::{self, Chosen, Offer, Web},
+    web::{self, Chosen, Offer, Pick, Web},
 };
 
 use crate::{
     app::{Find, Page, Tab},
-    line::AWAY,
+    line::of_manager,
     pages::server::name_of,
     parts::said,
     shell::Shell,
@@ -51,7 +51,7 @@ pub(crate) struct Finding {
     results: Entity<Results>,
     curseforge: bool,
     /// CurseForge's side, from the first time it is chosen.
-    web: Option<(Entity<Web>, Subscription)>,
+    web: Option<(Entity<Web>, [Subscription; 2])>,
     /// The files of CurseForge that were put in last, with the number by which that is
     /// taken back.
     put: Option<(u64, Vec<PathBuf>)>,
@@ -91,10 +91,17 @@ impl Shell {
         place: Place,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let has_card = {
-            let server = self.shown(cx).find(id);
-            server.is_some_and(|(_, server)| server.card.is_some())
+        // What fits is known only of a server that its manager tells of. Why it does not
+        // is what the line says.
+        let shown = self.shown(cx);
+        let why = match shown.find(id) {
+            Some((_, server)) if server.card.is_some() => None,
+            Some((manager, _)) => of_manager(shown, manager.reach).map(|line| line.text),
+            None => None,
         };
+        let has_card = shown
+            .find(id)
+            .is_some_and(|(_, server)| server.card.is_some());
         let (put_id, find_id) = (id.clone(), id.clone());
         let put = button("put-files", "파일 넣기", BtnStyle::Secondary)
             .icon(IconName::Upload)
@@ -108,14 +115,13 @@ impl Shell {
         )
         .icon(IconName::Search)
         .track_focus(&self.server.find)
-        // What fits is known only of a server that its manager tells of.
         .disabled(!has_card)
         .on_click(cx.listener(move |shell, _, window, cx| {
             shell.open_finding(&find_id, place, window, cx);
         }));
-        let find = match has_card {
-            true => find,
-            false => find.reason(AWAY),
+        let find = match why {
+            Some(why) => find.reason(why),
+            None => find,
         };
         div()
             .flex()
@@ -389,12 +395,34 @@ impl Shell {
                 let (id, place) = (finding.id.clone(), finding.place);
                 shell.put_files(&id, place, vec![chosen.0.path.clone()], cx);
             });
-            finding.web = Some((web, chosen));
+            let picks = cx.subscribe(&web, |shell, _, _: &Pick, cx| shell.pick_found(cx));
+            web.update(cx, |web, _| web.let_pick());
+            finding.web = Some((web, [chosen, picks]));
         } else if let (true, Some((web, _))) = (curseforge, &finding.web) {
             // What is gone meanwhile has no card.
             web.update(cx, |web, cx| web.look(cx));
         }
         cx.notify();
+    }
+
+    /// The friend picks what came into another folder than that of the downloads.
+    fn pick_found(&mut self, cx: &mut Context<Self>) {
+        let Some(finding) = &self.server.finding else {
+            return;
+        };
+        let (id, place) = (finding.id.clone(), finding.place);
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("넣기".into()),
+        });
+        cx.spawn(async move |shell, cx| {
+            if let Ok(Ok(Some(files))) = picked.await {
+                let _ = shell.update(cx, |shell, cx| shell.put_files(&id, place, files, cx));
+            }
+        })
+        .detach();
     }
 
     /// What is in place of the tabs and the list while something is looked for.

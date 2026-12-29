@@ -59,10 +59,16 @@ pub enum Update {
     /// The launcher cannot update itself.
     #[default]
     Never,
+    /// Nobody has looked yet, or it could not be told.
+    Unknown,
+    Looking,
+    /// The friend asked for a look, which did not work.
+    NotFound,
     /// This one is the newest that is known.
     Newest,
     New(String),
-    Fetching(String),
+    /// With nothing in all while its size is not known.
+    Fetching(String, Bytes),
     /// It is there, and takes this one's place once nothing holds it.
     Fetched(String),
     Failed(String),
@@ -196,6 +202,8 @@ pub enum Stage {
     Came(PathBuf),
     /// Nothing came, or something else.
     Missing,
+    /// The file that the friend picked is another.
+    Wrong,
 }
 
 /// What is known of a server beyond what its manager says.

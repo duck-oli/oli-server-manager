@@ -7,20 +7,23 @@ use gpui_kit::{
     AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    base::Selectable as _, div, prelude::FluentBuilder as _,
+    base::{Button, Selectable as _},
+    div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_ui::{
-    Dot, IconName, RingState, Rise as _, coming_or_going, icon_button, newcomers, progress_bar,
-    progress_ring, reveal,
+    Dot, IconName, RingState, Rise as _, coming_or_going, focus_mark, icon, icon_button,
+    keyed_focus, newcomers, progress_bar, progress_ring, reveal,
     tokens::{self, StyledText as _, color, radius, size, text},
     usable,
 };
 
 use crate::{
+    app::Page,
     line::so_far,
     parts::said,
     rail::key,
-    shell::Shell,
+    shell::{Shell, go_on_at},
     shown::{Bytes, Failed, Id, Shown, Step},
 };
 
@@ -45,6 +48,9 @@ impl Downloads {
         }
     }
 }
+
+/// A line of the list, with its bar and what that is called.
+type Entry = (Id, gpui_kit::Div, Option<(f32, String)>);
 
 /// What is fetched now, and how far that is.
 fn fetching(shown: &Shown) -> Option<(&Id, Bytes)> {
@@ -175,7 +181,7 @@ impl Shell {
         }
         let shown = self.shown(cx);
         // Each with its bar, which closes when nothing is fetched any more.
-        let mut entries: Vec<(Id, gpui_kit::Div, Option<(f32, String)>)> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
         if let Some((id, bytes)) = fetching(shown) {
             let name = shown.name(id).to_string();
             let cancel = icon_button("cancel-download", IconName::X, &format!("{name} 받기 취소"))
@@ -193,10 +199,11 @@ impl Shell {
             let line = entry(&key(id), &name, &how_far, false).child(cancel);
             entries.push((id.clone(), line, Some(bar)));
         }
+        let mut broken = Vec::new();
         for (id, why) in failed(shown) {
-            let line = entry(&key(&id), shown.name(&id), why, true);
-            entries.push((id, line, None));
+            broken.push((id.clone(), shown.name(&id).to_string(), why));
         }
+        let before_fetched = entries.len();
         let fetched = match open {
             true => &shown.fetched,
             false => &self.downloads.seen,
@@ -208,6 +215,32 @@ impl Shell {
                 entries.push((id.clone(), line, None));
             }
         }
+        // What did not come leads to its server, where the way on is.
+        let broken = broken.into_iter().map(|(id, name, why)| {
+            let line = entry(&key(&id), &name, why, true);
+            let button = SharedString::from(format!("download-open-{}", key(&id)));
+            let focus = keyed_focus(&button.clone().into(), window, cx);
+            let to = id.clone();
+            let opens = Button::new(button)
+                .track_focus(&focus)
+                .accessibility_label(format!("{name}, {why}"))
+                .relative()
+                .w_full()
+                .rounded(radius::BADGE)
+                .cursor_pointer()
+                .text_left()
+                .child(line.flex_1().min_w_0())
+                .child(icon(IconName::ChevronRight, size::ICON, color::TEXT))
+                .children(focus_mark(&focus, radius::BADGE, window))
+                .on_click(cx.listener(move |shell, event, window, cx| {
+                    shell.close_downloads(window, cx);
+                    shell.open(Page::Server(to.clone()), cx);
+                    go_on_at(&shell.server.go, event, window, cx);
+                }));
+            (id, div().flex().child(opens), None)
+        });
+        let broken: Vec<_> = broken.collect();
+        entries.splice(before_fetched..before_fetched, broken);
         let ids = entries.iter().map(|(id, ..)| id.clone());
         let came = newcomers("download-came", "downloads", ids, window, cx);
         let mut barred = HashSet::new();

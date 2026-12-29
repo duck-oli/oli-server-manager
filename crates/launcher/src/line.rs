@@ -24,6 +24,10 @@ pub enum Big {
         early: bool,
     },
     Play,
+    /// [`Big::Get`], once it is known how much that is. It cannot be pressed.
+    Sizing {
+        early: bool,
+    },
     /// What is done now. It cannot be pressed.
     Busy(&'static str),
     /// Something else comes first.
@@ -34,8 +38,8 @@ impl Big {
     pub fn word(self) -> &'static str {
         match self {
             Big::SignIn => "로그인",
-            Big::Get { early: true } => "미리 받기",
-            Big::Get { early: false } => "받고 플레이",
+            Big::Get { early: true } | Big::Sizing { early: true } => "미리 받기",
+            Big::Get { early: false } | Big::Sizing { early: false } => "받고 플레이",
             Big::Play | Big::Dead => "플레이",
             Big::Busy(word) => word,
         }
@@ -50,8 +54,11 @@ impl Big {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     Update,
-    /// The launcher has no way to update itself yet.
-    CannotUpdate,
+    /// The same, after it did not work.
+    UpdateAgain,
+    StopUpdate,
+    /// The launcher cannot update itself: the page with its setup.
+    GetSetup,
     AddLink,
     Again,
     Cancel,
@@ -66,6 +73,7 @@ pub enum Act {
     PutIn,
     PickFile,
     OpenFolder,
+    ChangeFolder,
     OpenServer(Id),
     CopyLog,
     ShowLog,
@@ -76,13 +84,14 @@ pub enum Act {
 impl Act {
     pub fn word(&self) -> &'static str {
         match self {
-            Act::Update | Act::CannotUpdate => "업데이트",
+            Act::Update => "업데이트",
+            Act::GetSetup => "설치 파일 받기",
             Act::AddLink => "링크로 추가",
-            Act::Again => "다시 시도",
-            Act::Cancel | Act::StopSignIn => "취소",
+            Act::Again | Act::UpdateAgain => "다시 시도",
+            Act::Cancel | Act::StopSignIn | Act::StopUpdate => "취소",
             Act::OpenBrowser => "다시 열기",
             Act::OtherAccount => "다른 계정으로 로그인",
-            Act::OpenProfile => "열기",
+            Act::OpenProfile => "minecraft.net 열기",
             Act::OpenXbox => "Xbox 열기",
             Act::CopyName => "닉네임 복사",
             Act::AskAgain => "다시 확인",
@@ -90,6 +99,7 @@ impl Act {
             Act::PutIn => "넣기",
             Act::PickFile => "파일 고르기",
             Act::OpenFolder => "폴더 열기",
+            Act::ChangeFolder => "폴더 바꾸기",
             Act::OpenServer(_) => "서버 열기",
             Act::CopyLog => "기록 복사",
             Act::ShowLog => "기록 보기",
@@ -162,7 +172,10 @@ impl Line {
     /// Whether the first button of the line is the one to press: where the big one is
     /// of no use.
     pub fn first_is_main(&self) -> bool {
-        let main = |act: &Act| !matches!(act, Act::CannotUpdate | Act::OpenServer(_));
+        let main = |act: &Act| {
+            let beside = matches!(act, Act::OpenServer(_) | Act::CopyLog | Act::StopUpdate);
+            !beside
+        };
         self.big == Big::Dead && self.mark != Mark::Turns && self.acts.first().is_some_and(main)
     }
 }
@@ -181,6 +194,96 @@ pub fn line(shown: &Shown, id: &Id) -> Line {
     }
 }
 
+/// What a manager that is not reached stands in the way with: this launcher that is too old,
+/// the link, or the PC of the server's owner.
+pub fn of_manager(shown: &Shown, reach: Reach) -> Option<Line> {
+    let fault = |text| Line::new(Big::Dead, text).mark(Mark::Fail);
+    Some(match reach {
+        Reach::There { .. } => return None,
+        Reach::Outdated(Who::Launcher) => outdated(shown),
+        Reach::Refused => fault(REFUSED).acts([Act::AddLink]),
+        Reach::Outdated(Who::Manager) => {
+            Line::new(Big::Dead, "서버 주인이 업데이트해야 합니다").acts([Act::Again])
+        }
+        Reach::Away if shown.offline => fault("인터넷에 연결되어 있지 않습니다").acts([Act::Again]),
+        Reach::Away => fault("서버 주인의 PC에 연결할 수 없습니다").acts([Act::Again]),
+        Reach::Connecting => Line::new(Big::Dead, "서버 주인의 PC에 연결하는 중").mark(Mark::Turns),
+    })
+}
+
+/// What a new version that is fetched waits for.
+pub fn waits_for(shown: &Shown) -> Option<&'static str> {
+    if shown.playing.is_some() {
+        Some("게임이 끝나면 업데이트합니다")
+    } else if shown.doing.is_some() {
+        Some("받은 뒤 업데이트합니다")
+    } else {
+        None
+    }
+}
+
+/// The launcher itself is too old.
+fn outdated(shown: &Shown) -> Line {
+    match &shown.update {
+        Update::Fetched(_) => match waits_for(shown) {
+            Some(waits) => Line::new(Big::Dead, waits).acts([Act::StopUpdate]),
+            None => Line::new(Big::Dead, SOON_BACK).mark(Mark::Turns),
+        },
+        Update::Fetching(_, bytes) if bytes.total > 0 => Line::new(Big::Dead, so_far(*bytes))
+            .mark(Mark::Bar(*bytes))
+            .aside(FETCHES_UPDATE)
+            .acts([Act::StopUpdate]),
+        Update::Fetching(..) => Line::new(Big::Dead, FETCHES_UPDATE)
+            .mark(Mark::Turns)
+            .acts([Act::StopUpdate]),
+        Update::Failed(_) => Line::new(Big::Dead, NOT_UPDATED)
+            .mark(Mark::Fail)
+            .acts([Act::UpdateAgain]),
+        Update::Never => Line::new(Big::Dead, SET_UP_ANEW).acts([Act::GetSetup]),
+        _ => Line::new(Big::Dead, "런처를 업데이트해야 합니다").acts([Act::Update]),
+    }
+}
+
+/// What the account stands in the way with.
+pub fn of_account(shown: &Shown) -> Option<Line> {
+    // Signing in comes next once the page that helps was opened.
+    let big = match shown.helped {
+        true => Big::SignIn,
+        false => Big::Dead,
+    };
+    let out = match shown.login {
+        Login::In => return None,
+        Login::Asking => {
+            let line = Line::new(Big::Busy("로그인 중"), "브라우저에서 로그인하세요");
+            return Some(
+                line.mark(Mark::Turns)
+                    .acts([Act::OpenBrowser, Act::StopSignIn]),
+            );
+        }
+        Login::Out(out) => out,
+    };
+    Some(match out {
+        None | Some(Out::Expired) => Line::new(Big::SignIn, "마이크로소프트 계정으로 로그인하세요"),
+        Some(Out::NotSignedIn | Out::Broken) => {
+            Line::new(Big::SignIn, "로그인하지 못했습니다").mark(Mark::Fail)
+        }
+        // It is told so too of one that has the game by Game Pass and was never
+        // in the official launcher.
+        Some(Out::NotOwned) => Line::new(Big::Dead, NOT_OWNED)
+            .mark(Mark::Fail)
+            .acts([Act::OtherAccount]),
+        Some(Out::NoName) => {
+            Line::new(big, "마인크래프트 닉네임을 먼저 정하세요").acts([Act::OpenProfile])
+        }
+        Some(Out::XboxRefused) => Line::new(big, "Xbox에서 이 계정을 막았습니다")
+            .mark(Mark::Fail)
+            .acts([Act::OpenXbox]),
+        Some(Out::NoNet) => Line::new(Big::Dead, "로그인을 확인할 수 없습니다")
+            .mark(Mark::Fail)
+            .acts([Act::Again]),
+    })
+}
+
 struct At<'a> {
     shown: &'a Shown,
     id: &'a Id,
@@ -193,9 +296,8 @@ impl At<'_> {
         // What is done here goes before all that could be done.
         None.or_else(|| self.playing())
             .or_else(|| self.doing())
-            .or_else(|| self.outdated())
-            .or_else(|| self.reached())
-            .or_else(|| self.signed_in())
+            .or_else(|| of_manager(self.shown, self.manager.reach))
+            .or_else(|| of_account(self.shown))
             .or_else(|| self.let_in())
             .or_else(|| self.by_hand())
             .or_else(|| self.fetched())
@@ -245,8 +347,8 @@ impl At<'_> {
             // It can be tried again once this one has ended.
             Line::new(big, SHUT_OUT).mark(Mark::Fail)
         } else if let Some(by) = &playing.taken {
-            let by = by.clone().unwrap_or_default();
-            Line::new(big, "음성 채팅이 안 될 수 있습니다").aside(by)
+            let by = by.as_deref().unwrap_or("다른 프로그램");
+            Line::new(big, format!("{by} 때문에 음성 채팅이 안 될 수 있습니다")).named(by)
         } else {
             let calm = self.calm(big);
             match self.manager.reach {
@@ -272,14 +374,12 @@ impl At<'_> {
                 .mark(Mark::Bar(bytes))
                 .aside(bytes.left.map(left).unwrap_or_default())
                 .acts([Act::Cancel]),
-            Step::Preparing | Step::Starting => {
+            Step::Preparing => {
                 let text = format!("{} 준비하는 중", self.what_starts());
                 let line = Line::new(Big::Busy("켜는 중"), text).mark(Mark::Turns);
-                match doing.step {
-                    Step::Preparing => line.acts([Act::Cancel]),
-                    _ => line,
-                }
+                line.acts([Act::Cancel])
             }
+            Step::Starting => Line::new(Big::Busy("켜는 중"), "게임 켜는 중").mark(Mark::Turns),
         })
     }
 
@@ -299,78 +399,6 @@ impl At<'_> {
             },
             None => "마인크래프트",
         }
-    }
-
-    /// The launcher itself is too old.
-    fn outdated(&self) -> Option<Line> {
-        if self.manager.reach != Reach::Outdated(Who::Launcher) {
-            return None;
-        }
-        Some(match &self.shown.update {
-            // Nothing is worked on while the game is waited for.
-            Update::Fetched(_) if self.shown.playing.is_some() => {
-                Line::new(Big::Dead, AFTER_THE_GAME)
-            }
-            Update::Fetching(_) | Update::Fetched(_) => {
-                Line::new(Big::Dead, "업데이트 받는 중").mark(Mark::Turns)
-            }
-            Update::Failed(_) => Line::new(Big::Dead, "업데이트를 받지 못했습니다")
-                .mark(Mark::Fail)
-                .acts([Act::Update]),
-            Update::Never => Line::new(Big::Dead, OLD_LAUNCHER).acts([Act::CannotUpdate]),
-            _ => Line::new(Big::Dead, OLD_LAUNCHER).acts([Act::Update]),
-        })
-    }
-
-    /// The link, and the PC of the server's owner.
-    fn reached(&self) -> Option<Line> {
-        Some(match self.manager.reach {
-            Reach::There { .. } => return None,
-            Reach::Refused => Line::new(Big::Dead, REFUSED).acts([Act::AddLink]),
-            Reach::Outdated(_) => Line::new(Big::Dead, OLD_MANAGER).acts([Act::Again]),
-            Reach::Away if self.shown.offline => Line::new(Big::Dead, OFFLINE).acts([Act::Again]),
-            Reach::Away => Line::new(Big::Dead, AWAY).acts([Act::Again]),
-            Reach::Connecting => Line::new(Big::Dead, "연결하는 중").mark(Mark::Turns),
-        })
-    }
-
-    fn signed_in(&self) -> Option<Line> {
-        // Signing in comes next once the page that helps was opened.
-        let big = match self.shown.helped {
-            true => Big::SignIn,
-            false => Big::Dead,
-        };
-        let out = match self.shown.login {
-            Login::In => return None,
-            Login::Asking => {
-                let line = Line::new(Big::Busy("로그인 중"), "브라우저에서 로그인하세요");
-                return Some(
-                    line.mark(Mark::Turns)
-                        .acts([Act::OpenBrowser, Act::StopSignIn]),
-                );
-            }
-            Login::Out(out) => out,
-        };
-        Some(match out {
-            None | Some(Out::Expired) => {
-                Line::new(Big::SignIn, "마이크로소프트 계정으로 로그인하세요")
-            }
-            Some(Out::NotSignedIn | Out::Broken) => {
-                Line::new(Big::SignIn, "로그인하지 못했습니다").mark(Mark::Fail)
-            }
-            // It is told so too of one that has the game by Game Pass and was never
-            // in the official launcher.
-            Some(Out::NotOwned) => Line::new(Big::Dead, NOT_OWNED).acts([Act::OtherAccount]),
-            Some(Out::NoName) => {
-                Line::new(big, "마인크래프트 닉네임을 먼저 정하세요").acts([Act::OpenProfile])
-            }
-            Some(Out::XboxRefused) => {
-                Line::new(big, "Xbox에서 이 계정을 막았습니다").acts([Act::OpenXbox])
-            }
-            Some(Out::NoNet) => {
-                Line::new(Big::Dead, "로그인을 확인할 수 없습니다").acts([Act::Again])
-            }
-        })
     }
 
     fn let_in(&self) -> Option<Line> {
@@ -405,10 +433,11 @@ impl At<'_> {
             }
             Some(Stage::Waiting) => {
                 let text = format!("{} 기다리는 중", with(title, "을", "를"));
+                // It can be there already, in another folder.
                 Line::new(Big::Dead, text)
                     .named(title)
                     .mark(Mark::Turns)
-                    .acts([Act::OpenPage])
+                    .acts([Act::PickFile, Act::OpenPage])
             }
             Some(Stage::Came(file)) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -417,7 +446,20 @@ impl At<'_> {
                     .acts([Act::PutIn])
             }
             Some(Stage::Missing) => Line::new(Big::Dead, "받은 파일을 찾을 수 없습니다")
+                .mark(Mark::Fail)
                 .acts([Act::PickFile, Act::OpenPage]),
+            Some(Stage::Wrong) => {
+                let pack = self.shown.of.get(self.id)?.pack.as_ref();
+                let file = pack.and_then(|pack| {
+                    let mut files = pack.files.iter();
+                    files.find(|file| file.sha512 == web.sha512)
+                });
+                let name = file.map_or(title, |file| &file.name);
+                Line::new(Big::Dead, format!("{name} 파일이 아닙니다"))
+                    .named(name)
+                    .mark(Mark::Fail)
+                    .acts([Act::PickFile, Act::OpenPage])
+            }
         })
     }
 
@@ -426,6 +468,7 @@ impl At<'_> {
         let of = self.shown.of.get(self.id)?;
         let early = self.state() != Some(State::On) || self.shown.playing.is_some();
         let get = Big::Get { early };
+        let sizing = Big::Sizing { early };
         // One that was fitted is looked at again by [플레이].
         let next = match (&of.files, of.fitted) {
             // What was agreed to and did not come goes on.
@@ -450,8 +493,8 @@ impl At<'_> {
         };
         let lacks = match &of.files {
             Files::Failed if broke => Some(unchecked()),
-            _ if broke && game.is_none() => Some(Line::new(Big::Dead, SIZE)),
-            _ => self.asks(get).filter(|line| line.big == Big::Dead),
+            _ if broke && game.is_none() => Some(Line::new(sizing, SIZE)),
+            _ => self.asks(get).filter(|line| !line.big.can_be_pressed()),
         };
         let lacks = lacks.filter(|_| next == get);
         let next = lacks.as_ref().map_or(next, |line| line.big);
@@ -481,12 +524,17 @@ impl At<'_> {
                 Failed::Files => unchecked(),
                 Failed::LoaderTooOld => failed("이 버전의 Forge는 런처로 켤 수 없습니다".into()),
                 Failed::Differs(name) => {
-                    let text = format!("{} 달라서 켤 수 없습니다", with(name, "이", "가"));
+                    let text = format!("{} 지우고 다시 플레이하세요", with(name, "을", "를"));
                     failed(text).named(name).acts([Act::OpenFolder])
                 }
-                Failed::Folder => failed("이 폴더 이름으로는 게임을 켤 수 없습니다".into()),
-                Failed::FolderTaken => {
-                    failed("이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요".into())
+                // Only another folder helps.
+                Failed::Folder | Failed::FolderTaken => {
+                    let text = match why {
+                        Failed::Folder => "이 폴더 이름으로는 게임을 켤 수 없습니다",
+                        _ => "이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요",
+                    };
+                    let line = Line::new(Big::Dead, text).mark(Mark::Fail);
+                    return Some(line.acts([Act::ChangeFolder]));
                 }
                 Failed::TooLong => {
                     failed("게임에 넘길 내용이 너무 깁니다. JVM 옵션을 줄여 주세요".into())
@@ -514,11 +562,15 @@ impl At<'_> {
 
     fn asks(&self, get: Big) -> Option<Line> {
         let of = self.shown.of.get(self.id)?;
+        let sizing = match get {
+            Big::Get { early } => Big::Sizing { early },
+            other => other,
+        };
         let known = match &of.files {
             Files::Known(known) => known,
             Files::Failed if !of.fitted => return Some(unchecked()),
             Files::Unknown if !of.fitted => {
-                return Some(Line::new(Big::Dead, SIZE).mark(Mark::Turns));
+                return Some(Line::new(sizing, SIZE).mark(Mark::Turns));
             }
             _ => return None,
         };
@@ -537,11 +589,12 @@ impl At<'_> {
                     many => format!("{many}개는 서버 주인이 보냄, "),
                 };
                 // Nobody agrees to a size that is not told.
-                let big = match game {
-                    Some(_) => get,
-                    None => Big::Dead,
+                let (big, mark) = match game {
+                    Some(_) => (get, Mark::None),
+                    None => (sizing, Mark::Turns),
                 };
-                Some(Line::new(big, "처음 받는 서버입니다").aside(format!("{sent}{size}")))
+                let line = Line::new(big, "처음 받는 서버입니다").mark(mark);
+                Some(line.aside(format!("{sent}{size}")))
             }
             Ask::NewFromHost(names) => {
                 let game = match self.shown.playing {
@@ -584,15 +637,15 @@ impl At<'_> {
 
     /// How the game ended.
     fn last_time(&self) -> Option<Line> {
-        if self.state() != Some(State::On) {
-            return None;
-        }
+        let is_on = self.state() == Some(State::On);
         let of = self.shown.of.get(self.id)?;
-        let without = of.mine.has_mods_on().then_some(Act::PlayWithout);
+        let without = (is_on && of.mine.has_mods_on()).then_some(Act::PlayWithout);
         Some(match of.failed {
-            Some(Failed::Crash) => Line::new(Big::Play, "게임이 오류로 끝났습니다")
+            // Often it ends so because the server went off.
+            Some(Failed::Crash) => Line::new(self.can_play(), "게임이 오류로 끝났습니다")
                 .mark(Mark::Fail)
                 .acts(without.into_iter().chain([Act::CopyLog, Act::ShowLog])),
+            _ if !is_on => return None,
             Some(Failed::Way) => Line::new(Big::Play, NO_WAY)
                 .mark(Mark::Fail)
                 .acts([Act::Again]),
@@ -607,13 +660,13 @@ impl At<'_> {
 const SIZE: &str = "파일 크기 확인 중";
 const SHUT_OUT: &str = "서버에 들어가지 못했습니다";
 const NO_WAY: &str = "서버에 연결하지 못했습니다";
-pub const AWAY: &str = "서버 주인의 PC에 연결할 수 없습니다";
-pub const OFFLINE: &str = "인터넷에 연결되어 있지 않습니다";
 pub const REFUSED: &str = "이 링크는 더 쓸 수 없습니다. 새 링크를 받으세요";
-pub const OLD_LAUNCHER: &str = "런처를 업데이트해야 합니다";
-/// A new version is fetched, and takes this one's place with the end of the game.
-pub const AFTER_THE_GAME: &str = "게임이 끝나면 업데이트합니다";
-pub const OLD_MANAGER: &str = "서버 주인이 업데이트해야 합니다";
+/// The launcher is none that its setup has put in place.
+pub const SET_UP_ANEW: &str = "런처를 다시 설치해야 합니다";
+pub const FETCHES_UPDATE: &str = "업데이트 받는 중";
+pub const NOT_UPDATED: &str = "업데이트를 받지 못했습니다";
+/// It ends for the new version in a moment, which then opens.
+pub const SOON_BACK: &str = "곧 런처가 다시 켜집니다";
 pub const NOT_KEPT: &str = "저장하지 못했습니다. 디스크의 남은 공간을 확인해 주세요.";
 const NOT_OWNED: &str = "이 계정에는 마인크래프트가 없습니다. Game Pass면 기본 런처를 한 번 켜세요";
 

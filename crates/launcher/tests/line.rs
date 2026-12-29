@@ -271,22 +271,44 @@ fn an_old_launcher_is_to_be_updated() {
     let text = "런처를 업데이트해야 합니다";
     let new = old().update(Update::New("0.4.0".into()));
     new.says(Big::Dead, text, "", &["업데이트"]).main(true);
-    // One that cannot do that yet has a button that is of no use.
-    old().says(Big::Dead, text, "", &["업데이트"]).main(false);
+    // One that cannot do that is to be set up anew.
     old()
-        .update(Update::Fetching("0.4.0".into()))
-        .says(Big::Dead, "업데이트 받는 중", "", &[]);
+        .says(
+            Big::Dead,
+            "런처를 다시 설치해야 합니다",
+            "",
+            &["설치 파일 받기"],
+        )
+        .main(true);
+    let fetching = |total| {
+        let bytes = Bytes {
+            done: 22 * MB,
+            total,
+            left: None,
+        };
+        old().update(Update::Fetching("0.4.0".into(), bytes))
+    };
+    let fetches = "업데이트 받는 중";
+    fetching(0).says(Big::Dead, fetches, "", &["취소"]);
+    let far = fetching(55 * MB);
+    far.says(Big::Dead, "22 / 55 MB", fetches, &["취소"])
+        .main(false);
+    assert!(matches!(far.line().mark, Mark::Bar(_)));
     // Fetched, it waits for the end of a game, and nothing turns meanwhile.
     let fetched = || old().update(Update::Fetched("0.4.0".into()));
     let ends = fetched();
-    ends.says(Big::Dead, "업데이트 받는 중", "", &[]);
+    ends.says(Big::Dead, "곧 런처가 다시 켜집니다", "", &[]);
     assert_eq!(ends.line().mark, Mark::Turns);
     let waits = fetched().playing("oak");
-    waits.says(Big::Dead, "게임이 끝나면 업데이트합니다", "", &[]);
+    waits
+        .says(Big::Dead, "게임이 끝나면 업데이트합니다", "", &["취소"])
+        .main(false);
     assert_eq!(waits.line().mark, Mark::None);
+    let waits = fetched().doing("oak", Step::Checking);
+    waits.says(Big::Dead, "받은 뒤 업데이트합니다", "", &["취소"]);
     let failed = old().update(Update::Failed("0.4.0".into()));
     failed
-        .says(Big::Dead, "업데이트를 받지 못했습니다", "", &["업데이트"])
+        .says(Big::Dead, "업데이트를 받지 못했습니다", "", &["다시 시도"])
         .main(true);
 }
 
@@ -315,7 +337,7 @@ fn the_pc_of_the_owner_and_the_net_are_told_apart() {
     let text = "인터넷에 연결되어 있지 않습니다";
     away.says(Big::Dead, text, "", &["다시 시도"]);
     let connecting = put().reach(Reach::Connecting);
-    connecting.says(Big::Dead, "연결하는 중", "", &[]);
+    connecting.says(Big::Dead, "서버 주인의 PC에 연결하는 중", "", &[]);
 }
 
 #[test]
@@ -336,10 +358,11 @@ fn signing_in_has_a_line_for_each_way_it_can_end() {
         .main(true);
     let text = "마인크래프트 닉네임을 먼저 정하세요";
     let mut no_name = out(Some(Out::NoName));
-    no_name.says(Big::Dead, text, "", &["열기"]).main(true);
+    let open = &["minecraft.net 열기"];
+    no_name.says(Big::Dead, text, "", open).main(true);
     // Once the page was opened, signing in is next.
     no_name.0.helped = true;
-    no_name.says(Big::SignIn, text, "", &["열기"]).main(false);
+    no_name.says(Big::SignIn, text, "", open).main(false);
     let text = "Xbox에서 이 계정을 막았습니다";
     out(Some(Out::XboxRefused)).says(Big::Dead, text, "", &["Xbox 열기"]);
     let text = "로그인을 확인할 수 없습니다";
@@ -368,7 +391,12 @@ fn a_file_by_hand_is_waited_for_and_put_in() {
         .main(true);
     let waiting = put().hand(Stage::Waiting);
     waiting
-        .says(Big::Dead, "BossArena를 기다리는 중", "", &[page])
+        .says(
+            Big::Dead,
+            "BossArena를 기다리는 중",
+            "",
+            &["파일 고르기", page],
+        )
         .main(false);
     let name = "BossArena-26.4.1-3.2.jar";
     let came = put().hand(Stage::Came(PathBuf::from("X:/Downloads").join(name)));
@@ -379,6 +407,28 @@ fn a_file_by_hand_is_waited_for_and_put_in() {
     missing
         .says(Big::Dead, text, "", &["파일 고르기", page])
         .main(true);
+    // Another file is told by the name of the one that is wanted.
+    let wrong = put().hand(Stage::Wrong);
+    let picks = &["파일 고르기", page];
+    wrong
+        .says(Big::Dead, "BossArena 파일이 아닙니다", "", picks)
+        .main(true);
+    let named = put().hand(Stage::Wrong).of(|of| {
+        let mut pack = pack();
+        pack.files.push(File {
+            place: Place::Mod,
+            name: "BossArena-26.4.1-3.2.jar".into(),
+            title: "BossArena".into(),
+            number: None,
+            size: 3,
+            sha512: [7; 64],
+            must: true,
+            from: Source::Host,
+        });
+        of.pack = Some(Arc::new(pack));
+    });
+    let text = "BossArena-26.4.1-3.2.jar 파일이 아닙니다";
+    named.says(Big::Dead, text, "", picks);
     // What the game may be without stands in nobody's way.
     let optional = put().by_hand().of(|of| {
         let Files::Known(known) = &mut of.files else {
@@ -400,14 +450,22 @@ fn the_first_time_tells_what_comes() {
         known.plan.from_host = vec![[1; 64], [2; 64]];
         known.game_bytes = None;
     });
+    assert_eq!(sent.line().mark, Mark::Turns);
     sent.says(
-        Big::Dead,
+        Big::Sizing { early: false },
         text,
         "2개는 서버 주인이 보냄, 파일 크기 확인 중",
         &[],
     );
     let unknown = put().first().of(|of| of.files = Files::Unknown);
-    unknown.says(Big::Dead, "파일 크기 확인 중", "", &[]);
+    let sizing = Big::Sizing { early: false };
+    unknown.says(sizing, "파일 크기 확인 중", "", &[]);
+    // It says what it will do, and cannot be pressed yet.
+    assert_eq!(sizing.word(), GET.word());
+    assert!(!sizing.can_be_pressed());
+    let early = put().first().state(State::Off);
+    let early = early.of(|of| of.files = Files::Unknown).line().big;
+    assert_eq!((early.word(), early.can_be_pressed()), ("미리 받기", false));
     put()
         .first()
         .state(State::Off)
@@ -506,7 +564,6 @@ fn each_other_reason_has_words_of_its_own() {
     for failed in [
         Failed::LoaderTooOld,
         Failed::Differs("a.jar".into()),
-        Failed::Folder,
         Failed::TooLong,
         Failed::GameOpen,
     ] {
@@ -515,7 +572,61 @@ fn each_other_reason_has_words_of_its_own() {
         assert!(!texts.contains(&line.text) && !line.text.is_empty());
         texts.push(line.text);
     }
-    assert!(texts[1].contains("a.jar"));
+    assert_eq!(texts[1], "a.jar을 지우고 다시 플레이하세요");
+}
+
+#[test]
+fn a_folder_that_cannot_be_used_is_changed_from_the_line() {
+    for (failed, text) in [
+        (Failed::Folder, "이 폴더 이름으로는 게임을 켤 수 없습니다"),
+        (
+            Failed::FolderTaken,
+            "이 폴더는 쓸 수 없습니다. 다른 폴더를 고르세요",
+        ),
+    ] {
+        for put in [
+            put(),
+            put().first(),
+            put().of(|of| of.files = Files::Failed),
+        ] {
+            let put = put.failed(failed.clone());
+            put.says(Big::Dead, text, "", &["폴더 바꾸기"]).main(true);
+            assert_eq!(put.line().mark, Mark::Fail);
+        }
+    }
+}
+
+/// None is for what is only to be done.
+#[test]
+fn all_that_did_not_work_has_the_same_mark() {
+    let out = |out| put().login(Login::Out(Some(out)));
+    let mut offline = put().reach(Reach::Away);
+    offline.0.offline = true;
+    for failed in [
+        put().reach(Reach::Away),
+        offline,
+        put().reach(Reach::Refused),
+        out(Out::NotSignedIn),
+        out(Out::NotOwned),
+        out(Out::XboxRefused),
+        out(Out::NoNet),
+        put().hand(Stage::Missing),
+        put().hand(Stage::Wrong),
+    ] {
+        let line = failed.line();
+        assert_eq!(line.mark, Mark::Fail, "{}", line.text);
+    }
+    for to_do in [
+        put().reach(Reach::Outdated(Who::Launcher)),
+        put().reach(Reach::Outdated(Who::Manager)),
+        put().login(Login::Out(None)),
+        out(Out::NoName),
+        put().stranger(),
+        put().by_hand(),
+    ] {
+        let line = to_do.line();
+        assert_eq!(line.mark, Mark::None, "{}", line.text);
+    }
 }
 
 #[test]
@@ -546,7 +657,7 @@ fn what_is_done_is_told_and_can_be_stopped_until_the_game_starts() {
     let preparing = put().doing("lab", Step::Preparing);
     preparing.says(big, "Fabric 준비하는 중", "", &["취소"]);
     let starting = put().doing("lab", Step::Starting);
-    starting.says(big, "Fabric 준비하는 중", "", &[]);
+    starting.says(big, "게임 켜는 중", "", &[]);
 }
 
 #[test]
@@ -591,7 +702,11 @@ fn the_game_that_runs_tells_what_is_wrong_with_it() {
     let taken = put()
         .playing("lab")
         .play(|it| it.taken = Some(Some("Discord.exe".into())));
-    taken.says(big, "음성 채팅이 안 될 수 있습니다", "Discord.exe", &[]);
+    let text = "Discord.exe 때문에 음성 채팅이 안 될 수 있습니다";
+    taken.says(big, text, "", &[]);
+    let unnamed = put().playing("lab").play(|it| it.taken = Some(None));
+    let text = "다른 프로그램 때문에 음성 채팅이 안 될 수 있습니다";
+    unnamed.says(big, text, "", &[]);
     let text = "서버에 들어가지 못했습니다";
     let shut_out = put().playing("lab").play(|it| it.shut_out = true);
     // One game at a time: it can be tried again once this one has ended.
@@ -608,7 +723,12 @@ fn how_a_game_ended_is_told_last() {
     let text = "서버에 들어가지 못했습니다";
     let shut_out = put().failed(Failed::ShutOut);
     shut_out.says(Big::Play, text, "", &["다시 시도"]);
+    // Also while the server is off, which may be why.
     let off = put().failed(Failed::Crash).state(State::Off);
+    let text = "게임이 오류로 끝났습니다";
+    off.says(Big::Dead, text, "", &["기록 복사", "기록 보기"])
+        .main(false);
+    let off = put().failed(Failed::ShutOut).state(State::Off);
     off.says(Big::Dead, "서버가 꺼져 있습니다", "Fabric 26.4.1", &[]);
 }
 
@@ -626,7 +746,7 @@ fn of_all_that_stands_in_the_way_the_first_is_told() {
     let first = "처음 받는 서버입니다";
     assert_eq!(
         text(all().reach(Reach::Outdated(Who::Launcher))),
-        "런처를 업데이트해야 합니다"
+        "런처를 다시 설치해야 합니다"
     );
     assert_eq!(
         text(all().reach(Reach::Refused)),
@@ -678,7 +798,8 @@ fn nobody_agrees_to_a_size_that_is_not_told_also_after_a_fault() {
             known.game_bytes = None;
         });
         let line = unsized_.line();
-        assert_eq!((line.big, &*line.text), (Big::Dead, text));
+        let sizing = Big::Sizing { early: false };
+        assert_eq!((line.big, &*line.text), (sizing, text));
         assert!(!line.acts.contains(&Act::Again));
         // It cannot be had at all.
         let without = put()

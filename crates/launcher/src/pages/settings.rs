@@ -1,16 +1,26 @@
 //! The settings of the launcher: the account and the version.
 
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div};
+use gpui_kit::{
+    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
+    prelude::FluentBuilder as _,
+};
+use mcsm_core::update::RELEASES;
+use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Rise as _, button, card, reveal, spinner,
+    BtnStyle, Rise as _, button, card, progress_bar, reveal, spinner,
     tokens::{StyledText as _, color, size, text},
 };
 
 use crate::{
-    line::{AFTER_THE_GAME, with},
+    account::Out,
+    backend::Reach,
+    line::{
+        Act, Big, FETCHES_UPDATE, Mark, NOT_UPDATED, SET_UP_ANEW, SOON_BACK, of_account, so_far,
+        waits_for, with,
+    },
     parts::{caption, header, said, setting},
     shell::Shell,
-    shown::{Login, Update},
+    shown::{Bytes, Login, Update},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,8 +58,10 @@ impl Shell {
     fn account_row(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let shown = self.shown(cx);
         let name = shown.player.as_ref().map(|player| player.name.clone());
-        let (who, control) = match shown.login {
-            Login::In => {
+        let mut fails = false;
+        let mut controls = Vec::new();
+        let who = match of_account(shown) {
+            None => {
                 let why = if shown.playing.is_some() {
                     Some("게임이 끝난 뒤 할 수 있습니다")
                 } else if shown.doing.is_some() {
@@ -66,26 +78,40 @@ impl Shell {
                     Some(why) => out.reason(why),
                     None => out,
                 };
-                (name.unwrap_or_default(), out)
+                controls.push(out);
+                name.unwrap_or_default()
             }
-            Login::Asking => (
-                "브라우저에서 로그인하세요".into(),
-                button("stop-sign-in", "취소", BtnStyle::Secondary).on_click(
-                    cx.listener(|shell, _, _, cx| shell.launcher.read(cx).desk().stop_sign_in()),
-                ),
-            ),
-            Login::Out(_) => (
-                "로그인하지 않음".into(),
-                button("sign-in", "로그인", BtnStyle::Primary).on_click(
-                    cx.listener(|shell, _, _, cx| shell.launcher.read(cx).desk().sign_in()),
-                ),
-            ),
+            // As on the page of a server, with the big button of there beside the others.
+            Some(line) => {
+                fails = line.mark == Mark::Fail;
+                let first_is_main = line.first_is_main();
+                for (at, act) in line.acts.iter().enumerate() {
+                    let style = match at == 0 && first_is_main {
+                        true => BtnStyle::Primary,
+                        false => BtnStyle::Secondary,
+                    };
+                    let id = SharedString::from(format!("account-{}", act.word()));
+                    let act: Act = act.clone();
+                    controls.push(button(id, act.word(), style).on_click(cx.listener(
+                        move |shell, _, _, cx| {
+                            shell.launcher.read(cx).desk().act_on_account(&act);
+                        },
+                    )));
+                }
+                if line.big == Big::SignIn {
+                    controls.push(button("sign-in", "로그인", BtnStyle::Primary).on_click(
+                        cx.listener(|shell, _, _, cx| shell.launcher.read(cx).desk().sign_in()),
+                    ));
+                }
+                match shown.login {
+                    Login::Out(None | Some(Out::Expired)) => "로그인하지 않음".into(),
+                    _ => line.text,
+                }
+            }
         };
-        setting(
-            said("account", "계정"),
-            [caption(said("account-name", who))],
-            Some(control),
-        )
+        let who =
+            caption(said("account-name", who)).when(fails, |this| this.text_color(color::FAIL));
+        setting(said("account", "계정"), [who], Some(beside(controls)))
     }
 
     fn version_row(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -102,45 +128,113 @@ impl Shell {
                 }))
                 .into_any_element()
         };
+        let look = |word: &'static str| {
+            button("look-for-update", word, BtnStyle::Secondary).on_click(cx.listener(
+                |shell, _, _, cx| {
+                    shell.launcher.read(cx).desk().look_for_update();
+                },
+            ))
+        };
+        let stop = || {
+            button("stop-update", "취소", BtnStyle::Secondary)
+                .name("업데이트 취소")
+                .on_click(cx.listener(|shell, _, _, cx| {
+                    shell.launcher.read(cx).desk().stop_update();
+                }))
+                .into_any_element()
+        };
+        let under = |text: &str| {
+            Some(Under {
+                text: text.into(),
+                fails: false,
+                bar: None,
+            })
+        };
+        let fault = |text: &str| {
+            Some(Under {
+                text: text.into(),
+                fails: true,
+                bar: None,
+            })
+        };
+        let mut head = format!("버전 {VERSION}");
         let (under, control) = match &shown.update {
-            Update::Never => (None, None),
+            Update::Never => {
+                let managers = &shown.managers;
+                let is_old = |one: Reach| one == Reach::Outdated(Who::Launcher);
+                let is_old = managers.iter().any(|one| is_old(one.reach));
+                let get = button("get-setup", Act::GetSetup.word(), style)
+                    .on_click(|_, _, cx| cx.open_url(RELEASES));
+                // Only then it has to be.
+                let under = is_old.then(|| under(SET_UP_ANEW)).flatten();
+                (under, Some(get.into_any_element()))
+            }
+            Update::Unknown => (None, Some(look("지금 확인").into_any_element())),
+            Update::Looking => {
+                let look = look("지금 확인").disabled(true).into_any_element();
+                (under("새 버전이 있는지 확인하는 중"), Some(look))
+            }
+            Update::NotFound => {
+                let look = look("다시 확인").into_any_element();
+                (fault("새 버전을 확인하지 못했습니다"), Some(look))
+            }
             Update::Newest => {
-                let look = button("look-for-update", "지금 확인", BtnStyle::Secondary).on_click(
-                    cx.listener(|shell, _, _, cx| {
-                        shell.launcher.read(cx).desk().look_for_update();
-                    }),
-                );
-                let look = Some(look.into_any_element());
-                (Some("가장 새 버전입니다".to_string()), look)
+                let look = look("지금 확인").into_any_element();
+                (under("가장 새 버전입니다"), Some(look))
             }
             Update::New(new) => {
                 let new = with(new, "이", "가");
-                (
-                    Some(format!("새 버전 {new} 나왔습니다")),
-                    Some(get("업데이트")),
-                )
+                let text = format!("새 버전 {new} 나왔습니다");
+                (under(&text), Some(get("업데이트")))
             }
-            Update::Fetched(_) if shown.playing.is_some() => (Some(AFTER_THE_GAME.into()), None),
-            Update::Fetching(_) | Update::Fetched(_) => {
-                let turns = Some(spinner().into_any_element());
-                (Some("업데이트 받는 중".into()), turns)
+            Update::Fetching(new, bytes) if bytes.total > 0 => {
+                head = format!("새 버전 {new} 받는 중");
+                let far = Under {
+                    text: so_far(*bytes),
+                    fails: false,
+                    bar: Some(*bytes),
+                };
+                (Some(far), Some(stop()))
             }
-            Update::Failed(_) => {
-                let again = Some(get("다시 시도"));
-                (Some("업데이트를 받지 못했습니다".into()), again)
+            Update::Fetching(..) => (under(FETCHES_UPDATE), Some(stop())),
+            Update::Fetched(_) => match waits_for(shown) {
+                Some(waits) => (under(waits), Some(stop())),
+                None => (under(SOON_BACK), Some(spinner().into_any_element())),
+            },
+            Update::Failed(_) => (fault(NOT_UPDATED), Some(get("다시 시도"))),
+            Update::Done(new) => {
+                head = format!("버전 {new}");
+                (under("업데이트했습니다"), None)
             }
-            Update::Done(_) => (Some("업데이트했습니다".into()), None),
-        };
-        let version = match &shown.update {
-            Update::Done(new) => new,
-            _ => VERSION,
         };
         setting(
-            said("version", format!("버전 {version}")),
+            said("version", head),
             [reveal("version-said", under, |under, _, _| {
-                caption(said("version-state", under)).text_color(color::DIM)
+                let Under { text, fails, bar } = under;
+                let bar = bar.map(|bytes| {
+                    let part = bytes.done as f32 / bytes.total.max(1) as f32;
+                    let name = format!("업데이트 받는 중 {text}");
+                    let bar = progress_bar(part, name.into()).id("update-bar");
+                    div().py(size::FORM_GAP).child(bar)
+                });
+                let ink = if fails { color::FAIL } else { color::DIM };
+                let text = caption(said("version-state", text)).text_color(ink);
+                div().flex().flex_col().children(bar).child(text)
             })],
             control,
         )
     }
+}
+
+/// What is below the version.
+#[derive(Clone)]
+struct Under {
+    text: String,
+    fails: bool,
+    bar: Option<Bytes>,
+}
+
+fn beside(controls: Vec<impl IntoElement>) -> gpui_kit::Div {
+    let row = div().flex().flex_none().gap(size::CONTROL_GAP);
+    row.children(controls)
 }

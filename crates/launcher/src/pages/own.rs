@@ -373,7 +373,7 @@ impl Shell {
         .into_any_element()
     }
 
-    fn pick_folder(&mut self, id: &Id, cx: &mut Context<Self>) {
+    pub(crate) fn pick_folder(&mut self, id: &Id, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
