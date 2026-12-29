@@ -384,7 +384,9 @@ pub(super) fn file_of(args: &[String]) -> Option<Vec<u8>> {
 
 /// Whether the code page of Windows cannot write `temp`, the user's own Temp.
 pub(super) fn is_lacking(temp: &std::path::Path) -> bool {
-    !temp.to_str().is_some_and(|temp| in_code_page(temp).is_some())
+    !temp
+        .to_str()
+        .is_some_and(|temp| in_code_page(temp).is_some())
 }
 
 /// What Java is told besides where the code page of Windows cannot write the user's own
@@ -464,7 +466,10 @@ mod tests {
         use std::path::Path;
         let (natives, tmp) = (r"D:\oli\minecraft\natives\1.21", r"D:\oli\tmp\java");
         let usual = Path::new(r"C:\Users\friend\AppData\Local\Temp");
-        assert_eq!(away_from_temp(usual, &[], natives, tmp), Vec::<String>::new());
+        assert_eq!(
+            away_from_temp(usual, &[], natives, tmp),
+            Vec::<String>::new()
+        );
         // No code page has all of these.
         let lacking = Path::new(r"C:\Users\ผู้ใช้ 名前 имя\AppData\Local\Temp");
         // SAFETY: takes nothing.

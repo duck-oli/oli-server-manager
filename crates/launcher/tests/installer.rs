@@ -103,14 +103,16 @@ fn there_is_one_page_with_the_folder_the_box_and_the_button_that_installs() {
         let found = code.iter().position(|one| *one == line);
         found.unwrap_or_else(|| panic!("{line}"))
     };
-    let page = at("Folder := CreateInputDirPage(wpWelcome, '설치 위치', '', '', False, '{#AppName}');");
+    let page =
+        at("Folder := CreateInputDirPage(wpWelcome, '설치 위치', '', '', False, '{#AppName}');");
     assert!(at("Folder.Values[0] := Offered();") > page);
     // The box is on that page, below the folder, and ticked from the start.
     assert!(at("Desktop.Parent := Folder.Surface;") > page);
     at("Desktop.Top := Folder.Edits[0].Top + Folder.Edits[0].Height + ScaleY(16);");
     at("Desktop.Caption := '바탕 화면에 바로가기 만들기';");
     at("Desktop.Checked := GetPreviousData('Desktop', '1') = '1';");
-    let shortcut = r#"Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Check: WantsDesktop"#;
+    let shortcut =
+        r#"Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Check: WantsDesktop"#;
     assert!(section(&script, "Icons").contains(&shortcut));
     let named = at("if CurPageID = Folder.ID then");
     assert_eq!(
@@ -145,7 +147,9 @@ fn the_exe_is_asked_about_the_folder_before_anything_is_copied() {
     // The program is in `app` in the folder, as the launcher looks for itself.
     at("WizardForm.DirEdit.Text := AddBackslash(OneFolder) + 'app';");
     let own = Path::new(r"D:\one");
-    let exe = own.join(mcsm_launcher::place::PROGRAM).join(mcsm_launcher::place::EXE);
+    let exe = own
+        .join(mcsm_launcher::place::PROGRAM)
+        .join(mcsm_launcher::place::EXE);
     assert_eq!(exe, Path::new(r"D:\one\app\oli-launcher.exe"));
     assert!(script.contains(r#"#define ExeName "oli-launcher.exe""#));
     at("OneFolderValue = 'OneFolder';");
@@ -209,14 +213,23 @@ fn what_is_large_goes_from_the_one_folder_and_the_rest_from_its_own() {
     ];
     assert_eq!(code[above + 1..above + 7], wanted);
     let place = at("function Place(): String;");
-    assert_eq!(code[place + 2], "Result := ExtractFileDir(ExpandConstant('{app}'));");
+    assert_eq!(
+        code[place + 2],
+        "Result := ExtractFileDir(ExpandConstant('{app}'));"
+    );
     at("Path := Above(Name) + '\\' + Name;");
     // As the launcher has them.
     let paths = Paths::placed(Path::new(r"X:\local"), Some(Path::new(r"D:\one")));
     for (folder, name) in [(&paths.state, "state"), (&paths.log, "log")] {
         assert_eq!(folder, &paths.root.join(name));
     }
-    for folder in [&paths.games, &paths.minecraft, &paths.java, &paths.cache, &paths.tmp] {
+    for folder in [
+        &paths.games,
+        &paths.minecraft,
+        &paths.java,
+        &paths.cache,
+        &paths.tmp,
+    ] {
         assert_eq!(folder.parent(), Some(Path::new(r"D:\one")));
     }
     // The folder itself goes only if nothing is left in it, and no folder is cleared
@@ -224,7 +237,11 @@ fn what_is_large_goes_from_the_one_folder_and_the_rest_from_its_own() {
     let last = at("RemoveEmpty(Place());");
     assert_eq!(code[last - 1], "if CompareText(Place(), Data()) <> 0 then");
     let cleared: Vec<&&str> = code.iter().filter(|line| line.contains("Clear(")).collect();
-    let known = ["procedure Clear(Path: String);", "Clear(Below)", "Clear(Path);"];
+    let known = [
+        "procedure Clear(Path: String);",
+        "Clear(Below)",
+        "Clear(Path);",
+    ];
     assert_eq!(cleared, known.iter().collect::<Vec<_>>());
     // A game folder the friend moved is told apart from those under `games` there.
     at("if (Lines[I] <> '') and not IsIn(Lines[I], Place() + '\\games') then");
@@ -236,7 +253,8 @@ fn the_words_of_setup_say_what_to_do() {
     let script = script();
     let messages = section(&script, "Messages");
     for running in ["SetupAppRunningError", "UninstallAppRunningError"] {
-        let line = format!("{running}=%1이(가) 켜져 있습니다.%n%n게임과 런처를 끄고 확인을 누르세요.");
+        let line =
+            format!("{running}=%1이(가) 켜져 있습니다.%n%n게임과 런처를 끄고 확인을 누르세요.");
         assert!(messages.contains(&line.as_str()), "{line}");
     }
     let code = section(&script, "Code");
