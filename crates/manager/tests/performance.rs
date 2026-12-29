@@ -508,6 +508,8 @@ fn the_curves_move_to_what_is_read_next(cx: &mut TestAppContext) {
     run.click(cx, "현황");
     read(cx, 10.);
     run.click(cx, "성능");
+    // The page itself has come before a curve would have moved.
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
     assert!(!run.asks_for_frames(cx), "a page that was away");
     read(cx, 80.);
     assert!(run.asks_for_frames(cx));

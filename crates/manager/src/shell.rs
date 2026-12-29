@@ -22,8 +22,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item,
-    nav_menu, status_dot,
+    Badge, BtnStyle, Dot, IconName, Rise as _, WindowButtons, arriving, button, card, dialog,
+    glide, icon_button, nav_item, nav_menu, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
@@ -558,6 +558,7 @@ impl Shell {
                 }),
             );
 
+        let mark = glide("menu-mark", Some(page as usize));
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
             // What of the server's mods and plugins has something newer.
             let updates = match to {
@@ -576,6 +577,7 @@ impl Shell {
                 badge,
                 folded,
             )
+            .mark(&mark)
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.open(to, cx));
             })
@@ -598,6 +600,7 @@ impl Shell {
                 badge,
                 folded,
             )
+            .mark(&mark)
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.open(to, cx));
             })
@@ -605,6 +608,7 @@ impl Shell {
         Some(
             nav_menu("menu", folded)
                 .name(format!("{name} 메뉴"))
+                .mark(mark.clone())
                 .child(head)
                 .children(items)
                 .child(
@@ -795,9 +799,18 @@ impl Shell {
         })
     }
 
-    fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn main(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let page = model.page();
+        // Another server is another page, too, and so is one that is made.
+        let shown = (
+            page,
+            page.of_a_server()
+                .then(|| model.selected().map(|item| item.id.clone())),
+            model.watching().map(|job| job.id),
+        );
+        let arrived = arriving("page", shown, window, cx);
+        let model = self.model.read(cx);
         let loaded = model.loaded();
         let item = model.selected();
         let broken = item.filter(|_| page.of_a_server()).and_then(|item| {
@@ -893,6 +906,7 @@ impl Shell {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .risen(arrived, size::ARRIVE)
                     .child(self.pages.view(page)),
             )
     }
@@ -971,9 +985,9 @@ impl Render for Shell {
         let body = if quitting {
             self.quitting(cx).into_any_element()
         } else {
-            let rail = self.rail(cx);
+            let rail = self.rail(window, cx);
             let menu = self.menu(cx);
-            let main = self.main(cx);
+            let main = self.main(window, cx);
             div()
                 .size_full()
                 .flex()
@@ -998,7 +1012,7 @@ impl Render for Shell {
             }))
             .child(bar)
             .child(div().flex_1().min_h_0().child(body))
-            .when(self.downloads_open && !quitting, |this| {
+            .when(!quitting, |this| {
                 this.children(downloads::list(self, window, cx))
             })
     }

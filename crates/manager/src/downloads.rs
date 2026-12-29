@@ -18,9 +18,10 @@ use mcsm_core::{
     jobs::{self, JobState, JobView, Ring},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, RingState, button as ui_button, focus_mark, icon, icon_button, keyed_focus,
-    progress_bar, progress_ring,
+    BtnStyle, IconName, RingState, button as ui_button, coming_or_going, focus_mark, icon,
+    icon_button, keyed_focus, progress_bar, progress_ring,
     tokens::{self, StyledText as _, color, radius, size, text},
+    untouched,
 };
 
 use crate::{
@@ -409,6 +410,11 @@ impl PipeBar for AnyElement {
 
 /// The list, and behind it what closes it on a click elsewhere.
 pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+    let open = shell.downloads_open();
+    let part = coming_or_going("downloads-part", open, window, cx);
+    if !open && part <= 0. {
+        return Vec::new();
+    }
     let model = shell.model().read(cx);
     let jobs: Arc<[JobView]> = model.downloads().cloned().collect();
     let finished = jobs.iter().any(|j| !matches!(j.state, JobState::Active));
@@ -445,8 +451,9 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
         .test_support()
         .role(Role::Dialog)
         .aria_label("받는 파일 목록")
-        .track_focus(&shell.downloads_focus())
-        .tab_group()
+        .when(open, |this| {
+            this.track_focus(&shell.downloads_focus()).tab_group()
+        })
         .absolute()
         .left(size::DOWNLOADS_LEFT)
         .bottom(size::DOWNLOADS_BOTTOM)
@@ -457,6 +464,11 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
         .rounded(radius::CARD)
         .bg(color::RAISED)
         .occlude()
+        // It is held by its lower edge, which is what comes up.
+        .when(part < 1., |this| {
+            this.bottom(size::DOWNLOADS_BOTTOM - size::OPENING * (1. - part))
+                .opacity(part)
+        })
         .child(
             div()
                 .flex()
@@ -493,7 +505,11 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
                     )
                 })
                 .children(entries),
-        )
-        .into_any_element();
-    vec![backdrop, panel]
+        );
+    if open {
+        vec![backdrop, panel.into_any_element()]
+    } else {
+        // What it was over can be pressed already.
+        vec![untouched(panel).into_any_element()]
+    }
 }

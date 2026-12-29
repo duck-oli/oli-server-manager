@@ -396,6 +396,8 @@ fn the_curve_moves_to_new_values_of_the_same_metric(cx: &mut TestAppContext) {
     assert!(asks_for_frames(cx));
     // The other metric is another curve.
     run.click(cx, "메모리");
+    // The mark of the tabs is there before a curve would be.
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::MOVE);
     assert!(!asks_for_frames(cx));
 }
 
