@@ -1788,3 +1788,38 @@ fn the_rows_of_a_pack_stay_while_another_version_of_it_is_read(cx: &mut TestAppC
     assert_eq!(form(cx), stands);
     assert!(!run.disabled(cx, "서버 만들기"));
 }
+
+const EARLIER: &str = "이전 업데이트에서 보관한 파일도 함께 보냅니다.";
+
+#[gpui_kit::test]
+fn the_question_from_the_last_update_tells_of_older_files_and_shows_them(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_kept(COBBLE, &["1.8.3/config/old.toml"]);
+    let run = contents(cx, backend);
+    run.update(cx, "끄고 업데이트");
+
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.has(cx, EARLIER));
+    run.answer(cx, "지울 파일 보기");
+    assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(!forgot(&run.backend));
+
+    // From the list of all of them nothing more is to be told.
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(!run.has(cx, EARLIER));
+    assert!(!run.has(cx, "지울 파일 보기"));
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(forgot(&run.backend));
+}
+
+#[gpui_kit::test]
+fn the_question_tells_of_nothing_older_where_there_is_nothing(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.click(cx, "바뀐 설정 파일 보기");
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.shows(cx, "보관한 내 파일 1개를 휴지통으로 보낼까요?"));
+    assert!(!run.has(cx, EARLIER));
+    assert!(!run.has(cx, "지울 파일 보기"));
+}
