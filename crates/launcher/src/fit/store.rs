@@ -1,12 +1,18 @@
 //! The store: every file that was fetched, under its SHA-512, for all servers.
 //! A file is there under that name only once all of it came. Before it is used
-//! it is read once more: a game folder can hold the very file, by a hard link,
-//! and whoever writes into that writes into this.
+//! it is read once more.
+//!
+//! A game folder has the very file of the store, by a hard link, only where
+//! neither the game nor the app writes: the jars and zips of its mods, resource
+//! packs and shaders. All else is a copy of its own.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::{Sha512, sha512_of};
@@ -18,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use super::record::{is_link, plain_folder};
-use super::{Fetch, Game, blocking, failed};
+use super::{Fetch, Game, IDLE, blocking, failed};
 use crate::Result;
 
 /// How the name of a file ends that the manager is still sending.
@@ -26,6 +32,12 @@ const COMING: &str = ".coming";
 /// And of one that is copied in from the friend's downloads.
 const TAKEN: &str = ".taken";
 const CHUNK: usize = 64 * 1024;
+
+/// One fetches a hash at a time, whichever servers lack it.
+static FETCHING: LazyLock<Mutex<HashMap<[u8; 64], Turn>>> = LazyLock::new(Default::default);
+
+/// Held by whoever fetches one hash.
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 pub(super) fn path(store: &Path, sha512: &Sha512) -> PathBuf {
     store.join(sha512.hex())
@@ -79,19 +91,45 @@ pub(super) fn checked(store: &Path, sha512: &Sha512, name: &str) -> Result<PathB
     }
 }
 
-/// Fetches a file into the store. `on` is told how much of what was lacking
-/// came. Of a file of the manager's, what came stays when it breaks off, and
-/// the next time goes on from there.
+/// `work`, as long as nobody stops it and it does not stay silent for too long:
+/// the other side can keep a connection open and send nothing.
+async fn patient<T>(cancel: &CancellationToken, work: impl Future<Output = T>) -> Result<T> {
+    match cancel
+        .run_until_cancelled(tokio::time::timeout(IDLE, work))
+        .await
+    {
+        None => Err(CoreError::Cancelled.into()),
+        Some(Err(_)) => Err(CoreError::Offline.into()),
+        Some(Ok(done)) => Ok(done),
+    }
+}
+
+/// Fetches a file into the store, unless it is there by now. `on` is told how
+/// much of what was lacking came. Of a file of the manager's, what came stays
+/// when it breaks off, and the next time goes on from there.
 pub(super) async fn fetch(
     game: &Game,
     file: &Fetch,
     on: &(dyn Fn(u64) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let turn = {
+        let mut fetching = FETCHING.lock().unwrap_or_else(PoisonError::into_inner);
+        fetching.entry(file.sha512.0).or_default().clone()
+    };
+    let Some(_turn) = cancel.run_until_cancelled(turn.lock()).await else {
+        return Err(CoreError::Cancelled.into());
+    };
     let store = &game.store;
-    let dest = path(store, &file.sha512);
-    // One that is there and is something else gives way.
-    let _ = std::fs::remove_file(&dest);
+    let is_there = {
+        let (store, sha512, size, name) =
+            (store.clone(), file.sha512, file.size, file.name.clone());
+        // One that is something else is removed by this.
+        blocking(move || Ok(has(&store, &sha512, size) && checked(&store, &sha512, &name).is_ok()))
+    };
+    if is_there.await? {
+        return Ok(());
+    }
     match &file.from {
         Source::Modrinth { url, .. } => {
             let artifact = Artifact {
@@ -101,8 +139,12 @@ pub(super) async fn fetch(
                 size: Some(file.size),
             };
             let told = |done: u64, _: Option<u64>| on(done);
-            let outside = &game.outside;
-            outside.download(&artifact, &dest, &told, cancel).await?;
+            let dest = path(store, &file.sha512);
+            let download = game.outside.download(&artifact, &dest, &told, cancel);
+            match cancel.run_until_cancelled(download).await {
+                None => return Err(CoreError::Cancelled.into()),
+                Some(done) => done?,
+            }
             // Whatever answered: it is this file, or it is not kept.
             let (store, sha512, name) = (store.clone(), file.sha512, file.name.clone());
             blocking(move || checked(&store, &sha512, &name).map(drop)).await
@@ -156,17 +198,17 @@ async fn from_manager(
     let (path, size) = (part.clone(), file.size);
     let (mut out, mut digest, mut have) = blocking(move || open_part(&path, size)).await?;
     let began = have;
+    // One of which all came before it was looked at is only looked at.
     if have < file.size {
-        let mut sent = game.outside.sent_by_manager(file.sha512.0, have).await?;
+        let sent = game.outside.sent_by_manager(file.sha512.0, have);
+        let mut sent = patient(cancel, sent).await??;
         let mut buffer = vec![0u8; CHUNK];
         loop {
-            let read = cancel.run_until_cancelled(sent.read(&mut buffer)).await;
-            let read = match read {
-                None => return Err(CoreError::Cancelled.into()),
-                // What came stays for the next time.
-                Some(Err(_)) => return Err(CoreError::Offline.into()),
-                Some(Ok(0)) => break,
-                Some(Ok(read)) => read,
+            // What came stays for the next time, however it ends.
+            let read = match patient(cancel, sent.read(&mut buffer)).await? {
+                Err(_) => return Err(CoreError::Offline.into()),
+                Ok(0) => break,
+                Ok(read) => read,
             };
             // More than the list says is another file, and could fill the disk.
             if have + read as u64 > file.size {
@@ -196,6 +238,19 @@ async fn from_manager(
     Ok(std::fs::rename(&part, &dest).map_err(failed(&dest))?)
 }
 
+/// Takes the file at `from`, which the app made itself in the folder of the
+/// store, into the store under its hash, and tells that and its length.
+pub(super) fn keep(store: &Path, from: &Path) -> Result<(Sha512, u64)> {
+    let sha512 = sha512_of(from).map_err(failed(from))?;
+    let size = length(from).unwrap_or(0);
+    let dest = path(store, &sha512);
+    if has(store, &sha512, size) && sha512_of(&dest).is_ok_and(|there| there == sha512) {
+        return Ok((sha512, size));
+    }
+    std::fs::rename(from, &dest).map_err(failed(&dest))?;
+    Ok((sha512, size))
+}
+
 /// Copies the file at `from` into the store if it is one of `wanted`, by its
 /// length and its hash.
 pub(super) fn take(store: &Path, from: &Path, wanted: &[(u64, Sha512)]) -> Result<bool> {
@@ -215,13 +270,14 @@ pub(super) fn take(store: &Path, from: &Path, wanted: &[(u64, Sha512)]) -> Resul
         return Ok(true);
     }
     let copy = store.join(format!("{}{TAKEN}", found.hex()));
-    let copied = std::fs::copy(from, &copy).map_err(failed(&copy));
+    // One that an earlier try left is the app's own.
+    let _ = std::fs::remove_file(&copy);
     // The copy is what was read, or it is not kept.
-    let same = copied.is_ok() && sha512_of(&copy).is_ok_and(|there| there == found);
-    if !same {
-        let _ = std::fs::remove_file(&copy);
-        copied?;
-        return Ok(false);
+    if let Err(error) = copy_new(from, &copy, &found) {
+        return match error {
+            crate::Error::Core(CoreError::ChangedOnDisk(_)) => Ok(false),
+            error => Err(error),
+        };
     }
     match std::fs::rename(&copy, &dest) {
         Ok(()) => Ok(true),
@@ -232,21 +288,50 @@ pub(super) fn take(store: &Path, from: &Path, wanted: &[(u64, Sha512)]) -> Resul
     }
 }
 
-/// Lays the file of the store at `to`, where nothing is: the very file under
-/// another name, or a copy where the drive does not do that.
-pub(super) fn lay(file: &Path, to: &Path, sha512: &Sha512, name: &str) -> Result<()> {
+/// Makes at `to`, where nothing is, a copy of the file at `from`, which has
+/// this hash, written when that was. It never writes into a file that is there,
+/// and what it made is not left if it is not that file.
+pub(super) fn copy_new(from: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
     if let Some(above) = to.parent() {
         std::fs::create_dir_all(above).map_err(failed(above))?;
     }
-    if std::fs::hard_link(file, to).is_ok() {
+    let mut source = File::open(from).map_err(failed(from))?;
+    let mut made = match OpenOptions::new().write(true).create_new(true).open(to) {
+        Ok(made) => made,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let name = to.file_name().unwrap_or_default();
+            let name = name.to_string_lossy().into_owned();
+            return Err(CoreError::Exists { name }.into());
+        }
+        Err(error) => return Err(failed(to)(error).into()),
+    };
+    let copied = std::io::copy(&mut source, &mut made).and_then(|_| {
+        let written = source.metadata()?.modified()?;
+        made.set_modified(written)?;
+        made.sync_all()
+    });
+    drop(made);
+    let whole = copied
+        .map_err(failed(to))
+        .and_then(|()| match sha512_of(to) {
+            Ok(found) if found == *sha512 => Ok(()),
+            _ => Err(CoreError::ChangedOnDisk(from.to_path_buf())),
+        });
+    if whole.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    Ok(whole?)
+}
+
+/// Lays the file of the store at `to`, where nothing is. With `link` it is the
+/// very file under another name, where the drive does that: only for what
+/// nobody writes to. Else, and where it does not, a copy of its own.
+pub(super) fn lay(file: &Path, to: &Path, sha512: &Sha512, link: bool) -> Result<()> {
+    if let Some(above) = to.parent() {
+        std::fs::create_dir_all(above).map_err(failed(above))?;
+    }
+    if link && std::fs::hard_link(file, to).is_ok() {
         return Ok(());
     }
-    match std::fs::copy(file, to) {
-        Ok(_) if sha512_of(to).is_ok_and(|found| found == *sha512) => Ok(()),
-        Ok(_) => Err(mismatch(name)),
-        Err(error) if error.kind() == ErrorKind::StorageFull => {
-            Err(CoreError::DiskFull { need: None }.into())
-        }
-        Err(error) => Err(failed(to)(error).into()),
-    }
+    copy_new(file, to, sha512)
 }

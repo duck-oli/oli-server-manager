@@ -30,6 +30,10 @@ const MAX_AGREED: usize = 20_000;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Record {
     schema: u32,
+    /// Whose game the folder is: the number of the manager, all of it, and the
+    /// id of its server. The name of the folder has only the start of the one.
+    manager: String,
+    server: String,
     /// The folder as it is.
     pub(super) now: State,
     /// What it becomes by an exchange that is begun, and not known to be done.
@@ -65,6 +69,17 @@ pub(super) struct Ours {
     /// What a mod calls itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) mod_id: Option<String>,
+    /// The modpack brought it, and not the list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) of_pack: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Ours {
@@ -149,6 +164,8 @@ fn file_of(game: &Game) -> PathBuf {
 
 /// `None` if nothing was fitted yet. A record that cannot be understood counts
 /// as none: then all in the folder is the friend's, and nothing of it goes.
+/// The record of another game is refused: a folder is the game of one server of
+/// one manager, and nothing of another's is touched.
 pub(super) fn read(game: &Game) -> Result<Option<Record>> {
     let file = file_of(game);
     let bytes = match read_up_to(&file, MAX_RECORD) {
@@ -158,15 +175,22 @@ pub(super) fn read(game: &Game) -> Result<Option<Record>> {
     };
     let record = serde_json::from_slice::<Record>(&bytes).ok();
     let record = record.filter(|record| record.schema == SCHEMA);
-    if record.is_none() {
+    let Some(record) = record else {
         tracing::warn!("the record of a game folder is not understood");
+        return Ok(None);
+    };
+    if record.manager != hex(&game.manager) || record.server != game.server {
+        let name = game.name.clone();
+        return Err(CoreError::Exists { name }.into());
     }
-    Ok(record)
+    Ok(Some(record))
 }
 
 pub(super) fn write(game: &Game, now: State, coming: Option<Coming>) -> Result<()> {
     let record = Record {
         schema: SCHEMA,
+        manager: hex(&game.manager),
+        server: game.server.clone(),
         now,
         coming,
     };

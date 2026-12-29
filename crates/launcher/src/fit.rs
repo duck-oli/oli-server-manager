@@ -20,8 +20,10 @@
 //! mods off, and on again once the server has it no longer. The record says that
 //! the app did it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -30,10 +32,11 @@ use mcsm_core::content::Sha512;
 use mcsm_core::http::{Artifact, Http};
 use mcsm_link::{File, Friend, Pack, Place, Source, is_file_name};
 use tokio::io::AsyncRead;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use self::check::Wanted;
-use self::look::Looked;
 use crate::Result;
 use crate::paths::Paths;
 
@@ -53,8 +56,31 @@ const HELD: Duration = Duration::from_secs(2);
 /// The folder of the store among what was fetched.
 const STORE: &str = "files";
 
-/// One at a time: they share the store, and a folder is exchanged by one.
-static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+/// How many files come at a time, from Modrinth and the manager together. The
+/// manager sends no more of its own.
+const AT_A_TIME: usize = 4;
+/// How long the manager may send nothing of a file before that counts as gone.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// The turns of the game folders, by their paths as Windows compares them.
+static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// The turn of one game folder: while it is kept, nobody else plans or fits
+/// there, and whoever starts a game from the folder takes it first and keeps it
+/// until the game runs. So a game never starts in the middle of a fit, and no
+/// fit begins under a game that is about to start.
+pub struct Turn(#[expect(dead_code, reason = "kept, not read")] OwnedMutexGuard<()>);
+
+/// Waits for the turn of the game folder.
+pub async fn turn(folder: &Path) -> Turn {
+    let one = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = key(&folder.to_string_lossy());
+        turns.entry(name).or_default().clone()
+    };
+    Turn(one.lock_owned().await)
+}
 
 /// How far a download is: the bytes so far and all of them, if known.
 pub type OnBytes<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
@@ -133,6 +159,10 @@ pub struct Game {
     pub folder: PathBuf,
     /// The last name of that, by which the records of the app know it.
     pub name: String,
+    /// The number of the manager, all of it, and the id of its server: a folder
+    /// is one game's only.
+    pub manager: [u8; 32],
+    pub server: String,
     /// Where the app keeps its records.
     pub state: PathBuf,
     /// Where what was fetched is kept by its hash, for all servers.
@@ -164,6 +194,8 @@ impl Game {
         Ok(Game {
             folder: paths.games.join(&name),
             name,
+            manager: *manager,
+            server: id.to_string(),
             state: paths.state.clone(),
             store: paths.cache.join(STORE),
             outside,
@@ -174,9 +206,11 @@ impl Game {
 }
 
 /// What a fit works with.
+#[derive(Clone)]
 pub struct Job {
-    /// The bytes that were fetched, and all that are to be.
-    pub on: Box<dyn Fn(u64, u64) + Send + Sync>,
+    /// The bytes that were fetched, and all that are to be. Told from several
+    /// files at a time.
+    pub on: Arc<dyn Fn(u64, u64) + Send + Sync>,
     pub cancel: CancellationToken,
 }
 
@@ -191,17 +225,23 @@ pub struct Plan {
     pub bytes: u64,
     /// The names of the files of the server that go.
     pub gone: Vec<String>,
-    /// What the friend has to download from a page, and is not there yet. The
-    /// rest is fitted without it.
+    /// What the friend has to download from a page, and is not there yet. While
+    /// one of them is one the game may not be without, [`fit`] fetches the rest
+    /// and leaves the folder as it is.
     pub by_hand: Vec<Web>,
     pub ask: Ask,
-    /// Something the game may not be without is not on the list, so the game may
-    /// not get onto the server.
+    /// The hashes of the files of the manager's own, and of its modpack, that
+    /// would be laid and that the friend has not agreed to yet, also those the
+    /// store has already. [`fit`] lays no other.
+    pub from_host: Vec<[u8; 64]>,
+    /// Something the game may not be without is not on the list, or the file of
+    /// the modpack is none that is read, so the game may not get onto the
+    /// server.
     pub lacking: bool,
 }
 
 /// What the friend is asked before [`fit`]: calling it with the plan says that
-/// they agreed.
+/// they agreed, to the very bytes that [`Plan::from_host`] names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
     Nothing,
@@ -225,48 +265,93 @@ pub struct Web {
 
 /// Looks at what the folder of the game has and tells what is to do. A fit that
 /// was broken off is brought to its end or taken back first, unless a game runs
-/// from the folder. Nothing else is written, and nothing is asked of anyone.
+/// from the folder. Nothing else is written, and nothing is asked of anyone. It
+/// waits for the turn of the folder, and for no other folder's.
 pub async fn plan(game: &Game, pack: &Pack) -> Result<Plan> {
     let wanted = check::wanted(game, pack)?;
-    let _turn = TURN.lock().await;
-    let (looked, _) = looked(game, &wanted).await?;
-    let (store, pack) = (game.store.clone(), pack.clone());
-    blocking(move || Ok(looked.plan(&store, &pack))).await
+    let (game, pack) = (game.clone(), pack.clone());
+    to_its_end(async move {
+        let _turn = turn(&game.folder).await;
+        let runs = game.outside.runs(&game.folder);
+        blocking(move || {
+            // Nothing is moved under a game that runs.
+            if !runs {
+                record::settle(&game)?;
+            }
+            let looked = look::look(&game, &wanted)?;
+            Ok(looked.plan(&game.store, &pack))
+        })
+        .await
+    })
+    .await
 }
 
 /// Fetches what is lacking and then changes the folder of the game at once. While
 /// a game runs from the folder nothing is done ([`CoreError::AlreadyRunning`]).
 ///
-/// `plan` says what the friend agreed to: a file of the manager's own that it
-/// does not name is not taken, and nothing is fetched then
+/// `plan` says what the friend agreed to: a file of the manager's own whose
+/// hash it does not name is not taken, and nothing is fetched then
 /// ([`CoreError::Changed`]). [`CoreError::DiskFull`] names how much room is
-/// lacking, before anything is fetched. After any error the folder is as it
-/// was, and what was fetched stays for the next time.
+/// lacking, before anything is fetched. While a file the game may not be without
+/// is still for the friend to download, all else is fetched and the folder
+/// stays as it is ([`crate::Error::ByHand`]). After any error the folder is as
+/// it was, and what was fetched stays for the next time.
+///
+/// It has the turn of the folder from its first look to its end, and goes on to
+/// that end also when nobody waits for it any more: only `job.cancel` stops it.
 pub async fn fit(game: &Game, pack: &Pack, plan: Plan, job: &Job) -> Result<()> {
     let wanted = check::wanted(game, pack)?;
-    let _turn = TURN.lock().await;
+    let (game, job) = (game.clone(), job.clone());
+    to_its_end(async move {
+        let waited = job.cancel.run_until_cancelled(turn(&game.folder)).await;
+        let Some(_turn) = waited else {
+            return Err(CoreError::Cancelled.into());
+        };
+        fitted(&game, wanted, plan, &job).await
+    })
+    .await
+}
+
+/// The work of [`fit`], for whoever has the turn of the folder.
+async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<()> {
     if game.outside.runs(&game.folder) {
         return Err(CoreError::AlreadyRunning(game.name.clone()).into());
     }
-    let (looked, fetches) = looked(game, &wanted).await?;
+    let looked = {
+        let (game, wanted) = (game.clone(), wanted.clone());
+        blocking(move || {
+            record::settle(&game)?;
+            let looked = look::look(&game, &wanted)?;
+            let fetches = looked.fetches(&game.store);
+            let waits = looked.waits_by_hand(&game.store);
+            Ok((looked, fetches, waits))
+        })
+    };
+    let (looked, fetches, waits_by_hand) = looked.await?;
     looked.agreed(&plan)?;
 
-    let mut fetched = Fetched::new(game, job, fetches);
-    fetched.all().await?;
+    let told = Arc::new(Told::default());
+    fetch_all(game, job, &told, fetches).await?;
     // What the modpack has for a player, now that its file is there.
     let own = match looked.pack.clone() {
         Some(modpack) => {
-            let (game, wanted) = (game.clone(), wanted.clone());
-            blocking(move || lay::own(&game, &wanted, &modpack)).await?
+            let (game, wanted, cancel) = (game.clone(), wanted.clone(), job.cancel.clone());
+            let new = looked.pack_is_new;
+            blocking(move || lay::own(&game, &wanted, &modpack, new, &cancel)).await?
         }
         None => None,
     };
     if let Some(own) = &own {
-        fetched.more(own.fetches(&game.store));
-        fetched.all().await?;
+        fetch_all(game, job, &told, own.fetches(&game.store)).await?;
     }
-    fetched.end();
-
+    let total = told.total.load(Ordering::SeqCst);
+    if total > 0 {
+        (job.on)(total, total);
+    }
+    // The game is not left with a part of what it may not be without.
+    if waits_by_hand {
+        return Err(crate::Error::ByHand);
+    }
     let (game, cancel) = (game.clone(), job.cancel.clone());
     blocking(move || lay::lay(&game, &wanted, own, &cancel)).await
 }
@@ -283,25 +368,16 @@ pub async fn take(game: &Game, pack: &Pack, from: &Path) -> Result<bool> {
         files.map(|file| (file.size, Sha512(file.sha512))).collect();
     wanted.extend(pack_file.map(|pack| (pack.size, Sha512(pack.sha512))));
     let (store, from) = (game.store.clone(), from.to_path_buf());
-    let _turn = TURN.lock().await;
     blocking(move || store::take(&store, &from, &wanted)).await
 }
 
-/// What the folder has, once a fit that was broken off is settled, and what is
-/// to be fetched for it.
-async fn looked(game: &Game, wanted: &Wanted) -> Result<(Looked, Vec<Fetch>)> {
-    let runs = game.outside.runs(&game.folder);
-    let (game, wanted) = (game.clone(), wanted.clone());
-    blocking(move || {
-        // Nothing is moved under a game that runs.
-        if !runs {
-            record::settle(&game)?;
-        }
-        let looked = look::look(&game, &wanted)?;
-        let fetches = looked.fetches(&game.store);
-        Ok((looked, fetches))
-    })
-    .await
+/// `work` as a task of its own, which goes on to its end with all it holds
+/// also when whoever asked for it is gone.
+async fn to_its_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::spawn(work).await;
+    done.unwrap_or_else(|_| Err(crate::Error::Closed))
 }
 
 /// Work that reads and writes the disk.
@@ -324,64 +400,71 @@ struct Fetch {
     from: Source,
 }
 
-/// The fetching of a fit, and how far it is.
-struct Fetched<'a> {
-    game: &'a Game,
-    job: &'a Job,
-    left: Vec<Fetch>,
-    done: u64,
-    total: u64,
+/// How far the fetching of a fit is.
+#[derive(Default)]
+struct Told {
+    done: AtomicU64,
+    total: AtomicU64,
 }
 
-impl<'a> Fetched<'a> {
-    fn new(game: &'a Game, job: &'a Job, left: Vec<Fetch>) -> Fetched<'a> {
-        let mut fetched = Fetched {
-            game,
-            job,
-            left: Vec::new(),
-            done: 0,
-            total: 0,
-        };
-        fetched.more(left);
-        fetched
+/// Fetches these into the store, a few at a time. After the first that fails
+/// no other is begun, and those that are on their way come to their end: what
+/// came stays.
+async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
     }
-
-    fn more(&mut self, files: Vec<Fetch>) {
-        self.total += files.iter().map(|file| file.size - file.part).sum::<u64>();
-        self.left.extend(files);
+    let need: u64 = files.iter().map(|file| file.size - file.part).sum();
+    told.total.fetch_add(need, Ordering::SeqCst);
+    let store = game.store.clone();
+    blocking(move || store::make(&store)).await?;
+    let free = game.outside.free(&game.store);
+    if let Some(free) = free.filter(|free| *free < need) {
+        let need = Some(need - free);
+        return Err(CoreError::DiskFull { need }.into());
     }
-
-    /// Fetches what is left, one after the other: the manager sends few at a
-    /// time, and every one that is open has to be read.
-    async fn all(&mut self) -> Result<()> {
-        let need = self.total - self.done;
-        if need == 0 {
-            return Ok(());
-        }
-        let store = self.game.store.clone();
-        blocking(move || store::make(&store)).await?;
-        let free = self.game.outside.free(&self.game.store);
-        if let Some(free) = free.filter(|free| *free < need) {
-            let need = Some(need - free);
-            return Err(CoreError::DiskFull { need }.into());
-        }
-        for file in std::mem::take(&mut self.left) {
-            if self.job.cancel.is_cancelled() {
+    let turns = Arc::new(Semaphore::new(AT_A_TIME));
+    let mut tasks = JoinSet::new();
+    for file in files {
+        let (game, job, told, turns) = (game.clone(), job.clone(), told.clone(), turns.clone());
+        tasks.spawn(async move {
+            let Some(turn) = job.cancel.run_until_cancelled(turns.acquire()).await else {
                 return Err(CoreError::Cancelled.into());
-            }
-            let (before, total) = (self.done, self.total);
-            let on = |so_far: u64| (self.job.on)(before + so_far.min(file.size - file.part), total);
-            store::fetch(self.game, &file, &on, &self.job.cancel).await?;
-            self.done += file.size - file.part;
-        }
-        Ok(())
+            };
+            // Closed: another one failed.
+            let Ok(_turn) = turn else {
+                return Ok(());
+            };
+            let lacking = file.size - file.part;
+            let before = AtomicU64::new(0);
+            let on = |so_far: u64| {
+                // A download that is begun anew counts from nothing again.
+                let so_far = so_far.min(lacking);
+                let before = before.swap(so_far, Ordering::SeqCst);
+                let done = match so_far >= before {
+                    true => {
+                        told.done.fetch_add(so_far - before, Ordering::SeqCst) + so_far - before
+                    }
+                    false => {
+                        told.done.fetch_sub(before - so_far, Ordering::SeqCst) + so_far - before
+                    }
+                };
+                (job.on)(done, told.total.load(Ordering::SeqCst));
+            };
+            store::fetch(&game, &file, &on, &job.cancel).await?;
+            on(lacking);
+            Ok(())
+        });
     }
-
-    fn end(&self) {
-        if self.total > 0 {
-            (self.job.on)(self.total, self.total);
+    let mut failed = None;
+    while let Some(done) = tasks.join_next().await {
+        let done = done.unwrap_or(Err(crate::Error::Closed));
+        if let (Err(error), None) = (done, &failed) {
+            turns.close();
+            failed = Some(error);
         }
     }
+    failed.map_or(Ok(()), Err)
 }
 
 /// A place in the folder of the game, as Windows compares names.

@@ -10,11 +10,12 @@ use std::path::Path;
 
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::{Sha512, sha512_of};
+use mcsm_core::packs::for_players;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
 
 use super::check::{Want, Wanted, folder_of};
 use super::record::{self, Ours, State, is_link, plain_folder, written};
-use super::{Ask, Fetch, Game, Plan, Web, failed, key, path_of, store};
+use super::{Ask, Fetch, Game, OFF, Plan, Web, failed, key, path_of, store};
 use crate::Result;
 
 /// How many other names are tried for a file whose own a file of the friend's
@@ -62,8 +63,11 @@ pub(super) struct Looked {
     pub(super) kept: Vec<Ours>,
     pub(super) lay: Vec<Lay>,
     pub(super) gone: Vec<Gone>,
-    /// The modpack whose own files are not laid yet.
+    /// The modpack whose own file is to be read: its settings are not laid
+    /// yet, or a mod that it brought is not as it was laid.
     pub(super) pack: Option<Modpack>,
+    /// Whether it is another version than the one whose settings were laid.
+    pub(super) pack_is_new: bool,
     /// The folders the list names, as they are.
     pub(super) folders: HashMap<Place, Listing>,
 }
@@ -75,6 +79,7 @@ pub(super) struct Lay {
     pub(super) at: String,
     /// The place the list names, where that is another.
     pub(super) of: Option<String>,
+    pub(super) of_pack: bool,
     pub(super) over: Over,
 }
 
@@ -153,16 +158,30 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         .map(|ours| (key(ours.listed()), ours))
         .collect();
 
+    let pack_mods = wanted.pack_mods.iter().flatten();
+    let wants: Vec<&Want> = wanted.files.iter().chain(pack_mods).collect();
+    // Every name of the list is known before a file is given another one.
+    let mut listed = wanted.listed.clone();
+    listed.extend(wants.iter().map(|want| key(&want.at)));
+    // And no two files come to one place.
+    let mut places = HashSet::new();
     let (mut kept, mut lay) = (Vec::new(), Vec::new());
-    let mut listed = HashSet::new();
-    for Want { file, at } in &wanted.files {
-        listed.insert(key(at));
+    let mut is_wanted = HashSet::new();
+    for Want { file, at, of_pack } in wants {
+        is_wanted.insert(key(at));
         let sha512 = Sha512(file.sha512);
-        let lay_at = |at: String, of: Option<String>, over: Over| Lay {
-            file: file.clone(),
-            at,
-            of,
-            over,
+        let mut lay_at = |at: String, of: Option<String>, over: Over| {
+            if !places.insert(key(&at)) {
+                return Err(CoreError::Exists { name: at });
+            }
+            lay.push(Lay {
+                file: file.clone(),
+                at,
+                of,
+                of_pack: *of_pack,
+                over,
+            });
+            Ok(())
         };
         // Where the app laid it, if that is still a file.
         let ours = noted.get(&key(at)).and_then(|ours| {
@@ -176,19 +195,20 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
                 kept.push(Ours {
                     size: entry.meta.len(),
                     written: written(&entry.meta),
+                    of_pack: *of_pack,
                     ..ours.clone()
                 });
                 continue;
             }
             if now.hex() == ours.sha512 {
-                lay.push(lay_at(there, ours.of.clone(), Over::Ours(now)));
+                lay_at(there, ours.of.clone(), Over::Ours(now))?;
                 continue;
             }
             // Another file than the one that was laid: the friend's by now, as
             // any other under a name of the server's.
         }
         let Some(entry) = entry_at(at) else {
-            lay.push(lay_at(at.clone(), None, Over::Nothing));
+            lay_at(at.clone(), None, Over::Nothing)?;
             continue;
         };
         let there = spelled(at, entry);
@@ -210,7 +230,7 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
                 there,
                 sha512: theirs,
             };
-            lay.push(lay_at(at.clone(), None, over));
+            lay_at(at.clone(), None, over)?;
             continue;
         }
         let folder = folder_of(file.place);
@@ -219,16 +239,34 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
             .find(|other| entry_at(other).is_none() && !listed.contains(&key(other)));
         let free = free.ok_or(CoreError::Exists { name: there })?;
         listed.insert(key(&free));
-        lay.push(lay_at(free, Some(at.clone()), Over::Nothing));
+        lay_at(free, Some(at.clone()), Over::Nothing)?;
     }
 
-    // What the server has no longer goes, if it is still what was laid.
+    // The mods the modpack brought stay as they are until its file is read.
+    let pack_unread = wanted.pack_mods.is_none() && wanted.modpack.is_some();
+    let mut pack_is_stale = false;
     let mut gone = Vec::new();
     for ours in &record.ours {
-        if listed.contains(&key(ours.listed())) {
+        if is_wanted.contains(&key(ours.listed())) {
             continue;
         }
-        let Some(entry) = entry_at(&ours.at).filter(|entry| entry.is_file()) else {
+        let entry = entry_at(&ours.at).filter(|entry| entry.is_file());
+        if ours.of_pack && pack_unread {
+            let as_laid = match entry {
+                Some(entry) => {
+                    hash_now(root, &spelled(&ours.at, entry), entry, ours)?.hex() == ours.sha512
+                }
+                // One the friend turned off stays off.
+                None => entry_at(&format!("{}{OFF}", ours.at)).is_some(),
+            };
+            match as_laid {
+                true => kept.push(ours.clone()),
+                false => pack_is_stale = true,
+            }
+            continue;
+        }
+        // What the server has no longer goes, if it is still what was laid.
+        let Some(entry) = entry else {
             continue;
         };
         let there = spelled(&ours.at, entry);
@@ -239,8 +277,13 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         }
     }
 
+    let hex = wanted
+        .modpack
+        .as_ref()
+        .map(|pack| Sha512(pack.sha512).hex());
+    let pack_is_new = hex.is_some() && record.pack != hex;
     let pack = wanted.modpack.clone();
-    let pack = pack.filter(|pack| record.pack.as_deref() != Some(&*Sha512(pack.sha512).hex()));
+    let pack = pack.filter(|_| pack_is_new || pack_is_stale);
     Ok(Looked {
         first,
         record,
@@ -248,41 +291,43 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         lay,
         gone,
         pack,
+        pack_is_new,
         folders,
     })
 }
 
 impl Looked {
-    /// The files of the manager's own that the friend has not agreed to yet,
-    /// by their names.
-    fn new_from_host(&self) -> Vec<String> {
+    /// The files of the manager's own that would be laid and that the friend
+    /// has not agreed to yet: their names, the title of its modpack, and the
+    /// hashes.
+    fn new_from_host(&self) -> Vec<(String, [u8; 64])> {
         let agreed = |sha512: &[u8; 64]| self.record.agreed.contains(&Sha512(*sha512).hex());
         let files = self.lay.iter().map(|lay| &lay.file);
         let files = files.filter(|file| file.from == Source::Host && !agreed(&file.sha512));
         let pack = self.pack.iter();
         let pack = pack.filter(|pack| pack.from == Source::Host && !agreed(&pack.sha512));
-        let names = files.map(|file| file.name.clone());
-        names.chain(pack.map(|pack| pack.title.clone())).collect()
+        let names = files.map(|file| (file.name.clone(), file.sha512));
+        names
+            .chain(pack.map(|pack| (pack.title.clone(), pack.sha512)))
+            .collect()
     }
 
-    /// Refuses unless `plan` names every file of the manager's own that would
-    /// be taken now and was not before.
+    /// Refuses unless the friend agreed, by `plan`, to the very bytes of every
+    /// file of the manager's own that would be laid now and was not before.
     pub(super) fn agreed(&self, plan: &Plan) -> Result<()> {
         let new = self.new_from_host();
-        let missing = match (&plan.ask, self.first) {
-            (Ask::First, true) => None,
-            (_, true) => Some(String::new()),
-            (Ask::NewFromHost(names), false) => new.into_iter().find(|name| !names.contains(name)),
-            (_, false) => new.into_iter().next(),
-        };
-        match missing {
-            Some(name) => Err(CoreError::Changed { name }.into()),
+        let unseen = new
+            .into_iter()
+            .find(|(_, sha512)| !plan.from_host.contains(sha512));
+        match unseen {
+            Some((name, _)) => Err(CoreError::Changed { name }.into()),
             None => Ok(()),
         }
     }
 
     /// What is to be fetched into the store, of the list and of the modpack's
     /// own file: what is not there, and is not for the friend to download.
+    /// Each hash once.
     pub(super) fn fetches(&self, store: &Path) -> Vec<Fetch> {
         let files = self.lay.iter().map(|lay| &lay.file);
         let files = files.map(|file| (&file.name, file.sha512, file.size, &file.from));
@@ -295,7 +340,9 @@ impl Looked {
             part: store::part(store, &Sha512(sha512), size),
             from: from.clone(),
         });
+        let mut seen = HashSet::new();
         all.filter(|one| !by_hand(&one.from) && !store::has(store, &one.sha512, one.size))
+            .filter(|one| seen.insert(one.sha512))
             .collect()
     }
 
@@ -323,6 +370,25 @@ impl Looked {
         all.collect()
     }
 
+    /// Whether a file the game may not be without is still for the friend to
+    /// download: the folder is not changed without it.
+    pub(super) fn waits_by_hand(&self, store: &Path) -> bool {
+        self.by_hand(store).iter().any(|one| one.must)
+    }
+
+    /// Whether the file of the modpack is in the store and is none that is
+    /// read for a player.
+    fn pack_is_unread(&self, store: &Path) -> bool {
+        self.pack.as_ref().is_some_and(|pack| {
+            let sha512 = Sha512(pack.sha512);
+            store::has(store, &sha512, pack.size)
+                && matches!(
+                    for_players(&store::path(store, &sha512)),
+                    Err(CoreError::BadPack)
+                )
+        })
+    }
+
     /// What is to do, for what the store has now.
     pub(super) fn plan(&self, store: &Path, pack: &Pack) -> Plan {
         let fetches = self.fetches(store);
@@ -330,19 +396,25 @@ impl Looked {
             let mut fetches = fetches.iter();
             fetches.any(|one| one.sha512.0 == file.sha512)
         };
+        let mut seen = HashSet::new();
         let files = self.lay.iter().map(|lay| &lay.file);
+        let files = files
+            .filter(fetched)
+            .filter(|file| seen.insert(file.sha512));
         let new = self.new_from_host();
+        let names = new.iter().map(|(name, _)| name.clone()).collect();
         Plan {
-            fetch: files.filter(fetched).cloned().collect(),
+            fetch: files.cloned().collect(),
             bytes: fetches.iter().map(|one| one.size - one.part).sum(),
             gone: self.gone.iter().map(|gone| last(&gone.there)).collect(),
             by_hand: self.by_hand(store),
             ask: match (self.first, new.is_empty()) {
                 (true, _) => Ask::First,
                 (false, true) => Ask::Nothing,
-                (false, false) => Ask::NewFromHost(new),
+                (false, false) => Ask::NewFromHost(names),
             },
-            lacking: pack.left_out_needed,
+            from_host: new.into_iter().map(|(_, sha512)| sha512).collect(),
+            lacking: pack.left_out_needed || self.pack_is_unread(store),
         }
     }
 }

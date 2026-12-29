@@ -19,7 +19,12 @@ const MODRINTH: &str = "cdn.modrinth.com";
 pub(super) struct Wanted {
     /// The files the game may not be without, and those the friend left on.
     pub(super) files: Vec<Want>,
+    /// The places of all the list names, also of what is turned off.
+    pub(super) listed: HashSet<String>,
     pub(super) modpack: Option<Modpack>,
+    /// The mods that only the modpack brings, once its file was read. Until
+    /// then those of them that are in the folder stay as they are.
+    pub(super) pack_mods: Option<Vec<Want>>,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +32,13 @@ pub(super) struct Want {
     pub(super) file: File,
     /// Its place in the folder of the game, with `/` between the names.
     pub(super) at: String,
+    /// The modpack brings it, and not the list.
+    pub(super) of_pack: bool,
+}
+
+/// The place of a file of a list in the folder of the game.
+fn place_of(file: &File) -> String {
+    format!("{}/{}", folder_of(file.place), file.name)
 }
 
 /// The folder of the game that the files of a kind are in.
@@ -99,11 +111,15 @@ pub(super) fn wanted(game: &Game, pack: &Pack) -> Result<Wanted> {
     let on = pack.files.iter().filter(|file| file.must || !is_off(file));
     let files = on.map(|file| Want {
         file: file.clone(),
-        at: format!("{}/{}", folder_of(file.place), file.name),
+        at: place_of(file),
+        of_pack: false,
     });
+    let listed = pack.files.iter().map(|file| folded_name(&place_of(file)));
     Ok(Wanted {
         files: files.collect(),
+        listed: listed.collect(),
         modpack: pack.modpack.clone(),
+        pack_mods: None,
     })
 }
 

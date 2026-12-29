@@ -75,25 +75,49 @@ fn is_taken_over(key: &str) -> bool {
     STARTS.iter().any(|start| key.starts_with(start)) || KEYS.contains(&key)
 }
 
-/// The settings of a new game folder: those the modpack brought, or else what
-/// is taken over of the friend's own game, whose `.minecraft` is only read.
-pub(super) fn made(of_pack: Option<&[u8]>, minecraft: Option<&Path>) -> Vec<u8> {
-    let theirs = || {
-        let file = minecraft?.join(FILE);
-        read_up_to(&file, MAX).ok()
-    };
-    let (text, all) = match of_pack {
-        Some(bytes) => (bytes.to_vec(), true),
-        None => (theirs().unwrap_or_default(), false),
-    };
-    let text = String::from_utf8_lossy(&text);
+/// Whether a key is the friend's also where a modpack brings its settings:
+/// the language and the volumes. The controls and the picture are the pack's
+/// then, which is made for them.
+fn is_the_friends(key: &str) -> bool {
+    key == "lang" || key.starts_with("soundCategory_")
+}
+
+/// The lines of settings that can be read.
+fn lines_of(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
     let lines = text.lines().map(|line| line.trim_end_matches('\r'));
     let lines = lines.filter(|line| !line.is_empty() && line.len() <= MAX_LINE);
+    lines.map(str::to_string).collect()
+}
+
+/// The settings of a new game folder: what is taken over of the friend's own
+/// game, whose `.minecraft` is only read. Where the modpack brought settings,
+/// they are those, with the friend's language and volumes.
+pub(super) fn made(of_pack: Option<&[u8]>, minecraft: Option<&Path>) -> Vec<u8> {
+    let theirs = minecraft.and_then(|folder| read_up_to(&folder.join(FILE), MAX).ok());
+    let theirs = lines_of(&theirs.unwrap_or_default());
     let is_set = |key: &str| SET.iter().any(|(set, _)| *set == key);
-    let mut made: Vec<String> = lines
-        .filter(|line| !is_set(key_of(line)) && (all || is_taken_over(key_of(line))))
-        .map(str::to_string)
-        .collect();
+    let mut made: Vec<String> = match of_pack {
+        Some(bytes) => {
+            let mut made = lines_of(bytes);
+            for line in theirs
+                .into_iter()
+                .filter(|line| is_the_friends(key_of(line)))
+            {
+                let key = key_of(&line).to_string();
+                match made.iter_mut().find(|had| key_of(had) == key) {
+                    Some(had) => *had = line,
+                    None => made.push(line),
+                }
+            }
+            made
+        }
+        None => {
+            let taken = theirs.into_iter();
+            taken.filter(|line| is_taken_over(key_of(line))).collect()
+        }
+    };
+    made.retain(|line| !is_set(key_of(line)));
     made.extend(SET.iter().map(|(key, value)| format!("{key}:{value}")));
     made.push(String::new());
     made.join("\n").into_bytes()
@@ -133,6 +157,29 @@ mod tests {
                 "lang:ko_kr",
                 "soundCategory_music:0.0",
                 "guiScale:3",
+                "skipMultiplayerWarning:true",
+                "onboardAccessibility:false"
+            ]
+        );
+    }
+
+    #[test]
+    fn with_the_settings_of_a_modpack_the_language_and_the_volumes_are_the_friends() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = "version:4189\nkey_key.attack:key.mouse.left\nlang:ko_kr\n\
+            soundCategory_music:0.0\nsoundCategory_master:0.4\nguiScale:3\nfov:0.5\n";
+        std::fs::write(dir.path().join(FILE), theirs).unwrap();
+        let of_pack = b"version:3955\nlang:de_de\nkey_key.attack:key.keyboard.x\n\
+            soundCategory_music:1.0\nfov:1.0\n";
+        assert_eq!(
+            lines(&made(Some(of_pack), Some(dir.path()))),
+            [
+                "version:3955",
+                "lang:ko_kr",
+                "key_key.attack:key.keyboard.x",
+                "soundCategory_music:0.0",
+                "fov:1.0",
+                "soundCategory_master:0.4",
                 "skipMultiplayerWarning:true",
                 "onboardAccessibility:false"
             ]
