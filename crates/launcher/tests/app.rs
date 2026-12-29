@@ -1701,6 +1701,27 @@ fn a_jvm_option_is_kept_however_the_field_is_left(cx: &mut TestAppContext) {
     }
 }
 
+/// Its owner can switch it off and on again while the friend types.
+#[gpui_kit::test]
+fn a_server_that_is_hidden_for_a_moment_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let run = launch(cx, "set");
+    run.click(cx, "JVM 옵션");
+    run.press(cx, "end");
+    run.input(cx, " -Da=b");
+    assert!(run.asked().is_empty());
+
+    run.change(cx, |shown| {
+        shown.of.remove(&id("lab"));
+        shown.managers[0].servers.retain(|one| one.id != "lab");
+    });
+
+    let asked = run.asked();
+    assert_eq!(
+        asked[0], r#"jvm lab Some("-XX:+UseZGC -Da=b")"#,
+        "{asked:?}"
+    );
+}
+
 /// It is not lost, and nothing that works is lost for it.
 #[gpui_kit::test]
 fn a_jvm_option_that_cannot_be_used_stays_with_its_error(cx: &mut TestAppContext) {

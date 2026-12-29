@@ -378,6 +378,52 @@ fn the_keyboard_does_not_stay_at_a_switch_that_is_gone(cx: &mut TestAppContext) 
     assert!(!chosen(&run, cx));
 }
 
+/// What is opened of a line is about what is seen.
+#[gpui_kit::test]
+fn a_menu_of_a_line_is_opened_only_where_the_line_is_seen(cx: &mut TestAppContext) {
+    let (name, menu) = ("내 모드 1", "내 모드 1 메뉴");
+    for key in ["shift-f10", "enter"] {
+        let run = small(cx, "mine-many");
+        tab_to(&run, cx, "모드 목록");
+        if key == "enter" {
+            tab_to(&run, cx, menu);
+        }
+        scroll(&run, cx, "contents-list", -5000.);
+        assert!(!is_seen(&run, cx, name), "{key}");
+
+        run.press(cx, key);
+
+        assert!(!run.shows(cx, "빼기"), "{key}");
+        assert!(is_seen(&run, cx, name), "{key}");
+        run.press(cx, key);
+        assert!(run.shows(cx, "빼기"), "{key}");
+    }
+}
+
+/// A list that is come back to after the window grew is drawn all the way down.
+#[gpui_kit::test]
+fn a_list_is_drawn_anew_when_its_view_has_grown(cx: &mut TestAppContext) {
+    let run = small(cx, "mine-many");
+    let other = |place| {
+        move |run: &Run, cx: &mut TestAppContext| {
+            run.launcher
+                .update(cx, |launcher, cx| launcher.choose(Tab::Content(place), cx));
+            cx.run_until_parked();
+        }
+    };
+    other(Place::ResourcePack)(&run, cx);
+    run.resize(cx, 1100., 1400.);
+    other(Place::Mod)(&run, cx);
+    // As it was drawn, with no frame of the test's own.
+    let window = run.window(cx);
+    let drawn = cx
+        .update_window(window, |_, window, _| {
+            !window.find_all_by_label("내 모드 15").is_empty()
+        })
+        .unwrap();
+    assert!(drawn);
+}
+
 /// The arrows move the list only as far as their line needs to be seen.
 #[gpui_kit::test]
 fn a_line_that_is_seen_is_not_moved(cx: &mut TestAppContext) {
