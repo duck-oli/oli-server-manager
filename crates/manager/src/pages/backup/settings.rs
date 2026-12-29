@@ -357,9 +357,9 @@ impl BackupPage {
             return;
         }
         let is = self.model.read(cx).backend().check_parent(dir.clone());
-        // What was said of the folder before it stays until the answer is there.
-        let before = self.folder.take().and_then(|(_, said)| said);
-        self.folder = Some((dir.clone(), before));
+        // Nothing of another folder is said of this one.
+        let known = self.chosen.as_ref().filter(|(of, _)| *of == dir);
+        self.folder = Some((dir.clone(), known.map(|(_, one_drive)| *one_drive)));
         cx.spawn(async move |page, cx| {
             let is = is.await;
             let _ = page.update(cx, |page, cx| {
@@ -417,6 +417,7 @@ impl BackupPage {
                 if page.asked != asked || page.server.as_deref() != Some(server.as_str()) {
                     return;
                 }
+                page.chosen = Some((dir.clone(), is.one_drive));
                 if has_backups {
                     page.ask_move(server, dir, is.one_drive, window, cx);
                 } else {
@@ -512,6 +513,7 @@ impl BackupPage {
         // Asked anew: a folder can have come to be inside OneDrive. And the
         // field says what is saved.
         self.folder = None;
+        self.chosen = None;
         self.limit.forget();
         self.sync_settings(window, cx);
         window.focus(&self.back_focus, cx);

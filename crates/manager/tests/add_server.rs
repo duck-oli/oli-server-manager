@@ -2862,30 +2862,42 @@ fn has_id(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
     run.step(cx, |window, _| window.try_find(id).is_some())
 }
 
+/// How high the record is seen, as far as nothing cuts its ground.
+fn record_height(run: &Run, cx: &mut TestAppContext) -> Pixels {
+    run.step(cx, |window, _| {
+        let Some(record) = window.try_find("job-lines") else {
+            return px(0.);
+        };
+        let scale = window.scale_factor();
+        // Whatever its colour: it fades as it comes. It is painted in pieces.
+        let seen = window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.bounds.map(|part| px(part.0 / scale)) == record.bounds())
+            .map(|quad| {
+                let cut = quad.content_mask.bounds.map(|part| px(part.0 / scale));
+                record.bounds().intersect(&cut)
+            })
+            .filter(|at| at.size.height > px(0.))
+            .reduce(|one, other| one.union(&other));
+        seen.map_or(px(0.), |at| at.size.height)
+    })
+}
+
 #[gpui_kit::test]
 fn the_record_of_an_installer_opens_and_does_not_jump(cx: &mut TestAppContext) {
-    let run = launch(cx, DemoBackend::empty_mockup());
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
     run.add_page(cx);
     run.type_into(cx, "이름", "겨울 서버");
     run.make(cx);
-    // So small that the card is as high as what is in it.
-    let window = run.open(cx);
-    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(420.)));
-    cx.run_until_parked();
     let job = run.backend.jobs_now()[0].id;
     let lines = (1..=50).map(|n| format!("line {n}")).collect();
     run.backend.set_output(job, lines);
     cx.run_until_parked();
-    // Below the record, at the foot of the card.
-    let foot = |cx: &mut TestAppContext| {
-        run.step(cx, |window, _| {
-            window.find_by_label("만들기 취소").bounds().top()
-        })
-    };
-    let closed = foot(cx);
+    assert_eq!(record_height(&run, cx), px(0.));
     run.click(cx, "설치 기록 보기");
-    let open = foot(cx);
-    assert!(open > closed);
+    let open = record_height(&run, cx);
+    assert!(open > px(100.), "{open:?}");
     run.click(cx, "설치 기록 접기");
 
     cx.update(|cx| cx.set_reduce_motion(false));
@@ -2897,17 +2909,58 @@ fn the_record_of_an_installer_opens_and_does_not_jump(cx: &mut TestAppContext) {
     passes(cx, 300);
     run.click(cx, "설치 기록 보기");
     passes(cx, 40);
-    let between = foot(cx);
-    assert!(between > closed && between < open, "{between:?}");
+    let between = record_height(&run, cx);
+    assert!(between > px(0.) && between < open, "{between:?}");
     passes(cx, 300);
-    assert_eq!(foot(cx), open);
+    assert_eq!(record_height(&run, cx), open);
 
     run.click(cx, "설치 기록 접기");
     passes(cx, 40);
     assert!(has_id(&run, cx, "job-lines"), "it is seen going");
     passes(cx, 200);
     assert!(!has_id(&run, cx, "job-lines"));
-    assert_eq!(foot(cx), closed);
+}
+
+/// With the smallest window, warnings, a fault and a full record the buttons of
+/// a job are all in sight, where they were without the record.
+#[gpui_kit::test]
+fn the_buttons_of_a_job_stand_at_its_foot_outside_what_scrolls(cx: &mut TestAppContext) {
+    let run = launch_sized(cx, DemoBackend::empty_mockup(), px(940.), px(600.));
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    let stay = |cx: &mut TestAppContext, names: &[&str]| {
+        let at = |cx: &mut TestAppContext| {
+            run.step(cx, |window, _| {
+                let at = names.iter().map(|name| window.find_by_label(name).bounds());
+                at.collect::<Vec<_>>()
+            })
+        };
+        let closed = at(cx);
+        run.click(cx, "설치 기록 보기");
+        assert_eq!(at(cx), closed, "{names:?}");
+        let (card, scrolled) = (bounds(&run, cx, "job-card"), bounds(&run, cx, "job-view"));
+        assert!(card.bottom() <= px(600.), "{card:?}");
+        for button in closed {
+            assert!(button.top() >= scrolled.bottom(), "{button:?} {scrolled:?}");
+            assert!(button.bottom() <= card.bottom(), "{button:?} {card:?}");
+        }
+        run.click(cx, "설치 기록 접기");
+    };
+    stay(cx, &["만들기 취소"]);
+    run.backend.update_job(job, |job| {
+        job.warnings = vec![
+            InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
+            InstallWarning::NotVerified,
+        ];
+    });
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    stay(cx, &["다시 시도", "고쳐서 다시 만들기"]);
 }
 
 #[gpui_kit::test]
