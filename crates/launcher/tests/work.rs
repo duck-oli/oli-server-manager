@@ -578,7 +578,8 @@ async fn while_the_friend_is_seen_not_to_be_let_in_it_is_asked_every_ten_seconds
     assert_eq!(world.now().doing, None);
     sleep(Duration::from_secs(30)).await;
     assert_eq!(world.now().doing, None);
-    assert_eq!(count(&world, "plan lab"), 0);
+    assert_eq!(count(&world, "fit lab"), 0);
+    assert_eq!(count(&world, "go oli_friend"), 0);
 }
 
 #[tokio::test(start_paused = true)]
