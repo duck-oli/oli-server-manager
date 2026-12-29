@@ -580,7 +580,9 @@ async fn while_the_friend_is_seen_not_to_be_let_in_it_is_asked_every_ten_seconds
     world.rest().await;
     assert_eq!(world.line("lab").big, Big::Play);
     assert_eq!(world.now().doing, None);
+    asked();
     sleep(Duration::from_secs(30)).await;
+    assert_eq!(asked(), 0);
     assert_eq!(world.now().doing, None);
     assert_eq!(count(&world, "fit lab"), 0);
     assert_eq!(count(&world, "go oli_friend"), 0);

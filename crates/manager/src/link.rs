@@ -624,6 +624,9 @@ struct Guest {
     me: Option<Account>,
     /// Whether they have said so since the last look.
     said: bool,
+    /// They said the same again, which asks to be told anew: what was told may
+    /// not have come.
+    asked: bool,
     /// The number of the last thing they said of who plays.
     heard: u64,
     /// How they stood with each server at the last look.
@@ -686,6 +689,7 @@ impl Seen {
                 told: watch::Sender::new(told),
                 me: None,
                 said: false,
+                asked: false,
                 heard: 0,
                 stood: HashMap::new(),
             };
@@ -778,12 +782,13 @@ impl ServerDoor {
                     }
                 }
                 guest.stood = stood;
+                let asked = std::mem::take(&mut guest.asked);
                 guest.told.send_if_modified(|before| {
                     let is_new = *before != told;
                     if is_new {
                         *before = told;
                     }
-                    is_new
+                    is_new || asked
                 });
             }
             seen.guests = guests;
@@ -957,12 +962,15 @@ impl Door for ServerDoor {
             return;
         }
         guest.heard = number;
-        // The same again changes nothing.
+        // The same again changes nothing, and is answered by the next look: the
+        // lists are read anew for it, and it is told how it stands though that
+        // be as before. However often it is said, that is one look at a time.
         if guest.me == me {
-            return;
+            guest.asked = true;
+        } else {
+            guest.said = me.is_some();
+            guest.me = me;
         }
-        guest.said = me.is_some();
-        guest.me = me;
         drop(seen);
         self.changed.notify_one();
     }

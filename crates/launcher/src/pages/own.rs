@@ -15,7 +15,7 @@ use mcsm_ui::{
     controls::SliderEvent,
     dialog,
     fields::InputEvent,
-    reveal, reveal_drawn, slider, text_input, toast,
+    keyed_focus, reveal, reveal_drawn, slider, text_input, toast,
     tokens::{StyledText as _, color, size, text},
     whole_words, with_scrollbar,
 };
@@ -258,9 +258,17 @@ impl Shell {
     pub(crate) fn own_settings(
         &self,
         id: &Id,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The path is cut, and shown whole only to the mouse: also while the keyboard
+        // is at one of its buttons.
+        let (opens, changes) = (
+            keyed_focus(&"open-folder".into(), window, cx),
+            keyed_focus(&"change-folder".into(), window, cx),
+        );
+        let at_folder = (opens.is_focused(window) || changes.is_focused(window))
+            && window.last_input_was_keyboard();
         let shown = self.shown(cx);
         let Some(of) = shown.of.get(id) else {
             return div().into_any_element();
@@ -327,6 +335,7 @@ impl Shell {
                 button("open-folder", "열기", BtnStyle::Secondary)
                     .icon(IconName::FolderOpen)
                     .name("게임 폴더 열기")
+                    .track_focus(&opens)
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.launcher.read(cx).desk().open_folder(&opened);
                     })),
@@ -334,6 +343,7 @@ impl Shell {
             .child(reasoned(
                 button("change-folder", "바꾸기", BtnStyle::Secondary)
                     .name("게임 폴더 바꾸기")
+                    .track_focus(&changes)
                     .on_click(cx.listener(move |shell, _, _, cx| shell.pick_folder(&picked, cx))),
             ));
         let moved = self.server.settings.moved.as_ref();
@@ -349,7 +359,7 @@ impl Shell {
         };
         let path = div()
             .text_color(color::DIM)
-            .child(cut("game-folder", folder, text::CONSOLE, false).at_its_front());
+            .child(cut("game-folder", folder, text::CONSOLE, at_folder).at_its_front());
         // Of each server its own, so that none closes on another.
         let of_it = |what: &str| SharedString::from(format!("{what}-{}", key(id)));
         let why = |id: &'static str| busy.map(|why| caption(said(id, why)));

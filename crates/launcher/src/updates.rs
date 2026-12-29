@@ -439,7 +439,8 @@ impl Inner {
             Ok(None) => return self.over(Update::Newest, &cancel),
             Err(error) => {
                 tracing::warn!(kind = error.kind(), "cannot look for a new version");
-                return self.over(Update::Failed(String::new()), &cancel);
+                // Nothing was fetched: it is the look that did not work.
+                return self.over(Update::NotFound, &cancel);
             }
         };
         let version = release.version.to_string();

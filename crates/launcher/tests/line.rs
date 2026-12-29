@@ -287,6 +287,11 @@ fn an_old_launcher_is_to_be_updated() {
     let text = "런처를 업데이트해야 합니다";
     let new = old().update(Update::New("0.4.0".into()));
     new.says(Big::Dead, text, "", &["업데이트"]).main(true);
+    // It could not even be looked for one: the press did something, and is told so.
+    let unseen = old().update(Update::NotFound);
+    let text = "새 버전을 확인하지 못했습니다";
+    unseen.says(Big::Dead, text, "", &["다시 시도"]).main(true);
+    assert_eq!(unseen.line().mark, Mark::Fail);
     // One that cannot do that is to be set up anew.
     old()
         .says(
@@ -917,6 +922,8 @@ fn nobody_agrees_to_a_size_that_is_not_told_also_after_a_fault() {
         let line = unsized_.line();
         let sizing = Big::Sizing { early: false };
         assert_eq!((line.big, &*line.text), (sizing, text));
+        // Why the button cannot be pressed for now.
+        assert_eq!(line.aside, "파일 크기 확인 중");
         assert!(!line.acts.contains(&Act::Again));
         // It cannot be had at all.
         let without = put()
