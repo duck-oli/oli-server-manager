@@ -21,7 +21,6 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, SeqAccess, Visitor};
 use serde_json::Value;
-use serde_json::value::RawValue;
 
 use crate::http::{Artifact, Fetch, Hash};
 use crate::model::{ArclightLoader, ServerKind};
@@ -172,9 +171,11 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Listed<T> {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Listed<T>, A::Error> {
                 let (mut fitting, mut count) = (Vec::new(), 0);
-                while let Some(entry) = list.next_element::<&RawValue>()? {
+                // By way of a `Value`, as all of the list was before: it takes the last of
+                // two members of one name, and refuses what cannot be read of the rest too.
+                while let Some(entry) = list.next_element::<Value>()? {
                     count += 1;
-                    fitting.extend(serde_json::from_str::<T>(entry.get()).ok());
+                    fitting.extend(serde_json::from_value::<T>(entry).ok());
                 }
                 Ok(Listed { fitting, count })
             }
