@@ -18,7 +18,8 @@ use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::http::Artifact;
 use mcsm_launcher::Error;
 use mcsm_launcher::fit::{
-    Ask, Fitted, Game, Job, Lacks, OnBytes, Outside, Plan, fit, plan, take, take_away, turn, was_fitted,
+    Ask, Fitted, Game, Job, Lacks, OnBytes, Outside, Plan, fit, plan, take, take_away, turn,
+    was_fitted,
 };
 use mcsm_launcher::paths::Paths;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
@@ -464,7 +465,9 @@ async fn the_first_time_all_is_fetched_and_laid_at_once() {
     assert_eq!(planned.fetch, files);
     assert_eq!(planned.bytes, 5 + 5 + 6 + 7);
     assert_eq!(planned.ask, Ask::First);
-    assert!(planned.gone.is_empty() && planned.by_hand.is_empty() && planned.lacking == Lacks::Nothing);
+    assert!(
+        planned.gone.is_empty() && planned.by_hand.is_empty() && planned.lacking == Lacks::Nothing
+    );
     // Nothing is made or asked before the friend agrees.
     assert!(!world.folder().exists());
     assert!(world.asked().is_empty());
@@ -1426,7 +1429,7 @@ async fn the_plan_says_that_something_needed_is_not_on_the_list() {
 #[tokio::test]
 async fn a_modpack_by_hand_holds_the_game_up_only_if_it_alone_has_what_is_needed() {
     let page = "https://www.curseforge.com/minecraft/modpacks/a".to_string();
-    let bytes = zipped(&[("modrinth.index.json", INDEX), ("overrides/config/a.toml", b"a")]);
+    let bytes = mrpack(json!([]), &[("overrides/config/a.toml", b"a")]);
     for must in [false, true] {
         let world = World::new();
         let mut pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
@@ -2465,4 +2468,17 @@ async fn a_look_that_is_stopped_before_its_turn_does_not_begin() {
     assert!(matches!(error, CoreError::Cancelled), "{error:?}");
     drop(held);
     assert_eq!(world.fake.looked.load(Ordering::SeqCst), 0);
+}
+
+/// Neither a broken line nor a wrong file: nothing is there under its address.
+#[tokio::test]
+async fn a_file_that_modrinth_has_no_more_is_told_by_its_name() {
+    let world = World::new();
+    let gone = file(Place::Mod, "gone.jar", b"gone", at_modrinth("gone.jar"));
+    let refused = world.fit(&pack(vec![gone])).await;
+    assert!(
+        matches!(&refused, Err(Error::Gone(name)) if name == "gone.jar"),
+        "{refused:?}"
+    );
+    assert!(world.files().is_empty());
 }

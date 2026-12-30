@@ -151,6 +151,9 @@ pub(super) async fn fetch(
             let download = game.outside.download(&artifact, &dest, &told, cancel);
             match cancel.run_until_cancelled(download).await {
                 None => return Err(CoreError::Cancelled.into()),
+                Some(Err(CoreError::HttpStatus(404 | 410))) => {
+                    return Err(crate::Error::Gone(file.name.clone()));
+                }
                 Some(done) => done?,
             }
             // Whatever answered: it is this file, or it is not kept.

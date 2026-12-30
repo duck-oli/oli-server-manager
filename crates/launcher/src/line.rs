@@ -391,9 +391,8 @@ impl At<'_> {
                 let many = many.map(|many| format!(" {many}개")).unwrap_or_default();
                 // "파일을", and "파일 3개를".
                 let of = if many.is_empty() { "을" } else { "를" };
-                let text = format!(
-                    "필요한 파일{many}{of} 받을 수 없습니다. 서버 주인에게 알려 주세요"
-                );
+                let text =
+                    format!("필요한 파일{many}{of} 받을 수 없습니다. 서버 주인에게 알려 주세요");
                 Some(Line::new(big, text).mark(Mark::Fail))
             }
         }
@@ -602,6 +601,7 @@ impl At<'_> {
                     let line = failed("디스크 공간이 모자랍니다".into()).aside(all);
                     line.acts([Act::FreeSpace])
                 }
+                Failed::Gone(file, _) => failed(gone(file)).named(shown_name(file)).aside(all),
                 Failed::Files => again(OF_THE_SERVER),
                 Failed::Game => again(NOT_READY),
                 Failed::Blocked => again(BLOCKED),
@@ -807,6 +807,12 @@ pub const NOT_LOOKED: &str = "새 버전을 확인하지 못했습니다";
 pub const SOON_BACK: &str = "곧 런처가 다시 켜집니다";
 pub const NOT_KEPT: &str = "저장하지 못했습니다. 디스크의 남은 공간을 확인해 주세요.";
 const NOT_OWNED: &str = "이 계정에는 자바 에디션이 없습니다. 게임을 산 계정으로 로그인하세요";
+
+/// A file that Modrinth has no more.
+pub fn gone(file: &str) -> String {
+    let file = with(shown_name(file), "을", "를");
+    format!("{file} 더 이상 받을 수 없습니다")
+}
 
 fn unchecked() -> Line {
     again("파일을 확인하지 못했습니다")

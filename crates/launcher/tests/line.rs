@@ -1020,3 +1020,17 @@ fn what_only_a_newer_launcher_reads_is_mended_by_the_update() {
     let text = "런처를 업데이트해야 합니다";
     new.says(Big::Play, text, "", &["업데이트"]).main(false);
 }
+
+#[test]
+fn a_file_that_modrinth_has_no_more_is_named() {
+    let gone = |name: &str| put().failed(Failed::Gone(name.into(), 1));
+    let text = "sodium-0.8을 더 이상 받을 수 없습니다";
+    gone("sodium-0.8.jar").says(Big::Play, text, "모두 428 MB", &[]);
+    let line = gone("sodium-0.8.jar").line();
+    assert_eq!((line.mark, line.name), (Mark::Fail, "sodium-0.8".len()));
+    let text = "지도를 더 이상 받을 수 없습니다";
+    let first = gone("지도.jar")
+        .first()
+        .failed(Failed::Gone("지도.jar".into(), 1));
+    first.says(GET, text, "모두 598 MB", &[]);
+}

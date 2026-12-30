@@ -180,6 +180,8 @@ pub enum Failed {
     Broken(Bytes),
     /// How much room is lacking.
     Disk(Option<u64>),
+    /// Modrinth has the file of this name no more, which the list of this number has.
+    Gone(String, u64),
     /// Something is not what it should be. It can be tried again.
     Files,
     /// The game itself, its loader or its Java could not be made ready. It is nothing of

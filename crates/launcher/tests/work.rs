@@ -4117,3 +4117,34 @@ async fn the_folder_of_a_gone_server_is_still_not_that_of_another() {
     let moved = world.work.set_folder(&id("lab"), folder).await;
     assert_eq!(moved, Moved::No);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_is_gone_is_asked_for_again_by_a_press_or_another_list() {
+    let world = world_with(two(), |told| {
+        let refuse = || Error::Gone("sodium.jar".into());
+        told.refusals.insert("fit", Box::new(refuse));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let text = "sodium을 더 이상 받을 수 없습니다";
+    let press = async |many: usize| {
+        world.press("lab");
+        world.until(|shown| shown.doing.is_none()).await;
+        // Nothing tries it by itself.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        world.rest().await;
+        assert_eq!(world.line("lab").text, text);
+        assert_eq!(count(&world, "fit lab"), many);
+    };
+    press(1).await;
+    press(2).await;
+
+    world.fake.told(|told| told.list = Some(2));
+    world
+        .managers
+        .change("lab", |server| server.card.as_mut().unwrap().list = 2);
+    world.rest().await;
+    assert_ne!(world.line("lab").text, text);
+    assert_eq!(count(&world, "fit lab"), 2);
+}

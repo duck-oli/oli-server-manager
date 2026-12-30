@@ -592,6 +592,13 @@ impl Inner {
                     }
                 }
                 let mut managers = managers.iter().filter(|one| one.host == id.host);
+                // Another list may be without the file.
+                let mut servers = managers.clone().flat_map(|one| &one.servers);
+                let card = servers.find(|one| one.id == id.server);
+                if let Some(card) = card.and_then(|one| one.card.as_ref()) {
+                    of.failed
+                        .take_if(|it| matches!(it, Failed::Gone(_, list) if *list != card.list));
+                }
                 if of.failed == Some(Failed::Away)
                     && managers.any(|one| matches!(one.reach, Reach::There { .. }))
                 {
@@ -1323,6 +1330,10 @@ impl Inner {
                     }
                     or_stop(cancel, sleep(HELD_FOR)).await?;
                     continue;
+                }
+                Err(Stop::Failed(Failed::Gone(name, _))) => {
+                    let (.., pack) = &listed;
+                    return Err(Stop::Failed(Failed::Gone(name, pack.list)));
                 }
                 Err(stop) => return Err(stop),
             }
@@ -3192,6 +3203,8 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::Core(
             Core::Offline | Core::HttpStatus(_) | Core::TooManyRequests | Core::Request(_),
         ) => Failed::Broken(bytes),
+        // Of which list, the work knows.
+        Error::Gone(name) => Failed::Gone(name.clone(), 0),
         Error::GameOpen | Error::Core(Core::AlreadyRunning(_)) => Failed::GameOpen,
         Error::LoaderTooOld => Failed::LoaderTooOld,
         Error::LoaderDiffers(file) => Failed::Differs(file.clone()),

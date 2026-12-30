@@ -507,6 +507,13 @@ fn new_mod(shown: &mut Shown) {
     known.game_bytes = Some(0);
 }
 
+/// Something needed does not come.
+fn lacks(shown: &mut Shown, lacks: Lacks) {
+    if let Files::Known(known) = &mut of(shown).files {
+        Arc::make_mut(&mut known.plan).lacking = lacks;
+    }
+}
+
 fn failed(shown: &mut Shown, failed: Failed) {
     of(shown).failed = Some(failed);
 }
@@ -550,6 +557,10 @@ pub const VARIANTS: &[&str] = &[
     "foldertaken",
     "blocked",
     "badfiles",
+    "gone",
+    "lacking",
+    "lacking-first",
+    "lacking-update",
     "oldloader",
     "toolong",
     "gameopen",
@@ -708,6 +719,19 @@ fn of_variant(variant: &str) -> Shown {
         "foldertaken" => failed(it, Failed::FolderTaken),
         "blocked" => failed(it, Failed::Blocked),
         "badfiles" => failed(it, Failed::Files),
+        "gone" => {
+            not_fetched(it);
+            failed(it, Failed::Gone("sodium-0.8.2.jar".into(), 1));
+        }
+        "lacking" => lacks(it, Lacks::Owner(Some(3))),
+        "lacking-first" => {
+            not_fetched(it);
+            lacks(it, Lacks::Owner(Some(3)));
+        }
+        "lacking-update" => {
+            lacks(it, Lacks::Newer);
+            it.update = Update::New("1.1.0".into());
+        }
         "oldloader" => failed(it, Failed::LoaderTooOld),
         "toolong" => failed(it, Failed::TooLong),
         "gameopen" => failed(it, Failed::GameOpen),
