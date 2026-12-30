@@ -633,6 +633,14 @@ async fn an_ambiguous_save_off_error_leaves_a_recovery_mark() {
         assert!(start.elapsed() < PATIENCE, "the console did not close");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // That it is closed is only known once a line could not be written, which the
+    // backup would else learn sooner or later than its first line.
+    while !matches!(
+        world.supervisor.send("a", "list"),
+        Err(Error::ConsoleClosed(_))
+    ) {
+        assert!(start.elapsed() < PATIENCE, "it is not noticed");
+    }
     let failed = world.backups.auto("a", EVERY).await;
     assert!(
         matches!(&failed, Err(Error::ConsoleClosed(id)) if id == "a"),

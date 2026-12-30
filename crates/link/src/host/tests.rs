@@ -56,7 +56,7 @@ fn house(kept: usize) -> (Arc<House>, Arc<Kept>) {
         table.insert(id(number), address);
     }
     let kept = Arc::new(Kept(Mutex::new(table)));
-    (Arc::new(House::new(kept.clone())), kept)
+    (Arc::new(House::new(kept.clone(), Arc::default())), kept)
 }
 
 fn sit(house: &Arc<House>, id: [u8; 32]) -> Option<Seat> {
@@ -130,7 +130,7 @@ fn cutting_all_forgets_the_addresses_that_do_not_stay() {
 fn a_store_gives_each_address_once_and_not_more_than_are_kept() {
     let same = Ipv4Addr::new(127, 3, 0, 3);
     let mut kept = HashMap::from([(id(3), same), (id(4), same)]);
-    let house = House::new(Arc::new(Kept(Mutex::new(kept.clone()))));
+    let house = House::new(Arc::new(Kept(Mutex::new(kept.clone()))), Arc::default());
     // Always the same of the two.
     let rooms = house.rooms.lock().unwrap();
     assert_eq!(rooms.addresses, HashMap::from([(id(3), same)]));
@@ -138,7 +138,7 @@ fn a_store_gives_each_address_once_and_not_more_than_are_kept() {
     for number in 10..2 * MAX_KEPT as u32 {
         kept.insert(id(number), address_of(id(number), &HashMap::new()));
     }
-    let house = House::new(Arc::new(Kept(Mutex::new(kept))));
+    let house = House::new(Arc::new(Kept(Mutex::new(kept))), Arc::default());
     assert_eq!(house.rooms.lock().unwrap().addresses.len(), MAX_KEPT);
 }
 
@@ -149,7 +149,7 @@ fn an_address_that_no_friend_has_is_not_taken_from_the_store() {
         (id(2), Ipv4Addr::new(192, 168, 0, 2)),
         (id(3), Ipv4Addr::new(127, 3, 0, 3)),
     ]);
-    let house = House::new(Arc::new(Kept(Mutex::new(kept))));
+    let house = House::new(Arc::new(Kept(Mutex::new(kept))), Arc::default());
     let rooms = house.rooms.lock().unwrap();
     assert_eq!(rooms.addresses.len(), 1);
     assert!(rooms.addresses.contains_key(&id(3)));

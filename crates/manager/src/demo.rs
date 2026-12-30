@@ -65,7 +65,7 @@ use crate::{
     backend::{
         AddressNews, Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreSeen, FilesApi,
         Fut, KeptIn, NoAddress, ParentFolder, ScheduleChange, ServerChanges, ServerEntry, Settings,
-        WayBack, apply_schedule_change,
+        WayBack, Who, apply_schedule_change,
     },
     link::chosen::{Choices, Put, Sent},
     messages::explain,
@@ -587,6 +587,7 @@ pub struct DemoBackend {
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     failed_backups: Mutex<FailedBackups>,
     refuses_starts: AtomicBool,
+    starting: Mutex<HashSet<String>>,
     backups_changed: watch::Sender<u64>,
     backup_work: watch::Sender<usize>,
     friends: link::DemoLink,
@@ -820,6 +821,7 @@ impl DemoBackend {
             backup_jobs: watch::Sender::new(Vec::new()),
             failed_backups: Mutex::default(),
             refuses_starts: AtomicBool::new(false),
+            starting: Mutex::default(),
             backups_changed: watch::Sender::new(0),
             backup_work: watch::Sender::new(0),
             friends: Default::default(),
@@ -1641,6 +1643,11 @@ impl DemoBackend {
     /// for and has not begun, which is on no list.
     pub fn set_backup_work(&self, work: usize) {
         self.backup_work.send_replace(work);
+    }
+
+    /// A start of this server has been let in, and it does not say so yet.
+    pub fn set_starting(&self, id: &str) {
+        self.starting.lock().unwrap().insert(id.to_string());
     }
 
     /// Whether the app has said that no start is let in any more.
@@ -2703,13 +2710,17 @@ impl Backend for DemoBackend {
 
     fn take_starts(&self, takes: bool) {
         self.refuses_starts.store(!takes, Ordering::SeqCst);
+        self.let_games_in(takes);
+    }
+
+    fn starting(&self) -> HashSet<String> {
+        self.starting.lock().unwrap().clone()
     }
 
     fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
+        self.let_games_in(false);
         let ends = !in_the_way();
-        if ends {
-            self.take_starts(false);
-        }
+        self.take_starts(!ends);
         ends
     }
 
@@ -4068,6 +4079,14 @@ impl Backend for DemoBackend {
 
     fn friends(&self) -> watch::Receiver<usize> {
         self.friends.count.subscribe()
+    }
+
+    fn cut_off_by_end(&self) -> HashSet<Who> {
+        self.friends.cut_off()
+    }
+
+    fn let_games_in(&self, may: bool) {
+        self.friends.let_games_in(may);
     }
 
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {

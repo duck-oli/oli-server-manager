@@ -232,6 +232,8 @@ pub struct Told {
     pub signs: VecDeque<Result<Player, Out>>,
     pub sessions: VecDeque<Out>,
     pub packs: VecDeque<NetError>,
+    /// Where the lists come from, if not from here.
+    pub manager: Option<Arc<mcsm_link::Friend>>,
     /// The number of the lists that come, where it is not that of [`pack`].
     pub list: Option<u64>,
     /// A fit goes on however it is stopped.
@@ -431,6 +433,9 @@ impl Hands for Fake {
     async fn pack(&self, id: &Id) -> Result<Pack, NetError> {
         let _asking = self.asking.clone();
         let _ = self.pass("pack", &id.server).await;
+        if let Some(manager) = self.told(|told| told.manager.clone()) {
+            return manager.pack(&id.server).await;
+        }
         match self.told(|told| (told.packs.pop_front(), told.list)) {
             (Some(error), _) => Err(error),
             (None, list) => Ok(Pack {
