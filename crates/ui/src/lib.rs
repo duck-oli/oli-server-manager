@@ -47,7 +47,9 @@ pub use motion::{
     Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
     reveal_drawn, turn, usable,
 };
-pub use names::{Ended, NAME_MAX, NameField, NameOf, name_beside, name_field, wrong_name};
+pub use names::{
+    Ended, NAME_MAX, NameField, NameOf, name_beside, name_field, wrong_folder_name, wrong_name,
+};
 pub use order::{Held, RowState, ServerRow, folder, folder_of, one_step, row_spill, tile_of};
 pub use overlay::{
     ContextMenu, Dialog, Guard, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,

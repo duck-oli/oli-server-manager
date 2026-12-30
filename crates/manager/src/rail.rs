@@ -22,7 +22,7 @@ use crate::{
     app::{AppModel, HomeDemo, Page, ServerItem},
     downloads,
     pages::home,
-    server_menu::{Named, Rename, group_menu, name_beside, server_menu},
+    server_menu::{Named, Rename, Undone, group_menu, name_beside, server_menu},
     shell::{Shell, letter, state_word},
 };
 
@@ -366,8 +366,13 @@ impl Shell {
         }));
         let menu = || {
             let (model, id) = (self.model.clone(), id.to_string());
+            let shell = cx.entity().downgrade();
+            let undone: Undone = Rc::new(move |gone, window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.hand_focus_on(gone, window, cx));
+            });
             move |at: MenuAt, window: &mut Window, cx: &mut App| {
-                group_menu(&model, &id, at, Rename::Beside, window, cx);
+                let undone = undone.clone();
+                group_menu(&model, &id, at, Rename::Beside, undone, window, cx);
             }
         };
         let demo = demo_of_folder(model, &self.model, id);

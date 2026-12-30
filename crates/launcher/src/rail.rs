@@ -342,8 +342,8 @@ impl Shell {
         let (dragged, quiet) = self.rail.row.dragging(id);
         let inside = || group.servers.iter().filter_map(|id| frame.tiles.get(id));
         let mut name = format!("{} 폴더, 서버 {}개", group.name, group.servers.len());
-        // Nobody knows it of one whose manager is away.
-        if inside().any(|tile| tile.dot.is_some()) {
+        // Nobody knows it of one whose manager is away, nor then how many are on.
+        if inside().all(|tile| tile.dot.is_some()) {
             let on = inside().filter(|tile| tile.dot == Some(Dot::Run)).count();
             name += &format!(", 켜짐 {on}");
         }

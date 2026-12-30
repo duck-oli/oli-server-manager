@@ -330,6 +330,19 @@ pub trait ServerRow: Sized + 'static {
         self.change_if_it_moves(change, cx);
     }
 
+    /// The folder is no more. Where its tile had the focus, the first server that was in it
+    /// gets that.
+    fn hand_focus_on(&mut self, gone: &Group, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.row_mut();
+        if row.focused(window) != Some(gone.id.as_str()) {
+            return;
+        }
+        if let Some(first) = gone.servers.first() {
+            row.focus_of(first, cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
     /// A row that the left button takes hold of, and Alt with an arrow moves.
     fn held_row(&self, held: Held, child: impl IntoElement, cx: &mut Context<Self>) -> Div {
         let placed = self.row().drawn_at(held.id());
@@ -551,7 +564,19 @@ fn pointer_moved<V: ServerRow>(view: &mut V, event: &MouseMoveEvent, cx: &mut Co
     cx.notify();
 }
 
-fn pointer_released<V: ServerRow>(view: &mut V, window: &mut Window, cx: &mut Context<V>) {
+fn pointer_released<V: ServerRow>(
+    view: &mut V,
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    // It can be let go elsewhere than where the mouse was heard of last. Where it is not,
+    // what was aimed at stays, also if the list changed.
+    let press = view.row_mut().press.as_mut();
+    if let Some(press) = press.filter(|press| !press.pinned && press.at != at) {
+        press.at = at;
+        aim_again(view, cx);
+    }
     let row = view.row_mut();
     let Some(press) = row.press.take() else {
         return;
@@ -691,7 +716,9 @@ fn listen<V: ServerRow>(view: &Entity<V>, window: &mut Window) {
     let released = view.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-            released.update(cx, |view, cx| pointer_released(view, window, cx));
+            released.update(cx, |view, cx| {
+                pointer_released(view, event.position, window, cx)
+            });
         }
     });
     let scrolled = view.clone();

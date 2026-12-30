@@ -8,6 +8,8 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, point,
 };
 
+use mcsm_core::layout::{LayoutChange, check_change};
+
 use crate::{
     fields::{InputEvent, InputState, Surface, text_input},
     menu::{MenuAt, asks_for_menu},
@@ -18,7 +20,7 @@ use crate::{
 /// The longest a name can be.
 pub const NAME_MAX: usize = 64;
 
-/// What is wrong with this name of a server or folder.
+/// What is wrong with this name of a server.
 pub fn wrong_name(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
         Some("이름을 적어 주세요")
@@ -29,6 +31,18 @@ pub fn wrong_name(name: &str) -> Option<&'static str> {
     }
 }
 
+/// What is wrong with this name of a folder: all that is refused where the order is kept.
+pub fn wrong_folder_name(name: &str) -> Option<&'static str> {
+    wrong_name(name).or_else(|| {
+        let change = LayoutChange::Rename {
+            group: String::new(),
+            name: name.to_string(),
+        };
+        let refused = check_change(&change).is_err();
+        refused.then_some("줄 바꿈 없이 64자까지 적어 주세요")
+    })
+}
+
 type Writes = Rc<dyn Fn(String, &mut App)>;
 
 /// The name that is changed.
@@ -36,6 +50,8 @@ pub struct NameOf {
     /// What the field is called.
     pub label: &'static str,
     pub was: String,
+    /// What is wrong with a name, if anything is.
+    pub wrong: fn(&str) -> Option<&'static str>,
     /// Whether it can be changed still.
     pub stands: Rc<dyn Fn(&App) -> bool>,
     pub write: Writes,
@@ -148,7 +164,7 @@ impl NameField {
             return;
         }
         let name = self.input.read(cx).value().trim().to_string();
-        if let Some(wrong) = wrong_name(&name) {
+        if let Some(wrong) = (self.of.wrong)(&name) {
             if left {
                 self.end(window, cx);
             } else {

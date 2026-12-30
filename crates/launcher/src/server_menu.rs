@@ -3,11 +3,11 @@
 
 use std::{path::PathBuf, rc::Rc};
 
-use gpui_kit::{App, Context, Entity, Window};
+use gpui_kit::{App, Context, Entity, FocusHandle, Window};
 use mcsm_core::layout::{Layout, LayoutChange, Spot};
 use mcsm_ui::{
     IconName, MenuAt, NameOf, Open, ServerRow as _, context_menu, folder, folder_of, menu_entry,
-    name_beside,
+    name_beside, wrong_folder_name,
 };
 
 use crate::{
@@ -34,10 +34,10 @@ enum Entry {
 }
 
 /// Where the name of a folder is changed.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum Rename {
-    /// In its heading on home.
-    InRow,
+    /// In its heading on home, which has this focus.
+    InRow(FocusHandle),
     /// In a small field beside its tile.
     Beside,
 }
@@ -190,7 +190,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl Fn(MenuAt, &mut Window, &mut App) + use<> {
         let (shell, id) = (cx.entity(), id.to_string());
-        move |at, window, cx| open_folder_menu(&shell, &id, rename, at, window, cx)
+        move |at, window, cx| open_folder_menu(&shell, &id, rename.clone(), at, window, cx)
     }
 
     /// The name of a folder, for the field it is changed in. `None` if there is no such
@@ -203,6 +203,7 @@ impl Shell {
         Some(NameOf {
             label: "폴더 이름",
             was,
+            wrong: wrong_folder_name,
             stands: Rc::new(move |cx| {
                 let launcher = standing.upgrade();
                 launcher.is_some_and(|launcher| {
@@ -279,13 +280,14 @@ fn open_folder_menu(
         return;
     };
     let (renames, of) = (shell.downgrade(), id.to_string());
+    let shown_at = rename.clone();
     let change_name = menu_entry(
         "menu-rename",
         "이름 바꾸기",
         IconName::Pencil,
         move |window, cx| {
-            let _ = renames.update(cx, |shell, cx| match rename {
-                Rename::InRow => shell.rename_heading(&of, window, cx),
+            let _ = renames.update(cx, |shell, cx| match &shown_at {
+                Rename::InRow(_) => shell.rename_heading(&of, window, cx),
                 Rename::Beside => {
                     if let Some(name) = shell.name_of_folder(&of, cx) {
                         name_beside(name, &shell.launcher.clone(), at, window, cx);
@@ -300,10 +302,22 @@ fn open_folder_menu(
         "menu-ungroup",
         "폴더 삭제",
         IconName::Folder,
-        move |_, cx| {
+        move |window, cx| {
             let _ = deletes.update(cx, |shell, cx| {
+                let Some(gone) = folder(shell.layout(cx), &of).cloned() else {
+                    return;
+                };
                 let change = LayoutChange::Ungroup { group: of.clone() };
-                shell.change_if_it_moves(change, cx)
+                if !shell.change_if_it_moves(change, cx) {
+                    return;
+                }
+                match &rename {
+                    Rename::Beside => shell.hand_focus_on(&gone, window, cx),
+                    Rename::InRow(heading) if heading.is_focused(window) => {
+                        shell.focus_one_of(gone.servers, cx);
+                    }
+                    Rename::InRow(_) => {}
+                }
             });
         },
     );

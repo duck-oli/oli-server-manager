@@ -1,70 +1,103 @@
 //! The order of the servers and their folders, kept in `state\core\layout.json` apart
 //! from the list of them. A change shows at once and is written after those before it. One
 //! that could not be written goes back, and none that came after it.
+//!
+//! A server has its place from the moment it is seen first, and keeps it while its owner
+//! hides it or its manager is away, until [`Order::forgot`].
 
 use std::collections::{HashSet, VecDeque};
 
-use mcsm_core::layout::{Layout, LayoutChange, LayoutStore};
+use mcsm_core::{
+    Result,
+    layout::{Layout, LayoutChange, LayoutStore, MAX_PLACES},
+};
 
-/// The most servers that have a place without being shown.
-const UNSEEN: usize = 500;
+/// What is to be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Servers that were seen for the first time, by their keys.
+    Came(Vec<String>),
+    Change(LayoutChange),
+}
+
+impl Step {
+    pub(crate) fn write(&self, store: &LayoutStore) -> Result<Layout> {
+        match self {
+            Step::Came(new) => Ok(store.add(new)),
+            Step::Change(change) => {
+                let all = store.all();
+                let all: Vec<String> = all.servers().into_iter().map(str::to_string).collect();
+                store.change(&all, change)
+            }
+        }
+    }
+}
 
 pub(crate) struct Order {
     /// As it was written last.
     kept: Layout,
-    /// What is not written yet, the oldest first, each with the servers that had a place
-    /// when it was asked for.
-    pending: VecDeque<(LayoutChange, Vec<String>)>,
+    /// What is not written yet, the oldest first.
+    pending: VecDeque<Step>,
 }
 
 impl Order {
     pub(crate) fn of(store: &LayoutStore) -> Order {
+        let mut kept = store.all();
+        // Nothing twice, as it is in all that is written.
+        kept.add(&[]);
         Order {
-            kept: store.all(),
+            kept,
             pending: VecDeque::new(),
         }
     }
 
-    /// Which servers have a place: those that are shown, and those `known` without being
-    /// so now. A server is hidden by its owner for a time, and has its place again after.
-    pub(crate) fn listed(&self, shown: Vec<String>, known: impl Fn(&str) -> bool) -> Vec<String> {
-        let seen: HashSet<&str> = shown.iter().map(String::as_str).collect();
-        let kept = self.kept.servers().into_iter();
-        let unseen = kept.filter(|id| !seen.contains(id) && known(id));
-        let mut all: Vec<String> = unseen.take(UNSEEN).map(str::to_string).collect();
-        all.extend(shown);
-        all
+    /// Takes in the servers that are listed now. Those without a place get the last ones,
+    /// in this order. `false` if all have one. A manager can list what it likes: no more
+    /// get one than are read again.
+    pub(crate) fn came(&mut self, listed: Vec<String>) -> bool {
+        let new: Vec<String> = {
+            let mut placed: HashSet<&str> = self.kept.servers().into_iter().collect();
+            for step in &self.pending {
+                if let Step::Came(new) = step {
+                    placed.extend(new.iter().map(String::as_str));
+                }
+            }
+            let new = listed.iter().filter(|id| !placed.contains(id.as_str()));
+            new.take(MAX_PLACES.saturating_sub(placed.len()))
+                .cloned()
+                .collect()
+        };
+        let any = !new.is_empty();
+        if any {
+            self.pending.push_back(Step::Came(new));
+        }
+        any
     }
 
     /// As it is with all that was asked for.
-    pub(crate) fn now(&self, listed: &[String]) -> Layout {
+    pub(crate) fn now(&self) -> Layout {
         let mut now = self.kept.clone();
-        // Nothing is added before it is changed: a new server has the place it has in the
-        // list until then.
-        if !self.pending.is_empty() {
-            now.fit(listed);
-        }
-        for (change, _) in &self.pending {
-            now.apply(change);
+        for step in &self.pending {
+            match step {
+                Step::Came(new) => now.add(new),
+                Step::Change(change) => {
+                    now.apply(change);
+                }
+            }
         }
         now
     }
 
-    pub(crate) fn ask(&mut self, change: LayoutChange, listed: Vec<String>) {
-        self.pending.push_back((change, listed));
+    pub(crate) fn ask(&mut self, change: LayoutChange) {
+        self.pending.push_back(Step::Change(change));
     }
 
-    /// The oldest change, and the servers it is written with: those of the time it was
-    /// asked for, of which one can be hidden by now and still has its place, and those
-    /// that are `listed` since.
-    pub(crate) fn next(&self, listed: Vec<String>) -> Option<(LayoutChange, Vec<String>)> {
-        let (change, before) = self.pending.front()?;
-        let mut all = before.clone();
-        all.extend(listed.into_iter().filter(|id| !before.contains(id)));
-        Some((change.clone(), all))
+    /// The oldest that is not written.
+    pub(crate) fn next(&self) -> Option<Step> {
+        self.pending.front().cloned()
     }
 
-    /// The oldest change was written, or could not be.
+    /// The oldest was written, or could not be.
     pub(crate) fn wrote(&mut self, kept: Option<Layout>) {
         self.pending.pop_front();
         if let Some(kept) = kept {
@@ -84,6 +117,16 @@ mod tests {
     use super::*;
     use crate::paths::Paths;
 
+    fn ids(all: &[&str]) -> Vec<String> {
+        all.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn write_all(order: &mut Order, store: &LayoutStore) {
+        while let Some(step) = order.next() {
+            order.wrote(step.write(store).ok());
+        }
+    }
+
     /// Its owner hides it before the change is written, and the friend changes more.
     #[test]
     fn a_server_that_is_hidden_before_it_is_written_keeps_its_new_place() {
@@ -92,22 +135,81 @@ mod tests {
         paths.make().unwrap();
         let store = LayoutStore::open(&paths.core());
         let mut order = Order::of(&store);
-        let ids = |all: &[&str]| all.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-        let listed = order.listed(ids(&["lab", "oak", "elm"]), |_| true);
-        order.ask(LayoutChange::new_group("lab"), listed);
+        assert!(order.came(ids(&["lab", "oak", "elm"])));
+        order.ask(LayoutChange::new_group("lab"));
         // From here on it is hidden.
-        let listed = order.listed(ids(&["oak", "elm"]), |_| true);
+        assert!(!order.came(ids(&["oak", "elm"])));
         let to = Spot::Before("oak".into());
-        let id = "elm".into();
-        order.ask(LayoutChange::Move { id, to }, listed);
-        for _ in 0..2 {
-            let listed = order.listed(ids(&["oak", "elm"]), |_| true);
-            let (change, listed) = order.next(listed).unwrap();
-            order.wrote(Some(store.change(&listed, &change).unwrap()));
-        }
-        assert!(order.next(Vec::new()).is_none());
+        order.ask(LayoutChange::Move {
+            id: "elm".into(),
+            to,
+        });
+        let shown = order.now();
+        write_all(&mut order, &store);
+        assert_eq!(order.now(), shown);
         let kept = LayoutStore::open(&paths.core()).all();
+        assert_eq!(kept, shown);
         assert_eq!(kept.servers(), ["lab", "elm", "oak"]);
         assert!(matches!(&kept.items[0], Item::Group(group) if group.servers == ["lab"]));
+    }
+
+    /// Also while nothing of it is written yet.
+    #[test]
+    fn servers_that_come_one_after_the_other_stay_in_that_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        let store = LayoutStore::open(&paths.core());
+        let mut order = Order::of(&store);
+        assert!(order.came(ids(&["a", "b"])));
+        let to = Spot::First;
+        order.ask(LayoutChange::Move { id: "b".into(), to });
+        assert!(order.came(ids(&["a", "b", "z"])));
+        assert!(order.came(ids(&["a", "m", "n", "b", "z"])));
+        // What came together is written together.
+        assert_eq!(order.pending.back(), Some(&Step::Came(ids(&["m", "n"]))));
+        assert!(!order.came(ids(&["a", "m", "n", "b", "z"])));
+        let shown = order.now();
+        assert_eq!(shown.servers(), ["b", "a", "z", "m", "n"]);
+        write_all(&mut order, &store);
+        assert_eq!(LayoutStore::open(&paths.core()).all(), shown);
+    }
+
+    #[test]
+    fn no_more_servers_get_a_place_than_are_read_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        let store = LayoutStore::open(&paths.core());
+        let mut order = Order::of(&store);
+        let many: Vec<String> = (0..MAX_PLACES + 5).map(|one| format!("s{one}")).collect();
+        assert!(order.came(many.clone()));
+        assert!(!order.came(many.clone()));
+        write_all(&mut order, &store);
+        assert!(!order.came(many.clone()));
+        let kept = LayoutStore::open(&paths.core()).all();
+        assert_eq!(kept.servers(), many[..MAX_PLACES]);
+    }
+
+    /// Servers of a manager that is away for now, say.
+    #[test]
+    fn a_change_leaves_all_that_is_not_shown_its_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        let store = LayoutStore::open(&paths.core());
+        let many: Vec<String> = (0..700).map(|number| format!("s{number}")).collect();
+        store.add(&many);
+        let mut order = Order::of(&store);
+        order.came(ids(&["s0", "s1"]));
+        let to = Spot::After("s1".into());
+        order.ask(LayoutChange::Move {
+            id: "s0".into(),
+            to,
+        });
+        write_all(&mut order, &store);
+        let mut moved = many;
+        moved.swap(0, 1);
+        assert_eq!(LayoutStore::open(&paths.core()).all().servers(), moved);
     }
 }

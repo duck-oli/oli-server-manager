@@ -7,13 +7,14 @@ use std::rc::Rc;
 use gpui_kit::{App, ClipboardItem, Entity, ParentElement as _, Styled as _, Window, div};
 use mcsm_core::{
     files::RelPath,
-    layout::{Item, LayoutChange, Spot},
+    layout::{Group, Item, LayoutChange, Spot},
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, MenuAt, MenuEntry, NameField, NameOf, context_menu, dialog, menu_entry,
-    toast,
+    BtnStyle, IconName, MenuAt, MenuEntry, NameField, NameOf, context_menu, dialog, folder,
+    menu_entry, toast,
     tokens::{StyledText as _, color, text},
+    wrong_folder_name, wrong_name,
 };
 
 use crate::{
@@ -290,12 +291,16 @@ fn folder_name(model: &AppModel, group: &str) -> Option<String> {
     })
 }
 
+/// Told of a folder that was undone, for the focus.
+pub type Undone = Rc<dyn Fn(&Group, &mut Window, &mut App)>;
+
 /// The menu of the folder `group`.
 pub fn group_menu(
     model: &Entity<AppModel>,
     group: &str,
     at: MenuAt,
     rename: Rename,
+    undone: Undone,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -317,10 +322,16 @@ pub fn group_menu(
         "menu-ungroup",
         "폴더 풀기",
         IconName::Folder,
-        move |_, cx| {
+        move |window, cx| {
+            let gone = folder(ungrouped.read(cx).layout(), &id).cloned();
             ungrouped.update(cx, |model, cx| {
                 model.change_layout(LayoutChange::Ungroup { group: id.clone() }, cx);
             });
+            // It is not done while the app ends, say.
+            let stands = folder(ungrouped.read(cx).layout(), &id).is_some();
+            if let Some(gone) = gone.filter(|_| !stands) {
+                undone(&gone, window, cx);
+            }
         },
     );
     context_menu(format!("{name} 메뉴"))
@@ -366,6 +377,10 @@ fn to_name(model: &Entity<AppModel>, of: &Named, cx: &App) -> Option<NameOf> {
             Named::Folder(_) => "폴더 이름",
         },
         was: name_of(read, of)?,
+        wrong: match of {
+            Named::Server(_) => wrong_name,
+            Named::Folder(_) => wrong_folder_name,
+        },
         stands: Rc::new(move |cx| {
             let model = standing.upgrade();
             model.is_some_and(|model| {

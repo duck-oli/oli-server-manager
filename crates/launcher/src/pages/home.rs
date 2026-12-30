@@ -44,6 +44,8 @@ pub(crate) struct Home {
     scroll: ScrollHandle,
     /// The folder of which the name is changed in its heading.
     renaming: Option<(String, Entity<NameField>, Subscription)>,
+    /// The servers of a folder that is no more, of which the first gets the focus.
+    to_focus: Option<Vec<String>>,
     _typed: Subscription,
 }
 
@@ -61,6 +63,7 @@ impl Home {
             only_on: false,
             scroll: ScrollHandle::new(),
             renaming: None,
+            to_focus: None,
             _typed: typed,
         }
     }
@@ -263,6 +266,15 @@ impl Shell {
         let came = newcomers("home-came", of, ids, window, cx);
         let kept = self.home.renaming.as_ref().map(|(id, ..)| id.as_str());
         let sections = sections(self.layout(cx), rows, kept);
+        if let Some(of) = self.home.to_focus.take() {
+            let shown = || sections.iter().flat_map(|section| &section.rows);
+            let first = shown().find(|row| of.contains(&key(&row.id)));
+            // One can have gone, or not be what is looked for.
+            if let Some(row) = first.or(shown().next()) {
+                let open = SharedString::from(format!("home-open-{}", key(&row.id)));
+                keyed_focus(&open.into(), window, cx).focus(window, cx);
+            }
+        }
         let cards: Vec<AnyElement> = sections
             .into_iter()
             .map(|section| self.home_section(section, &came, window, cx))
@@ -447,7 +459,9 @@ impl Shell {
         let field = field.map(|(_, field, _)| field.clone());
         let is_named = field.is_none();
         let head = folder_heading(format!("home-group-{id}"), name, field, window, cx);
-        let menu = self.folder_menu(&id, Rename::InRow, cx);
+        let heading = SharedString::from(format!("home-group-{id}"));
+        let heading = keyed_focus(&heading.into(), window, cx);
+        let menu = self.folder_menu(&id, Rename::InRow(heading), cx);
         let head = match is_named {
             true => menu_area(format!("home-group-area-{id}"), Side::Below, head, menu)
                 .scrolls(&self.home.scroll)
@@ -461,6 +475,12 @@ impl Shell {
             .child(head)
             .child(card)
             .into_any_element()
+    }
+
+    /// Has the first of these servers that is shown get the focus, once it is drawn.
+    pub(crate) fn focus_one_of(&mut self, servers: Vec<String>, cx: &mut Context<Self>) {
+        self.home.to_focus = Some(servers);
+        cx.notify();
     }
 
     /// Changes the name of a folder where it stands over its servers.

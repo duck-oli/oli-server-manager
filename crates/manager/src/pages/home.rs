@@ -24,7 +24,7 @@ use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem, WAITS, Wanted},
     pages::{clearing, nothing_found, settings::AskFirst},
     put_off,
-    server_menu::{Named, Rename, ask_delete, group_menu, name_field, server_menu},
+    server_menu::{Named, Rename, Undone, ask_delete, group_menu, name_field, server_menu},
     shell::{kind_name, lasting, letter, line, state_word},
 };
 
@@ -44,6 +44,8 @@ pub struct HomePage {
     demo_applied: bool,
     /// The name that is being changed in its row or heading.
     renaming: Option<(Named, Entity<NameField>, Subscription)>,
+    /// The servers of a folder that is no more, of which the first gets the focus.
+    to_focus: Option<Vec<String>>,
     _search_sub: Subscription,
     _tick: Task<()>,
 }
@@ -342,6 +344,7 @@ impl HomePage {
             scroll: ScrollHandle::new(),
             demo_applied: false,
             renaming: None,
+            to_focus: None,
             _search_sub: search_sub,
             _tick: tick,
         }
@@ -788,12 +791,25 @@ impl HomePage {
         }
         let rename = self.in_row(Named::Folder(id.to_string()), cx);
         let (model, group) = (self.model.clone(), id.to_string());
+        let heading = SharedString::from(format!("home-group-{id}"));
+        let heading = keyed_focus(&heading.into(), window, cx);
+        let page = cx.entity().downgrade();
+        let undone: Undone = Rc::new(move |gone, window, cx| {
+            if heading.is_focused(window) {
+                let servers = gone.servers.clone();
+                let _ = page.update(cx, |page, cx| {
+                    page.to_focus = Some(servers);
+                    cx.notify();
+                });
+            }
+        });
         menu_area(
             format!("home-group-area-{id}"),
             Side::Below,
             head,
             move |at, window, cx| {
-                group_menu(&model, &group, at, rename.clone(), window, cx);
+                let (rename, undone) = (rename.clone(), undone.clone());
+                group_menu(&model, &group, at, rename, undone, window, cx);
             },
         )
         .scrolls(&self.scroll)
@@ -877,6 +893,13 @@ impl Render for HomePage {
             Section::Loose(rows) | Section::Group { rows, .. } => rows.iter(),
         });
         let ids: Vec<String> = ids.map(|row| row.id.clone()).collect();
+        if let Some(of) = self.to_focus.take() {
+            // One can have gone, or not be what is looked for.
+            if let Some(id) = ids.iter().find(|id| of.contains(id)).or(ids.first()) {
+                let row = SharedString::from(format!("home-row-{id}"));
+                keyed_focus(&row.into(), window, cx).focus(window, cx);
+            }
+        }
         let query = normalize(&self.search.read(cx).value());
         let of = format!("{}-{query}", self.only_running);
         let came = newcomers("home-came", of, ids, window, cx);

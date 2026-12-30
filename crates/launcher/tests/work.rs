@@ -1877,6 +1877,117 @@ async fn a_deleted_server_loses_its_place_once_it_cannot_be_taken_back() {
     assert_eq!(order(&world), "oak lab elm");
 }
 
+/// Two managers: `lab oak elm`, and `ash fir`.
+fn of_two_managers() -> Vec<Manager> {
+    let mut list = three();
+    let more = [("ash", "물푸레"), ("fir", "전나무")];
+    let more = more.map(|(id, name)| server(id, name, State::On));
+    list.push(manager(2, more.to_vec()));
+    list
+}
+
+fn of_second(server: &str) -> Id {
+    Id {
+        host: [2; 32],
+        server: server.into(),
+    }
+}
+
+/// The end of one deletion is none of another, of the same manager or not.
+#[tokio::test(start_paused = true)]
+async fn each_deleted_server_has_its_place_for_as_long_as_it_can_be_put_back() {
+    let world = world_with(of_two_managers(), |_| {}).await;
+    let ash = of_second("ash");
+    let into = LayoutChange::new_group(ash.key());
+    world.work.change_order(into);
+    once_written(&world, "lab oak elm 새 폴더[ash] fir").await;
+    // Those of the other manager, one after the other.
+    world.work.take_out(&id("lab"), None);
+    sleep(Duration::from_secs(5)).await;
+    world.work.take_out(&id("oak"), None);
+    sleep(Duration::from_secs(4)).await;
+    world.work.take_out(&ash, None);
+    // Of the first alone the time is over.
+    sleep(Duration::from_secs(3)).await;
+    once_written(&world, "oak elm 새 폴더[ash] fir").await;
+    world.work.put_back(&id("oak"));
+    world.rest().await;
+    assert_eq!(order(&world), "oak elm fir");
+    world.work.put_back(&ash);
+    world.rest().await;
+    assert_eq!(order(&world), "oak elm 새 폴더[ash] fir");
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(written(&world), "oak elm 새 폴더[ash] fir");
+}
+
+/// What is put back takes nothing from the time of another.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_put_back_leaves_the_end_of_the_others_as_it_was() {
+    let world = world_with(three(), |_| {}).await;
+    world.work.take_out(&id("lab"), None);
+    sleep(Duration::from_secs(2)).await;
+    world.work.take_out(&id("oak"), None);
+    sleep(Duration::from_secs(2)).await;
+    world.work.put_back(&id("oak"));
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(written(&world), "lab oak elm");
+    sleep(Duration::from_secs(2)).await;
+    once_written(&world, "oak elm").await;
+    assert_eq!(order(&world), "oak elm");
+}
+
+/// All of a manager are out, but one of them can be put back still.
+#[tokio::test(start_paused = true)]
+async fn a_manager_is_not_forgotten_before_the_last_of_its_servers() {
+    let world = world().await;
+    world.managers.took();
+    world.work.take_out(&id("lab"), None);
+    sleep(Duration::from_secs(8)).await;
+    world.work.take_out(&id("oak"), None);
+    sleep(Duration::from_secs(8)).await;
+    assert!(world.managers.took().is_empty());
+    world.work.put_back(&id("oak"));
+    sleep(Duration::from_secs(20)).await;
+    assert!(world.managers.took().is_empty());
+    assert_eq!(order(&world), "oak");
+}
+
+#[tokio::test(start_paused = true)]
+async fn servers_have_their_places_in_the_order_they_came() {
+    let world = world_with(of_two_managers(), |_| {}).await;
+    once_written(&world, "lab oak elm ash fir").await;
+    let list = |at: usize, name: &str| {
+        let new = server(name, name, State::On);
+        world
+            .managers
+            .list
+            .send_modify(|list| list[at].servers.insert(0, new));
+    };
+    list(1, "first");
+    world.rest().await;
+    // It is hidden by its owner before the next one comes, and shown again after.
+    world
+        .managers
+        .list
+        .send_modify(|list| list[1].servers.retain(|one| one.id != "first"));
+    world.rest().await;
+    list(0, "second");
+    world.rest().await;
+    list(1, "first");
+    world.rest().await;
+    assert_eq!(order(&world), "lab oak elm ash fir first second");
+    once_written(&world, "lab oak elm ash fir first second").await;
+    // With nothing new nothing is written, whatever else is told of them.
+    let file = world.paths.core().state.join("layout.json");
+    std::fs::remove_file(&file).unwrap();
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::Away);
+    world.rest().await;
+    assert!(!file.exists());
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_order_that_cannot_be_read_shows_all_servers_as_they_are_listed() {
     let world = world_with(three(), |_| {}).await;
@@ -1894,9 +2005,13 @@ async fn an_order_that_cannot_be_read_shows_all_servers_as_they_are_listed() {
         16 * 1024,
     );
     assert_eq!(shape(&work.shown().borrow().layout()), "lab oak elm");
+    world.rest().await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"{");
     work.change_order(before("oak", "lab"));
     work.close().await;
     assert_eq!(written(&world), "oak lab elm");
+    let beside = std::fs::read(file.with_extension("unread"));
+    assert_eq!(beside.unwrap(), b"{");
 }
 
 /// Two managers can use the same id.

@@ -174,10 +174,11 @@ fn marks(run: &Run, cx: &mut TestAppContext) -> usize {
         let quads = window.painted_quads().into_iter();
         let marks = quads.filter(|quad| {
             // The dot of something new is as blue, and so is the line of the keyboard.
-            let size = quad.bounds.size.map(|part| (part.0 / scale).round());
-            let of = |width: Pixels, height: Pixels| {
-                size.width == f32::from(width) && size.height == f32::from(height)
-            };
+            // Both ends of it are painted at whole pixels of the screen.
+            let off = if scale.fract() == 0. { 0. } else { 1. };
+            let is = |part: f32, all: Pixels| (part - f32::from(all) * scale).abs() <= off;
+            let size = quad.bounds.size;
+            let of = |width, height| is(size.width.0, width) && is(size.height.0, height);
             (quad.background == bar && of(sizes::DROP_BAR.0, sizes::DROP_BAR.1))
                 || (quad.border_color == line && of(around, around))
         });
@@ -298,6 +299,45 @@ fn a_drag_that_is_given_up_changes_nothing(cx: &mut TestAppContext) {
         ("a b c".into(), Page::Home)
     );
     assert!(run.asked().is_empty());
+}
+
+/// The mouse can be let go where it was not heard of before.
+#[gpui_kit::test]
+fn a_drop_is_where_the_button_is_let_go(cx: &mut TestAppContext) {
+    let run = laid(cx, "a b c d");
+    let to = on(&run, cx, &tile("a"), UPPER);
+    hold(&run, cx, &tile("d"), to);
+    assert_eq!(marks(&run, cx), 1);
+    let_go(&run, cx, point(px(64. + 91.), to.y));
+    assert_eq!(shape(&run, cx), "a b c d");
+    assert!(run.asked().is_empty());
+    hold(&run, cx, &tile("d"), to);
+    let other = on(&run, cx, &tile("b"), LOWER);
+    let_go(&run, cx, other);
+    assert_eq!(shape(&run, cx), "a b d c");
+    assert_eq!(run.page(cx), Page::Home);
+}
+
+/// The window is taken to a screen of another scale while a server is held.
+#[gpui_kit::test]
+fn a_drag_goes_on_at_another_scale(cx: &mut TestAppContext) {
+    let run = laid(cx, "a b c");
+    let to = on(&run, cx, &tile("a"), MIDDLE);
+    hold(&run, cx, &tile("c"), to);
+    assert_eq!(marks(&run, cx), 1);
+    for scale in [1.5, 1.25] {
+        let window = run.window(cx);
+        cx.simulate_window_scale_factor_change(window, scale);
+        cx.run_until_parked();
+        let now = run.step(cx, |window, _| window.scale_factor());
+        assert_eq!(now, scale);
+        assert_eq!(marks(&run, cx), 1, "{scale}");
+    }
+    let to = on(&run, cx, &tile("a"), UPPER);
+    move_to(&run, cx, to);
+    assert_eq!(marks(&run, cx), 1);
+    let_go(&run, cx, to);
+    assert_eq!(shape(&run, cx), "c a b");
 }
 
 #[gpui_kit::test]
@@ -439,6 +479,7 @@ fn a_folder_is_made_named_and_deleted_with_the_keyboard_alone(cx: &mut TestAppCo
     assert!(run.has_focus(cx, "주말 폴더, 서버 1개, 켜짐 0"));
     choose(cx, "폴더 삭제");
     assert_eq!(shape(&run, cx), "a b");
+    assert!(run.has_focus(cx, "a, 꺼짐"));
     assert!(!run.shows(cx, "삭제할까요?"));
 }
 
@@ -555,6 +596,131 @@ fn deleting_a_folder_keeps_its_servers_at_its_place(cx: &mut TestAppContext) {
         assert_eq!(shape(&run, cx), "a b c d", "{part}");
         assert_eq!(run.asked(), ["delete a folder"]);
     }
+}
+
+fn is_focused(run: &Run, cx: &mut TestAppContext, part: &str) -> bool {
+    let part = SharedString::from(part.to_string());
+    run.step(cx, |window, _| {
+        window.try_find(part).and_then(|part| part.focused()) == Some(true)
+    })
+}
+
+/// Deletes the folder that has the focus, by the keyboard.
+fn delete_by_keyboard(run: &Run, cx: &mut TestAppContext) {
+    run.press(cx, "shift-f10");
+    run.press(cx, "end");
+    assert!(run.has_focus(cx, "폴더 삭제"));
+    run.press(cx, "enter");
+}
+
+#[gpui_kit::test]
+fn the_focus_goes_from_a_deleted_folder_to_its_first_server(cx: &mut TestAppContext) {
+    let run = laid(cx, "a -닫힘[b c] d");
+    tab_to(&run, cx, "a, 꺼짐");
+    run.press(cx, "down");
+    delete_by_keyboard(&run, cx);
+    assert_eq!(shape(&run, cx), "a b c d");
+    assert!(run.has_focus(cx, "b, 꺼짐"));
+    // The keyboard goes on from there.
+    run.press(cx, "down");
+    assert!(run.has_focus(cx, "c, 꺼짐"));
+
+    // From its heading on home.
+    lay(&run, cx, "a -닫힘[b c] d");
+    run.step(cx, |window, cx| window.blur(cx));
+    for _ in 0..40 {
+        if is_focused(&run, cx, "home-group-닫힘") {
+            break;
+        }
+        run.press(cx, "tab");
+    }
+    delete_by_keyboard(&run, cx);
+    assert_eq!(shape(&run, cx), "a b c d");
+    assert!(is_focused(&run, cx, &format!("home-open-{}", key("b"))));
+
+    // The right button gives the focus to what it presses, and it goes the same way.
+    let row = format!("home-open-{}", key("b"));
+    for (part, to) in [("folder-열림", tile("b")), ("home-group-열림", row)] {
+        lay(&run, cx, "a 열림[b c] d");
+        run.step(cx, |window, cx| window.blur(cx));
+        right_click(&run, cx, part);
+        run.click_id(cx, "menu-ungroup");
+        assert_eq!(shape(&run, cx), "a b c d");
+        assert!(is_focused(&run, cx, &to), "{part}");
+    }
+}
+
+/// Of a folder only some servers are shown while they are searched.
+#[gpui_kit::test]
+fn the_focus_goes_to_a_server_that_is_shown(cx: &mut TestAppContext) {
+    let run = laid(cx, "a b c d e f 폴더[g1 g2 h] i");
+    tab_to(&run, cx, "서버 찾기");
+    run.input(cx, "g2");
+    for _ in 0..40 {
+        if is_focused(&run, cx, "home-group-폴더") {
+            break;
+        }
+        run.press(cx, "tab");
+    }
+    delete_by_keyboard(&run, cx);
+    assert_eq!(shape(&run, cx), "a b c d e f g1 g2 h i");
+    assert!(is_focused(&run, cx, &format!("home-open-{}", key("g2"))));
+}
+
+#[gpui_kit::test]
+fn a_folder_name_that_would_be_refused_is_told_in_its_field(cx: &mut TestAppContext) {
+    for part in ["folder-모드팩", "home-group-모드팩"] {
+        let run = laid(cx, "a 모드팩[b c]");
+        for (name, wrong) in [
+            ("두\u{2028}줄", "줄 바꿈 없이 64자까지 적어 주세요"),
+            ("탭\u{7}이름", "줄 바꿈 없이 64자까지 적어 주세요"),
+            (&*"가".repeat(65), "이름은 64자까지 적을 수 있습니다"),
+        ] {
+            right_click(&run, cx, part);
+            run.click_id(cx, "menu-rename");
+            run.input(cx, name);
+            run.press(cx, "enter");
+            assert!(run.shows(cx, wrong), "{part}: {name:?}");
+            assert!(run.has_focus(cx, "폴더 이름"));
+            run.press(cx, "escape");
+        }
+        assert!(run.asked().is_empty());
+        assert_eq!(shape(&run, cx), "a 모드팩[b c]");
+    }
+}
+
+/// How many are on is said only where that is known of all.
+#[gpui_kit::test]
+fn a_folder_counts_what_is_on_only_if_all_is_known(cx: &mut TestAppContext) {
+    let run = laid(cx, "a b");
+    let other = Id {
+        host: [2; 32],
+        server: "far".into(),
+    };
+    let of = other.clone();
+    run.change(cx, move |shown| {
+        let mut away = shown.managers[0].clone();
+        (away.host, away.reach) = (of.host, Reach::There { relayed: false });
+        away.servers.truncate(1);
+        (away.servers[0].id, away.servers[0].name) = (of.server.clone(), "먼 곳".into());
+        shown.of.insert(of.clone(), shown.of[&id("a")].clone());
+        shown.managers.push(away);
+        shown.order = Layout {
+            items: vec![Item::Group(Group {
+                id: "둘".into(),
+                name: "둘".into(),
+                open: false,
+                servers: vec![key("a"), of.key()],
+            })],
+        };
+    });
+    assert!(run.shows(cx, "둘 폴더, 서버 2개, 켜짐 0"));
+    run.change(cx, |shown| {
+        shown.managers[1].reach = Reach::Away;
+        shown.managers[1].servers[0].card = None;
+    });
+    assert!(run.shows(cx, "둘 폴더, 서버 2개"));
+    assert!(!run.shows(cx, "둘 폴더, 서버 2개, 켜짐 0"));
 }
 
 // What changes meanwhile
