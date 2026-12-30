@@ -1128,6 +1128,11 @@ impl Desk for Demo {
         self.change(|shown| shown.managers[0].servers = servers);
     }
 
+    async fn add_known(&self, invite: Invite) -> Result<bool> {
+        let is_there = |shown: &Shown| shown.managers.iter().any(|one| one.host == invite.host);
+        Ok(is_there(&self.shown.borrow()))
+    }
+
     async fn add(&self, _: Invite) -> Result<()> {
         self.change(|shown| {
             if shown.managers.is_empty() {

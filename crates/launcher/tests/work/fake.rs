@@ -159,6 +159,15 @@ impl Backend for Managers {
         Ok(*self.added.lock().unwrap())
     }
 
+    async fn add_known(&self, invite: Invite) -> Result<Option<Added>> {
+        let is_there = |list: &Vec<Manager>| list.iter().any(|one| one.host == invite.host);
+        match is_there(&self.list.borrow()) {
+            true => {}
+            false => return Ok(None),
+        }
+        self.add(invite).await.map(Some)
+    }
+
     async fn remove(&self, host: [u8; 32]) -> Result<()> {
         self.note(format!("remove {}", host[0]));
         let slow = *self.slow.lock().unwrap();

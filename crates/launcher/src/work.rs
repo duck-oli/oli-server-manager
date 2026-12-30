@@ -2409,30 +2409,38 @@ impl Inner {
         self.tell("게임 폴더를 휴지통으로 보냈습니다");
     }
 
-    async fn add(self: &Arc<Self>, invite: Invite) -> Result<()> {
+    /// `false` if `only_known` and its manager is not in the list: nothing is done then.
+    async fn add(self: &Arc<Self>, invite: Invite, only_known: bool) -> Result<bool> {
         let host = invite.host;
         let _one = self.members.lock().await;
         // Before it is added: it can answer at once.
-        let before = {
+        let (last, before) = {
             let mut state = lock(&self.state);
             state.number += 1;
-            state.last_link = state.number;
             let link = state.number;
-            state.awaited.insert(host, link)
+            let last = std::mem::replace(&mut state.last_link, link);
+            (last, state.awaited.insert(host, link))
         };
-        let added = self.backend.add(invite).await;
-        if !matches!(added, Ok(Added::New)) {
+        let added = match only_known {
+            true => self.backend.add_known(invite).await,
+            false => self.backend.add(invite).await.map(Some),
+        };
+        if !matches!(added, Ok(Some(Added::New))) {
             let mut state = lock(&self.state);
             match before {
                 Some(before) => state.awaited.insert(host, before),
                 None => state.awaited.remove(&host),
             };
         }
-        let added = added?;
+        let Some(added) = added? else {
+            // The link before is still the last.
+            lock(&self.state).last_link = last;
+            return Ok(false);
+        };
         if added == Added::Refused {
             // All stays as it is.
             self.tell(REFUSED);
-            return Ok(());
+            return Ok(true);
         }
         let before: HashSet<Id> = self.now().servers().map(|(id, ..)| id).collect();
         lock(&self.choices).show_all(&host);
@@ -2456,7 +2464,7 @@ impl Inner {
         self.merge(&managers);
         if added == Added::New {
             // It is told of once its servers are known.
-            return Ok(());
+            return Ok(true);
         }
         let back: Vec<Id> = self
             .now()
@@ -2470,7 +2478,7 @@ impl Inner {
             _ if back.is_empty() => self.tell("이미 있는 서버입니다"),
             _ => self.tell_of_new(&back, true),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2817,14 +2825,24 @@ impl Desk for Work {
         });
     }
 
+    async fn add_known(&self, invite: Invite) -> Result<bool> {
+        let inner = self.0.clone();
+        let done = self
+            .0
+            .handle
+            .spawn(async move { inner.add(invite, true).await })
+            .await;
+        done.map_err(|_| Error::NotWritten)?
+    }
+
     async fn add(&self, invite: Invite) -> Result<()> {
         let inner = self.0.clone();
         let done = self
             .0
             .handle
-            .spawn(async move { inner.add(invite).await })
+            .spawn(async move { inner.add(invite, false).await })
             .await;
-        done.map_err(|_| Error::NotWritten)?
+        done.map_err(|_| Error::NotWritten)?.map(|_| ())
     }
 
     async fn log(&self, id: &Id) -> String {

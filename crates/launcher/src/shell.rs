@@ -49,7 +49,7 @@ pub struct Shell {
     pub(crate) server: Server,
     /// When the press began that is under way.
     pub(crate) press: Rc<Cell<Option<Instant>>>,
-    /// The window for a link, while it is open.
+    /// The window of a link from outside, while it is open.
     adding: Option<Adding>,
     /// Runs while a link from outside waits behind another question.
     behind: Option<Task<()>>,
@@ -135,7 +135,7 @@ impl Shell {
     fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             // A link from outside comes again after this question.
-            let link = self.adding.take().and_then(|adding| adding.from_outside);
+            let link = self.adding.take().map(|adding| adding.link);
             if let Some(link) = link {
                 self.launcher
                     .update(cx, |launcher, _| launcher.keep_link(link));
@@ -168,7 +168,8 @@ impl Shell {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         let copied = copied.map(|text| text.trim().to_string());
         let copied = copied.filter(|text| Invite::read(text).is_some());
-        let input = self.open_link(copied.unwrap_or_default(), window, cx);
+        let (form, _) = self.open_link(copied.unwrap_or_default(), window, cx);
+        let input = form.read(cx).input.clone();
         input.update(cx, |input, cx| {
             input.focus(window, cx);
             // What is typed or pasted takes its place.
@@ -176,13 +177,17 @@ impl Shell {
         });
     }
 
-    /// Puts a link from outside into the window of [+], which opens for it. Nothing else
-    /// is done with it before the friend presses [추가]: any web page can send one.
+    /// Opens the window of [+] for a link from outside, or puts it into the one that is
+    /// open for another such link. Nothing else is done with it before the friend presses
+    /// [추가]: any web page can send one. It waits behind every other question, also
+    /// behind the window of [+] that the friend has opened.
     fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.behind = None;
-        if !self.launcher.read(cx).has_link() {
+        if self.launcher.read(cx).link().is_none() {
             return;
         }
+        self.launcher
+            .update(cx, |launcher, _| launcher.link_is_seen());
         if self.adding.is_none() && window.has_active_dialog(cx) {
             self.behind = Some(cx.spawn_in(window, async move |shell, cx| {
                 cx.background_executor().timer(BEHIND).await;
@@ -194,30 +199,37 @@ impl Shell {
         let Some(invite) = link else {
             return;
         };
-        if self.adding.is_none() {
-            self.open_link(String::new(), window, cx);
-        }
-        let Some(adding) = &mut self.adding else {
-            return;
+        let (form, guard) = match self.adding.take() {
+            // The very same again takes neither the focus nor the time.
+            Some(adding) if adding.link == invite => {
+                self.adding = Some(adding);
+                return;
+            }
+            Some(adding) => (adding.form, adding.guard),
+            None => self.open_link(String::new(), window, cx),
         };
         let link = invite.link();
-        adding.from_outside = Some(invite);
-        adding.form.update(cx, |form, cx| {
+        form.update(cx, |form, cx| {
             form.wrong = false;
             form.input
                 .update(cx, |input, cx| input.set_value(link, window, cx));
             cx.notify();
         });
-        adding.guard.renew(window, cx);
+        guard.renew(window, cx);
+        self.adding = Some(Adding {
+            form,
+            guard,
+            link: invite,
+        });
     }
 
-    /// Opens the window for a link, with `text` in its field, which is returned.
+    /// Opens the window for a link, with `text` in its field.
     fn open_link(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
+    ) -> (Entity<AddLink>, Guard) {
         let input = cx.new(|cx| {
             let input = InputState::new(window, cx).placeholder("초대 링크");
             input.default_value(text)
@@ -228,12 +240,7 @@ impl Shell {
             wrong: false,
         });
         let guard = Guard::new(cx);
-        self.adding = Some(Adding {
-            form: form.clone(),
-            guard: guard.clone(),
-            from_outside: None,
-        });
-        let (body, state, answered) = (form.clone(), input.clone(), form);
+        let (body, state, answered) = (form.clone(), input, form.clone());
         let (cancelled, added) = (cx.entity().downgrade(), cx.entity().downgrade());
         let launcher = self.launcher.clone();
         dialog("링크로 추가")
@@ -262,7 +269,7 @@ impl Shell {
                 },
             )
             .open(window, cx);
-        input
+        (form, guard)
     }
 
     /// Notes when a press on `control` begins, for [`Shell::began`].
@@ -393,12 +400,12 @@ pub(crate) fn go_on_at(to: &FocusHandle, event: &ClickEvent, window: &mut Window
     }
 }
 
-/// The window for a link.
+/// The window of a link from outside.
 struct Adding {
     form: Entity<AddLink>,
     guard: Guard,
-    /// The last that came from outside.
-    from_outside: Option<Invite>,
+    /// As it came, whatever stands in the field by now.
+    link: Invite,
 }
 
 /// The field of the window for a link, and what is wrong with what was given.

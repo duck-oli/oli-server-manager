@@ -30,7 +30,7 @@ use mcsm_launcher::{
 };
 use mcsm_link::{Invite, Net, NetError, Place, State};
 use mcsm_ui::web::Downloads as _;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 const GET: Big = Big::Get { early: false };
 const EARLY: Big = Big::Get { early: true };
@@ -509,6 +509,33 @@ async fn the_managers_are_told_who_plays() {
     let shown = world.until(|shown| shown.login == Login::Out(None)).await;
     assert_eq!(shown.player, None);
     assert_eq!(world.managers.took(), ["me nobody"]);
+}
+
+/// The friend took the last server out, and its manager is being forgotten as a link of
+/// it comes from outside.
+#[tokio::test(start_paused = true)]
+async fn a_link_from_outside_does_not_bring_back_what_is_being_taken_out() {
+    let servers = vec![server("lab", "모드 실험실", State::On)];
+    let world = world_with(vec![manager(1, servers)], |_| ()).await;
+    *world.managers.slow.lock().unwrap() = Duration::from_secs(5);
+    assert!(world.work.take_out(&id("lab"), None));
+    let removing = async {
+        while !world
+            .managers
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"remove 1".into())
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(600), removing).await.unwrap();
+    assert!(!world.managers.list.borrow().is_empty());
+    let known = timeout(Duration::from_secs(600), world.work.add_known(invite(1, 9))).await;
+    assert!(!known.unwrap().unwrap(), "it was added without a yes");
+    world.rest().await;
+    assert!(world.work.shown().borrow().managers.is_empty());
 }
 
 /// What a manager said of one player is nothing it said of the next.

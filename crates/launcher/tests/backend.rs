@@ -129,6 +129,46 @@ async fn what_a_manager_tells_says_for_whom_it_is() {
     real.close().await;
 }
 
+/// A list that was on its way as another signed in is still that of the one before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_comes_late_is_put_right_by_asking_again() {
+    let player = |name: &str, id: u128| Player {
+        name: name.into(),
+        id: uuid::Uuid::from_u128(id),
+    };
+    let (one, other) = (player("oli_friend", 1), player("oli_other", 2));
+    let as_said = |of: &Player| mcsm_link::Player {
+        name: of.name.clone(),
+        id: of.id.into_bytes(),
+    };
+    let let_in = |list: &[Manager]| {
+        let card = list[0].servers.first().and_then(|one| one.card.as_ref());
+        card.and_then(|card| card.let_in)
+    };
+    let world = world().await;
+    *world.door.white.lock().unwrap() = Some(vec![as_said(&other)]);
+    let real = world.launcher().await;
+    real.tell_me(Some(one));
+    real.add(world.invite()).await.unwrap();
+    until(&real, |list| there(list) && let_in(list) == Some(false)).await;
+    let said = world.door.said.lock().unwrap().len();
+    // The answer does not come, but what was told before does once more.
+    let white = world.door.white.lock().unwrap().take();
+    real.tell_me(Some(other.clone()));
+    timeout(LONG, async {
+        while world.door.said.lock().unwrap().len() == said {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    world.door.told.send_modify(|_| ());
+    until(&real, |list| list[0].told_for.as_ref() == Some(&other)).await;
+    *world.door.white.lock().unwrap() = white;
+    until(&real, |list| let_in(list) == Some(true)).await;
+    real.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_told_is_there_before_the_connection_is() {
     let world = world().await;
