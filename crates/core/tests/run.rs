@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -3116,6 +3116,37 @@ async fn the_answer_of_another_program_that_went_away_does_not_mean_running() {
     assert_eq!(players.online, 0);
 }
 
+/// A server that takes the question and says nothing is given three seconds, and then
+/// asked anew.
+#[tokio::test]
+async fn a_question_without_an_answer_is_given_up_after_its_time() {
+    let world = World::with(quick()).await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let mut silent = Silent::at(port);
+    let mut took = Vec::new();
+    // A busy PC may see the beginning or the end of one late, but not of each.
+    for _ in 0..3 {
+        silent.question = None;
+        let start = Instant::now();
+        while !silent.is_asked() {
+            assert!(start.elapsed() < PATIENCE, "it is not asked");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let asked = Instant::now();
+        while silent.stands() {
+            assert!(asked.elapsed() < PATIENCE, "it is not given up");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        took.push(asked.elapsed());
+        if (Duration::from_millis(2500)..Duration::from_millis(3500)).contains(&asked.elapsed()) {
+            return;
+        }
+    }
+    panic!("given up after {took:?}");
+}
+
 #[tokio::test]
 async fn an_answer_after_the_end_does_not_count() {
     let looks = Arc::new(AtomicU32::new(0));
@@ -3997,48 +4028,74 @@ async fn a_supervisor_is_only_made_on_tokio() {
 /// another program has the file, the other servers are asked all the same.
 #[tokio::test]
 async fn settings_that_are_slow_to_write_hold_up_no_question() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Whether what is noted waits, and who is told that it does.
+    let shut = Arc::new((Mutex::new(false), Condvar::new()));
     let (tell, reached) = mpsc::channel();
-    let (open, opened) = mpsc::channel::<()>();
-    let gate = Mutex::new((tell, opened));
-    let holds = Arc::new(AtomicBool::new(false));
-    let held = holds.clone();
+    let (gate, tell) = (shut.clone(), Mutex::new(tell));
     let on_step = move |step| {
-        if step == Step::Noting && held.load(Ordering::SeqCst) {
-            let gate = gate.lock().unwrap();
-            let _ = gate.0.send(());
-            // Also opened when the test fails and lets go of it.
-            let _ = gate.1.recv();
+        let mut is_shut = gate.0.lock().unwrap();
+        if step == Step::Noting && *is_shut {
+            let _ = tell.lock().unwrap().send(());
+            // Not for ever, or a test that fails would not end.
+            let limit = Instant::now() + 2 * PATIENCE;
+            while *is_shut && Instant::now() < limit {
+                is_shut = gate.1.wait_timeout(is_shut, PATIENCE).unwrap().0;
+            }
         }
     };
-    let world = World::with(Options {
-        on_step: Arc::new(on_step),
-        ..quick()
-    })
-    .await;
+    let on_step = Arc::new(on_step);
+    let world = World::with(Options { on_step, ..quick() }).await;
     let port = free_port();
     world.add_with("a", "", port);
     world.run("a").await;
     let answering = Answering::at(port);
 
-    holds.store(true, Ordering::SeqCst);
-    let slow = free_port();
-    let args = format!("--silent --port {slow} --answer-when who");
-    let dir = world.add_with("s", &args, slow);
-    std::fs::write(dir.join("who"), "").unwrap();
-    world.start("s").await.unwrap();
-    // It has answered, and that is noted for as long as the test holds it.
-    reached.recv_timeout(PATIENCE).unwrap();
-    while answering.asked.try_recv().is_ok() {}
-    for asked in 0..10 {
-        let again = answering.asked.recv_timeout(PATIENCE);
-        assert!(again.is_ok(), "asked {asked} times while it is noted");
+    // The best of three: a busy PC may be late with the write of one.
+    let mut most = 0;
+    for n in 0..3 {
+        *shut.0.lock().unwrap() = true;
+        let (id, slow) = (format!("s{n}"), free_port());
+        let args = format!("--silent --port {slow} --answer-when who");
+        let dir = world.add_with(&id, &args, slow);
+        std::fs::write(dir.join("who"), "").unwrap();
+        // Another program has it: it can be read and not be written, which is tried
+        // for two seconds.
+        let mut held = std::fs::OpenOptions::new();
+        held.read(true).share_mode(1);
+        let held = held.open(dir.join("server.json")).unwrap();
+        world.start(&id).await.unwrap();
+        // It has answered, and that is noted for as long as the test holds it.
+        reached.recv_timeout(PATIENCE).unwrap();
+        while answering.asked.try_recv().is_ok() {}
+        for asked in 0..10 {
+            let again = answering.asked.recv_timeout(PATIENCE);
+            assert!(again.is_ok(), "asked {asked} times while it is noted");
+        }
+        let starts = || matches!(world.now(&id), RunState::Starting { .. });
+        assert!(starts(), "{:?}", world.now(&id));
+
+        // From here on it is written, which the other program holds up.
+        *shut.0.lock().unwrap() = false;
+        shut.1.notify_all();
+        while answering.asked.try_recv().is_ok() {}
+        let mut asked = 0;
+        while starts() && asked < 5 {
+            let again = answering.asked.recv_timeout(Duration::from_millis(5));
+            asked += usize::from(again.is_ok() && starts());
+        }
+        drop(held);
+        world
+            .until(&id, |state| matches!(state, RunState::Running { .. }))
+            .await;
+        while reached.try_recv().is_ok() {}
+        most = most.max(asked);
+        if most >= 5 {
+            return;
+        }
     }
-    let state = world.supervisor.state("s").borrow().state.clone();
-    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
-    drop(open);
-    world
-        .until("s", |state| matches!(state, RunState::Running { .. }))
-        .await;
+    panic!("asked {most} times while it is written");
 }
 
 /// Takes the question who is there and says nothing. The question stands until it is
@@ -4126,6 +4183,42 @@ async fn servers_that_do_not_answer_keep_no_other_from_being_asked() {
             return;
         }
     }
+}
+
+/// The two tests above hold the slow step by hand, and tell nothing of the pace: ten
+/// times in a second at the least, where one look comes 20 ms after the other. With a few
+/// that are silent: more of them would slow down a busy PC by themselves.
+#[tokio::test]
+async fn servers_that_do_not_answer_do_not_slow_down_how_often_another_is_asked() {
+    let world = World::with(quick()).await;
+    let mut silent = Vec::new();
+    for n in 0..3 {
+        let (id, port) = (format!("s{n}"), free_port());
+        world.add_with(&id, "", port);
+        world.run(&id).await;
+        silent.push(Silent::at(port));
+    }
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+
+    // Any second will do: a busy PC may be late in some.
+    let start = Instant::now();
+    let mut came = Vec::new();
+    let mut best = PATIENCE;
+    while start.elapsed() < PATIENCE / 2 {
+        if answering.asked.recv_timeout(PATIENCE).is_ok() {
+            came.push(Instant::now());
+        }
+        if let [.., first, _, _, _, _, _, _, _, _, last] = came[..] {
+            best = best.min(last - first);
+        }
+        if best < Duration::from_secs(1) {
+            return;
+        }
+    }
+    panic!("ten questions took {best:?} at the least");
 }
 
 #[tokio::test]
