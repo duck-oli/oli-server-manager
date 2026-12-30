@@ -20,7 +20,7 @@ use super::{Read, SettingsPage, file::FileTab, read_files};
 use crate::{
     backend::{Backend, ServerChanges},
     messages::{Notice, explain, kind_of},
-    pages::Left,
+    pages::{Leave, Left},
 };
 
 const SAVED: &str = "저장했습니다";
@@ -64,7 +64,7 @@ struct Save {
 struct Once(Rc<Cell<Option<Left>>>);
 
 impl Once {
-    fn run(&self, go: bool, window: &mut Window, cx: &mut gpui_kit::App) {
+    fn run(&self, go: Leave, window: &mut Window, cx: &mut gpui_kit::App) {
         if let Some(left) = self.0.take() {
             left(go, window, cx);
         }
@@ -292,7 +292,7 @@ impl SettingsPage {
             }
         };
         let Some(id) = self.server.clone() else {
-            done(left, true, window, cx);
+            done(left, Leave::Go, window, cx);
             return;
         };
         if self.saving() {
@@ -305,7 +305,7 @@ impl SettingsPage {
             let said = "잘못 적은 항목이 있어 저장하지 않았습니다. 왼쪽의 빨간 점을 확인하세요.";
             self.failures = vec![said.to_string()];
             cx.notify();
-            done(left, false, window, cx);
+            done(left, Leave::Unsaved, window, cx);
             return;
         }
         let run = self
@@ -323,7 +323,7 @@ impl SettingsPage {
             .filter_map(|tab| self.text_to_save(&tab.file.path, cx))
             .collect();
         if run.is_none() && files.is_empty() && texts.is_empty() {
-            done(left, true, window, cx);
+            done(left, Leave::Go, window, cx);
             return;
         }
         self.notes.clear();
@@ -481,7 +481,10 @@ impl SettingsPage {
         }
         self.tell(cx);
         cx.notify();
-        let go = ok && here && self.count(cx) == 0;
+        let go = match ok && here && self.count(cx) == 0 {
+            true => Leave::Go,
+            false => Leave::Unsaved,
+        };
         let (answered, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
             .into_iter()
             .partition(|(server, _)| *server == of.server);
@@ -526,7 +529,7 @@ impl SettingsPage {
         }
         let count = self.count(cx);
         if count == 0 {
-            left(true, window, cx);
+            left(Leave::Go, window, cx);
             return;
         }
         let then = Once(Rc::new(Cell::new(Some(left))));
@@ -537,10 +540,10 @@ impl SettingsPage {
             "저장하지 않은 항목이 {count}개 있습니다. 저장할까요?"
         ))
         .cancel_label("계속 고치기")
-        .on_cancel(move |window, cx| kept.run(false, window, cx))
+        .on_cancel(move |window, cx| kept.run(Leave::Stay, window, cx))
         .action("버리기", BtnStyle::Secondary, move |window, cx| {
             let _ = discard.update(cx, |page, cx| page.undo(window, cx));
-            discarded.run(true, window, cx);
+            discarded.run(Leave::Go, window, cx);
             true
         })
         .action("저장", BtnStyle::Primary, move |window, cx| {

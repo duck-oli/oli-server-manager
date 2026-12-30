@@ -122,6 +122,38 @@ pub fn to_the_tray(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::TestAp
     assert!(cx.read(|cx| model.read(cx).window()).is_none());
 }
 
+/// Has the window go at each turn of the app between a refusal, which `released`
+/// lets go of, and the `question` that asks anew about it: wherever that is, it is
+/// told once.
+pub fn gone_at_each_turn(
+    cx: &mut gpui_kit::TestAppContext,
+    question: &str,
+    released: impl Fn(&mut gpui_kit::TestAppContext) -> gpui_kit::Entity<AppModel>,
+) {
+    use gpui_kit::AppContext as _;
+
+    for turns in 0..200 {
+        let model = released(cx);
+        for _ in 0..turns {
+            cx.executor().tick();
+        }
+        let window = cx.read(|cx| model.read(cx).window()).unwrap();
+        let is_asked = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find_by_label(question).is_some()
+            })
+            .unwrap();
+        if is_asked {
+            assert!(turns > 1, "it was asked at once");
+            return;
+        }
+        to_the_tray(&model, cx);
+        assert_eq!(told(&model, cx).len(), 1, "after {turns}");
+    }
+    panic!("it is never asked about");
+}
+
 /// The titles of all that went wrong and was told, which are answered by this.
 pub fn told(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::TestAppContext) -> Vec<String> {
     let mut told = Vec::new();

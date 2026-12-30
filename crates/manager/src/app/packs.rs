@@ -113,6 +113,9 @@ pub(crate) struct ServerPack {
     pub(crate) can: Option<(String, CanPack)>,
     /// The look that tells it: given up when this is let go of.
     looking: Option<gpui_kit::Task<()>>,
+    /// The number of that look: only the question that began the latest one may
+    /// go by what it gives.
+    look: u64,
     /// What the last update changed that the user has not looked at.
     pub(crate) changed: Option<PackChanged>,
     /// It is being updated or taken back.
@@ -395,6 +398,7 @@ impl AppModel {
             return quieted;
         };
         pack.can = Some((to.id.clone(), CanPack::Asking));
+        pack.look += 1;
         let source = Source::Modrinth {
             project,
             version: to.clone(),
@@ -485,7 +489,14 @@ impl AppModel {
         if let Some(pack) = self.packs.servers.get_mut(id) {
             pack.can = None;
             pack.looking = None;
+            pack.look += 1;
         }
+    }
+
+    /// Which look [`Self::ask_can_update`] began last, unless its question is
+    /// gone.
+    pub(crate) fn pack_look(&self, id: &str) -> Option<u64> {
+        self.packs.servers.get(id).map(|pack| pack.look)
     }
 
     /// Asks whether what waits for the next start may be given up for an update

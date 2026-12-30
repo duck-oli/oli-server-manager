@@ -25,9 +25,20 @@ use crate::{
     shell::line,
 };
 
-/// What is done once a page has asked about its text that is not saved:
-/// `true` if nothing is lost by leaving it now.
-pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
+/// What came of asking about what is not saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    /// Nothing is lost by leaving now.
+    Go,
+    /// The user chose to go on editing.
+    Stay,
+    /// Something is still not saved, and nobody chose that: it could not be, or
+    /// was written meanwhile.
+    Unsaved,
+}
+
+/// What is done once a page has asked about its text that is not saved.
+pub type Left = Box<dyn FnOnce(Leave, &mut Window, &mut App)>;
 
 pub(crate) use mcsm_ui::{clearing, nothing_found};
 
@@ -235,7 +246,7 @@ impl Pages {
                 page.ask_to_leave(left, window, cx);
             }),
             // No other page holds any.
-            _ => left(true, window, cx),
+            _ => left(Leave::Go, window, cx),
         }
     }
 

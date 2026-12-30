@@ -1407,6 +1407,60 @@ fn what_waits_by_the_look_at_the_pack_is_asked_about_at_once(cx: &mut TestAppCon
     assert!(dropped(&run.backend));
 }
 
+/// The question is closed, or its page left, at each turn of the app between the
+/// end of the look and when somebody hears of it.
+#[gpui_kit::test]
+fn what_a_look_found_is_not_asked_about_once_its_question_is_gone(cx: &mut TestAppContext) {
+    let (question, waits) = (
+        "Cobblemon 1.8.5로 업데이트할까요?",
+        "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다.",
+    );
+    for leaves in [false, true] {
+        let mut turns = 0;
+        loop {
+            let run = contents(cx, DemoBackend::pack_mockup());
+            run.backend
+                .set_pack_concerns(Err(Error::ContentWaits(COBBLE.to_string())));
+            run.backend.hold_pack_asks();
+            run.click(cx, "Cobblemon 업데이트");
+            let other = ItemId::stand_in("mods/겨울도우미.jar");
+            let backend = run.backend.clone();
+            gpui_kit::block_on(backend.change_content(COBBLE, vec![Edit::Off(other)])).unwrap();
+            cx.run_until_parked();
+            run.backend.release_pack_asks();
+            for _ in 0..turns {
+                cx.executor().tick();
+            }
+            let window = run.open(cx);
+            let is_there = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let is_there = window.try_find_by_label(question).is_some();
+                    if is_there && !leaves {
+                        window.press("escape", cx);
+                    }
+                    is_there
+                })
+                .unwrap();
+            if !is_there {
+                break;
+            }
+            if leaves {
+                cx.update(|cx| {
+                    run.model
+                        .update(cx, |model, cx| model.open(Page::Overview, cx))
+                });
+            }
+            cx.run_until_parked();
+            assert!(!run.shows(cx, waits), "{leaves}, after {turns}");
+            assert!(!run.shows(cx, question), "{leaves}, after {turns}");
+            turns += 1;
+            assert!(turns < 200, "it is never answered");
+        }
+        assert!(turns > 1, "{leaves}");
+    }
+}
+
 #[gpui_kit::test]
 fn changes_that_are_others_by_then_are_not_dropped_unasked(cx: &mut TestAppContext) {
     let run = contents(cx, DemoBackend::pack_mockup());

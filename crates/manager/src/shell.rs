@@ -38,8 +38,8 @@ use crate::{
     downloads,
     eula::{self, eula_dialog},
     pages::{
-        Pages, connection::words_of_astray, friends::follow_friends, friends::new_link_dialog,
-        object, settings, subject,
+        Leave, Pages, connection::words_of_astray, friends::follow_friends,
+        friends::new_link_dialog, object, settings, subject,
     },
     put_off,
     rail::RailState,
@@ -266,7 +266,8 @@ impl Shell {
             return;
         };
         let model = self.model.clone();
-        let left = move |go: bool, window: &mut Window, cx: &mut gpui_kit::App| {
+        let left = move |left: Leave, window: &mut Window, cx: &mut gpui_kit::App| {
+            let go = left == Leave::Go;
             model.update(cx, |model, cx| model.answer_leave(asked, go, window, cx));
         };
         self.pages.ask_to_leave(page, Box::new(left), window, cx);

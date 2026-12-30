@@ -42,7 +42,7 @@ use crate::{
     downloads::{backup_doing, can_cancel},
     messages::{Notice, explain},
     pages::{
-        Left,
+        Leave, Left,
         add_server::{
             AddForm, BUILDS_LOADING, KINDS, LOADERS, NO_BUILDS, NO_VERSIONS, build_name,
             builds_unread, description, forge_support, loader_choice,
@@ -767,14 +767,16 @@ fn ask_players(model: &Entity<AppModel>, mut agreed: Agreed, window: &mut Window
 }
 
 /// Has `then` ask anew after what is not saved was asked about. If the user goes on
-/// with that, it is their own answer, and nothing more is told.
+/// with that, it is their own answer, and nothing more is told. If it could not be
+/// saved nobody answered: it is told as if nobody had asked.
 fn once_left(
     refused: Refused,
     then: impl FnOnce(Refused, &mut Window, &mut App) + 'static,
 ) -> Left {
     Box::new(move |go, window, cx| match go {
-        true => window.defer(cx, move |window, cx| then(refused, window, cx)),
-        false => refused.asked(),
+        Leave::Go => window.defer(cx, move |window, cx| then(refused, window, cx)),
+        Leave::Stay => refused.asked(),
+        Leave::Unsaved => {}
     })
 }
 

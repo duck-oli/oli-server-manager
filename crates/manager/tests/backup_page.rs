@@ -1760,6 +1760,13 @@ fn a_refused_restore_is_asked_about_as_the_server_is_by_then(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(common::told(&run.model, cx).len(), 1);
 
+    // It goes right after it was decided there to ask in it.
+    common::gone_at_each_turn(cx, question, |cx| {
+        let run = refused(cx);
+        run.backend.release_backup_answers();
+        run.model
+    });
+
     // Another question is in the way: it is told.
     let run = refused(cx);
     run.step(cx, |window, cx| mcsm_ui::dialog("다른 것").open(window, cx));

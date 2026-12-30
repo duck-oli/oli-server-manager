@@ -836,7 +836,7 @@ fn open_box<E: gpui_kit::Styled>(element: E) -> E {
 
 /// The home page holds nothing that is not saved.
 fn nothing_to_ask() -> AskFirst {
-    Rc::new(|left, window, cx| left(true, window, cx))
+    Rc::new(|left, window, cx| left(crate::pages::Leave::Go, window, cx))
 }
 
 impl Render for HomePage {

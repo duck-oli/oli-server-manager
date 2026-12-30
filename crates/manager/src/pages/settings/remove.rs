@@ -23,7 +23,7 @@ use crate::{
     backend::BrokenWhy,
     messages::{Notice, explain, explain_broken, kind_of},
     open::Place,
-    pages::{Left, object},
+    pages::{Leave, Left, object},
     shell::line,
 };
 
@@ -262,7 +262,7 @@ pub type AskFirst = Rc<dyn Fn(Left, &mut Window, &mut App)>;
 /// is lost by it.
 pub(crate) fn once(then: impl FnOnce(&mut Window, &mut App) + 'static) -> Left {
     Box::new(move |go, window, cx| {
-        if go {
+        if go == Leave::Go {
             window.defer(cx, then);
         }
     })
@@ -345,7 +345,7 @@ impl SettingsPage {
     fn ask_remove(&mut self, trash: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (page, of) = (cx.entity().downgrade(), self.server.clone());
         let left: Left = Box::new(move |go, window, cx| {
-            if !go {
+            if go != Leave::Go {
                 return;
             }
             // Once the dialog that asked is gone, which may hold the page.

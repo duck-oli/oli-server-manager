@@ -827,8 +827,9 @@ impl ContentPage {
         };
         let model = self.model.clone();
         // What is to be said of it first, as before a change of the core.
-        let quieted = self.model.update(cx, |model, cx| {
-            model.ask_can_update(&server, &to, gives_up.clone(), cx)
+        let (quieted, look) = self.model.update(cx, |model, cx| {
+            let quieted = model.ask_can_update(&server, &to, gives_up.clone(), cx);
+            (quieted, model.pack_look(&server))
         });
         let (said, of, version) = (self.model.clone(), server.clone(), to.id.clone());
         let (closed, of_closed) = (self.model.clone(), server.clone());
@@ -908,11 +909,17 @@ impl ContentPage {
                     return;
                 };
                 let _ = cx.update(|window, cx| {
-                    window.close_dialog_by_id(asked, cx);
                     let _ = page.update(cx, |page, cx| {
+                        // The question was closed, or another took its place,
+                        // since that was sent: it is an answer to nobody.
+                        if page.model.read(cx).pack_look(&waited) != look {
+                            return;
+                        }
+                        window.close_dialog_by_id(asked, cx);
+                        let is_here = page.shown && page.server.as_ref() == Some(&waited);
                         page.model.update(cx, |model, cx| {
                             model.forget_can_update(&waited);
-                            if let Some(waits) = waits {
+                            if let Some(waits) = waits.filter(|_| is_here) {
                                 model.ask_update_waits(&waited, waits, wanted, cx);
                             }
                         });

@@ -1815,6 +1815,18 @@ fn an_undo_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(run.told(cx), [NOT_UNDONE]);
 
+    // It goes right after it was decided there to ask in it.
+    common::gone_at_each_turn(cx, question, |cx| {
+        let run = settings_of(cx, DemoBackend::changed_core_mockup());
+        run.click(cx, UNDO);
+        run.backend.hold_core_change();
+        run.backend
+            .fail_next_backup(Error::RunSince(OAK.to_string()));
+        run.answer(cx, "끄고 되돌리기");
+        run.backend.release_core_change();
+        run.model
+    });
+
     // Another dialog is in the way: then it is told.
     let run = settings_of(cx, DemoBackend::changed_core_mockup());
     run.click(cx, UNDO);
@@ -1872,6 +1884,56 @@ fn a_draft_that_was_begun_meanwhile_is_asked_about_before_the_window_opens_anew(
             assert_eq!(run.shows(cx, BACKUP_FIRST), goes_on, "{from_files}");
             assert!(run.told(cx).is_empty(), "{from_files} {goes_on}");
             assert_eq!(run.changes().len(), 1);
+        }
+    }
+}
+
+/// Nobody chose to go on editing: what was refused is told.
+#[gpui_kit::test]
+fn a_refusal_is_told_if_what_was_begun_meanwhile_cannot_be_saved(cx: &mut TestAppContext) {
+    for typed_since in [false, true] {
+        for undo in [false, true] {
+            let run = match undo {
+                true => settings_of(cx, DemoBackend::changed_core_mockup()),
+                false => stopped(cx),
+            };
+            run.backend.hold_core_change();
+            if undo {
+                run.click(cx, UNDO);
+                run.backend
+                    .fail_next_backup(Error::RunSince(OAK.to_string()));
+                run.answer(cx, "끄고 되돌리기");
+            } else {
+                run.backend.outdate_core_answers();
+                run.click(cx, CHANGE);
+                run.backend.outdate_core_answers();
+                run.answer(cx, "바꾸기");
+            }
+            run.click(cx, "자주 쓰는 것");
+            run.click(cx, "포트");
+            let port = if typed_since { "25570" } else { "70000" };
+            run.step(cx, |window, cx| {
+                window.press("ctrl-a", cx);
+                window.input(port, cx);
+            });
+            run.backend.release_core_change();
+            cx.run_until_parked();
+            let asked = "저장하지 않은 항목이 1개 있습니다. 저장할까요?";
+            assert!(run.shows(cx, asked), "{undo}: {:?}", run.names(cx));
+            if typed_since {
+                run.backend.hold_config_saves();
+            }
+            run.answer(cx, "저장");
+            if typed_since {
+                assert!(run.told(cx).is_empty(), "it is not known yet");
+                run.click(cx, "서버 실행");
+                run.click(cx, "JVM 옵션");
+                run.step(cx, |window, cx| window.input("-Xss1M", cx));
+                run.backend.release_config_saves();
+                cx.run_until_parked();
+            }
+            assert_eq!(run.told(cx).len(), 1, "{typed_since} {undo}");
+            assert!(!run.shows(cx, BACKUP_FIRST), "{typed_since} {undo}");
         }
     }
 }

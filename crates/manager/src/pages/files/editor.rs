@@ -27,7 +27,7 @@ use super::{FilesPage, Spot};
 use crate::{
     backend::FilesApi,
     messages::{Notice, explain, explain_edited_since, kind_of},
-    pages::Left,
+    pages::{Leave, Left},
     shell::line,
 };
 
@@ -87,7 +87,7 @@ impl Then {
     }
 
     /// Runs it, once the work under way is over, which may hold the page.
-    fn run(&self, go: bool, window: &mut Window, cx: &mut App) {
+    fn run(&self, go: Leave, window: &mut Window, cx: &mut App) {
         if let Some(left) = self.0.take() {
             window.defer(cx, move |window, cx| left(go, window, cx));
         }
@@ -222,7 +222,7 @@ impl FilesPage {
         cx: &mut Context<Self>,
     ) {
         if let Some(leaving) = self.open.take().and_then(|open| open.leaving) {
-            leaving.then.run(false, window, cx);
+            leaving.then.run(Leave::Unsaved, window, cx);
         }
         self.tell_edited(cx);
         self.go(to, choose, window, cx);
@@ -242,7 +242,7 @@ impl FilesPage {
         }
         let page = cx.entity().downgrade();
         let left: Left = Box::new(move |go, window, cx| {
-            if go {
+            if go == Leave::Go {
                 let _ = page.update(cx, |page, cx| page.close_editor(to, choose, window, cx));
             }
         });
@@ -259,9 +259,9 @@ impl FilesPage {
     ) {
         let then = Then::new(left);
         match &self.open {
-            None => then.run(true, window, cx),
+            None => then.run(Leave::Go, window, cx),
             Some(open) if open.busy() => self.wait(Leaving { then, ask: true }, window, cx),
-            Some(open) if open.clean() => then.run(true, window, cx),
+            Some(open) if open.clean() => then.run(Leave::Go, window, cx),
             Some(_) => self.question(then, None, window, cx),
         }
     }
@@ -269,11 +269,11 @@ impl FilesPage {
     /// Of two that wait, the later one counts.
     fn wait(&mut self, leaving: Leaving, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut() else {
-            leaving.then.run(true, window, cx);
+            leaving.then.run(Leave::Go, window, cx);
             return;
         };
         if let Some(before) = open.leaving.replace(leaving) {
-            before.then.run(false, window, cx);
+            before.then.run(Leave::Unsaved, window, cx);
         }
     }
 
@@ -286,7 +286,7 @@ impl FilesPage {
         cx: &mut Context<Self>,
     ) {
         let Some(open) = &self.open else {
-            then.run(true, window, cx);
+            then.run(Leave::Go, window, cx);
             return;
         };
         let changed = open.changed;
@@ -313,13 +313,13 @@ impl FilesPage {
             .cancel_label("계속 고치기")
             .on_cancel({
                 let then = then.clone();
-                move |window, cx| then.run(false, window, cx)
+                move |window, cx| then.run(Leave::Stay, window, cx)
             })
             .action("버리기", BtnStyle::Secondary, {
                 let (page, then) = (page.clone(), then.clone());
                 move |window, cx| {
                     let _ = page.update(cx, |page, cx| page.discard(window, cx));
-                    then.run(true, window, cx);
+                    then.run(Leave::Go, window, cx);
                     true
                 }
             });
@@ -551,14 +551,14 @@ impl FilesPage {
         cx.notify();
         let why = match end {
             End::Saved => match leaving {
-                Some(Leaving { then, .. }) if clean => return then.run(true, window, cx),
+                Some(Leaving { then, .. }) if clean => return then.run(Leave::Go, window, cx),
                 // Something was typed since: it is not to be lost.
                 Some(Leaving { then, .. }) => return self.question(then, None, window, cx),
                 None => return,
             },
             End::GivenUp => {
                 if let Some(Leaving { then, .. }) = leaving {
-                    then.run(false, window, cx);
+                    then.run(Leave::Stay, window, cx);
                 }
                 return;
             }
@@ -571,7 +571,7 @@ impl FilesPage {
             }
             leaving => {
                 if let Some(Leaving { then, .. }) = leaving {
-                    then.run(false, window, cx);
+                    then.run(Leave::Unsaved, window, cx);
                 }
                 // A file that changed says so above the editor.
                 if let Some(why) = why {
@@ -610,7 +610,7 @@ impl FilesPage {
                     page.opening += 1;
                     page.show_text(page.opening, path, server, files, file, window, cx);
                     if let Some(leaving) = leaving {
-                        leaving.then.run(true, window, cx);
+                        leaving.then.run(Leave::Go, window, cx);
                     }
                     return;
                 }

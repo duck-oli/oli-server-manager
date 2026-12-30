@@ -663,7 +663,7 @@ pub(crate) fn ask_to_leave(
     if shown {
         ask_first(then, window, cx);
     } else {
-        then(true, window, cx);
+        then(crate::pages::Leave::Go, window, cx);
     }
 }
 
