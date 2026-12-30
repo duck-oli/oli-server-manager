@@ -233,6 +233,8 @@ pub enum Step {
     Counting,
     /// A server is ready, which is about to be noted in its `server.json`.
     Noting,
+    /// Who was asked who is there has answered, and nothing is done with it yet.
+    Answered,
 }
 
 impl Default for Options {

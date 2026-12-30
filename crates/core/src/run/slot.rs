@@ -597,9 +597,13 @@ impl Slot {
     /// Whether the process is starting and, itself or by way of one it started,
     /// listens at `address`.
     pub(super) fn starts_at(&self, process: &Arc<Process>, address: SocketAddr) -> bool {
-        let is_starting = self.is_starting(&self.lock(), process);
         // Asking Windows takes a while, which is not for the lock.
-        is_starting && process.listens_at(address)
+        self.is_starting_now(process) && process.listens_at(address)
+    }
+
+    /// Whether the process is starting at this moment.
+    pub(super) fn is_starting_now(&self, process: &Arc<Process>) -> bool {
+        self.is_starting(&self.lock(), process)
     }
 
     /// Looks whether a server that did not say that it is ready is, once it was

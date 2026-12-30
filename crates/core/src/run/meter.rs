@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 
+use super::Step;
 use super::asks::Asks;
 use super::counter::count_for_look;
 use super::log::LogEvent;
@@ -815,11 +816,18 @@ async fn ask_who_is_there(
     address: SocketAddr,
     asking: Asking,
 ) {
-    let listened = slot.starts_at(process, address);
+    // Whose the port is comes before what is said there: another program can have it, and
+    // be a server too. It has to be this one's before it is asked and after it has
+    // answered, as the other can come and go in between.
+    let listened = process.listens_at(address);
     if process.has_ended() {
         return;
     }
     let answer = asked(address).await;
+    if answer.is_some() {
+        (slot.shared.on_step)(Step::Answered);
+    }
+    let answer = answer.filter(|_| listened && process.listens_at(address));
     // It was there before, and still has to be.
     let Some(answer) = while_there(process, || answer) else {
         return;
@@ -828,9 +836,9 @@ async fn ask_who_is_there(
     // It may have gone unnoticed that it is ready. Seeing to that reads and
     // writes its settings, on a drive that can be slow or while another program
     // has the file: in a thread of its own, as the one that asks all servers
-    // is to wait for nothing. Only a server that is starting comes here, and
+    // is to wait for nothing. Only a server that is starting gets there, and
     // it is not asked again until this is done.
-    if listened {
+    if listened && slot.is_starting_now(process) {
         let (of, process, answered) = (slot.clone(), process.clone(), answer.is_some());
         spawn(format!("ready {}", slot.id), move || {
             of.look_if_ready(&process, address, answered);

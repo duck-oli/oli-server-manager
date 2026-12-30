@@ -3056,48 +3056,64 @@ impl Drop for Answering {
     }
 }
 
-/// Another program took the port while the server was starting, and is a Minecraft
-/// server itself.
+/// Another program has the port, and is a Minecraft server itself. Whose the answer is
+/// comes first: nobody who plays there is on this one, whether it starts or runs.
 #[tokio::test]
 async fn the_answer_of_another_program_does_not_mean_running() {
-    let world = World::with(quick()).await;
-    let port = free_port();
-    world.add_with("a", "--silent", port);
-    world.start("a").await.unwrap();
-    let _answering = Answering::at(port);
-    // It has answered, more than once.
-    world.seen("a", |now| now.players.online == 4).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let state = world.now("a");
-    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
-    assert!(!listed(&world, "a").settings_ready);
+    for (args, runs) in [("--silent", false), ("", true)] {
+        let world = World::with(quick()).await;
+        let port = free_port();
+        world.add_with("a", args, port);
+        world.start("a").await.unwrap();
+        let _shown = world.supervisor.overview("a");
+        if runs {
+            world
+                .until("a", |state| matches!(state, RunState::Running { .. }))
+                .await;
+        }
+        let answering = Answering::at(port);
+        // It is asked again only once what was answered is seen to.
+        for _ in 0..5 {
+            answering.wait_until_asked();
+            let players = world.supervisor.overview("a").borrow().players.clone();
+            assert_eq!((players.online, players.names.len()), (0, 0));
+        }
+        let state = world.now("a");
+        match runs {
+            true => assert!(matches!(state, RunState::Running { .. }), "{state:?}"),
+            false => assert!(matches!(state, RunState::Starting { .. }), "{state:?}"),
+        }
+        assert_eq!(listed(&world, "a").settings_ready, runs);
+    }
 }
 
-/// It was asked before the server got to the port, and answers once it has.
+/// It was asked and has answered before the server got to the port. By the time that is
+/// looked at, the server is there.
 #[tokio::test]
 async fn the_answer_of_another_program_that_went_away_does_not_mean_running() {
-    let world = World::with(quick()).await;
+    let (world, answered) = World::held_with(Step::Answered, quick()).await;
     let port = free_port();
     let args = format!("--silent --ready-when go --port {port} --answer-when never");
     let dir = world.add_with("a", &args, port);
     world.start("a").await.unwrap();
-    let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let (mut asking, _) = other.accept().unwrap();
-    drop(other);
+    let answering = Answering::at(port);
+    answered.wait();
+    // The one that is held is the first, and it is of this program: the server never
+    // answers.
+    answering.wait_until_asked();
+    drop(answering);
     std::fs::write(dir.join("go"), "").unwrap();
-    // Its question stands from before, so what is there now is another.
     listens(port).await;
 
-    let json = br#"{"players":{"max":20,"online":4}}"#;
-    let head = [json.len() as u8 + 2, 0, json.len() as u8];
-    asking.write_all(&[&head, &json[..]].concat()).unwrap();
-    // Until who asked has read that and goes.
-    asking.set_read_timeout(Some(PATIENCE)).unwrap();
-    asking.read_to_end(&mut Vec::new()).unwrap();
+    answered.open();
+    // The next question comes only once that answer is seen to, and the server lets go
+    // of it without a word.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let state = world.now("a");
     assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
     assert!(!listed(&world, "a").settings_ready);
+    let players = world.supervisor.overview("a").borrow().players.clone();
+    assert_eq!(players.online, 0);
 }
 
 #[tokio::test]
