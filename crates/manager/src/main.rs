@@ -75,7 +75,8 @@
 //! `-open`, `-off`, `-curse`, `-wait`, `-proxy`, `-voice`, `-none` and
 //! `-loading` how it looks then, `-copied` what is said of a copied link,
 //! `-friends` with three friends on, `-quit` the question before the app ends
-//! then and `-unsent` two chosen files and some options that are not sent.
+//! then and `-unsent` two chosen files, some of the server's and some options that are
+//! not sent.
 //! `-web` is the finding with CurseForge chosen, waited at, and `-came` the
 //! same once a file has been downloaded. `--demo launcher-asked` is the page of
 //! players with two who came to be let in.
@@ -122,7 +123,7 @@ use mcsm_core::{
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
     elevated::{self, Before, Begun},
-    friends::{Asked, InTheWay, NotSent},
+    friends::{Asked, InTheWay, NotSent, OfWhat},
     jobs::JobState,
     layout::LayoutChange,
     model::ServerKind,
@@ -869,6 +870,17 @@ fn launcher_demo(variant: &str) -> DemoBackend {
         "launcher-unsent" => {
             demo.set_friends_unsent("lab", "sodium.jar", NotSent::Gone);
             demo.set_friends_unsent("lab", "modmenu.jar", NotSent::OnServer);
+            let lacks = |of, name: &str, title: &str, why| {
+                demo.add_friends_lacking("lab", of, name, title, why);
+            };
+            lacks(OfWhat::Modpack, "Cobblemon", "Cobblemon", NotSent::Gone);
+            lacks(OfWhat::Server, "map.jar", "Big Map", NotSent::TooLarge);
+            lacks(
+                OfWhat::Server,
+                "create.jar",
+                "Create",
+                NotSent::LeftModrinth,
+            );
             let mut defaults = demo.friends_defaults("lab");
             defaults.jvm =
                 "-XX:+UseZGC -javaagent:agent.jar -Xss1M -Xbootclasspath/a:extra-loader.jar \

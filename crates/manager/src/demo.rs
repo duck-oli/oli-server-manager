@@ -4097,6 +4097,10 @@ impl Backend for DemoBackend {
         self.friends.cut_off()
     }
 
+    fn cut_off_by_new_link(&self) -> HashSet<Who> {
+        self.friends.cut_off()
+    }
+
     fn let_games_in(&self, may: bool) {
         self.friends.let_games_in(may);
     }

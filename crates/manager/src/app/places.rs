@@ -81,6 +81,13 @@ impl AppModel {
         if self.servers.iter().any(|item| self.in_use(item)) || !self.starting.is_empty() {
             return Some("서버를 모두 끄면 바꿀 수 있습니다");
         }
+        // Nor is one to start while they are moved.
+        if self.backend.is_reviving() {
+            return Some("서버를 모두 끄면 바꿀 수 있습니다");
+        }
+        if !self.backend.running_schedules().borrow().is_empty() {
+            return Some("예약이 끝나면 바꿀 수 있습니다");
+        }
         if self.active_jobs() > 0 {
             return Some("받고 있는 서버가 끝나면 바꿀 수 있습니다");
         }
@@ -140,7 +147,8 @@ impl AppModel {
                         model.places.leaving = true;
                         model.intent = Intent::Quit;
                         model.quit(cx);
-                        // A schedule may have started one meanwhile.
+                        // None is on: no schedule begins during the move, and the
+                        // screen offers no start.
                         model.stop_live(cx);
                     }
                     Err(Error::NeedsRights { .. }) if asked => {

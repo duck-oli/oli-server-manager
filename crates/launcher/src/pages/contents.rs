@@ -1145,6 +1145,8 @@ mod tests {
             files: vec![file("a.jar")],
             left_out: 0,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
         let of = Of {
             pack: Some(pack.into()),

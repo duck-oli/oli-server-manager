@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     content::{Looked, facts::Facts},
-    friends::{Asked, InTheWay, NotSent},
+    friends::{Asked, InTheWay, NotSent, OfWhat},
     install::Step,
     jobs::{JobState, JobView},
     model::ServerKind,
@@ -653,11 +653,11 @@ fn the_link_is_copied_with_how_many_servers_it_shows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
+fn a_new_link_asks_first_with_how_many_are_in_a_game(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
     run.click(cx, "초대 링크 복사");
     let old = run.copied(cx);
-    run.backend.set_friends(3);
+    run.backend.set_playing(3);
     cx.run_until_parked();
 
     run.click(cx, "초대 링크 메뉴");
@@ -666,7 +666,7 @@ fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
     assert!(run.has(cx, "초대 링크를 새로 만들까요?"));
     assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
     assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
-    run.backend.set_friends(5);
+    run.backend.set_playing(5);
     cx.executor().advance_clock(Duration::from_millis(300));
     cx.run_until_parked();
     assert!(run.has(cx, "친구 5명의 접속이 끊깁니다."));
@@ -680,12 +680,17 @@ fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_new_link_that_cuts_nobody_off_says_nothing_of_it(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
+    // Their launchers are open, and nobody plays.
+    run.backend.set_friends(2);
+    cx.run_until_parked();
 
     run.click(cx, "초대 링크 메뉴");
     run.click(cx, "링크 새로 만들기");
 
     assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
-    assert!(!run.has(cx, "친구 0명의 접속이 끊깁니다."));
+    for friends in [0, 2] {
+        assert!(!run.has(cx, &format!("친구 {friends}명의 접속이 끊깁니다.")));
+    }
     run.click(cx, "취소");
     assert!(!run.has(cx, "새로 만들기"));
 }
@@ -1656,4 +1661,42 @@ fn who_came_is_read_only_while_it_is_seen_and_once_at_a_time(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(reads(&run), before + 2);
     assert_eq!(run.description(cx, "유저"), "새 항목 1개");
+}
+
+/// Of the server's own mods and its modpack as of what was chosen for friends.
+#[gpui_kit::test]
+fn what_friends_lack_of_the_server_says_why_at_its_line(cx: &mut TestAppContext) {
+    let backend = draft();
+    let lacks = |of, name, title, why| backend.add_friends_lacking(LAB, of, name, title, why);
+    lacks(OfWhat::Modpack, "Cobble", "Cobble", NotSent::Gone);
+    lacks(OfWhat::Server, "big.jar", "Big", NotSent::TooLarge);
+    lacks(OfWhat::Server, "od~1.jar", "Odd", NotSent::BadName);
+    lacks(OfWhat::Server, "only.jar", "Only", NotSent::PackGone);
+    // Another one of this name is on the list, which is not what this is said of.
+    lacks(
+        OfWhat::Server,
+        "create.jar",
+        "Other Create",
+        NotSent::NameTaken,
+    );
+    // It is on the list still, and has one line.
+    lacks(
+        OfWhat::Server,
+        "create.jar",
+        "Create",
+        NotSent::LeftModrinth,
+    );
+    let own = demo_added(Place::Mod, "mine.jar", "Mine", "1.0", 1, true);
+    backend.set_own_for_friends(LAB, vec![own]);
+    backend.set_friends_unsent(LAB, "mine.jar", NotSent::LeftModrinth);
+    let run = on_the_page(cx, backend);
+
+    let mut said = |name| run.description(cx, name);
+    assert_eq!(said("Cobble"), "파일이 없습니다");
+    assert_eq!(said("Big"), "너무 커서 보내지 못합니다");
+    assert_eq!(said("Odd"), "파일 이름 때문에 보내지 못합니다");
+    assert_eq!(said("Only"), "모드팩 파일이 없습니다");
+    assert_eq!(said("Other Create"), "같은 이름의 파일이 서버에 있습니다");
+    assert_eq!(said("Create"), "6.2.1, Modrinth에 더 이상 없습니다");
+    assert_eq!(said("Mine"), "1.0, Modrinth에 더 이상 없습니다");
 }

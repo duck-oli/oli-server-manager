@@ -23,7 +23,7 @@ use mcsm_launcher::{
     backend::{Added, Backend, Manager, Reach, Server},
     choices::Choices,
     desk::{Desk as _, Mark, Moved, OnDisk, Seen},
-    fit::{self, Ask, Plan},
+    fit::{self, Ask, Lacks, Plan},
     game::Offer,
     hands::{self, Got, Hands, InList, Look, Runs, Set, Site, Tells, Wanted, Way},
     line::{Line, line},
@@ -114,6 +114,8 @@ pub fn pack() -> Pack {
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 
@@ -125,7 +127,7 @@ pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
         by_hand: Vec::new(),
         ask,
         from_host,
-        lacking: false,
+        lacking: Lacks::Nothing,
         more: false,
         settled: false,
     }
@@ -271,6 +273,8 @@ pub struct Told {
     pub keeps: Vec<(String, u64)>,
     /// The modpack is none that is read.
     pub unread: bool,
+    /// What a fit goes without.
+    pub lost: Vec<fit::Lost>,
     /// A fit finds all as it is to be.
     pub same: bool,
     /// Something of the friend's was turned as the folder followed.
@@ -515,6 +519,7 @@ impl Hands for Fake {
         Ok(fit::Fitted {
             pack_unread: self.told(|told| told.unread),
             changed: !self.told(|told| told.same),
+            gone: self.told(|told| told.lost.clone()),
         })
     }
 

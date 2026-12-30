@@ -54,8 +54,8 @@ use crate::{
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
-        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own,
-        Playing, Shown, Stage as HandStage, Step, Update,
+        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, LeftOut, Login, Notice,
+        Of, Own, Playing, Shown, Stage as HandStage, Step, Update,
     },
     start::Ended,
 };
@@ -632,6 +632,13 @@ impl Inner {
                     }
                 }
                 let mut managers = managers.iter().filter(|one| one.host == id.host);
+                // Another list may be without the file.
+                let mut servers = managers.clone().flat_map(|one| &one.servers);
+                let card = servers.find(|one| one.id == id.server);
+                if let Some(card) = card.and_then(|one| one.card.as_ref()) {
+                    of.failed
+                        .take_if(|it| matches!(it, Failed::Gone(_, list) if *list != card.list));
+                }
                 if of.failed == Some(Failed::Away)
                     && managers.any(|one| matches!(one.reach, Reach::There { .. }))
                 {
@@ -1287,6 +1294,9 @@ impl Inner {
             shown.of.values_mut().for_each(|of| of.sized = None);
             if let Some(of) = shown.of.get_mut(&then.id) {
                 of.failed = None;
+                if let Some(left_out) = &mut of.left_out {
+                    left_out.told = true;
+                }
             }
         });
         let before = state.task.take();
@@ -1405,6 +1415,10 @@ impl Inner {
                     or_stop(cancel, sleep(HELD_FOR)).await?;
                     continue;
                 }
+                Err(Stop::Failed(Failed::Gone(name, _))) => {
+                    let (.., pack) = &listed;
+                    return Err(Stop::Failed(Failed::Gone(name, pack.list)));
+                }
                 Err(stop) => return Err(stop),
             }
             anew += 1;
@@ -1490,9 +1504,8 @@ impl Inner {
         };
         let meter = Arc::new(Meter::new(plan.bytes, sizes));
         let comes = meter.bytes().total;
-        let fetches = comes > 0;
         // Before the first byte, and not by one file after another.
-        if fetches
+        if comes > 0
             && let Some(free) = or_stop(cancel, self.hands.free()).await?
             && free < comes
         {
@@ -1510,6 +1523,15 @@ impl Inner {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
                 of.there = Some(true);
+                let files: Vec<String> = fitted.gone.iter().map(|one| one.name.clone()).collect();
+                let before = of.left_out.take();
+                let told =
+                    before.is_some_and(|it| it.told && it.list == pack.list && it.files == files);
+                of.left_out = (!files.is_empty()).then_some(LeftOut {
+                    files,
+                    list: pack.list,
+                    told,
+                });
                 of.hand = None;
                 if let Files::Known(known) = &mut of.files {
                     let plan = Arc::make_mut(&mut known.plan);
@@ -1520,6 +1542,9 @@ impl Inner {
                 }
             }
         })?;
+        // Nothing came where all that was to come is gone.
+        let gone: u64 = fitted.gone.iter().map(|one| one.size).sum();
+        let fetches = comes > gone;
         // The server asks for a pack of which nothing could be laid.
         if fitted.pack_unread {
             return Err(Stop::Failed(Failed::Files));
@@ -1823,9 +1848,7 @@ impl Inner {
                             (Failed::Away, Some(Reach::There { .. })) => Failed::Way,
                             (failed, _) => failed,
                         };
-                        if let Some(of) = shown.of.get_mut(&id) {
-                            of.failed = Some(failed);
-                        }
+                        put_failure(shown, &id, failed);
                     }
                     _ => {}
                 }
@@ -2606,9 +2629,15 @@ impl Inner {
             }
             Err(_) => return self.tell("게임 폴더를 휴지통으로 보내지 못했습니다"),
         }
-        lock(&self.state).folder_looks.remove(id);
+        {
+            let mut state = lock(&self.state);
+            state.folder_looks.remove(id);
+            // What it finds was of the folder that is gone.
+            state.give_up_look(id);
+        }
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
+                of.left_out = None;
                 of.fitted = false;
                 of.there = Some(false);
                 of.files = Files::Unknown;
@@ -3362,6 +3391,18 @@ async fn or_stop<T>(cancel: &CancellationToken, work: impl Future<Output = T>) -
     done.ok_or(Stop::Cancelled)
 }
 
+/// Shows why the work for a server ended, unless that is of a list it has no more.
+fn put_failure(shown: &mut Shown, id: &Id, failed: Failed) {
+    let card = shown.find(id).and_then(|(_, server)| server.card.as_ref());
+    let is_over = match (&failed, card) {
+        (Failed::Gone(_, list), Some(card)) => *list != card.list,
+        _ => false,
+    };
+    if let Some(of) = shown.of.get_mut(id) {
+        of.failed = (!is_over).then_some(failed);
+    }
+}
+
 /// Why a list or a way to the server was not had.
 fn not_had(error: &NetError) -> Failed {
     match error {
@@ -3415,6 +3456,8 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::Core(
             Core::Offline | Core::HttpStatus(_) | Core::TooManyRequests | Core::Request(_),
         ) => Failed::Broken(bytes),
+        // Of which list, the work knows.
+        Error::Gone(name) => Failed::Gone(name.clone(), 0),
         Error::GameOpen | Error::Core(Core::AlreadyRunning(_)) => Failed::GameOpen,
         Error::LoaderTooOld => Failed::LoaderTooOld,
         Error::LoaderDiffers(file) => Failed::Differs(file.clone()),
@@ -3511,6 +3554,8 @@ impl Meter {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use mcsm_link::State as Runs;
+
     use super::*;
 
     #[tokio::test]
@@ -3575,5 +3620,51 @@ mod tests {
             }
             assert_eq!(lost, 0);
         });
+    }
+
+    #[test]
+    fn a_failure_of_a_list_that_is_no_more_is_not_shown() {
+        let id = Id {
+            host: [1; 32],
+            server: "lab".into(),
+        };
+        let card = ServerCard {
+            id: "lab".into(),
+            name: "lab".into(),
+            kind: mcsm_link::Kind::Fabric,
+            game: "26.4.1".into(),
+            loader: None,
+            state: Runs::On,
+            online: 0,
+            address: None,
+            ports: Vec::new(),
+            list: 2,
+            let_in: None,
+            max: 0,
+        };
+        let server = crate::backend::Server {
+            id: "lab".into(),
+            name: "lab".into(),
+            kind: card.kind,
+            game: card.game.clone(),
+            color: None,
+            card: Some(card),
+        };
+        let mut shown = Shown {
+            managers: vec![Manager {
+                host: id.host,
+                reach: Reach::There { relayed: false },
+                servers: vec![server],
+                told_for: None,
+                unsaved: false,
+            }],
+            ..Shown::default()
+        };
+        shown.of.insert(id.clone(), Of::default());
+        let gone = |list| Failed::Gone("a.jar".into(), list);
+        put_failure(&mut shown, &id, gone(1));
+        assert_eq!(shown.of[&id].failed, None);
+        put_failure(&mut shown, &id, gone(2));
+        assert_eq!(shown.of[&id].failed, Some(gone(2)));
     }
 }

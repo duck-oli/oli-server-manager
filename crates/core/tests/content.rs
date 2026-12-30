@@ -363,12 +363,14 @@ async fn a_file_of_modrinth_gets_its_name_and_its_newer_version() {
     assert_eq!(world.list(Kind::Plugin).await[0].newer, Some(newer));
     assert_eq!(world.contents.updates(ID), 1);
 
-    // Asked again at once, as by another opening of the tab, nobody is asked.
+    // Asked again at once, as by another opening of the tab, nobody is asked. The list
+    // for friends had a question of its own.
+    let before = asked(&server, "/v2/version_files").await.len();
     changed.mark_unchanged();
     world.contents.recognise(ID).await.unwrap();
     world.contents.look_for_updates(ID).await.unwrap();
     assert!(!changed.has_changed().unwrap());
-    assert_eq!(asked(&server, "/v2/version_files").await.len(), 1);
+    assert_eq!(asked(&server, "/v2/version_files").await.len(), before);
     assert_eq!(asked(&server, "/v2/version_files/update").await.len(), 1);
     for request in server.received_requests().await.unwrap() {
         let sent = format!("{}{}", request.url, String::from_utf8_lossy(&request.body));
@@ -800,9 +802,11 @@ async fn an_answer_that_cannot_be_used_does_not_keep_the_others_from_being_asked
     let odd = named(&items, "odd.jar");
     assert_eq!((odd.name.as_str(), &odd.from), ("Odd", &From::Own));
     // It is not noted as unknown: after a new start it is asked about again.
+    let before = asked(&server, "/v2/version_files").await.len();
     let again = world.again(&address).recognise(ID).await;
     assert!(matches!(again, Err(Error::BadAnswer { .. })), "{again:?}");
-    assert_eq!(asked(&server, "/v2/version_files").await.len(), 3);
+    let after = asked(&server, "/v2/version_files").await.len();
+    assert_eq!(after, before + 1);
 }
 
 #[tokio::test]

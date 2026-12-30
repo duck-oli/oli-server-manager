@@ -20,7 +20,7 @@ use mcsm_ui::{
 
 use crate::{
     app::Page,
-    line::so_far,
+    line::{gone, so_far},
     parts::said,
     rail::key,
     shell::{Shell, go_on_at},
@@ -84,10 +84,11 @@ fn word(step: Step) -> &'static str {
 }
 
 /// The servers whose files did not come, and why.
-fn failed(shown: &Shown) -> Vec<(Id, &'static str)> {
+fn failed(shown: &Shown) -> Vec<(Id, String)> {
     let said = |id: &Id| match shown.of.get(id)?.failed.as_ref()? {
-        Failed::Broken(_) => Some("받다가 끊겼습니다"),
-        Failed::Disk(_) => Some("디스크 공간이 모자랍니다"),
+        Failed::Broken(_) => Some("받다가 끊겼습니다".to_string()),
+        Failed::Gone(file, _) => Some(gone(file)),
+        Failed::Disk(_) => Some("디스크 공간이 모자랍니다".to_string()),
         _ => None,
     };
     let servers = shown.servers();
@@ -257,7 +258,7 @@ impl Shell {
         }
         // What did not come leads to its server, where the way on is.
         let broken = broken.into_iter().map(|(id, name, why)| {
-            let line = entry(&key(&id), &name, why, true);
+            let line = entry(&key(&id), &name, &why, true);
             let button = SharedString::from(format!("download-open-{}", key(&id)));
             let focus = keyed_focus(&button.clone().into(), window, cx);
             let to = id.clone();

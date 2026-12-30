@@ -270,12 +270,21 @@ pub struct Plan {
     /// would be laid and that the friend has not agreed to yet, also those the
     /// store has already. [`fit`] lays no other.
     pub from_host: Vec<[u8; 64]>,
-    /// Something the game may not be without is not on the list, or the file of
-    /// the modpack is none that is read, so the game may not get onto the
-    /// server.
-    pub lacking: bool,
+    pub lacking: Lacks,
     /// The game has all of it, and [`fit`] would do nothing.
     pub settled: bool,
+}
+
+/// Whether something the game may not be without is not on the list, or cannot be
+/// read, so that the game may not get onto the server. It may be tried: the friend
+/// can have it among their own mods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lacks {
+    Nothing,
+    /// The list names something this launcher does not know. A newer one would.
+    Newer,
+    /// So many, as far as their number is known. Only the owner can mend it.
+    Owner(Option<usize>),
 }
 
 /// What the friend is asked before [`fit`]: calling it with the plan says that
@@ -345,12 +354,22 @@ pub async fn plan(game: &Game, pack: &Pack, cancel: &CancellationToken) -> Resul
 }
 
 /// What came of a [`fit`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fitted {
     /// The file of the modpack is none that is read: nothing of it is there.
     pub pack_unread: bool,
     /// Something is other than it was.
     pub changed: bool,
+    /// What the game may be without, and is, as Modrinth has it no more.
+    pub gone: Vec<Lost>,
+}
+
+/// A file that Modrinth has no more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lost {
+    pub name: String,
+    pub sha512: [u8; 64],
+    pub size: u64,
 }
 
 /// Fetches what is lacking and then changes the folder of the game at once. While
@@ -361,7 +380,8 @@ pub struct Fitted {
 /// ([`CoreError::Changed`]). [`crate::Error::NoRoom`] names how much room is
 /// lacking, before anything is fetched. While a file the game may not be without
 /// is still for the friend to download, all else is fetched and the folder
-/// stays as it is ([`crate::Error::ByHand`]). After any error the folder is as
+/// stays as it is ([`crate::Error::ByHand`]). A file that Modrinth has no more is left out
+/// if the game may be without it, and else is [`crate::Error::Gone`]. After any error the folder is as
 /// it was, and what was fetched stays for the next time.
 ///
 /// It has the turn of the folder from its first look to its end, and goes on to
@@ -528,7 +548,7 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fi
     looked.agreed(&plan)?;
 
     let told = Arc::new(Told::default());
-    fetch_all(game, job, &told, fetches).await?;
+    let mut gone = fetch_all(game, job, &told, fetches).await?;
     // What the modpack has for a player, now that its file is there.
     let own = match looked.pack.clone() {
         Some(modpack) => {
@@ -539,7 +559,12 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fi
         None => None,
     };
     if let Some(own) = &own {
-        fetch_all(game, job, &told, own.fetches(&game.store)).await?;
+        for one in fetch_all(game, job, &told, own.fetches(&game.store)).await? {
+            // The list can name it, too.
+            if gone.iter().all(|other| other.sha512 != one.sha512) {
+                gone.push(one);
+            }
+        }
     }
     let total = told.total.load(Ordering::SeqCst);
     if total > 0 {
@@ -552,11 +577,17 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fi
     let (game, cancel) = (game.clone(), job.cancel.clone());
     let agreed = plan.from_host;
     let pack_unread = own.as_ref().is_some_and(|own| !own.read);
-    let changed = blocking(move || lay::lay(&game, &wanted, own, &agreed, &cancel)).await?;
-    Ok(Fitted {
-        pack_unread,
-        changed,
-    })
+    let work = move || {
+        // The pack can name an address for what the list has at another.
+        gone.retain(|one| !store::has(&game.store, &Sha512(one.sha512), one.size));
+        let changed = lay::lay(&game, &wanted, own, &agreed, &gone, &cancel)?;
+        Ok(Fitted {
+            pack_unread,
+            changed,
+            gone,
+        })
+    };
+    blocking(work).await
 }
 
 /// Takes a file the friend downloaded into the store, if it is one that the list
@@ -606,6 +637,29 @@ struct Fetch {
     /// How much of it the manager sent already.
     part: u64,
     from: Source,
+    /// Where else it is, for when it is gone from there.
+    also: Vec<Source>,
+    /// Whether the game may not be without it.
+    must: bool,
+}
+
+/// Each hash once, as it can be that of several files: with the addresses of all, and
+/// needed if one of them is.
+fn once_each(all: impl Iterator<Item = Fetch>) -> Vec<Fetch> {
+    let mut each: Vec<Fetch> = Vec::new();
+    let mut places: HashMap<Sha512, usize> = HashMap::new();
+    for one in all {
+        let place = *places.entry(one.sha512).or_insert(each.len());
+        let Some(had) = each.get_mut(place) else {
+            each.push(one);
+            continue;
+        };
+        had.must |= one.must;
+        if had.from != one.from && !had.also.contains(&one.from) {
+            had.also.push(one.from);
+        }
+    }
+    each
 }
 
 /// How far the fetching of a fit is.
@@ -617,10 +671,15 @@ struct Told {
 
 /// Fetches these into the store, a few at a time. After the first that fails
 /// no other is begun, and those that are on their way come to their end: what
-/// came stays.
-async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) -> Result<()> {
+/// came stays. Tells what is gone from Modrinth and may be: that is no failure.
+async fn fetch_all(
+    game: &Game,
+    job: &Job,
+    told: &Arc<Told>,
+    files: Vec<Fetch>,
+) -> Result<Vec<Lost>> {
     if files.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let need: u64 = files.iter().map(|file| file.size - file.part).sum();
     told.total.fetch_add(need, Ordering::SeqCst);
@@ -639,7 +698,7 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
             };
             // Another one failed.
             if stopped.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(None);
             }
             let lacking = file.size - file.part;
             let before = AtomicU64::new(0);
@@ -657,20 +716,35 @@ async fn fetch_all(game: &Game, job: &Job, told: &Arc<Told>, files: Vec<Fetch>) 
                 };
                 (job.on)(done, told.total.load(Ordering::SeqCst));
             };
-            store::fetch(&game, &file, &on, &job.cancel).await?;
+            let lost = match store::fetch(&game, &file, &on, &job.cancel).await {
+                Err(crate::Error::Gone(name)) if !file.must => Some(Lost {
+                    name,
+                    sha512: file.sha512.0,
+                    size: file.size,
+                }),
+                done => {
+                    done?;
+                    None
+                }
+            };
+            // Of one that is gone nothing more is to come either.
             on(lacking);
-            Ok(())
+            Ok(lost)
         });
     }
-    let mut failed = None;
+    let (mut failed, mut gone) = (None, Vec::new());
     while let Some(done) = tasks.join_next().await {
-        let done = done.unwrap_or(Err(crate::Error::Closed));
-        if let (Err(error), None) = (done, &failed) {
-            stopped.store(true, Ordering::SeqCst);
-            failed = Some(error);
+        match done.unwrap_or(Err(crate::Error::Closed)) {
+            Ok(lost) => gone.extend(lost),
+            Err(error) => {
+                stopped.store(true, Ordering::SeqCst);
+                failed.get_or_insert(error);
+            }
         }
     }
-    failed.map_or(Ok(()), Err)
+    // They end in any order.
+    gone.sort_by(|a, b| a.name.cmp(&b.name));
+    failed.map_or(Ok(gone), Err)
 }
 
 /// Refuses where the drive of `folder` has less room than `need`, and tells how much is

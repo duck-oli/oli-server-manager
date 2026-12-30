@@ -205,7 +205,8 @@ fn used(paths: &Paths, had: &Had) -> Option<HashSet<String>> {
         let end = bytes.iter().position(|byte| *byte == b'\n')?;
         let whose = std::str::from_utf8(&bytes[..end]).ok()?;
         let (manager, id) = whose.split_once(' ')?;
-        let list = Pack::read(&bytes[end + 1..]).ok()?;
+        let (_, list) = crate::hands::kept_list(&bytes[end + 1..]);
+        let list = Pack::read(list).ok()?;
         if !servers.is_kept(manager, id) && !servers.has_folder(manager, id, &name) {
             continue;
         }

@@ -18,8 +18,8 @@ use std::time::Duration;
 use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
 use mcsm_core::content::{Contents, Edit, Fetching, Kind, Sha512 as Hash, Told};
 use mcsm_core::friends::{
-    Defaults, Friends, InTheWay, LoaderFor, NotSent, Own, in_the_way, options_not_sent,
-    recommended_memory,
+    Defaults, Friends, InTheWay, LoaderFor, NotSent, OfWhat, Own, Unsent, in_the_way,
+    options_not_sent, recommended_memory,
 };
 use mcsm_core::http::Http;
 use mcsm_core::model::{ArclightLoader, ServerConfig, ServerKind};
@@ -582,7 +582,10 @@ async fn files_under_names_that_would_not_do_are_left_out() {
     let pack = world.pack().await;
 
     assert_eq!(names(&pack), ["good.jar"]);
-    assert_eq!((pack.left_out, pack.left_out_needed), (3, true));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (3, true, 3)
+    );
     let title = &pack.files[0].title;
     assert_eq!(title.chars().count(), 200);
     assert!(title.starts_with("Lineone 가"), "{title}");
@@ -1661,13 +1664,19 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
     // told as missing, and so is the file whose name another has.
     assert_eq!(told.modpack, None);
     // With them what only the pack would have brought.
-    assert_eq!((told.left_out, told.left_out_needed), (4, true));
+    assert_eq!(
+        (told.left_out, told.left_out_needed, told.needed_out),
+        (4, true, 3)
+    );
 
     // The server has another game by now: nothing of the pack is for it, so
     // nothing of it is missing.
     fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
     let older = pack_of(&world.again()).await;
-    assert_eq!((older.left_out, older.left_out_needed), (0, false));
+    assert_eq!(
+        (older.left_out, older.left_out_needed, older.needed_out),
+        (0, false, 0)
+    );
     assert_eq!(names(&older), ["optional.jar", "shared.jar"]);
 }
 
@@ -2272,7 +2281,10 @@ async fn a_name_that_another_has_is_told_as_left_out() {
     world.add(Place::Mod, "Menu.jar", &jar("another"));
     let pack = world.pack().await;
     assert_eq!(names(&pack), ["menu.jar"]);
-    assert_eq!((pack.left_out, pack.left_out_needed), (1, true));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (1, true, 1)
+    );
 
     // One that need not be there.
     world
@@ -2280,7 +2292,10 @@ async fn a_name_that_another_has_is_told_as_left_out() {
         .must(ID, Place::Mod, "Menu.jar", false)
         .unwrap();
     let pack = world.pack().await;
-    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (1, false, 0)
+    );
 }
 
 /// A file for players of a pack, at an address of this length.
@@ -2297,6 +2312,11 @@ fn for_players(at: usize, length: usize, optional: bool) -> Value {
 
 /// Notes a pack with these files for players, whose own file Modrinth has.
 fn note_players(world: &World, files: Vec<Value>) {
+    note_players_at(world, files, json!(PACK_AT), false);
+}
+
+/// The same with its own file at `url`, or for the friend to download.
+fn note_players_at(world: &World, files: Vec<Value>, url: Value, curseforge: bool) {
     note_pack(
         world,
         json!({
@@ -2304,7 +2324,8 @@ fn note_players(world: &World, files: Vec<Value>) {
             "project": "PROJECT", "version": "VERSION",
             "players": {
                 "game": "26.4.1", "kind": ServerKind::Fabric, "size": 5,
-                "sha512": hex(b"pack"), "url": PACK_AT, "files": files,
+                "sha512": hex(b"pack"), "url": url, "files": files,
+                "curseforge": curseforge,
             },
         }),
     );
@@ -2320,33 +2341,65 @@ async fn a_list_is_held_to_what_can_be_sent_and_tells_what_is_not_on_it() {
         let one = |at| for_players(at, 1500, at < needed_from);
         (0..all).map(one).collect::<Vec<_>>()
     };
-    note_players(&world, files(2000));
+    note_players_at(&world, files(2000), json!(null), false);
 
     let pack = world.pack().await;
 
+    // With the pack itself, which is not to be had.
     assert!(pack.files.len() < all);
-    assert_eq!(pack.left_out, all - pack.files.len());
+    assert_eq!(pack.left_out, all - pack.files.len() + 1);
     assert!(!pack.left_out_needed);
     assert_eq!(pack.files.iter().filter(|file| file.must).count(), 1000);
-    assert!(pack.modpack.is_some());
 
     // With all of them needed, one of them is what is not on it.
-    note_players(&world, files(0));
+    note_players_at(&world, files(0), json!(null), false);
     let told = pack_of(&world.again()).await;
-    assert_eq!(told.left_out, all - told.files.len());
-    assert!(told.left_out > 0 && told.left_out_needed);
+    assert_eq!(told.needed_out, all - told.files.len());
+    assert!(told.needed_out > 0 && told.left_out_needed);
+    assert_eq!(told.left_out, told.needed_out + 1);
+}
+
+/// What the list has no room for comes with the pack, if that is sent.
+#[tokio::test]
+async fn a_pack_is_needed_where_the_list_has_no_room_for_what_it_brings() {
+    let files = |optional| {
+        (0..3000)
+            .map(|at| for_players(at, 1500, optional))
+            .collect::<Vec<_>>()
+    };
+    for (url, by_hand, optional, must) in [
+        (json!(null), true, false, true),
+        (json!(null), true, true, false),
+        // Fetched with the rest.
+        (json!(PACK_AT), false, false, false),
+    ] {
+        let world = World::new(ServerKind::Fabric).await;
+        note_players_at(&world, files(optional), url, by_hand);
+
+        let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+        assert!(pack.files.len() < 3000);
+        assert_eq!(pack.modpack.as_ref().unwrap().must, must);
+        assert_eq!((pack.left_out, pack.needed_out), (0, 0));
+        assert_eq!(unsent, []);
+        pack.frame().unwrap();
+    }
 }
 
 #[tokio::test]
 async fn a_list_has_no_more_files_than_one_may() {
     let world = World::new(ServerKind::Fabric).await;
     let files = (0..=mcsm_link::MAX_FILES).map(|at| for_players(at, 1, true));
-    note_players(&world, files.collect());
+    note_players_at(&world, files.collect(), json!(null), false);
 
     let pack = world.pack().await;
 
     assert_eq!(pack.files.len(), mcsm_link::MAX_FILES);
-    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+    // It, and the pack itself.
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (2, false, 0)
+    );
 }
 
 #[tokio::test]
@@ -2387,7 +2440,9 @@ async fn a_chosen_file_that_no_longer_fits_the_list_is_told() {
     let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
 
     assert!(!names(&pack).contains(&name.as_str()));
-    let unsent: Vec<_> = unsent.into_iter().map(|one| one.why).collect();
+    // And so do some of the pack.
+    let unsent = unsent.into_iter().filter(|one| one.of == OfWhat::Own);
+    let unsent: Vec<_> = unsent.map(|one| one.why).collect();
     assert_eq!(unsent, [NotSent::TooLarge]);
 }
 
@@ -2519,6 +2574,40 @@ async fn two_files_of_one_project_are_both_sent() {
     assert_eq!(pack.left_out, 0);
 }
 
+/// A friend goes on without a pack they have to download, unless only that
+/// brings what the game may not be without.
+#[tokio::test]
+async fn a_pack_of_curseforge_is_needed_where_only_it_has_what_is_needed() {
+    let elsewhere = |at: &str, optional: bool| {
+        json!({
+            "at": at, "url": "https://github.com/a/b", "sha512": hex(at.as_bytes()),
+            "size": 5, "optional": optional,
+        })
+    };
+    let cases = [
+        (vec![elsewhere("mods/a.jar", false)], vec![], true),
+        (vec![elsewhere("mods/a.jar", true)], vec![], false),
+        (vec![for_players(1, 1, false)], vec![], false),
+        (vec![], vec![hex(b"both")], true),
+        (vec![], vec![], false),
+    ];
+    for (files, both, needed) in cases {
+        let world = World::new(ServerKind::Fabric).await;
+        let players = json!({
+            "game": "26.4.1", "kind": ServerKind::Fabric, "size": 5, "curseforge": true,
+            "sha512": hex(b"pack"), "url": null, "files": files, "needed_by_both": both,
+        });
+        note_pack(&world, json!({ "sided": true, "players": players }));
+
+        let pack = world.pack().await;
+
+        let modpack = pack.modpack.expect("the pack");
+        assert!(matches!(modpack.from, Source::Web { .. }));
+        assert_eq!(modpack.must, needed, "{files:?} {both:?}");
+        assert_eq!(pack.left_out, 0);
+    }
+}
+
 #[tokio::test]
 async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
     // What the list itself cannot name: a file Modrinth does not have, and
@@ -2541,12 +2630,12 @@ async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
                 ("config/c", false),
             ],
             4,
-            true,
+            2,
         ),
-        (vec![("resourcepacks/b.zip", true)], 2, false),
+        (vec![("resourcepacks/b.zip", true)], 2, 0),
         // What the copy would leave out anyway.
-        (vec![("datapacks/d.zip", false)], 1, false),
-        (Vec::new(), 1, false),
+        (vec![("datapacks/d.zip", false)], 1, 0),
+        (Vec::new(), 1, 0),
     ];
     for (files, missing, needed) in cases {
         let world = World::new(ServerKind::Fabric).await;
@@ -2563,7 +2652,8 @@ async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
         let pack = world.pack().await;
 
         assert_eq!(pack.modpack, None);
-        assert_eq!((pack.left_out, pack.left_out_needed), (missing, needed));
+        assert_eq!((pack.left_out, pack.needed_out), (missing, needed));
+        assert_eq!(pack.left_out_needed, needed > 0);
     }
 }
 
@@ -2909,4 +2999,308 @@ fn the_options_that_are_not_sent_are_named() {
     // No more than the other side takes.
     let many = vec!["-XX:+UseG1GC"; mcsm_link::MAX_OPTIONS + 1].join(" ");
     assert_eq!(options_not_sent(&many), ["-XX:+UseG1GC"]);
+}
+
+/// Why friends do not get what comes with the server, by the name of the file.
+fn why_not(unsent: &[Unsent], of: OfWhat) -> Vec<(Place, &str, NotSent)> {
+    let unsent = unsent.iter().filter(|one| one.of == of);
+    unsent
+        .map(|one| (one.place, one.name.as_str(), one.why))
+        .collect()
+}
+
+#[tokio::test]
+async fn what_friends_lack_of_the_server_and_its_pack_is_told_to_the_owner() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.put("mods/SHORT~1.jar", &jar("short"));
+    world.put("mods/taken.jar", &jar("taken"));
+    let elsewhere = |at: &str| {
+        json!({
+            "at": at, "url": "https://github.com/a/b", "sha512": hex(at.as_bytes()),
+            "size": 5, "optional": false,
+        })
+    };
+    let taken = json!({
+        "at": "mods/Taken.jar", "url": "https://cdn.modrinth.com/data/t/versions/v/t.jar",
+        "sha512": hex(b"t"), "size": 5, "optional": false,
+    });
+    let files = [
+        elsewhere("mods/only.jar"),
+        elsewhere("shaderpacks/shine.zip"),
+        // The pack itself says it of this one.
+        elsewhere("config/c"),
+        taken,
+    ];
+    let players = json!({
+        "game": "26.4.1", "kind": ServerKind::Fabric, "size": 5,
+        "sha512": hex(b"pack"), "url": null, "files": files,
+    });
+    note_pack(&world, json!({ "sided": true, "players": players }));
+
+    let (_, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert_eq!(
+        why_not(&unsent, OfWhat::Server),
+        [
+            (Place::Mod, "SHORT~1.jar", NotSent::BadName),
+            (Place::Mod, "Taken.jar", NotSent::NameTaken),
+            (Place::Mod, "only.jar", NotSent::PackGone),
+            (Place::Shader, "shine.zip", NotSent::PackGone),
+        ]
+    );
+    let [(Place::Mod, _, NotSent::Gone)] = why_not(&unsent, OfWhat::Modpack)[..] else {
+        panic!("{unsent:?}");
+    };
+}
+
+#[tokio::test]
+async fn a_file_that_modrinth_has_no_more_is_told_only_where_that_is_clear() {
+    let [listed, own] = ["listed", "own"].map(jar);
+    let known = [of(&listed, "listed", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    world.put("mods/listed.jar", &listed);
+    world.put("mods/own.jar", &own);
+    // As the app is started again, which looks anew.
+    let look = async || {
+        let contents = world.again();
+        let _ = contents.look_for_updates(ID).await;
+        let (pack, unsent) = contents.for_friends_told(ID).await.unwrap();
+        assert_eq!(names(&pack), ["listed.jar", "own.jar"]);
+        assert_eq!((pack.list, pack.left_out), (1, 0));
+        unsent
+    };
+    assert_eq!(look().await, []);
+    let before = world.modrinth.received_requests().await.unwrap().len();
+
+    // Modrinth knows it no more, and it is there under its address all the same,
+    // or nobody can say.
+    let forgets = Mock::given(method("POST")).and(path("/v2/version_files"));
+    let forgets = forgets.respond_with(ResponseTemplate::new(200).set_body_json(json!({})));
+    forgets.with_priority(1).mount(&world.modrinth).await;
+    let at = "/data/listed/versions/listedv1/listed.jar";
+    for (status, is_lost) in [(200, false), (503, false), (404, true), (410, true)] {
+        let answers = Mock::given(method("HEAD")).and(path(at));
+        let answers = answers.respond_with(ResponseTemplate::new(status));
+        let _answers = answers.mount_as_scoped(&world.modrinth).await;
+        let unsent = look().await;
+        let lost = [(Place::Mod, "listed.jar", NotSent::LeftModrinth)];
+        let lost = if is_lost { &lost[..] } else { &[] };
+        assert_eq!(why_not(&unsent, OfWhat::Server), lost, "{status}");
+    }
+    // Modrinth is not asked about what only this PC has.
+    let asked = world.modrinth.received_requests().await.unwrap();
+    let own = Hash(sha512(&own)).hex();
+    for request in &asked[before..] {
+        assert!(!String::from_utf8_lossy(&request.body).contains(&own));
+    }
+
+    // Friends do not see the server: nothing is asked for them.
+    world.friends.show(ID, false).unwrap();
+    let before = asked.len();
+    look().await;
+    let asked = world.modrinth.received_requests().await.unwrap();
+    let mut asked = asked[before..].iter();
+    assert!(asked.all(|request| request.url.path() != "/v2/version_files"));
+}
+
+/// A mod of the friends' own from Modrinth, with a file at this address.
+fn own_at(url: String) -> Own {
+    let Own::Modrinth { title, mut version } = found("menu", "Menu") else {
+        unreachable!();
+    };
+    version.files[0].url = url;
+    Own::Modrinth { title, version }
+}
+
+#[tokio::test]
+async fn what_is_known_of_an_address_is_not_said_of_another() {
+    let world = World::new(ServerKind::Fabric).await;
+    let put = |version: &str| {
+        let url = format!("https://cdn.modrinth.com/data/menu/versions/{version}/menu.jar");
+        world.friends.put_over(ID, Place::Mod, own_at(url)).unwrap()
+    };
+    put("old");
+    // Nothing is there.
+    let _ = world.contents.look_for_updates(ID).await;
+    let unsent = world.contents.for_friends_told(ID).await.unwrap().1;
+    assert_eq!(
+        why_not(&unsent, OfWhat::Own),
+        [(Place::Mod, "menu-2.jar", NotSent::LeftModrinth)]
+    );
+    put("new");
+    let unsent = world.contents.for_friends_told(ID).await.unwrap().1;
+    assert_eq!(unsent, []);
+}
+
+#[tokio::test]
+async fn one_look_at_a_time_and_one_answer_says_nothing_of_the_others() {
+    let jars = ["one", "two", "three", "four"].map(jar);
+    let known = ["one", "two", "three", "four"];
+    let known: Vec<_> = known
+        .iter()
+        .zip(&jars)
+        .map(|(id, jar)| of(jar, id, "client_and_server"))
+        .collect();
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    for (listed, jar) in known.iter().zip(&jars) {
+        world.put(&format!("mods/{}.jar", listed.project), jar);
+    }
+    world.pack().await;
+    let forgets = Mock::given(method("POST")).and(path("/v2/version_files"));
+    let forgets = forgets.respond_with(ResponseTemplate::new(200).set_body_json(json!({})));
+    forgets.with_priority(1).mount(&world.modrinth).await;
+    // All but one are gone, and of that nobody can say.
+    let odd = Mock::given(method("HEAD")).and(path("/data/two/versions/twov1/two.jar"));
+    let odd = odd.respond_with(ResponseTemplate::new(403));
+    odd.mount(&world.modrinth).await;
+
+    let contents = world.again();
+    let look = || contents.look_for_updates(ID);
+    let _ = tokio::join!(look(), look());
+
+    let (_, unsent) = contents.for_friends_told(ID).await.unwrap();
+    let mut lost: Vec<&str> = unsent.iter().map(|one| one.name.as_str()).collect();
+    lost.sort_unstable();
+    assert_eq!(lost, ["four.jar", "one.jar", "three.jar"]);
+    let asked = world.modrinth.received_requests().await.unwrap();
+    let heads = asked.iter().filter(|one| one.method.as_str() == "HEAD");
+    assert_eq!(heads.count(), 4, "the second look had nothing left to ask");
+}
+
+#[tokio::test]
+async fn a_slow_look_at_an_older_list_does_not_undo_a_newer_one() {
+    let world = World::new(ServerKind::Fabric).await;
+    let put = |version: &str| {
+        let url = format!("https://cdn.modrinth.com/data/menu/versions/{version}/menu.jar");
+        world.friends.put_over(ID, Place::Mod, own_at(url)).unwrap()
+    };
+    put("old");
+    let slow = Mock::given(method("HEAD")).and(path("/data/menu/versions/old/menu.jar"));
+    let slow = slow.respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(2)));
+    slow.mount(&world.modrinth).await;
+    let is_asked = async || {
+        let asked = world.modrinth.received_requests().await.unwrap();
+        asked.iter().any(|one| one.method.as_str() == "HEAD")
+    };
+    let newer = async {
+        while !is_asked().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        put("new");
+        let _ = world.contents.look_for_updates(ID).await;
+    };
+    let _ = tokio::join!(world.contents.look_for_updates(ID), newer);
+
+    let unsent = world.contents.for_friends_told(ID).await.unwrap().1;
+    assert_eq!(
+        why_not(&unsent, OfWhat::Own),
+        [(Place::Mod, "menu-2.jar", NotSent::LeftModrinth)]
+    );
+}
+
+/// Who has the pack already gets nothing of it any more but its mods.
+#[tokio::test]
+async fn what_the_list_has_no_room_for_is_lacking_unless_it_is_a_mod_of_the_pack() {
+    let world = World::new(ServerKind::Fabric).await;
+    let look = zipped(&[("pack.mcmeta", "{}")]);
+    // Longer than what the short mods below leave of the room.
+    let name = format!("{}.zip", "z".repeat(120));
+    world.add(Place::ResourcePack, &name, &look);
+    let long = (0..3000).map(|at| for_players(at, 1500, false));
+    let short = (3000..3040).map(|at| for_players(at, 1, false));
+    let mut files: Vec<Value> = long.chain(short).collect();
+    files.push(json!({
+        "at": format!("resourcepacks/{name}"),
+        "url": "https://cdn.modrinth.com/data/look/versions/v/look.zip",
+        "sha512": hex(&look), "size": look.len(), "optional": false,
+    }));
+    note_players(&world, files);
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert!(pack.files.len() < 3000);
+    assert_eq!((pack.left_out, pack.needed_out), (1, 1));
+    assert_eq!(
+        why_not(&unsent, OfWhat::Own),
+        [(Place::ResourcePack, name.as_str(), NotSent::TooLarge)]
+    );
+    // Of the mods, which the pack brings, nothing is said.
+    assert_eq!(why_not(&unsent, OfWhat::Server), []);
+}
+
+/// The same bytes can be there under more than one address, and each goes for itself.
+#[tokio::test]
+async fn each_address_of_one_file_has_its_own_verdict() {
+    for is_gone in [Place::ResourcePack, Place::Shader] {
+        let world = World::new(ServerKind::Fabric).await;
+        for place in [Place::ResourcePack, Place::Shader] {
+            let url =
+                |place| format!("https://cdn.modrinth.com/data/menu/versions/{place:?}/a.zip");
+            let Own::Modrinth { title, mut version } = own_at(url(place)) else {
+                unreachable!();
+            };
+            version.files[0].name = "a.zip".to_string();
+            let own = Own::Modrinth { title, version };
+            world.friends.put_over(ID, place, own).unwrap();
+            if place != is_gone {
+                let at = format!("/data/menu/versions/{place:?}/a.zip");
+                let there = Mock::given(method("HEAD")).and(path(at));
+                let there = there.respond_with(ResponseTemplate::new(200));
+                there.mount(&world.modrinth).await;
+            }
+        }
+        let _ = world.contents.look_for_updates(ID).await;
+        let unsent = world.contents.for_friends_told(ID).await.unwrap().1;
+        assert_eq!(
+            why_not(&unsent, OfWhat::Own),
+            [(is_gone, "a.zip", NotSent::LeftModrinth)]
+        );
+    }
+}
+
+/// The names that a look finds gone, and how many addresses it asked, where these of
+/// `all` mods do not answer in time.
+async fn looked_with_slow(all: usize, slow: usize) -> (Vec<String>, usize) {
+    let ids: Vec<String> = (0..all).map(|at| format!("mod{at}")).collect();
+    let jars: Vec<_> = ids.iter().map(|id| jar(id)).collect();
+    let known: Vec<_> = ids
+        .iter()
+        .zip(&jars)
+        .map(|(id, jar)| of(jar, id, "client_and_server"))
+        .collect();
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    for (id, jar) in ids.iter().zip(&jars) {
+        world.put(&format!("mods/{id}.jar"), jar);
+    }
+    world.pack().await;
+    let forgets = Mock::given(method("POST")).and(path("/v2/version_files"));
+    let forgets = forgets.respond_with(ResponseTemplate::new(200).set_body_json(json!({})));
+    forgets.with_priority(1).mount(&world.modrinth).await;
+    for id in &ids[..slow] {
+        let late = Mock::given(method("HEAD"));
+        let late = late.and(path(format!("/data/{id}/versions/{id}v1/{id}.jar")));
+        let late = late.respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(12)));
+        late.mount(&world.modrinth).await;
+    }
+    let contents = world.again();
+    let _ = contents.look_for_updates(ID).await;
+    let (_, unsent) = contents.for_friends_told(ID).await.unwrap();
+    let mut lost: Vec<String> = unsent.into_iter().map(|one| one.name).collect();
+    lost.sort_unstable();
+    let asked = world.modrinth.received_requests().await.unwrap();
+    let heads = asked.iter().filter(|one| one.method.as_str() == "HEAD");
+    (lost, heads.count())
+}
+
+#[tokio::test]
+async fn an_address_that_does_not_answer_does_not_end_the_look() {
+    let (lost, asked) = looked_with_slow(6, 2).await;
+    assert_eq!(lost, ["mod2.jar", "mod3.jar", "mod4.jar", "mod5.jar"]);
+    assert_eq!(asked, 6);
+}
+
+#[tokio::test]
+async fn three_addresses_in_a_row_that_do_not_answer_end_the_look() {
+    let (lost, asked) = looked_with_slow(5, 5).await;
+    assert_eq!((lost.len(), asked), (0, 3));
 }

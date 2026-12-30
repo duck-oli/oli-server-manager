@@ -108,6 +108,8 @@ const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 const MAX_ICON: u64 = 1024 * 1024;
 /// The most it may be wide or high.
 const MAX_ICON_SIDE: u32 = 1024;
+/// Since when no schedule was begun, for the app that is started again.
+const HELD_FILE: &str = "schedules-held.json";
 /// Names the servers that stopped and are still to be backed up for that, one a
 /// line.
 const NOTE_FILE: &str = "backup-on-start.txt";
@@ -636,7 +638,9 @@ pub trait Backend: 'static {
     /// Where Java and the cache are, in this order.
     fn kept_in(&self) -> Fut<[KeptIn; 2]>;
     /// Moves what there is of it. The app then has to start again, which
-    /// [`Backend::arm_restart`] sees to. If it fails nothing has changed.
+    /// [`Backend::arm_restart`] sees to. If it fails nothing has changed. No schedule
+    /// begins meanwhile, and what was due does after the start:
+    /// [`Error::ScheduleGoesOn`] while one goes on.
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>>;
     /// The app is to be started again when it has ended, which it is about to.
     fn arm_restart(&self);
@@ -927,6 +931,8 @@ pub trait Backend: 'static {
     /// servers that it stops, and on one that goes on, as an earlier run left it, those
     /// whose game goes through this app. Each once.
     fn cut_off_by_end(&self) -> HashSet<Who>;
+    /// Whom a new link cuts off now: those whose game goes through this app.
+    fn cut_off_by_new_link(&self) -> HashSet<Who>;
     /// Whether a friend may begin a game through this app from now on. For the end of
     /// the app: from when it is looked whom it cuts off. [`Self::take_starts`] does it
     /// too.
@@ -1564,6 +1570,7 @@ impl CoreBackend {
             // Read anew each time, so that what the user chooses counts at once.
             Arc::new(move || store.settings()),
         );
+        schedules.take_up(&ctx.paths.state.join(HELD_FILE));
         let outlook: Arc<Outlook> = Arc::default();
         // It hears from here on, before there is anything to tell.
         let mut told = schedules.looked();
@@ -1810,6 +1817,12 @@ impl CoreBackend {
             let since = outlook.looks.load(Ordering::SeqCst);
             look_ahead_now(&schedules, &outlook, Some(since));
         }
+    }
+
+    /// By the name that the friend has said, if they have.
+    fn who_is(&self, friend: [u8; 32]) -> Who {
+        let name = self.link.name_of(&friend);
+        name.map_or(Who::Friend(friend), |name| Who::named(&name))
     }
 
     /// Whether friends get into a game now: not while the app or Windows ends, nor
@@ -2811,7 +2824,8 @@ impl Backend for CoreBackend {
 
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>> {
         let (paths, catalog) = (self.ctx.paths.clone(), self.ctx.catalog.clone());
-        result(&self.runtime, move || {
+        let schedules = self.schedules.clone();
+        let moves = move || {
             let present = Spots::present(&paths);
             let mut wanted = present.clone();
             match kind {
@@ -2821,6 +2835,15 @@ impl Backend for CoreBackend {
             places::check(&paths, &present, &wanted)?;
             catalog.keep_on_disk(false);
             places::change(&paths, kind, &to).inspect_err(|_| catalog.keep_on_disk(true))
+        };
+        let state = self.ctx.paths.state.clone();
+        result(&self.runtime, move || {
+            // The app is started again after it, which would stop a server that one
+            // has started. What is due meanwhile begins then.
+            if !schedules.hold(&state.join(HELD_FILE))? {
+                return Err(Error::ScheduleGoesOn);
+            }
+            moves().inspect_err(|_| schedules.go_on())
         })
     }
 
@@ -3563,13 +3586,20 @@ impl Backend for CoreBackend {
                     all.extend(players.names.iter().map(|name| Who::named(name)));
                 }
                 // Nobody else tells who is there.
-                None => all.extend(self.link.games().of(&id).into_iter().map(|friend| {
-                    let name = self.link.name_of(&friend);
-                    name.map_or(Who::Friend(friend), |name| Who::named(&name))
-                })),
+                None => {
+                    let friends = self.link.games().of(&id).into_iter();
+                    all.extend(friends.map(|one| self.who_is(one)));
+                }
             }
         }
         all
+    }
+
+    fn cut_off_by_new_link(&self) -> HashSet<Who> {
+        // By their launchers, whatever the servers say of their players: it is the
+        // connections that are cut.
+        let friends = self.link.games().friends().into_iter();
+        friends.map(Who::Friend).collect()
     }
 
     fn let_games_in(&self, may: bool) {
@@ -8406,5 +8436,29 @@ mod tests {
         };
         assert_eq!(found, [expected]);
         assert_eq!(gpui_kit::block_on(backend.ports_held("x")), []);
+    }
+
+    /// Only a move that was made holds them, and only the next app takes that up.
+    #[test]
+    fn schedules_are_held_from_a_move_until_the_app_is_started_again() {
+        let (temp, runtime, backend) = core();
+        let note = backend.ctx.paths.state.join(HELD_FILE);
+        let into = |name: &str| temp.path().join(name);
+        std::fs::write(into("file"), "").unwrap();
+        let moved = gpui_kit::block_on(backend.move_place(Kind::Cache, into("file")));
+        assert!(moved.is_err(), "it is no folder");
+        assert!(!note.exists());
+
+        std::fs::create_dir(into("folder")).unwrap();
+        gpui_kit::block_on(backend.move_place(Kind::Cache, into("folder"))).unwrap();
+        assert!(note.exists());
+        let paths = backend.ctx.paths.clone();
+        drop(backend);
+        let _next = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while note.exists() {
+            assert!(std::time::Instant::now() < until, "it is taken up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

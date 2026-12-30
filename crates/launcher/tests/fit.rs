@@ -18,7 +18,8 @@ use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::http::Artifact;
 use mcsm_launcher::Error;
 use mcsm_launcher::fit::{
-    Ask, Fitted, Game, Job, OnBytes, Outside, Plan, fit, plan, take, take_away, turn, was_fitted,
+    Ask, Fitted, Game, Job, Lacks, OnBytes, Outside, Plan, fit, plan, take, take_away, turn,
+    was_fitted,
 };
 use mcsm_launcher::paths::Paths;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
@@ -60,6 +61,8 @@ struct Fake {
     free: Mutex<Option<u64>>,
     /// The manager is gone after so many bytes of a file, once.
     breaks_after: Mutex<Option<usize>>,
+    /// Modrinth does not answer.
+    offline: AtomicBool,
     /// The manager sends nothing, and does not go either.
     stalls: AtomicBool,
     /// What Modrinth is asked for waits here, while this is set.
@@ -156,6 +159,9 @@ impl Outside for Fake {
         let hold = self.hold.lock().unwrap().clone();
         if let Some(hold) = hold {
             drop(hold.acquire().await.unwrap());
+        }
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(CoreError::Offline);
         }
         let bytes = self.web.lock().unwrap().get(&file.url).cloned();
         let bytes = bytes.ok_or(CoreError::HttpStatus(404))?;
@@ -330,6 +336,8 @@ fn pack(files: Vec<File>) -> Pack {
         files,
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 
@@ -462,7 +470,9 @@ async fn the_first_time_all_is_fetched_and_laid_at_once() {
     assert_eq!(planned.fetch, files);
     assert_eq!(planned.bytes, 5 + 5 + 6 + 7);
     assert_eq!(planned.ask, Ask::First);
-    assert!(planned.gone.is_empty() && planned.by_hand.is_empty() && !planned.lacking);
+    assert!(
+        planned.gone.is_empty() && planned.by_hand.is_empty() && planned.lacking == Lacks::Nothing
+    );
     // Nothing is made or asked before the friend agrees.
     assert!(!world.folder().exists());
     assert!(world.asked().is_empty());
@@ -532,7 +542,7 @@ async fn where_nothing_changed_nothing_is_fetched_or_asked() {
         by_hand: Vec::new(),
         ask: Ask::Nothing,
         from_host: Vec::new(),
-        lacking: false,
+        lacking: Lacks::Nothing,
         more: false,
         settled: true,
     };
@@ -1034,7 +1044,7 @@ async fn a_list_is_a_strangers_word() {
             by_hand: Vec::new(),
             ask: Ask::First,
             from_host: Vec::new(),
-            lacking: false,
+            lacking: Lacks::Nothing,
             more: false,
             settled: false,
         };
@@ -1153,6 +1163,7 @@ async fn the_settings_of_a_modpack_are_laid_once_and_never_over_the_friends() {
             number: None,
             size: bytes.len() as u64,
             sha512: sha(bytes),
+            must: false,
             from: Source::Host,
         })
     };
@@ -1224,6 +1235,7 @@ fn sent_pack(world: &World, bytes: &[u8]) -> Option<Modpack> {
         number: None,
         size: bytes.len() as u64,
         sha512: sha(bytes),
+        must: false,
         from: Source::Host,
     })
 }
@@ -1288,7 +1300,7 @@ async fn the_plan_names_what_a_modpack_that_is_there_has_downloaded() {
     let planned = plan(&game, &pack, &cancel).await.unwrap();
 
     assert_eq!((planned.bytes, planned.more), (11, false));
-    assert!(!planned.lacking);
+    assert!(planned.lacking == Lacks::Nothing);
 }
 
 #[tokio::test]
@@ -1307,6 +1319,7 @@ async fn of_a_modpack_that_is_not_read_nothing_is_laid_and_that_is_told() {
         number: None,
         size: bytes.len() as u64,
         sha512: sha(&bytes),
+        must: false,
         from: Source::Host,
     });
 
@@ -1320,7 +1333,7 @@ async fn of_a_modpack_that_is_not_read_nothing_is_laid_and_that_is_told() {
     let planned = plan(&world.game(), &pack, &CancellationToken::new())
         .await
         .unwrap();
-    assert!(planned.lacking);
+    assert_eq!(planned.lacking, Lacks::Owner(None));
     assert_eq!((planned.bytes, planned.ask), (0, Ask::Nothing));
 }
 
@@ -1400,14 +1413,56 @@ async fn a_file_by_hand_that_the_game_may_be_without_holds_nothing_up() {
 async fn the_plan_says_that_something_needed_is_not_on_the_list() {
     let world = World::new();
     let mut pack = pack(Vec::new());
-    pack.left_out = 2;
-    pack.left_out_needed = true;
-    assert!(
-        plan(&world.game(), &pack, &CancellationToken::new())
-            .await
-            .unwrap()
-            .lacking
-    );
+    let cancel = CancellationToken::new();
+    for (left_out, needed, unread, lacks) in [
+        (3, Some(2), 0, Lacks::Owner(Some(2))),
+        // A manager of before tells no number.
+        (3, Some(0), 0, Lacks::Owner(None)),
+        // What a newer launcher reads is the friend's to mend, and comes first.
+        (3, Some(2), 1, Lacks::Newer),
+        (3, None, 0, Lacks::Nothing),
+    ] {
+        pack.left_out = left_out;
+        pack.left_out_needed = needed.is_some();
+        pack.needed_out = needed.unwrap_or(0);
+        pack.unread_out = unread;
+        let planned = plan(&world.game(), &pack, &cancel).await.unwrap();
+        assert_eq!(planned.lacking, lacks);
+    }
+}
+
+#[tokio::test]
+async fn a_modpack_by_hand_holds_the_game_up_only_if_it_alone_has_what_is_needed() {
+    let page = "https://www.curseforge.com/minecraft/modpacks/a".to_string();
+    let bytes = mrpack(json!([]), &[("overrides/config/a.toml", b"a")]);
+    for must in [false, true] {
+        let world = World::new();
+        let mut pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+        pack.modpack = Some(Modpack {
+            title: "a pack".to_string(),
+            number: None,
+            size: bytes.len() as u64,
+            sha512: sha(&bytes),
+            must,
+            from: Source::Web { page: page.clone() },
+        });
+        let game = world.game();
+        let cancel = CancellationToken::new();
+        let planned = plan(&game, &pack, &cancel).await.unwrap();
+        assert_eq!(planned.by_hand.len(), 1);
+        assert_eq!(planned.by_hand[0].must, must);
+
+        let fitted = fit(&game, &pack, planned, &job()).await;
+
+        assert_eq!(matches!(fitted, Err(Error::ByHand)), must, "{fitted:?}");
+        assert_eq!(world.files().is_empty(), must);
+        // Once it was downloaded, all of it is laid.
+        let came = world.dir.path().join("pack.mrpack");
+        fs::write(&came, &bytes).unwrap();
+        assert!(take(&game, &pack, &came).await.unwrap());
+        world.fit(&pack).await.unwrap();
+        assert!(world.files().contains_key("config/a.toml"));
+    }
 }
 
 #[tokio::test]
@@ -1459,6 +1514,7 @@ fn modpack_of(world: &World, bytes: &[u8]) -> Option<Modpack> {
         number: None,
         size: bytes.len() as u64,
         sha512: sha(bytes),
+        must: false,
         from: Source::Host,
     })
 }
@@ -2417,4 +2473,185 @@ async fn a_look_that_is_stopped_before_its_turn_does_not_begin() {
     assert!(matches!(error, CoreError::Cancelled), "{error:?}");
     drop(held);
     assert_eq!(world.fake.looked.load(Ordering::SeqCst), 0);
+}
+
+/// Neither a broken line nor a wrong file: nothing is there under its address.
+#[tokio::test]
+async fn a_file_that_modrinth_has_no_more_is_told_by_its_name() {
+    let world = World::new();
+    let gone = file(Place::Mod, "gone.jar", b"gone", at_modrinth("gone.jar"));
+    let refused = world.fit(&pack(vec![gone])).await;
+    assert!(
+        matches!(&refused, Err(Error::Gone(name)) if name == "gone.jar"),
+        "{refused:?}"
+    );
+    assert!(world.files().is_empty());
+}
+
+/// A needed one holds the game up, and so does any that only fails for the moment.
+#[tokio::test]
+async fn a_file_that_the_game_may_be_without_is_left_out_once_modrinth_has_it_no_more() {
+    let world = World::new();
+    let gone = |name: &str| {
+        let from = Source::Modrinth {
+            url: format!("https://cdn.modrinth.com/data/proj/versions/new/{name}"),
+            project: "proj".to_string(),
+            version: "new".to_string(),
+        };
+        file(Place::Mod, name, name.as_bytes(), from)
+    };
+    let first = optional(world.modrinth(Place::Mod, "map.jar", b"the old map"));
+    let needed = world.modrinth(Place::Mod, "a.jar", b"mod a");
+    world.fit(&pack(vec![first, needed.clone()])).await.unwrap();
+
+    // The new version is gone by the time the friend comes, and the old one is not left
+    // in its place, as if it were the friend's.
+    let list = pack(vec![optional(gone("map.jar")), needed.clone()]);
+    let fitted = world.fit(&list).await.unwrap();
+    assert_eq!(fitted.gone.len(), 1);
+    assert_eq!(fitted.gone[0].name, "map.jar");
+    assert_eq!(names(&world.files()), ["mods/a.jar", "options.txt"]);
+    // It is asked for again by the next press, and nothing else is.
+    world.asked();
+    world.fit(&list).await.unwrap();
+    assert_eq!(world.asked().len(), 1);
+    // Nobody can say for the moment: that holds it up as it did.
+    world.fake.offline.store(true, Ordering::SeqCst);
+    let refused = world.fit(&list).await;
+    assert!(
+        matches!(refused, Err(Error::Core(CoreError::Offline))),
+        "{refused:?}"
+    );
+    world.fake.offline.store(false, Ordering::SeqCst);
+
+    let list = pack(vec![optional(gone("map.jar")), gone("b.jar"), needed]);
+    let refused = world.fit(&list).await;
+    assert!(
+        matches!(&refused, Err(Error::Gone(name)) if name == "b.jar"),
+        "{refused:?}"
+    );
+}
+
+/// The same for what the modpack's own file names.
+#[tokio::test]
+async fn what_a_player_may_be_without_of_a_pack_is_left_out_once_it_is_gone() {
+    for (client, laid) in [("optional", true), ("required", false)] {
+        let world = World::new();
+        let named = json!([{
+            "path": "mods/gone.jar",
+            "hashes": { "sha512": Sha512::digest(b"gone").iter().map(|b| format!("{b:02x}")).collect::<String>() },
+            "env": { "client": client, "server": "unsupported" },
+            "downloads": ["https://cdn.modrinth.com/data/proj/versions/ver/gone.jar"],
+            "fileSize": 4,
+        }]);
+        let bytes = mrpack(named, &[("overrides/config/a.toml", b"a")]);
+        let mut pack = pack(Vec::new());
+        pack.modpack = sent_pack(&world, &bytes);
+
+        let fitted = world.fit(&pack).await;
+
+        assert_eq!(fitted.is_ok(), laid, "{client}: {fitted:?}");
+        assert_eq!(world.files().contains_key("config/a.toml"), laid);
+    }
+}
+
+/// What an index of a pack says of a file at this address.
+fn in_index(at: &str, name: &str, bytes: &[u8], client: &str) -> Value {
+    let hash: String = sha(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    json!({
+        "path": at,
+        "hashes": { "sha512": hash },
+        "env": { "client": client, "server": "unsupported" },
+        "downloads": [format!("https://cdn.modrinth.com/data/proj/versions/ver/{name}")],
+        "fileSize": bytes.len(),
+    })
+}
+
+/// The very bytes of the modpack as a resource pack that may be missing: the game needs
+/// them, and either address will do.
+#[tokio::test]
+async fn what_the_pack_needs_is_had_from_whichever_address_has_it() {
+    let bytes = mrpack(json!([]), &[("overrides/config/a.toml", b"a")]);
+    for has in ["look.zip", "pack.mrpack"] {
+        let world = World::new();
+        world.modrinth(Place::ResourcePack, has, &bytes);
+        let look = file(
+            Place::ResourcePack,
+            "look.zip",
+            &bytes,
+            at_modrinth("look.zip"),
+        );
+        let mut pack = pack(vec![optional(look)]);
+        pack.modpack = Some(Modpack {
+            from: at_modrinth("pack.mrpack"),
+            ..sent_pack(&world, &bytes).unwrap()
+        });
+        let fitted = world.fit(&pack).await.unwrap();
+        assert_eq!(fitted.gone, [], "{has}");
+        let files = world.files();
+        assert!(files.contains_key("config/a.toml"), "{has}");
+        assert!(files.contains_key("resourcepacks/look.zip"), "{has}");
+
+        // Without either the game is not ready.
+        let world = World::new();
+        let refused = world.fit(&pack).await;
+        assert!(matches!(refused, Err(Error::Gone(_))), "{refused:?}");
+    }
+}
+
+/// The same of two files of a pack.
+#[tokio::test]
+async fn two_files_of_a_pack_with_the_same_bytes_have_two_addresses() {
+    let world = World::new();
+    world.modrinth(Place::Mod, "needed.jar", b"both");
+    let index = json!([
+        in_index("resourcepacks/look.zip", "look.zip", b"both", "optional"),
+        in_index("mods/needed.jar", "needed.jar", b"both", "required"),
+    ]);
+    let mut pack = pack(Vec::new());
+    pack.modpack = sent_pack(&world, &mrpack(index, &[]));
+    let fitted = world.fit(&pack).await.unwrap();
+    assert_eq!(fitted.gone, []);
+    assert!(world.files().contains_key("mods/needed.jar"));
+}
+
+#[tokio::test]
+async fn what_was_left_out_of_a_pack_is_asked_for_by_each_press_while_its_place_is_free() {
+    let world = World::new();
+    let index = json!([
+        in_index("resourcepacks/look.zip", "look.zip", b"look", "optional"),
+        in_index("config/b.toml", "b.toml", b"b", "optional"),
+    ]);
+    let bytes = mrpack(index, &[("overrides/config/a.toml", b"a")]);
+    let mut pack = pack(Vec::new());
+    pack.modpack = sent_pack(&world, &bytes);
+    let look = "resourcepacks/look.zip";
+    let laid = world.fit(&pack).await.unwrap();
+    assert_eq!(laid.gone.len(), 2);
+    assert!(world.files().contains_key("config/a.toml"));
+
+    // Each press asks for them, and for nothing else.
+    world.asked();
+    let again = world.fit(&pack).await.unwrap();
+    assert_eq!(again.gone, laid.gone);
+    assert_eq!(world.asked().len(), 2);
+
+    // The friend has put a file of their own in the place of the one.
+    world.write("config/b.toml", b"mine");
+    world.modrinth(Place::ResourcePack, "look.zip", b"look");
+    world.modrinth(Place::ResourcePack, "b.toml", b"b");
+    let fitted = world.fit(&pack).await.unwrap();
+    assert!(fitted.changed);
+    assert_eq!(fitted.gone, []);
+    assert_eq!(world.asked().len(), 1);
+    assert_eq!(world.files()[look], b"look");
+    assert_eq!(world.files()["config/b.toml"], b"mine");
+
+    // It is the friend's from then on, as all the pack had beside its mods.
+    fs::remove_file(world.folder().join(look)).unwrap();
+    let (game, never) = (world.game(), CancellationToken::new());
+    assert!(plan(&game, &pack, &never).await.unwrap().settled);
+    world.fit(&pack).await.unwrap();
+    assert!(world.asked().is_empty());
+    assert!(!world.files().contains_key(look));
 }

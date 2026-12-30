@@ -10,8 +10,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use mcsm_core::Error as CoreError;
-use mcsm_core::content::sha512_of;
+use mcsm_core::content::{Sha512, sha512_of};
 use mcsm_core::exchange::Swap;
+use mcsm_core::packs::PackFile;
 use mcsm_core::store::{read_up_to, write_atomic};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -58,6 +59,41 @@ pub(super) struct State {
     /// pack, as far as neither the list nor the friend has it otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) brought: Option<Brought>,
+    /// What that modpack has beside its mods and Modrinth did not have when it was to be
+    /// laid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) left: Vec<LeftOut>,
+}
+
+/// A file that a modpack names and that is not laid yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LeftOut {
+    pub(super) at: String,
+    url: String,
+    sha512: String,
+    size: u64,
+}
+
+impl LeftOut {
+    pub(super) fn of(file: &PackFile) -> LeftOut {
+        LeftOut {
+            at: file.at.clone(),
+            url: file.url.clone(),
+            sha512: file.sha512.hex(),
+            size: file.size,
+        }
+    }
+
+    pub(super) fn file(&self) -> Option<PackFile> {
+        Some(PackFile {
+            at: self.at.clone(),
+            url: self.url.clone(),
+            sha512: Sha512::from_hex(&self.sha512)?,
+            size: self.size,
+            // Any other holds the game up.
+            optional: true,
+        })
+    }
 }
 
 /// What a modpack brings of mods beside those of the list.
@@ -327,5 +363,9 @@ fn settled(folder: &Path, old: State, coming: Coming) -> State {
         },
         // What the pack has does not hang on what came of the exchange.
         brought: coming.state.brought,
+        left: match done {
+            true => coming.state.left,
+            false => old.left,
+        },
     }
 }

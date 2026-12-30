@@ -1686,6 +1686,8 @@ fn pack() -> Pack {
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 

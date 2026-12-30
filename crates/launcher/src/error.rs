@@ -64,6 +64,9 @@ pub enum Error {
     /// What the publisher of a loader gave is not what such a thing is.
     #[error("the loader is not what it should be: {0}")]
     BadLoader(&'static str),
+    /// Modrinth has the file of this name no more. Trying it again does not help.
+    #[error("a file is gone from where it was")]
+    Gone(String),
     /// A file the game may not be without is to be downloaded from a page by the
     /// friend first. All else is fetched, and the folder of the game is as it was.
     #[error("a file is to be downloaded by hand first")]

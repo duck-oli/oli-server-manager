@@ -11,7 +11,8 @@ use mcsm_core::{
     Error, Result,
     content::Sha512,
     friends::{
-        Added, AddedFrom, AskFirst, Asked, Defaults, InTheWay, NotSent, Unsent, not_for_friends,
+        Added, AddedFrom, AskFirst, Asked, Defaults, InTheWay, NotSent, OfWhat, Unsent,
+        not_for_friends,
     },
     model::ServerKind,
     run::RunState,
@@ -80,6 +81,8 @@ struct DemoFriends {
     next_start: HashSet<String>,
     /// The own files that are not sent, by name.
     unsent: HashMap<String, NotSent>,
+    /// What of the server itself friends do not get.
+    lacking: Vec<Unsent>,
 }
 
 /// A hash that is another for another name.
@@ -424,6 +427,20 @@ impl DemoBackend {
         });
     }
 
+    /// Something of the server or its modpack that friends do not get.
+    pub fn add_friends_lacking(&self, id: &str, of: OfWhat, name: &str, title: &str, why: NotSent) {
+        self.friends.server(id, |server| {
+            server.lacking.push(Unsent {
+                of,
+                place: Place::Mod,
+                name: name.to_string(),
+                title: title.to_string(),
+                sha512: hash(name).0,
+                why,
+            });
+        });
+    }
+
     /// How often what friends get was asked for.
     pub fn friends_lists_read(&self) -> usize {
         self.friends.kept().listed
@@ -483,18 +500,22 @@ impl DemoBackend {
             )
         };
         let mut files = friends.server;
-        let mut unsent = Vec::new();
+        let mut unsent = friends.lacking;
         for added in friends.own {
             let there = files.iter().any(|file| file.sha512 == added.sha512.0);
             let why = friends.unsent.get(&added.name).copied();
             if let Some(why) = why.or(there.then_some(NotSent::OnServer)) {
                 unsent.push(Unsent {
+                    of: OfWhat::Own,
                     place: added.place,
                     name: added.name.clone(),
+                    title: added.title.clone(),
                     sha512: added.sha512.0,
                     why,
                 });
-                continue;
+                if !why.is_listed() {
+                    continue;
+                }
             }
             files.push(File {
                 place: added.place,
@@ -531,6 +552,8 @@ impl DemoBackend {
             files,
             left_out: 0,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
         let sent = Sent {
             pack,

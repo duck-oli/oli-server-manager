@@ -43,7 +43,7 @@ const UNKNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long nothing is asked again of what got an answer that cannot be used.
 pub(super) const UNUSABLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long an answer about the newest version of a file is taken as it is.
-pub(super) const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
+pub(crate) const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
 /// The end of the name of a file that is off.
 pub(super) const OFF: &str = ".disabled";
 
@@ -192,7 +192,16 @@ impl Contents {
     /// Asks Modrinth for newer versions of what it knows, after `recognise`. A
     /// file that was asked about in the last five minutes is not asked about
     /// again, so this can be called whenever the tab is opened.
+    ///
+    /// With it, whether what friends take from Modrinth is still there.
     pub async fn look_for_updates(&self, id: &str) -> Result<()> {
+        let looked = self.look_for_newer(id).await;
+        // Also where that did not work: this is told by itself.
+        self.look_for_lost(id).await;
+        looked
+    }
+
+    async fn look_for_newer(&self, id: &str) -> Result<()> {
         let held = self.held(id);
         let _turn = held.asking.lock().await;
         let (look, mut unusable) = self.recognise_in_turn(id, &held).await?;

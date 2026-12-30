@@ -23,7 +23,7 @@ use crate::provider::{bad_answer, is_url_segment};
 use crate::schedule::Local;
 use crate::{Error, Result};
 
-const API: &str = "https://api.modrinth.com/v2";
+pub(crate) const API: &str = "https://api.modrinth.com/v2";
 /// The host files and images are downloaded from.
 const CDN: &str = mcsm_link::MODRINTH_FILES;
 /// What `/tag/loader` listed on 2026-12-28. A search names the loaders of a
@@ -62,7 +62,7 @@ const LOADERS: [&str; 29] = [
 /// How many results one page of a search holds.
 const PAGE: u32 = 20;
 /// How many hashes are asked about at once. 900 were taken on 2026-12-28.
-pub(super) const HASHES: usize = 500;
+pub(crate) const HASHES: usize = 500;
 /// How many ids are asked for at once: they go into the address.
 pub(super) const IDS: usize = 100;
 
