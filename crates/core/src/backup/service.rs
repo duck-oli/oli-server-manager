@@ -2524,7 +2524,9 @@ fn again(error: &Error) -> Error {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::mpsc;
+    use std::sync::{LazyLock, mpsc};
+
+    use tokio::runtime::{Handle, Runtime};
 
     use super::*;
     use crate::catalog::Catalog;
@@ -2582,6 +2584,10 @@ pub(crate) mod tests {
             settings_ready: false,
         };
         ctx.store.add(&paths.servers.join("a"), &config).unwrap();
+        // Not every test here is one of tokio's.
+        static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
+        let here = Handle::try_current().unwrap_or_else(|_| RUNTIME.handle().clone());
+        let _here = here.enter();
         let supervisor = Supervisor::new(ctx.clone());
         Backups::new(ctx, supervisor)
     }

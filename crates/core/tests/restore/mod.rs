@@ -1,6 +1,9 @@
 //! The app as it is in a folder, with its servers and their backups, for the tests
 //! of bringing a backup back. Another process can open the same folder again.
 
+#[path = "../on_tokio/mod.rs"]
+mod on_tokio;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +23,7 @@ use mcsm_core::paths::Paths;
 use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{self, Supervisor};
 use mcsm_core::store::Store;
+use on_tokio::on_tokio;
 
 /// How long a test waits for what has to happen.
 pub const PATIENCE: Duration = Duration::from_secs(30);
@@ -77,7 +81,7 @@ impl Place {
             program_data: None,
             ..run::Options::default()
         };
-        let supervisor = Supervisor::with_options(ctx.clone(), options);
+        let supervisor = on_tokio(|| Supervisor::with_options(ctx.clone(), options));
         let mut options = Options {
             saved_limit: PATIENCE,
             resume_limit: PATIENCE,
