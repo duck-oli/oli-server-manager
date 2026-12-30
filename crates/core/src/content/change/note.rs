@@ -23,8 +23,8 @@ use crate::{Error, Result};
 impl Contents {
     /// Notes in the record what the steps of `next` say the app did: what is
     /// known of the files that came, the file that each took the place of,
-    /// and the change as a whole. Then what was written down goes. Tells
-    /// whether the record did not know of the change yet.
+    /// and the change as a whole. Then what was written down goes, or gives its
+    /// place to what waits on of it. Tells whether the record did not know of the change yet.
     ///
     /// `ids` says which thing each file was before any of them was moved.
     /// Without it this is a later try, and the folder is looked at as it is
@@ -167,7 +167,7 @@ impl Contents {
             }
         }
         reached(Moment::ContentNoted);
-        self.write_next(id, held, None)?;
+        self.write_next(id, held, next.after_noting().as_ref())?;
         Ok(is_new)
     }
 

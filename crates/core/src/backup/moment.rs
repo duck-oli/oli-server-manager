@@ -49,6 +49,15 @@ pub enum Moment {
     /// A part of what was put aside or left of the unpacking is gone, and the rest
     /// is not.
     PartCleared,
+    /// What waited for the contents is moved aside for an exchange, before the
+    /// first thing of the server is.
+    ListAside,
+    /// Of one that was broken off, what waited for the contents is back, and the
+    /// record does not say yet that all is.
+    ListBack,
+    /// What waited for the contents is gone with what it was asked of, and
+    /// `.mcsm-restore` is still there.
+    ListGone,
     /// Nothing is left of `.mcsm-restore`, and its record is still there.
     Cleared,
     /// Of one that was broken off, something is back where it was: in its

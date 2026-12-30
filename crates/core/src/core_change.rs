@@ -950,10 +950,7 @@ fn is_agreed(note: &UndoNote, agreed: &Undo) -> bool {
 /// [`Error::PackUnsettled`] while that cannot be.
 ///
 /// [`Contents::settle_restored`]: crate::content::Contents::settle_restored
-/// What waited for the contents and went with the exchange goes first of all:
-/// only what is noted here says that it is over.
 pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
-    end_gone(this, id)?;
     settle_core(this, id)?;
     this.ctx.contents.settle_restored(id).map_err(|error| {
         tracing::warn!(server = %id, kind = error.kind(), "what a backup said of the contents is not noted");
@@ -981,15 +978,6 @@ pub(crate) fn pack_pends(contents: &Contents, id: &str) -> bool {
         Err(_) => contents.has_pack(id) != Some(false),
     };
     contents.has_restored(id) || pending_file(contents.state(), id).is_some_and(of_pack)
-}
-
-fn end_gone(this: &Backups, id: &str) -> Result<()> {
-    let limit = this.options.held_limit.min(HELD_LIMIT);
-    let ended = patiently(limit, || this.ctx.contents.end_gone(id));
-    ended.map_err(|error| {
-        tracing::warn!(server = %id, kind = error.kind(), "what waited of the old pack is not removed");
-        Error::PackUnsettled(id.to_string())
-    })
 }
 
 fn settle_core(this: &Backups, id: &str) -> Result<()> {
@@ -1120,9 +1108,6 @@ fn settle_core(this: &Backups, id: &str) -> Result<()> {
 /// and what is noted of its contents with it, a note that nobody will ever
 /// read goes, whatever it was of.
 pub(crate) fn settle_or_drop(this: &Backups, id: &str, whole: bool) -> Result<()> {
-    // Nor is anything exchanged before what the last exchange took with it is
-    // gone, whatever comes: the next one takes away what says that it is over.
-    end_gone(this, id)?;
     let state = &this.ctx.paths.state;
     let is_lost = || {
         let read = pending_file(state, id).map(|file| read_note(&file));

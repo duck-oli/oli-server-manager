@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use self::apply::Way;
 use super::choose::Put;
 use super::facts::{Facts, facts_of};
 use super::list::{self, OFF, ends_in, sha512_of, without_off};
@@ -41,7 +42,7 @@ use super::{
 use crate::backup::Backups;
 use crate::backup::moment::{Moment, reached};
 use crate::backup::world::{path_of, resolved};
-use crate::exchange::{has_come, last, spot};
+use crate::exchange::{last, open_list, spot};
 use crate::files::handles::{Identity, failed, is_link, locate_directory};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::friends::Friends;
@@ -201,13 +202,21 @@ pub(crate) struct Next {
     /// that say so: only the record is still to be written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     noting: Option<Noting>,
-    /// The mark of the exchange of the folder that it was given up for: it is
-    /// over once that has come, and waits as before if it has not. So it is
-    /// there exactly as long as the files are that it was asked of.
+    /// What waits on once that is written, of a change of which only a part was
+    /// done. In one file with what was done: neither is ever there without the
+    /// other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    goes_with: Option<String>,
+    rest: Option<Rest>,
     #[serde(flatten)]
     later: Map<String, Value>,
+}
+
+/// What was not done of a change, and waits as one of its own: the record has
+/// the other by its name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Rest {
+    change: ChangeId,
+    steps: Vec<Step>,
 }
 
 /// What is known of a change that is done and not in the record yet.
@@ -226,6 +235,34 @@ impl Next {
     /// of the contents before that is brought to an end.
     fn is_underway(&self) -> bool {
         self.noting.is_some() || self.steps.iter().any(|step| step.begun)
+    }
+
+    /// What of it waits to be done: not what is only to be noted.
+    fn waits(&self) -> Option<Next> {
+        match &self.noting {
+            Some(_) => self.after_noting(),
+            None => Some(self.clone()),
+        }
+    }
+
+    /// What waits once what was done is noted.
+    fn after_noting(&self) -> Option<Next> {
+        let rest = self.rest.clone()?;
+        Some(Next {
+            schema: SCHEMA,
+            change: rest.change,
+            undo: self.undo,
+            steps: rest.steps,
+            earlier: None,
+            noting: None,
+            rest: None,
+            later: self.later.clone(),
+        })
+    }
+
+    /// The change that whoever is asked about what waits is told.
+    fn shown_as(&self) -> &ChangeId {
+        self.rest.as_ref().map_or(&self.change, |rest| &rest.change)
     }
 }
 
@@ -532,7 +569,7 @@ impl Contents {
             Ok::<bool, Error>(next.is_some_and(|next| next.is_underway() && next.noting.is_none()))
         });
         if begun.await? {
-            self.apply_or_give_up(backups, id, true).await?;
+            self.apply_as(backups, id, Way::GiveUp).await?;
             // What was done of it is in the record before it is turned back.
             // While the record cannot be written this is refused, to be
             // tried again: nothing is told as taken back that is not.
@@ -573,7 +610,7 @@ impl Contents {
                     steps: earlier.steps,
                     earlier: None,
                     noting: None,
-                    goes_with: None,
+                    rest: None,
                     later: next.later,
                 });
                 let before = before.filter(|before| !before.steps.is_empty());
@@ -600,15 +637,15 @@ impl Contents {
         let held = self.held(id);
         let next = self.read_next(id, &held);
         // What is done and only to be noted waits no more.
-        let next = next.filter(|next| next.noting.is_none());
-        next.map_or(0, |next| next.steps.len())
+        next.and_then(|next| next.waits())
+            .map_or(0, |next| next.steps.len())
     }
 
     /// [`Contents::waiting`], with the change that was asked for last: by it
     /// a question about what waits knows it again.
     pub fn waiting_as(&self, id: &str) -> (usize, Option<ChangeId>) {
         let next = self.read_next(id, &self.held(id));
-        let change = next.map(|next| next.change);
+        let change = next.map(|next| next.shown_as().clone());
         (self.waiting(id), change)
     }
 
@@ -675,7 +712,7 @@ impl Contents {
             .await?
         };
         if underway {
-            self.apply_or_give_up(backups, id, true).await?;
+            self.apply_as(backups, id, Way::GiveUp).await?;
         }
         self.tell();
         Ok(())
@@ -707,8 +744,9 @@ impl Contents {
     /// what waits for the next start: [`Error::ContentWaits`] if something
     /// waits to be done with the contents or is not brought to its end, unless
     /// that is the change `gives_up`, which goes with the exchange: see
-    /// [`Self::go_with`]. What cannot be read says neither, and
-    /// fails.
+    /// [`Begun::with_list`]. What cannot be read says neither, and fails.
+    ///
+    /// [`Begun::with_list`]: crate::exchange::Begun::with_list
     pub(crate) fn hold_for_exchange(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<Alone> {
         let alone = self.refuse_waiting(id, gives_up)?;
         self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
@@ -722,7 +760,7 @@ impl Contents {
         let alone = held.changing.clone().try_lock_owned();
         let alone = alone.map_err(|_| Error::Changing(id.to_string()))?;
         match self.read_next_anew(id, &held)? {
-            Some(next) if gives_up != Some(&next.change) => {
+            Some(next) if gives_up != Some(next.shown_as()) => {
                 Err(Error::ContentWaits(id.to_string()))
             }
             _ => Ok(alone),
@@ -742,8 +780,9 @@ impl Contents {
         if next.noting.is_some() {
             self.note_again(id, &held, &next);
         } else {
-            let end = |server: &Server| self.end_begun_in(backups, id, &held, server, next);
-            self.store.with_server(id, end)?;
+            self.store.with_server(id, |server| {
+                self.apply_to(backups, id, &held, server, Way::KeepRest)
+            })?;
         }
         // It could not be noted: not over that.
         match begun()? {
@@ -752,88 +791,11 @@ impl Contents {
         }
     }
 
-    fn end_begun_in(
-        &self,
-        backups: &Backups,
-        id: &str,
-        held: &Arc<Held>,
-        server: &Server,
-        mut next: Next,
-    ) -> Result<()> {
-        let root = resolved(&server.dir)?;
-        let (mut rest, mut is_any_done) = (Vec::new(), false);
-        for step in &next.steps {
-            // What cannot be read and was not begun is not done.
-            let standing = match apply::stand(&root, step) {
-                Err(error) if step.begun => return Err(error),
-                standing => standing.unwrap_or(Standing::Todo),
-            };
-            is_any_done |= standing == Standing::Done;
-            if standing != Standing::Done {
-                rest.push(Step {
-                    begun: false,
-                    ..step.clone()
-                });
-            }
-        }
-        if is_any_done {
-            self.apply_to(backups, id, held, server, true)?;
-            // It could not be noted, and says so where it is written down.
-            if self.read_next_anew(id, held)?.is_some() || rest.is_empty() {
-                return Ok(());
-            }
-            // The record has a change of that name now.
-            next.change = ChangeId::new();
-            next.earlier = None;
-        }
-        next.steps = rest;
-        self.write_next(id, held, Some(&next))
-    }
-
-    /// Notes of what waits that it goes with the exchange `mark`, for whoever
-    /// holds the contents and was told that it may: before the first file is
-    /// moved. It is over once that exchange has come, and waits as before if
-    /// it has not, whenever the program ends. If it cannot be noted, nothing
-    /// may be exchanged.
-    pub(crate) fn go_with(&self, id: &str, mark: &str) -> Result<()> {
-        let held = self.held(id);
-        let Some(mut next) = self.read_next_anew(id, &held)? else {
-            return Ok(());
-        };
-        next.goes_with = Some(mark.to_string());
-        self.write_next(id, &held, Some(&next))
-    }
-
-    /// Removes what waited, if it went with an exchange that has come. Until
-    /// that is done, what says that it came has to stay: without it, what is
-    /// written down here would wait again.
-    pub(crate) fn end_gone(&self, id: &str) -> Result<()> {
-        let Some(file) = self.next_file(id) else {
-            return Ok(());
-        };
-        let held = self.held(id);
-        // Nobody writes down something else between the look and this.
-        let mut next = lock(&held.next);
-        let is_gone = match read_up_to(&file, MAX_NEXT) {
-            Ok(bytes) => {
-                let read = serde_json::from_slice::<Next>(&bytes).ok();
-                let mark = read.and_then(|read| read.goes_with);
-                let came = mark.map(|mark| has_come(&self.state, id, &mark));
-                came.transpose()?.flatten() == Some(true)
-            }
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => {
-                false
-            }
-            Err(error) => return Err(failed(&file, error)),
-        };
-        if !is_gone {
-            return Ok(());
-        }
-        std::fs::remove_file(&file).map_err(|error| failed(&file, error))?;
-        *next = Some(None);
-        drop(next);
+    /// Has what waits read anew: the folder was exchanged, or was to be, and
+    /// what waited may have gone with it.
+    pub(crate) fn look_anew(&self, id: &str) {
+        *lock(&self.held(id).next) = None;
         self.tell();
-        Ok(())
     }
 
     /// Has `bin` take what is taken out, in place of the Recycle Bin.
@@ -849,8 +811,7 @@ impl Contents {
         // A look is a time to try again to note what is done.
         self.note_if_free(id, &held);
         let next = self.read_next(id, &held);
-        let steps = next.filter(|next| next.noting.is_none());
-        let steps = steps.map(|next| next.steps);
+        let steps = next.and_then(|next| next.waits()).map(|next| next.steps);
         let steps = steps.iter().flatten();
         steps
             .filter_map(|step| Some((key(&step.was.as_ref()?.path), step.waiting())))
@@ -861,7 +822,7 @@ impl Contents {
     pub(super) fn waiting_steps(&self, id: &str) -> Vec<Step> {
         let held = self.held(id);
         let next = self.read_next(id, &held);
-        let next = next.filter(|next| next.noting.is_none());
+        let next = next.and_then(|next| next.waits());
         next.map_or_else(Vec::new, |next| next.steps)
     }
 
@@ -869,8 +830,8 @@ impl Contents {
     pub(crate) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
         let held = self.held(id);
         let next = self.read_next(id, &held);
-        let steps = next.filter(|next| next.noting.is_none());
-        let steps = steps.map(|next| next.steps).into_iter().flatten();
+        let steps = next.and_then(|next| next.waits()).map(|next| next.steps);
+        let steps = steps.into_iter().flatten();
         steps
             .filter(|step| step.kind == kind)
             .filter_map(|step| step.then?.known?.project)
@@ -888,7 +849,7 @@ impl Contents {
     ) -> Option<String> {
         let held = self.held(id);
         let next = self.read_next(id, &held);
-        let steps = next.filter(|next| next.noting.is_none())?.steps;
+        let steps = next.and_then(|next| next.waits())?.steps;
         let found = steps.into_iter().find(|step| {
             // Not one that is only turned off or on.
             let Some(then) = step.then.as_ref().filter(|_| !step.is_renamed()) else {
@@ -1276,7 +1237,7 @@ impl Contents {
             steps: Vec::new(),
             earlier: None,
             noting: None,
-            goes_with: None,
+            rest: None,
             later: Map::new(),
         });
         // As it waited, for when this change is taken back.
@@ -1405,10 +1366,7 @@ impl Contents {
     /// What waits, as it was read last. For whoever only shows it: what
     /// cannot be read now is nothing.
     fn read_next(&self, id: &str, held: &Held) -> Option<Next> {
-        if let Some(read) = &*lock(&held.next)
-            // What goes with an exchange is over at some moment of that.
-            && read.as_ref().is_none_or(|next| next.goes_with.is_none())
-        {
+        if let Some(read) = &*lock(&held.next) {
             return read.clone();
         }
         self.read_next_anew(id, held).ok().flatten()
@@ -1417,14 +1375,31 @@ impl Contents {
     /// What waits, as it is written down. What is no such list, of this
     /// version of the app, is moved aside, so that it keeps no server from
     /// starting, and is nothing. A file that cannot be read just now is an
-    /// error: it is there, and says what nobody may guess. What went with an
-    /// exchange that has come is nothing, see [`Self::go_with`].
+    /// error: it is there, and says what nobody may guess. What is aside for an
+    /// exchange waits still until that is over, see [`open_list`].
     fn read_next_anew(&self, id: &str, held: &Held) -> Result<Option<Next>> {
         let Some(file) = self.next_file(id) else {
             return Ok(None);
         };
         let mut known = lock(&held.next);
-        let read = match read_up_to(&file, MAX_NEXT) {
+        let mut read = read_up_to(&file, MAX_NEXT);
+        let is_gone = |read: &std::io::Result<Vec<u8>>| matches!(read, Err(error) if error.kind() == ErrorKind::NotFound);
+        if is_gone(&read)
+            && let Some(aside) = open_list(&self.state, id)?
+        {
+            // Not kept: it is over at some moment of the exchange.
+            *known = None;
+            match read_up_to(&aside, MAX_NEXT) {
+                Ok(bytes) => return Ok(serde_json::from_slice(&bytes).ok()),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(failed(&aside, error)),
+            }
+        }
+        // It can have come back between the two looks.
+        if is_gone(&read) {
+            read = read_up_to(&file, MAX_NEXT);
+        }
+        let read = match read {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 *known = Some(None);
@@ -1434,9 +1409,11 @@ impl Contents {
             Err(error) => return Err(failed(&file, error)),
         };
         let next: Option<Next> = read.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let mut next = next.filter(|next| {
+        let next = next.filter(|next| {
             let earlier = next.earlier.iter().flat_map(|earlier| &earlier.steps);
-            next.schema == SCHEMA && next.steps.iter().chain(earlier).all(is_sound)
+            let rest = next.rest.iter().flat_map(|rest| &rest.steps);
+            let all = next.steps.iter().chain(earlier).chain(rest);
+            next.schema == SCHEMA && all.into_iter().all(is_sound)
         });
         if next.is_none() {
             tracing::warn!(
@@ -1447,16 +1424,7 @@ impl Contents {
             let _ = std::fs::remove_file(&aside);
             std::fs::rename(&file, aside).map_err(|error| failed(&file, error))?;
         }
-        // Kept with its mark: the exchange can begin right after this.
         *known = Some(next.clone());
-        if let Some(mark) = next.as_ref().and_then(|next| next.goes_with.as_ref()) {
-            match has_come(&self.state, id, mark)? {
-                Some(true) => next = None,
-                // It did not come: the note means nothing to who writes it anew.
-                Some(false) => next.iter_mut().for_each(|next| next.goes_with = None),
-                None => {}
-            }
-        }
         Ok(next)
     }
 
@@ -1466,6 +1434,10 @@ impl Contents {
             .next_file(id)
             .ok_or_else(|| Error::BadName(id.to_string()))?;
         let mut known = lock(&held.next);
+        // What is aside comes back, or goes, with the exchange it is aside for.
+        if matches!(open_list(&self.state, id), Ok(Some(_))) {
+            return Err(Error::RestoreUnfinished(id.to_string()));
+        }
         match next {
             Some(next) => {
                 let folder = file.parent().unwrap_or(&file);

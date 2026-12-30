@@ -9,7 +9,8 @@ use std::sync::Arc;
 use super::keep::{copy_checked, keep};
 use super::later::{self, There};
 use super::{
-    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at, turned,
+    Applied, ChangeId, Draft, Found, FoundIn, Left, Next, Noting, Rest, Standing, Step, Why, find,
+    key, kind_at, turned,
 };
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
@@ -79,7 +80,8 @@ impl Contents {
         let moves = next
             .ok()
             .flatten()
-            .is_some_and(|next| !next.steps.is_empty() && next.noting.is_none());
+            .and_then(|next| next.waits())
+            .is_some_and(|next| !next.steps.is_empty());
         if !moves || !self.backs_up(backups, id).await.unwrap_or(false) {
             return Ok(());
         }
@@ -105,16 +107,15 @@ impl Contents {
         backups: &Arc<Backups>,
         id: &str,
     ) -> Result<Applied> {
-        self.apply_or_give_up(backups, id, false).await
+        self.apply_as(backups, id, Way::Do).await
     }
 
-    /// Does what waits, or with `give_up` only brings to an end what was
-    /// begun: what the app did of it is noted, and the rest is given up.
-    pub(super) async fn apply_or_give_up(
+    /// Does what waits, or only brings to an end what was begun, by the `way`.
+    pub(super) async fn apply_as(
         self: &Arc<Self>,
         backups: &Arc<Backups>,
         id: &str,
-        give_up: bool,
+        way: Way,
     ) -> Result<Applied> {
         let held = self.held(id);
         let _changing = held.changing.lock().await;
@@ -124,8 +125,8 @@ impl Contents {
             return Err(Error::Changing(id.to_string()));
         }
         let (of, kept) = (id.to_string(), held.clone());
-        let next = self
-            .blocking(move |contents| contents.read_next_anew(&of, &kept))
+        let (next, noted) = self
+            .blocking(move |contents| contents.note_part(&of, &kept, way))
             .await?;
         let waits = next.as_ref().is_some_and(|next| !next.steps.is_empty());
         if !waits {
@@ -134,12 +135,12 @@ impl Contents {
                 .await?;
             // What was broken off is still taken back below.
             if !self.is_left_open(backups, id).await {
-                return Ok(Applied::default());
+                return Ok(noted);
             }
         }
         // Nothing new is moved for a change that is only to be noted or to
         // be given up: that needs no backup, and it is done as it is.
-        let moves = waits && !give_up && next.is_some_and(|next| next.noting.is_none());
+        let moves = waits && way == Way::Do && next.is_some_and(|next| next.noting.is_none());
         if moves {
             // Whether it is off is looked at first: a server that is on is
             // not backed up for what cannot be done.
@@ -162,11 +163,30 @@ impl Contents {
         let (contents, of, kept) = (self.clone(), id.to_string(), held.clone());
         let applied = backups
             .in_turn(id, move |backups| {
-                contents.apply_in_turn(backups, &of, &kept, give_up)
+                contents.apply_in_turn(backups, &of, &kept, way)
             })
             .await;
         self.tell();
-        applied
+        applied.map(|applied| Applied {
+            changed: applied.changed + noted.changed,
+            ..applied
+        })
+    }
+
+    /// What waits, once what is done of it is noted, if only a part was: the
+    /// rest has its turn at this very start. Where that cannot be noted it is
+    /// as it was, and the rest waits for the next one, unless it is given up.
+    fn note_part(&self, id: &str, held: &Arc<Held>, way: Way) -> Result<(Option<Next>, Applied)> {
+        let next = self.read_next_anew(id, held)?;
+        let Some(mut part) = next.clone().filter(|next| next.rest.is_some()) else {
+            return Ok((next, Applied::default()));
+        };
+        if way == Way::GiveUp {
+            part.rest = None;
+            self.write_next(id, held, Some(&part))?;
+        }
+        let noted = self.note_again(id, held, &part);
+        Ok((self.read_next_anew(id, held)?, noted))
     }
 
     /// A change is backed up for when it is done, now or before the next
@@ -212,7 +232,7 @@ impl Contents {
         backups: &Backups,
         id: &str,
         held: &Arc<Held>,
-        give_up: bool,
+        way: Way,
     ) -> Result<Applied> {
         // What is done already is noted wherever the server is by now.
         if let Some(next) = self.read_next_anew(id, held)?
@@ -236,7 +256,7 @@ impl Contents {
         })?;
         self.store.with_server(id, |server| {
             refuse_running(backups, server)?;
-            self.apply_to(backups, id, held, server, give_up)
+            self.apply_to(backups, id, held, server, way)
         })
     }
 
@@ -246,7 +266,7 @@ impl Contents {
         id: &str,
         held: &Arc<Held>,
         server: &Server,
-        give_up: bool,
+        way: Way,
     ) -> Result<Applied> {
         let Some(mut next) = self.read_next_anew(id, held)? else {
             return Ok(Applied::default());
@@ -288,7 +308,7 @@ impl Contents {
                 false => match stand(&root, step) {
                     Ok(standing) => standing,
                     // Nothing of what was not begun need be read to be given up.
-                    Err(_) if give_up && !step.begun => Standing::GivenUp,
+                    Err(_) if way != Way::Do && !step.begun => Standing::GivenUp,
                     Err(error) => return Err(error),
                 },
             });
@@ -300,7 +320,7 @@ impl Contents {
             if *standing != Standing::Todo {
                 continue;
             }
-            if give_up {
+            if way != Way::Do {
                 *standing = Standing::GivenUp;
                 continue;
             }
@@ -420,6 +440,9 @@ impl Contents {
             step.done = matches!(standing, Standing::Todo | Standing::Done);
             changed += usize::from(step.done);
         }
+        if way == Way::KeepRest {
+            return self.keep_rest(id, held, server, next, &ids);
+        }
         let left = next.steps.iter().zip(&standing);
         let left: Vec<Left> = left
             .filter_map(|(step, at)| match at {
@@ -464,6 +487,43 @@ impl Contents {
         })
     }
 
+    /// Notes the steps of `next` that are done, and has the others wait as if
+    /// they had not been begun. Both are written down at once first, so that an
+    /// end of the app or a record that cannot be written loses neither.
+    fn keep_rest(
+        &self,
+        id: &str,
+        held: &Arc<Held>,
+        server: &Server,
+        mut next: Next,
+        ids: &HashMap<String, String>,
+    ) -> Result<Applied> {
+        let (done, mut rest): (Vec<Step>, Vec<Step>) =
+            next.steps.drain(..).partition(|step| step.done);
+        rest.iter_mut().for_each(|step| step.begun = false);
+        if done.is_empty() {
+            next.steps = rest;
+            self.write_next(id, held, Some(&next))?;
+            return Ok(Applied::default());
+        }
+        let changed = done.len();
+        next.steps = done;
+        next.noting = Some(Noting::default());
+        next.rest = (!rest.is_empty()).then(|| Rest {
+            change: ChangeId::new(),
+            steps: rest,
+        });
+        self.write_next(id, held, Some(&next))?;
+        reached(Moment::ContentDone);
+        if let Err(error) = self.note_done(id, held, server, &next, Some(ids)) {
+            tracing::warn!(server = %id, kind = error.kind(), "a part of a change of contents is not noted yet");
+        }
+        Ok(Applied {
+            changed,
+            ..Applied::default()
+        })
+    }
+
     fn trash(&self, server: &Server, at: &str) -> Result<()> {
         let bin = lock(&self.bin).clone();
         match bin {
@@ -474,6 +534,17 @@ impl Contents {
             }
         }
     }
+}
+
+/// What becomes of what waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Way {
+    /// It is done.
+    Do,
+    /// What the app did of it is noted, and the rest is given up.
+    GiveUp,
+    /// What the app did of it is noted, and the rest waits on.
+    KeepRest,
 }
 
 /// Whether a step is about a place that the server has no more: of a kind it
@@ -503,7 +574,7 @@ fn is_elsewhere(server: &Server, world: Option<&str>, step: &Step) -> bool {
 
 /// How far a step is, by what is on the disk. What is as it should be was
 /// done by the app only if the step was to do when the change was begun.
-pub(super) fn stand(root: &Path, step: &Step) -> Result<Standing> {
+fn stand(root: &Path, step: &Step) -> Result<Standing> {
     use Found::{Is, Missing};
     let done = match step.begun {
         true => Standing::Done,

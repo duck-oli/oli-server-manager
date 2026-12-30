@@ -42,11 +42,19 @@ use crate::{Error, Result};
 /// The folder among the app's records in which it is written down what is being
 /// exchanged, for each server in a file of its id.
 const RECORDS: &str = "restoring";
+/// The folder among the app's records with what is noted of the contents of
+/// each server, and what waits for them.
+const CONTENT: &str = "content";
 const SCHEMA: u32 = 1;
 /// What a record says that moves something within the server folder. An app
 /// from before there were such moves does not read it, and so leaves the
 /// folder alone: it would take back all but them.
 const SCHEMA_MOVES: u32 = 2;
+/// What a record says that moves aside what waits for the contents of the
+/// server, too, until it says that the folder is whole. An app from before
+/// there was that does not read it, and so leaves the folder alone and the
+/// server off: it would take back all but that.
+const SCHEMA_LIST: u32 = 3;
 /// More than a record of any server folder takes.
 const MAX_RECORD: u64 = 64 * 1024 * 1024;
 /// The largest `server.properties` that is read, as where the settings are.
@@ -169,6 +177,8 @@ pub struct Begun<'a> {
     check: Option<Box<dyn Fn() -> Result<()> + 'a>>,
     /// Asked before anything is written down, see [`Begun::unless`].
     last_look: Option<Box<dyn Fn() -> Result<()> + 'a>>,
+    /// See [`Begun::with_list`].
+    with_list: bool,
 }
 
 impl<'a> Swap<'a> {
@@ -221,6 +231,7 @@ impl<'a> Swap<'a> {
             mark,
             check: None,
             last_look: None,
+            with_list: false,
         })
     }
 
@@ -286,6 +297,7 @@ impl<'a> Swap<'a> {
                 let _kept = may_move()?;
                 let purpose = record.purpose;
                 let mut kept = take_back(root, &file, &mut record, limit, on_step)?;
+                list_back(self.state, id, &record, limit)?;
                 conclude(self.state, id, &record, Outcome::TakenBack)?;
                 kept.extend(finish(root, &file, record, limit)?);
                 Ok((Recovered::TakenBack(purpose), kept))
@@ -314,6 +326,14 @@ impl<'a> Begun<'a> {
     /// back, whoever asks for it to stop.
     pub(crate) fn unless(mut self, last_look: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
         self.last_look = Some(Box::new(last_look));
+        self
+    }
+
+    /// Has what waits for the contents of the server, if anything does, go with
+    /// what it was asked of: it is moved aside first, is back last if all is
+    /// taken back, and is removed once all has come.
+    pub(crate) fn with_list(mut self) -> Begun<'a> {
+        self.with_list = true;
         self
     }
 
@@ -390,12 +410,16 @@ impl<'a> Begun<'a> {
             // Without a name for its record nothing is exchanged.
             let file = record_file(state, id);
             let file = file.ok_or_else(|| Error::BadName(id.to_string()))?;
-            let moves = units.iter().any(|unit| unit.from_root.is_some());
+            let list = match self.with_list {
+                true => is_there(&list_file(state, id)?)?,
+                false => false,
+            };
             let mut record = Record {
-                schema: if moves { SCHEMA_MOVES } else { SCHEMA },
+                schema: schema_of(&units, list),
                 id: mark,
                 purpose: self.purpose,
                 done: false,
+                list,
                 made: missing_for(root, &units)?,
                 units,
                 files,
@@ -446,7 +470,8 @@ impl<'a> Begun<'a> {
         reached(Moment::Recorded);
 
         on_step(SwapStep::Swapping);
-        let exchanged = exchange(root, &record, limit, may_go, on_step)
+        let exchanged = list_aside(state, id, &record, limit)
+            .and_then(|()| exchange(root, &record, limit, may_go, on_step))
             .and_then(|()| self.check.as_ref().map_or(Ok(()), |check| check()));
         let Err(error) = exchanged else {
             on_step(SwapStep::Tidying);
@@ -462,6 +487,7 @@ impl<'a> Begun<'a> {
                 tracing::warn!(server = %id, "something was kept beside what was taken back at once");
             }
             on_step(SwapStep::Tidying);
+            list_back(state, id, &record, limit)?;
             conclude(state, id, &record, Outcome::TakenBack)?;
             finish(root, &file, record, limit).map(drop)
         });
@@ -678,23 +704,6 @@ pub(crate) fn concluded(state: &Path, id: &str) -> Result<Option<(String, Outcom
     Ok(Some((mark.to_string(), outcome)))
 }
 
-/// Whether the exchange `mark` came, as far as that is decided: `None` while
-/// the folder of the server is between the two. Not of a change of contents,
-/// of which nothing says so. It holds until [`forget_outcome`], and until the
-/// next exchange of the server is begun: whoever goes by it sees to what it
-/// has to do before either.
-pub(crate) fn has_come(state: &Path, id: &str, mark: &str) -> Result<Option<bool>> {
-    if is_open(state, id) {
-        return Ok(None);
-    }
-    match concluded(state, id) {
-        Ok(said) => Ok(Some(said == Some((mark.to_string(), Outcome::Came)))),
-        // Nobody will ever read what it says.
-        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::InvalidData => Ok(Some(false)),
-        Err(error) => Err(error),
-    }
-}
-
 /// Whether this is in the place of the mark of an exchange that nobody could
 /// read the record of: it may be any.
 pub(crate) fn is_unknown(mark: &str) -> bool {
@@ -847,6 +856,11 @@ struct Record {
     /// The folder is whole, with what came or as it was, and all there is left
     /// to do is to remove `.mcsm-restore`.
     done: bool,
+    /// What waited for the contents of the server is moved aside too, see
+    /// [`list_aside`]. Not where that is: its name follows from the server and
+    /// from which exchange this is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    list: bool,
     /// The folders that were missing for what is moved within the server
     /// folder, and were made for it, one before those in it. They go again,
     /// if nothing else is in them, when that is taken back.
@@ -1011,7 +1025,12 @@ impl Record {
     fn unsound(&self) -> Option<&str> {
         let is_place = |path: &str| path.split('/').all(is_stored_name);
         let is_ours = |path: &String| is_place(path) && !is_own(path);
-        if ![SCHEMA, SCHEMA_MOVES].contains(&self.schema) || Uuid::parse_str(&self.id).is_err() {
+        let is_known = match self.schema {
+            SCHEMA | SCHEMA_MOVES => !self.list,
+            SCHEMA_LIST => self.list && is_mark(&self.id),
+            _ => false,
+        };
+        if !is_known || Uuid::parse_str(&self.id).is_err() {
             return Some(&self.id);
         }
         for unit in &self.units {
@@ -1151,6 +1170,128 @@ pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
         // Nothing is done in a folder that cannot be looked at, and whoever tries
         // is told why. Only a record says that an exchange is unfinished in it.
         Err(_) => !matches!(read_record(&file, id), Ok(None)),
+    }
+}
+
+/// What the record of an exchange says of itself that moves these units, and
+/// what waits for the contents if there is a `list`.
+fn schema_of(units: &[Unit], list: bool) -> u32 {
+    let moves = units.iter().any(|unit| unit.from_root.is_some());
+    match (list, moves) {
+        (true, _) => SCHEMA_LIST,
+        (false, true) => SCHEMA_MOVES,
+        (false, false) => SCHEMA,
+    }
+}
+
+/// How the name of what waited for the contents of a server ends while it is
+/// moved aside.
+const ASIDE: &str = ".aside";
+
+/// Whether this is the mark of an exchange as it is made, and so a part of the
+/// name of a file.
+fn is_mark(mark: &str) -> bool {
+    Uuid::parse_str(mark).is_ok_and(|id| id.to_string() == mark)
+}
+
+/// Where it is written down what waits for the contents of the server `id`.
+fn list_file(state: &Path, id: &str) -> Result<PathBuf> {
+    let name = format!("{id}.next.json");
+    let file = is_file_name(&name).then(|| state.join(CONTENT).join(name));
+    file.ok_or_else(|| Error::BadName(id.to_string()))
+}
+
+/// Where that is while the exchange `mark` is open, beside its place.
+fn aside_file(state: &Path, id: &str, mark: &str) -> Result<PathBuf> {
+    let name = format!("{id}.{mark}{ASIDE}");
+    let file = (is_mark(mark) && is_file_name(&name)).then(|| state.join(CONTENT).join(name));
+    file.ok_or_else(|| Error::BadName(id.to_string()))
+}
+
+/// Moves what waits for the contents aside, if the record says so: nothing finds
+/// it from then on but [`open_list`].
+fn list_aside(state: &Path, id: &str, record: &Record, limit: Duration) -> Result<()> {
+    if record.list {
+        let aside = aside_file(state, id, &record.id)?;
+        list_moved(&list_file(state, id)?, &aside, limit)?;
+        reached(Moment::ListAside);
+    }
+    Ok(())
+}
+
+/// Puts it back, if it is aside: after all else is back, and before the record
+/// says so.
+fn list_back(state: &Path, id: &str, record: &Record, limit: Duration) -> Result<()> {
+    if !record.list {
+        return Ok(());
+    }
+    let (aside, file) = (aside_file(state, id, &record.id)?, list_file(state, id)?);
+    if !is_there(&aside)? {
+        return Ok(());
+    }
+    // Nothing of the app writes one while the record is open. What is there all the
+    // same is set aside as a list that cannot be read is.
+    if is_there(&file)? {
+        tracing::warn!(server = %id, "something is where what was aside goes back to");
+        let unread = file.with_extension("unread");
+        let _ = std::fs::remove_file(&unread);
+        patiently(limit, || move_new(&full(&file)?, &full(&unread)?))?;
+    }
+    list_moved(&aside, &file, limit)?;
+    reached(Moment::ListBack);
+    Ok(())
+}
+
+/// Renames it, and has the new name on the disk when this returns: what is moved
+/// or written next can be on another drive, which knows nothing of the order.
+fn list_moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
+    let open = || {
+        let file = OpenOptions::new().read(true).write(true).open(from);
+        file.map_err(|error| failed(from, error))
+    };
+    let (from_, to_) = (full(from)?, full(to)?);
+    let file = patiently(limit, || {
+        let file = open()?;
+        move_new(&from_, &to_).map(|()| file)
+    })?;
+    file.sync_all().map_err(|error| failed(to, error))
+}
+
+/// As `move_new` takes it.
+fn full(path: &Path) -> Result<PathBuf> {
+    long_path(path).map_err(|error| failed(path, error))
+}
+
+/// Where what waits for the contents of the server `id` may be found while it is
+/// aside: only as long as the exchange that moved it is open.
+pub(crate) fn open_list(state: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let Some(file) = record_file(state, id) else {
+        return Ok(None);
+    };
+    match read_record(&file, id)? {
+        Some(record) if record.list && !record.done => aside_file(state, id, &record.id).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Removes each list that lies aside and whose exchange is over: that has come,
+/// or was given up, and nobody was to be asked about the list again. Not one of
+/// a server whose record is open or cannot be read. What cannot be removed now
+/// says nothing to anyone, and goes the next time.
+pub(crate) fn forget_lists(state: &Path) {
+    let entries = std::fs::read_dir(state.join(CONTENT));
+    for entry in entries.into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let of = name.to_str().and_then(|name| name.strip_suffix(ASIDE));
+        let Some((id, mark)) = of.and_then(|of| of.rsplit_once('.')) else {
+            continue;
+        };
+        if is_mark(mark)
+            && !is_open(state, id)
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(server = %id, kind = %error.kind(), "what waited is not removed yet");
+        }
     }
 }
 
@@ -2006,8 +2147,15 @@ fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Resu
         settle(root)?;
         reached(Moment::Unmarked);
         record.done = true;
+        // Nothing is left to do that an app from before could not.
+        let had_list = std::mem::take(&mut record.list);
+        record.schema = schema_of(&record.units, false);
         write_record(file, &record)?;
         reached(Moment::Marked);
+        if had_list && let Some(state) = file.parent().and_then(Path::parent) {
+            forget_lists(state);
+            reached(Moment::ListGone);
+        }
     }
     let (kept, tidied) = keep_changed(root, file, &mut record, limit);
     let cleared = tidied.and_then(|()| clear(root, Some(&record), limit));
@@ -2412,6 +2560,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Core,
             done: true,
+            list: false,
             made: Vec::new(),
             units: Vec::new(),
             files: Vec::new(),
@@ -2585,6 +2734,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Core,
             done,
+            list: false,
             made: Vec::new(),
             units: Vec::new(),
             files: Vec::new(),
@@ -3271,6 +3421,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Restore,
             done: false,
+            list: false,
             made: Vec::new(),
             units: vec![Unit::new(at, true, None)],
             files: vec![Rewritten {
@@ -3388,6 +3539,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             purpose: Purpose::Restore,
             done: true,
+            list: false,
             made: Vec::new(),
             units: Vec::new(),
             files: Vec::new(),
@@ -3828,7 +3980,6 @@ mod tests {
         let before = place.holds();
         let swap = place.swap();
         let begun = swap.new_folder(Purpose::Pack).unwrap();
-        let mark = begun.mark().to_string();
         std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
         let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
         let looks = std::cell::Cell::new(0);
@@ -3844,7 +3995,7 @@ mod tests {
         assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
         assert_eq!((looks.get(), steps.get()), (1, 0));
         assert_eq!(place.holds(), before);
-        assert_eq!(has_come(&place.state, "a", &mark).unwrap(), Some(false));
+        assert_eq!(concluded(&place.state, "a").unwrap(), None);
     }
 
     #[test]
@@ -3974,5 +4125,166 @@ mod tests {
         assert!(!places.add("Mods"));
         assert!(!places.add("mods/7/file-7.jar/within"));
         assert!(places.add("mods/7/file-7.jar.txt"));
+    }
+
+    /// Something waits for the contents of the server.
+    fn waiting(place: &Place) -> PathBuf {
+        let content = place.state.join(CONTENT);
+        std::fs::create_dir_all(&content).unwrap();
+        std::fs::write(content.join("a.next.json"), "what waits").unwrap();
+        content
+    }
+
+    /// One that goes with what waits, and ends once all has come.
+    fn with_list_ended(place: &Place) -> serde_json::Value {
+        let begun = place.swap().new_folder(Purpose::Pack).unwrap().with_list();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
+        let ending = begun.checking(|| resume_unwind(Box::new(())));
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            ending.run(units, Vec::new(), &free, &|_| {})
+        }));
+        assert!(ended.is_err());
+        let record = std::fs::read(place.state.join(RECORDS).join("a.json")).unwrap();
+        serde_json::from_slice(&record).unwrap()
+    }
+
+    #[test]
+    fn what_waits_is_aside_while_an_exchange_is_open_and_then_back() {
+        let place = Place::new();
+        let (before, content) = (place.holds(), waiting(&place));
+        let record = with_list_ended(&place);
+        // An app from before there was that takes no such record.
+        assert_eq!(record["schema"], 3);
+        assert_eq!(record["list"], true);
+        // Where the list is it does not say.
+        let mark = record["id"].as_str().unwrap();
+        let text = record.to_string();
+        assert!(
+            !text.contains("next.json") && !text.contains(ASIDE),
+            "{text}"
+        );
+        let aside = format!("a.{mark}{ASIDE}");
+        assert_eq!(names_of(&content), [aside.clone()]);
+        assert_eq!(
+            open_list(&place.state, "a").unwrap(),
+            Some(content.join(&aside))
+        );
+        // It stays while that is open.
+        forget_lists(&place.state);
+        assert_eq!(names_of(&content), [aside]);
+
+        place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(place.holds(), before);
+        assert_eq!(names_of(&content), ["a.next.json"]);
+        let list = std::fs::read_to_string(content.join("a.next.json")).unwrap();
+        assert_eq!(list, "what waits");
+        assert_eq!(open_list(&place.state, "a").unwrap(), None);
+    }
+
+    #[test]
+    fn what_waits_goes_with_an_exchange_that_comes() {
+        for held in [false, true] {
+            let place = Place::new();
+            let content = waiting(&place);
+            let begun = place.swap().new_folder(Purpose::Pack).unwrap().with_list();
+            std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+            let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
+            let open = Cell::new(None);
+            let check = || {
+                if held {
+                    let aside = content.join(&names_of(&content)[0]);
+                    let mut options = OpenOptions::new();
+                    open.set(Some(options.read(true).share_mode(1).open(aside).unwrap()));
+                }
+                Ok(())
+            };
+            let begun = begun.checking(check);
+            begun.run(units, Vec::new(), &free, &|_| {}).unwrap();
+            assert!(place.holds().contains(&pair("a.txt", "a new")));
+            // One that cannot be removed yet says nothing any more.
+            assert_eq!(names_of(&content).len(), usize::from(held));
+            assert!(!content.join("a.next.json").exists());
+            assert_eq!(open_list(&place.state, "a").unwrap(), None);
+            drop(open.take());
+            forget_lists(&place.state);
+            assert_eq!(names_of(&content), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_record_says_that_a_list_is_moved_only_if_one_waits() {
+        let place = Place::new();
+        let record = with_list_ended(&place);
+        assert_eq!(record["schema"], 1);
+        assert!(record.get("list").is_none(), "{record}");
+        place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+    }
+
+    #[test]
+    fn a_record_that_is_done_can_be_read_by_an_app_from_before() {
+        let place = Place::new();
+        waiting(&place);
+        let mut record = with_list_ended(&place);
+        let file = place.state.join(RECORDS).join("a.json");
+        // Something of the exchange cannot be removed: the record stays.
+        let stays = std::fs::File::options();
+        let old = place.root.join(RESTORE_DIR).join(OLD).join("a.txt");
+        let open = stays.clone().read(true).share_mode(1).open(old).unwrap();
+        let read = Record::of(record.to_string().as_bytes()).unwrap();
+        finish(&place.root, &file, read, Duration::ZERO).unwrap();
+        record = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            (&record["schema"], &record["done"]),
+            (&1.into(), &true.into())
+        );
+        assert!(record.get("list").is_none(), "{record}");
+        drop(open);
+    }
+
+    #[test]
+    fn a_list_whose_exchange_nobody_knows_is_removed_and_nothing_else() {
+        let place = Place::new();
+        let content = waiting(&place);
+        let mark = Uuid::new_v4();
+        let gone = [format!("a.{mark}{ASIDE}"), format!("b.c.{mark}{ASIDE}")];
+        let stays = [
+            "a.aside".to_string(),
+            format!("a.{}{ASIDE}", mark.simple()),
+            format!("a.{mark}.json"),
+        ];
+        for name in gone.iter().chain(&stays) {
+            std::fs::write(content.join(name), "").unwrap();
+        }
+        // Nobody can read the record of this one.
+        let unread = format!("d.{mark}{ASIDE}");
+        std::fs::write(content.join(&unread), "").unwrap();
+        std::fs::create_dir_all(place.state.join(RECORDS)).unwrap();
+        std::fs::write(place.state.join(RECORDS).join("d.json"), "?").unwrap();
+        forget_lists(&place.state);
+        let mut left: Vec<String> = stays.into_iter().chain([unread]).collect();
+        left.push("a.next.json".to_string());
+        left.sort();
+        assert_eq!(names_of(&content), left);
+    }
+
+    #[test]
+    fn a_record_with_a_list_and_a_mark_that_is_no_name_is_not_read() {
+        let place = Place::new();
+        waiting(&place);
+        let mut record = with_list_ended(&place);
+        assert!(Record::of(record.to_string().as_bytes()).is_some());
+        let mark = record["id"].as_str().unwrap().to_string();
+        for bad in [
+            format!("urn:uuid:{mark}"),
+            mark.to_uppercase(),
+            "../a".into(),
+        ] {
+            record["id"] = bad.into();
+            assert!(Record::of(record.to_string().as_bytes()).is_none());
+        }
+        record["id"] = mark.into();
+        record["schema"] = 2.into();
+        assert!(Record::of(record.to_string().as_bytes()).is_none());
     }
 }

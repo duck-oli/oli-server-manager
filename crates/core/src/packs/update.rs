@@ -1473,7 +1473,6 @@ fn exchanged(
         };
         note_pack_pending(state, server, pending)?;
         reached(Moment::Unrecorded);
-        this.ctx.contents.go_with(id, begun.mark())?;
         Ok((units, stays, files, laid.came, laid.changed))
     };
     let (units, stays, files, came, changed) = match prepared() {
@@ -1504,9 +1503,12 @@ fn exchanged(
         }
         Ok(())
     };
-    let begun = begun.checking(check).unless(|| job.last_look());
-    begun.run(units, files, &may_go, &on_step)?;
-    Ok(changed)
+    // What waits of the old pack goes with it.
+    let begun = begun.checking(check).with_list();
+    let begun = begun.unless(|| job.last_look());
+    let done = begun.run(units, files, &may_go, &on_step);
+    this.ctx.contents.look_anew(id);
+    done.map(|()| changed)
 }
 
 /// What is put together for the exchange of a pack.

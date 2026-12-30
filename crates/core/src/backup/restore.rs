@@ -225,9 +225,6 @@ pub(crate) fn restore(
                 None => {}
             }
             reached(Moment::Unrecorded);
-            if of_pack {
-                contents.go_with(id, begun.mark())?;
-            }
             Ok((units, files, held))
         });
         let (units, files, held) = match prepared {
@@ -244,8 +241,16 @@ pub(crate) fn restore(
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
         };
+        // What waits of the pack goes with it.
+        let begun = match of_pack {
+            true => begun.with_list(),
+            false => begun,
+        };
         let begun = begun.unless(|| job.last_look());
         let done = begun.run(units, files, &may_go, &on_step);
+        if of_pack {
+            contents.look_anew(id);
+        }
         if done.is_ok() && asked.what == What::Whole {
             this.supervisor.forget_record(id);
         }
@@ -286,6 +291,8 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
     }
     ids.sort();
     ids.dedup();
+    // Of an exchange that is over, whoever ended it.
+    crate::exchange::forget_lists(&this.ctx.paths.state);
     let mut told = Vec::new();
     for id in ids {
         // The folder of one that is not listed any more is not known.
