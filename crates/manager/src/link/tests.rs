@@ -1647,11 +1647,15 @@ fn the_released_launcher_still_asks_when_the_file_is_settled() {
     assert!(within.sent < Duration::from_secs(30));
 }
 
-/// They wait from when the file was first asked for, whoever asks since then, and each
-/// is refused meanwhile. That a launcher waits longer for an answer than one is held in
-/// earnest is what `the_released_launcher_still_asks_when_the_file_is_settled` is about.
-#[test]
-fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
+/// How long a launcher waits for an answer: half a minute, where one request is held for
+/// 25 seconds.
+fn launcher_waits() -> Duration {
+    super::HOLD * 30 / 25
+}
+
+/// Two friends ask in turn for the list of a server whose old pack has a file that never
+/// comes, and a third after them. Says what came later than it has to, if anything.
+fn asks_until_the_file_is_given_up() -> Vec<String> {
     let (world, modrinth) = with_an_old_pack(|file| file.set_delay(100 * LONG));
     // Then nobody asks for the file ahead: it is asked for with the first friend.
     let since = SystemTime::now();
@@ -1668,17 +1672,20 @@ fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
         archive.is_some_and(|archive| archive.awaited)
     };
     let ask = |friend: &Friend| {
+        let asked = Instant::now();
         let answer = world.block(async { timeout(LONG, friend.pack("lab")).await });
-        answer.expect("it is neither given nor refused")
+        let answer = answer.expect("it is neither given nor refused");
+        (answer, asked.elapsed())
     };
 
+    let mut late = Vec::new();
     let began = Instant::now();
-    let (mut refused, mut within) = (0, 0);
+    let (mut refused, mut within) = (Vec::new(), 0);
     let pack = loop {
         let was_asked_for = fetched(&world, &modrinth) == 1;
-        match ask(&friends[refused % 2]) {
-            Err(NetError::NotThere) => refused += 1,
-            pack => break pack.unwrap(),
+        match ask(&friends[refused.len() % 2]) {
+            (Err(NetError::NotThere), took) => refused.push(took),
+            (pack, _) => break pack.unwrap(),
         }
         // All of that request lies in the wait for the file, and it was held for its
         // whole time: on a slow PC there are fewer of them, never more.
@@ -1688,20 +1695,54 @@ fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
         }
         assert!(began.elapsed() < 3 * LONG, "it does not come");
     };
+    let waited = began.elapsed();
 
-    assert!(refused > 0, "each is answered in time");
-    assert!(began.elapsed() >= super::PACK_COMES, "it is waited for");
+    assert!(waited >= super::PACK_COMES, "it is waited for");
     assert_eq!((pack.left_out, is_settled(&world)), (1, false));
+    // Of each three refusals one after the other, the best.
+    let slow = refused
+        .windows(3)
+        .any(|three| three.iter().all(|took| *took >= launcher_waits()));
+    if refused.len() < 3 || slow {
+        late.push(format!("a launcher gave up: {refused:?}"));
+    }
+    if waited >= super::PACK_COMES + Duration::from_secs(4) {
+        late.push(format!("the list came after {waited:?}"));
+    }
+
     // And whoever comes after that does not wait at all, also a while after it: it would
     // be asked for again.
     world.backend.hold_lists(LONG);
     let later = world.join(4, &invite);
     let given = Instant::now();
+    let mut quickest = LONG;
     while given.elapsed() < super::HOLD {
-        assert!(ask(&later).is_ok());
+        let (pack, took) = ask(&later);
+        assert!(pack.is_ok());
         assert_eq!(fetched(&world, &modrinth), 1);
+        quickest = quickest.min(took);
         std::thread::sleep(Duration::from_millis(50));
     }
+    if quickest >= super::HOLD {
+        late.push(format!("the friend after them waited {quickest:?}"));
+    }
+    late
+}
+
+/// They wait from when the file was first asked for, whoever asks since then, and each
+/// is refused meanwhile before a launcher gives up.
+#[test]
+fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
+    // The best of three: a busy PC may be late in one.
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        let late = asks_until_the_file_is_given_up();
+        if late.is_empty() {
+            return;
+        }
+        all.push(late);
+    }
+    panic!("{all:#?}");
 }
 
 /// Also where the list itself takes long, and another is made at the same time: they are
