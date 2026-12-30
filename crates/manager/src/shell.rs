@@ -32,9 +32,10 @@ use mcsm_ui::{
 use crate::{
     address::CopyAddress,
     app::{
-        AppModel, Content, Instead, PackChange, Page, Question, ServerItem, WAITS, Wanted,
-        one_address,
+        AppModel, Content, EndAnswer, Instead, PackChange, Page, Question, ServerItem, WAITS,
+        Wanted, one_address,
     },
+    backend::Who,
     downloads,
     eula::{self, eula_dialog},
     pages::{
@@ -319,8 +320,9 @@ impl Shell {
         };
         // Whom the end of the app cuts off, as long as that is asked.
         let ends = matches!(question, Question::CancelDownloads | Question::Friends(_));
-        let friends = self.model.read(cx).backend().friends();
-        let friends = ends.then(|| follow_friends(friends, window, cx));
+        let backend = self.model.read(cx).backend().clone();
+        let cut_off = Rc::new(move || backend.cut_off_by_end());
+        let friends = ends.then(|| follow_friends(cut_off, window, cx));
         let model = self.model.read(cx);
         let names = |ids: &mut dyn Iterator<Item = &str>| {
             let names: Vec<_> = ids.map(|id| format!("'{}'", model.name_of(id))).collect();
@@ -491,6 +493,8 @@ impl Shell {
             // With a dialog of its own, whose number follows who comes and goes.
             Question::NewLink => {
                 let friends = model.backend().friends();
+                let one = |ix| Who::Unnamed(String::new(), ix);
+                let friends = Rc::new(move || (0..*friends.borrow()).map(one).collect());
                 return new_link_dialog(friends, answer, window, cx);
             }
             // With the dialog of its own, whose yes only a press gives.
@@ -505,11 +509,17 @@ impl Shell {
             }
         };
 
+        let mut lines: Vec<String> = lines;
+        if let Some(on) = model.end_stops_more(number) {
+            lines.push(format!("켜져 있는 서버 {on}개도 끕니다."));
+        }
         let on = friends.clone();
         let mut asking = dialog(title)
             .body(move |_, _| {
                 let cut = on.as_ref().map(|on| {
-                    reveal("question-cut-row", on.cut_off(), |cut, _, _| {
+                    let cut = on.cut_off();
+                    let cut = cut.map(|on| format!("{on}명의 접속이 끊깁니다."));
+                    reveal("question-cut-row", cut, |cut, _, _| {
                         line("question-cut", cut)
                     })
                     .gap(size::DIALOG_GAP)
@@ -534,18 +544,38 @@ impl Shell {
             });
         if let Some((label, style)) = yes {
             let (model, shell) = (self.model.clone(), cx.entity().downgrade());
-            let given = move |_: &mut Window, cx: &mut gpui_kit::App| {
+            let given = move |window: &mut Window, cx: &mut gpui_kit::App| {
                 let now = cx.background_executor().now();
-                // Nobody is cut off who was not told of.
-                if friends.as_ref().is_some_and(|on| on.have_just_come(now)) {
-                    let _ = shell.update(cx, |shell, _| {
-                        shell.asked = None;
-                        shell.asks_anew = true;
-                    });
-                    model.update(cx, |model, cx| model.ask_again(number, cx));
+                let Some(friends) = &friends else {
+                    answer(true, cx);
                     return true;
+                };
+                // Nobody is cut off and no server is stopped that was not told of, and
+                // none comes from here on.
+                let others = || friends.have_just_come(now);
+                let ends = model.update(cx, |model, cx| model.end_answered(number, others, cx));
+                match ends {
+                    EndAnswer::Ends => {
+                        answer(true, cx);
+                        if !model.read(cx).quitting() {
+                            model.read(cx).backend().take_starts(true);
+                        }
+                    }
+                    EndAnswer::AskedAgain => {
+                        let _ = shell.update(cx, |shell, _| {
+                            shell.asked = None;
+                            shell.asks_anew = true;
+                        });
+                    }
+                    EndAnswer::RunsOn => {
+                        let _ = shell.update(cx, |shell, _| shell.asked = None);
+                        let model = model.clone();
+                        // Once this press is over, as it may take the window.
+                        window.defer(cx, move |window, cx| {
+                            model.update(cx, |model, cx| model.close_requested(window, cx));
+                        });
+                    }
                 }
-                answer(true, cx);
                 true
             };
             // What was pressed for the one before is no answer to this one.

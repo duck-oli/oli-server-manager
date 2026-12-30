@@ -2,7 +2,8 @@
 //! who came by the one before. The link goes to the clipboard and nowhere else.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -16,10 +17,8 @@ use mcsm_ui::{
     tokens::{color, size},
 };
 
-use tokio::sync::watch;
-
 use super::{FriendsPage, text};
-use crate::shell::line;
+use crate::{backend::Who, shell::line};
 
 impl FriendsPage {
     /// Puts the link on the clipboard, and says how many servers it shows.
@@ -73,63 +72,67 @@ impl FriendsPage {
 /// How long a line has to be there to have been read.
 const READ: Duration = Duration::from_secs(1);
 
-/// How many friends are on, as a question that is open says it.
+/// How often it is looked who is on while a question says it.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// Who is on, by what is so whenever it is called.
+type On = Rc<dyn Fn() -> HashSet<Who>>;
+
+/// How many are cut off by the answer, as a question that is open says it.
 pub(crate) struct FriendsOn {
-    friends: watch::Receiver<usize>,
+    now: On,
     shown: Rc<Shown>,
     /// Ends with the question, which holds this.
     _watching: Task<()>,
 }
 
 struct Shown {
-    on: Cell<usize>,
-    /// When the first of them came, if that was while it is asked.
-    came: Cell<Option<Instant>>,
+    on: RefCell<HashSet<Who>>,
+    /// When each of them came, if that was while it is asked.
+    came: RefCell<HashMap<Who, Instant>>,
 }
 
 impl FriendsOn {
-    /// Whom the answer cuts off.
-    pub(crate) fn cut_off(&self) -> Option<String> {
-        friends_cut_off(self.shown.on.get())
+    /// How many the question says, if any.
+    pub(crate) fn cut_off(&self) -> Option<usize> {
+        Some(self.shown.on.borrow().len()).filter(|on| *on > 0)
     }
 
-    /// Whether friends are on and the question says so only since a moment ago, or
-    /// not yet.
+    /// Whether anyone is on whom the question does not count, or only since a moment
+    /// ago. An answer to it is none about them.
     pub(crate) fn have_just_come(&self, now: Instant) -> bool {
-        let came = self.shown.came.get();
-        let is_new = came.is_some_and(|came| now.saturating_duration_since(came) < READ);
-        *self.friends.borrow() > 0 && (self.shown.on.get() == 0 || is_new)
+        let (shown, came) = (self.shown.on.borrow(), self.shown.came.borrow());
+        let is_new = |who: &Who| {
+            let came = came.get(who);
+            came.is_some_and(|came| now.saturating_duration_since(*came) < READ)
+        };
+        let mut on = (self.now)().into_iter();
+        on.any(|who| is_new(&who) || !shown.contains(&who))
     }
-}
-
-fn friends_cut_off(on: usize) -> Option<String> {
-    (on > 0).then(|| format!("친구 {on}명의 접속이 끊깁니다."))
 }
 
 /// Follows who comes and goes while a question is open.
-pub(crate) fn follow_friends(
-    friends: watch::Receiver<usize>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Rc<FriendsOn> {
-    let mut coming = friends.clone();
+pub(crate) fn follow_friends(now: On, window: &mut Window, cx: &mut App) -> Rc<FriendsOn> {
     let shown = Rc::new(Shown {
-        on: Cell::new(*coming.borrow_and_update()),
-        came: Cell::new(None),
+        on: RefCell::new(now()),
+        came: RefCell::default(),
     });
-    let watched = Rc::downgrade(&shown);
+    let (watched, looks) = (Rc::downgrade(&shown), now.clone());
     let watching = window.spawn(cx, async move |cx| {
-        while coming.changed().await.is_ok() {
+        loop {
+            cx.background_executor().timer(LOOK).await;
             let Some(shown) = watched.upgrade() else {
                 break;
             };
-            let on = *coming.borrow_and_update();
+            let on = looks();
+            let before = shown.on.replace(on.clone());
+            if before == on {
+                continue;
+            }
             let refreshed = cx.update(|window, cx| {
-                let before = shown.on.replace(on);
-                if before == 0 || on == 0 {
-                    let now = cx.background_executor().now();
-                    shown.came.set((on > 0).then_some(now));
-                }
+                let now = cx.background_executor().now();
+                let new = on.difference(&before).map(|who| (who.clone(), now));
+                shown.came.borrow_mut().extend(new);
                 window.refresh();
             });
             if refreshed.is_err() {
@@ -138,7 +141,7 @@ pub(crate) fn follow_friends(
         }
     });
     Rc::new(FriendsOn {
-        friends,
+        now,
         shown,
         _watching: watching,
     })
@@ -147,7 +150,7 @@ pub(crate) fn follow_friends(
 /// Asks, with how many are on: whom a new link cuts off. The number follows who
 /// comes and goes while it is asked.
 pub(crate) fn new_link_dialog(
-    friends: watch::Receiver<usize>,
+    friends: On,
     answer: impl Fn(bool, &mut App) + Clone + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -157,6 +160,7 @@ pub(crate) fn new_link_dialog(
     dialog("초대 링크를 새로 만들까요?")
         .body(move |_, _| {
             let cut = friends.cut_off();
+            let cut = cut.map(|on| format!("친구 {on}명의 접속이 끊깁니다."));
             div()
                 .flex()
                 .flex_col()

@@ -2,23 +2,27 @@
 //! home, the servers, the button for a link, the downloads and the settings, and the
 //! page in front. What only the window holds is here: fields, places of lists, focus.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, WeakEntity, Window,
+    Subscription, Task, WeakEntity, Window,
     component::{WindowExt as _, dialog::DialogId},
     div,
     prelude::FluentBuilder as _,
 };
 use mcsm_link::Invite;
 use mcsm_ui::{
-    BtnStyle, InputState, Surface, WindowButtons, arriving, card, dialog,
+    BtnStyle, Guard, InputState, Surface, WindowButtons, arriving, card, dialog,
     fields::InputEvent,
     layer_open, reveal, text_input,
     title_bar::TitleActions,
-    title_bar_with_actions, toast, toast_room,
+    title_bar_with_actions, toast, toast_offers, toast_room,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -36,6 +40,15 @@ use crate::{
 
 const SET_ASIDE: &str = "서버 목록이 망가졌습니다. 초대 링크를 다시 눌러 주세요.";
 const NOT_A_LINK: &str = "초대 링크가 아닙니다";
+/// How often it is seen whether the question is over that a link from outside waits
+/// behind.
+pub(crate) const BEHIND: Duration = Duration::from_millis(100);
+
+/// Whether there is something in the window that nothing from outside may take away: a menu,
+/// or a notice by which something can be taken back.
+pub(crate) fn holds_back(window: &Window, cx: &App) -> bool {
+    layer_open(window, cx) || toast_offers(window, cx)
+}
 
 pub struct Shell {
     pub(crate) launcher: Entity<Launcher>,
@@ -49,6 +62,10 @@ pub struct Shell {
     pub(crate) server: Server,
     /// When the press began that is under way.
     pub(crate) press: Rc<Cell<Option<Instant>>>,
+    /// The window of a link from outside, while it is open.
+    adding: Option<Adding>,
+    /// Runs while a link from outside waits behind another question.
+    behind: Option<Task<()>>,
     _watching: Vec<Subscription>,
 }
 
@@ -91,6 +108,8 @@ impl Shell {
             home: Home::new(window, cx),
             server: Server::new(cx),
             press: Rc::default(),
+            adding: None,
+            behind: None,
             _watching: watching,
         }
     }
@@ -138,6 +157,7 @@ impl Shell {
             window.close_dialog_by_id(question, cx);
         }
         self.ask_anew(window, cx);
+        self.follow_link(window, cx);
         self.follow_downloads(window, cx);
         self.fill_settings(window, cx);
     }
@@ -174,8 +194,14 @@ impl Shell {
         }
     }
 
-    fn ask_to_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
+            // A link from outside comes again after this question.
+            let link = self.adding.take().map(|adding| adding.link);
+            if let Some(link) = link {
+                self.launcher
+                    .update(cx, |launcher, _| launcher.keep_link(link));
+            }
             window.close_all_dialogs(cx);
         }
         let launcher = self.launcher.clone();
@@ -204,22 +230,100 @@ impl Shell {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         let copied = copied.map(|text| text.trim().to_string());
         let copied = copied.filter(|text| Invite::read(text).is_some());
+        let (form, _) = self.open_link(copied.unwrap_or_default(), window, cx);
+        let input = form.read(cx).input.clone();
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            // What is typed or pasted takes its place.
+            input.select_all(window, cx);
+        });
+    }
+
+    /// Opens the window of [+] for a link from outside, or puts it into the one that is
+    /// open for another such link. Nothing else is done with it before the friend presses
+    /// [추가]: any web page can send one. It waits behind every other question, also
+    /// behind the window of [+] that the friend has opened, behind a menu and behind a
+    /// notice by which something can be taken back.
+    fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.behind = None;
+        if self.launcher.read(cx).link().is_none() {
+            return;
+        }
+        self.launcher
+            .update(cx, |launcher, _| launcher.link_is_seen());
+        if self.adding.is_none() && (window.has_active_dialog(cx) || holds_back(window, cx)) {
+            self.launcher
+                .update(cx, |launcher, _| launcher.link_waits());
+            self.behind = Some(cx.spawn_in(window, async move |shell, cx| {
+                cx.background_executor().timer(BEHIND).await;
+                let _ = shell.update_in(cx, |shell, window, cx| shell.follow_link(window, cx));
+            }));
+            return;
+        }
+        // It comes back here if it is still to be asked about.
+        if self
+            .launcher
+            .update(cx, |launcher, cx| launcher.look_again(cx))
+        {
+            return;
+        }
+        let link = self.launcher.update(cx, |launcher, _| launcher.take_link());
+        let Some(invite) = link else {
+            return;
+        };
+        let (form, guard) = match self.adding.take() {
+            // The very same again takes neither the focus nor the time.
+            Some(adding) if adding.link == invite => {
+                self.adding = Some(adding);
+                return;
+            }
+            Some(adding) => (adding.form, adding.guard),
+            None => self.open_link(String::new(), window, cx),
+        };
+        let link = invite.link();
+        form.update(cx, |form, cx| {
+            form.wrong = false;
+            form.input
+                .update(cx, |input, cx| input.set_value(link, window, cx));
+            cx.notify();
+        });
+        guard.renew(window, cx);
+        self.adding = Some(Adding {
+            form,
+            guard,
+            link: invite,
+        });
+    }
+
+    /// Opens the window for a link, with `text` in its field.
+    fn open_link(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<AddLink>, Guard) {
         let input = cx.new(|cx| {
             let input = InputState::new(window, cx).placeholder("초대 링크");
-            input.default_value(copied.unwrap_or_default())
+            input.default_value(text)
         });
         let form = cx.new(|cx| AddLink {
             _typed: cx.subscribe(&input, AddLink::typed),
             input: input.clone(),
             wrong: false,
         });
-        let (body, state, answered) = (form.clone(), input.clone(), form);
+        let guard = Guard::new(cx);
+        let (body, state, answered) = (form.clone(), input, form.clone());
+        let (cancelled, added) = (cx.entity().downgrade(), cx.entity().downgrade());
         let launcher = self.launcher.clone();
         dialog("링크로 추가")
             .body(move |_, _| body.clone())
-            .checked_action(
+            .on_cancel(move |_, cx| {
+                let _ = cancelled.update(cx, |shell, _| shell.adding = None);
+            })
+            .guarded_action(
                 move |cx| ("추가".into(), !state.read(cx).value().trim().is_empty()),
                 BtnStyle::Primary,
+                &guard,
                 move |window, cx| {
                     let typed = answered.read(cx).input.read(cx).value();
                     let Some(invite) = Invite::read(&typed) else {
@@ -231,16 +335,13 @@ impl Shell {
                         });
                         return false;
                     };
+                    let _ = added.update(cx, |shell, _| shell.adding = None);
                     launcher.update(cx, |launcher, cx| launcher.add(invite, cx));
                     true
                 },
             )
             .open(window, cx);
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            // What is typed or pasted takes its place.
-            input.select_all(window, cx);
-        });
+        (form, guard)
     }
 
     /// Notes when a press on `control` begins, for [`Shell::began`].
@@ -376,6 +477,14 @@ pub(crate) fn go_on_at(to: &FocusHandle, event: &ClickEvent, window: &mut Window
     if matches!(event, ClickEvent::Keyboard(_)) {
         to.focus(window, cx);
     }
+}
+
+/// The window of a link from outside.
+struct Adding {
+    form: Entity<AddLink>,
+    guard: Guard,
+    /// As it came, whatever stands in the field by now.
+    link: Invite,
 }
 
 /// The field of the window for a link, and what is wrong with what was given.

@@ -100,6 +100,7 @@ pub fn manager(host: u8, servers: Vec<Server>) -> Manager {
         host: [host; 32],
         reach: Reach::There { relayed: false },
         servers,
+        told_for: Some(player("oli_friend")),
         unsaved: false,
     }
 }
@@ -156,6 +157,17 @@ impl Backend for Managers {
         let slow = *self.slow.lock().unwrap();
         tokio::time::sleep(slow).await;
         Ok(*self.added.lock().unwrap())
+    }
+
+    async fn add_known(&self, invite: Invite) -> Result<Option<Added>> {
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
+        let is_there = |list: &Vec<Manager>| list.iter().any(|one| one.host == invite.host);
+        match is_there(&self.list.borrow()) {
+            true => {}
+            false => return Ok(None),
+        }
+        self.add(invite).await.map(Some)
     }
 
     async fn remove(&self, host: [u8; 32]) -> Result<()> {
@@ -220,6 +232,8 @@ pub struct Told {
     pub signs: VecDeque<Result<Player, Out>>,
     pub sessions: VecDeque<Out>,
     pub packs: VecDeque<NetError>,
+    /// Where the lists come from, if not from here.
+    pub manager: Option<Arc<mcsm_link::Friend>>,
     /// The number of the lists that come, where it is not that of [`pack`].
     pub list: Option<u64>,
     /// A fit goes on however it is stopped.
@@ -435,6 +449,9 @@ impl Hands for Fake {
     async fn pack(&self, id: &Id) -> Result<Pack, NetError> {
         let _asking = self.asking.clone();
         let _ = self.pass("pack", &id.server).await;
+        if let Some(manager) = self.told(|told| told.manager.clone()) {
+            return manager.pack(&id.server).await;
+        }
         match self.told(|told| (told.packs.pop_front(), told.list)) {
             (Some(error), _) => Err(error),
             (None, list) => Ok(Pack {

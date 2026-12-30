@@ -424,6 +424,13 @@ impl Meter {
         self.publish(&mut state);
     }
 
+    /// Who is there, `None` as long as nothing has told it.
+    pub(super) fn players_told(&self) -> Option<Players> {
+        let state = self.lock();
+        let of = &state.run.as_ref()?.attendance;
+        of.counted().map(|_| of.players())
+    }
+
     /// Who is there, as far as is known. Nobody of one that does not run.
     pub(super) fn players(&self) -> Players {
         let state = self.lock();

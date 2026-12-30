@@ -876,7 +876,7 @@ fn launcher_demo(variant: &str) -> DemoBackend {
                     .to_string();
             drop(demo.set_friends_defaults("lab", defaults));
         }
-        "launcher-friends" | "launcher-quit" => demo.set_friends(3),
+        "launcher-friends" | "launcher-quit" => demo.set_playing(3),
         "launcher-came" => demo.set_came(vec![WebFile {
             path: PathBuf::from(r"C:\Downloads\BossArena-3.2.jar"),
             name: "BossArena-3.2.jar".to_string(),

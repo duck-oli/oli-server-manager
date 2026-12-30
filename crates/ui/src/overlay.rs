@@ -58,14 +58,36 @@ enum Press {
     Mouse,
 }
 
-/// Notes in `press` how a press on `button` began, if it did so on the button
-/// and the dialog, which `came` then, had been there long enough to be seen.
-fn watch_press(
-    button: Btn,
-    press: Rc<Cell<Option<Press>>>,
-    seen: impl Fn(&App) -> bool + Clone + 'static,
-) -> impl IntoElement {
-    let seen_key = seen.clone();
+/// The press on an answer that has not been let go yet, and when it began.
+type Pressed = Rc<Cell<Option<(Press, Instant)>>>;
+
+/// Holds an answer back that agrees to something the user has not chosen, see
+/// [`Dialog::guarded_action`].
+#[derive(Clone)]
+pub struct Guard {
+    /// When what is agreed to came last. `None` while the user chose it.
+    since: Rc<Cell<Option<Instant>>>,
+    focus: FocusHandle,
+}
+
+impl Guard {
+    pub fn new(cx: &App) -> Self {
+        Self {
+            since: Rc::default(),
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// What is agreed to is another from here on, which the user has not chosen.
+    /// The focus goes to the answer.
+    pub fn renew(&self, window: &mut Window, cx: &mut App) {
+        self.since.set(Some(cx.background_executor().now()));
+        self.focus.focus(window, cx);
+    }
+}
+
+/// Notes in `press` how and when a press on `button` began, if it did so there.
+fn watch_press(button: Btn, press: Pressed) -> impl IntoElement {
     let (key, up, mouse, away) = (press.clone(), press.clone(), press.clone(), press);
     div()
         .flex()
@@ -80,13 +102,13 @@ fn watch_press(
                 None => key.set(None),
                 // A repeat is of a press that began before, wherever that was.
                 Some(_) if event.is_held => {}
-                Some(with) => key.set(seen_key(cx).then_some(Press::Key(with))),
+                Some(with) => key.set(Some((Press::Key(with), cx.background_executor().now()))),
             }
         })
         // After the button has answered to it.
         .on_key_up(move |_, _, _| up.set(None))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            mouse.set(seen(cx).then_some(Press::Mouse));
+            mouse.set(Some((Press::Mouse, cx.background_executor().now())));
         })
         .on_mouse_down_out(move |_, _, _| away.set(None))
         .child(button)
@@ -227,6 +249,8 @@ struct Action {
     handler: ActionHandler,
     /// Only a press of its own button, once the dialog had time to be seen.
     consent: bool,
+    /// For an answer of [`Dialog::guarded_action`].
+    guard: Option<Guard>,
     /// For an answer of [`Dialog::live_action`], whose `label` is not shown.
     state: Option<ActionState>,
     /// Since when all it agrees to is seen, where that comes after the dialog does.
@@ -236,15 +260,13 @@ struct Action {
 type Since = Rc<dyn Fn(&App) -> Option<Instant>>;
 
 impl Action {
-    /// Whether what it agrees to has been there long enough to be read, in a dialog that
-    /// `came` then.
-    fn is_read(&self, came: Instant, cx: &App) -> bool {
-        let since = match &self.since {
-            Some(since) => since(cx),
+    /// Since when all it agrees to can be read, in a dialog that `came` then. `None` while
+    /// it is not there whole.
+    fn read_since(&self, came: Instant, cx: &App) -> Option<Instant> {
+        match &self.since {
+            Some(since) => since(cx).map(|since| since.max(came)),
             None => Some(came),
-        };
-        let now = cx.background_executor().now();
-        since.is_some_and(|since| now.saturating_duration_since(since.max(came)) >= motion::ARM)
+        }
     }
 }
 
@@ -332,6 +354,7 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: false,
+            guard: None,
             state: None,
             since: None,
         });
@@ -363,6 +386,7 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: false,
+            guard: None,
             state: None,
             since: None,
         });
@@ -384,9 +408,28 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: false,
+            guard: None,
             state: Some(Rc::new(state)),
             since: None,
         });
+        self
+    }
+
+    /// A [`Dialog::checked_action`] that may come to agree to what the user has
+    /// not chosen. Once `guard` is renewed, it is given only by a press of its
+    /// own button that begins [`motion::ARM`] after that or later, as
+    /// [`Dialog::consent`] is, and Enter in a text field leads to the button.
+    pub fn guarded_action(
+        mut self,
+        state: impl Fn(&App) -> (SharedString, bool) + 'static,
+        style: BtnStyle,
+        guard: &Guard,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self = self.checked_action(state, style, handler);
+        if let Some(action) = self.actions.last_mut() {
+            action.guard = Some(guard.clone());
+        }
         self
     }
 
@@ -413,6 +456,7 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: true,
+            guard: None,
             state: None,
             since: None,
         });
@@ -433,6 +477,7 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: true,
+            guard: None,
             state: Some(Rc::new(state)),
             since: None,
         });
@@ -496,7 +541,7 @@ impl Dialog {
         };
         let came = cx.background_executor().now();
         // Of each answer, the press on it that has not been let go yet.
-        let presses: Vec<Rc<Cell<Option<Press>>>> = actions.iter().map(|_| Rc::default()).collect();
+        let presses: Vec<Pressed> = actions.iter().map(|_| Rc::default()).collect();
         let cancel_focus = (starts_on_cancel || actions.iter().any(|action| action.consent))
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
@@ -516,7 +561,7 @@ impl Dialog {
                 .iter()
                 .find(|action| action.style == BtnStyle::Primary && !action.consent)
                 .filter(|_| !starts_on_cancel)
-                .map(|action| (action.handler.clone(), action.state.clone()));
+                .cloned();
             let cancelled = {
                 let (on_cancel, close) = (on_cancel.clone(), close.clone());
                 move |window: &mut Window, cx: &mut App| {
@@ -555,41 +600,57 @@ impl Dialog {
                 .children(actions.iter().cloned().enumerate().map(|(ix, action)| {
                     let close = close.clone();
                     let press = presses[ix].clone();
+                    let action_guarded = action.guard.is_some();
                     let began = press.clone();
-                    let consent = action.consent;
+                    let (consent, guard) = (action.consent, action.guard.clone());
                     let read = action.clone();
-                    let is_read = move |cx: &App| read.is_read(came, cx);
-                    let tapped = is_read.clone();
                     let (label, usable) = match &action.state {
                         Some(state) => state(cx),
                         None => (action.label, true),
                     };
                     let answer = button(("dialog-action", ix), label, action.style)
                         .disabled(!usable)
+                        .when_some(guard.as_ref(), |this, guard| this.track_focus(&guard.focus))
                         .on_click(move |event, window, cx| {
                             let pressed = began.take();
-                            let own = match event {
-                                // GPUI makes a click of whichever of Enter and
-                                // Space comes up, also of one down from before.
-                                ClickEvent::Keyboard(up) => pressed == Some(Press::Key(up.button)),
-                                ClickEvent::Mouse(_) => {
-                                    pressed == Some(Press::Mouse) && event.click_count() == 1
+                            let is_own = |since: Instant| {
+                                let with = match event {
+                                    // GPUI makes a click of whichever of Enter and
+                                    // Space comes up, also of one down from before.
+                                    ClickEvent::Keyboard(up) => Press::Key(up.button),
+                                    ClickEvent::Mouse(_) if event.click_count() != 1 => {
+                                        return false;
+                                    }
+                                    ClickEvent::Mouse(_) => Press::Mouse,
+                                    // A tap begins where it ends.
+                                    _ => {
+                                        return cx.background_executor().now()
+                                            >= since + motion::ARM;
+                                    }
+                                };
+                                pressed.is_some_and(|(by, began)| {
+                                    by == with && began >= since + motion::ARM
+                                })
+                            };
+                            let own = match action.consent {
+                                true => read.read_since(came, cx).is_some_and(is_own),
+                                false => {
+                                    let since = guard.as_ref().and_then(|it| it.since.get());
+                                    since.is_none_or(is_own)
                                 }
-                                // A tap begins where it ends.
-                                _ => tapped(cx),
                             };
                             // What is dimmed by now is not given, also not by
                             // a press that began before it was.
                             let usable = action.state.as_ref().is_none_or(|state| state(cx).1);
-                            if (action.consent && !own) || !usable {
+                            if !own || !usable {
                                 return;
                             }
                             if (action.handler)(window, cx) {
                                 close(window, cx);
                             }
                         });
-                    if consent {
-                        watch_press(answer, press, is_read).into_any_element()
+                    if consent || action_guarded {
+                        watch_press(answer, press).into_any_element()
                     } else {
                         answer.into_any_element()
                     }
@@ -633,9 +694,15 @@ impl Dialog {
                 .text_color(color::TEXT)
                 // `false`: the dialog has closed itself, if it had to.
                 .on_ok(move |_, window, cx| {
-                    let answered = confirm.as_ref().is_some_and(|(handler, state)| {
-                        let usable = state.as_ref().is_none_or(|state| state(cx).1);
-                        usable && handler(window, cx)
+                    let answered = confirm.as_ref().is_some_and(|action| {
+                        let usable = action.state.as_ref().is_none_or(|state| state(cx).1);
+                        // It cannot be told here whether the key was down before.
+                        let guard = action.guard.as_ref();
+                        if let Some(guard) = guard.filter(|guard| guard.since.get().is_some()) {
+                            guard.focus.focus(window, cx);
+                            return false;
+                        }
+                        usable && (action.handler)(window, cx)
                     });
                     if answered {
                         close(window, cx);
@@ -1167,6 +1234,13 @@ pub fn toast_room(window: &Window, cx: &App) -> Option<Pixels> {
     let host = host.read(cx);
     host.toast.as_ref()?;
     Some(size::TOAST_ROOM + (host.height - size::TOAST_LINE).max(Pixels::ZERO))
+}
+
+/// Whether a notice with a button is shown, which would be lost with it.
+pub fn toast_offers(window: &Window, cx: &App) -> bool {
+    let host = Root::read(window, cx).plugin::<ToastHost>();
+    let toast = host.and_then(|host| host.read(cx).toast.as_ref());
+    toast.is_some_and(|toast| toast.action.is_some())
 }
 
 /// Takes the notice `id` away, if it is still the one that is shown.

@@ -528,6 +528,65 @@ fn a_menu_by_the_keyboard_brings_its_server_into_view(cx: &mut TestAppContext) {
     }
 }
 
+/// A link from outside waits: that of a manager which is there would lead elsewhere, and
+/// another would be asked about.
+#[gpui_kit::test]
+fn a_link_from_outside_leaves_an_open_menu_alone(cx: &mut TestAppContext) {
+    for number in [1, 5] {
+        let run = small(cx, "home");
+        open_at(&run, cx, "home-row", "lab");
+        let before = entries(&run, cx);
+        run.asked();
+        let mut answered = take(&run, cx, number);
+        assert_eq!(answered.try_recv(), Ok(Said::Done), "{number}");
+        run.wait(cx, 3000);
+        assert_eq!(entries(&run, cx), before, "{number}");
+        assert_eq!(run.page(cx), Page::Home, "{number}");
+        assert!(run.added().is_empty() && !run.shows(cx, "초대 링크"));
+        // The menu is used as if nothing had come.
+        use_it(&run, cx, "menu-explorer");
+        assert_eq!(run.asked().len(), 1, "{number}");
+        run.wait(cx, 1000);
+        match number {
+            1 => assert_eq!(run.added(), [invite(1)]),
+            _ => {
+                assert!(run.shows(cx, "초대 링크"), "it did not come");
+                run.press(cx, "enter");
+                assert_eq!(run.added(), [invite(5)]);
+            }
+        }
+    }
+}
+
+/// Nor does it cover the notice by which a deleted server is put back, or take its place.
+#[gpui_kit::test]
+fn a_link_from_outside_leaves_the_undo_of_a_deleted_server(cx: &mut TestAppContext) {
+    for (number, undoes) in [(1, true), (5, true), (5, false)] {
+        let run = small(cx, "home");
+        open_at(&run, cx, "home-row", "lab");
+        use_it(&run, cx, "menu-delete");
+        run.wait(cx, 600);
+        run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+        assert_eq!(run.asked(), ["take out lab alone"]);
+        take(&run, cx, number);
+        run.wait(cx, 3000);
+        assert!(run.shows(cx, "모드 실험실을 삭제했습니다"), "{number}");
+        assert!(run.added().is_empty() && !run.shows(cx, "초대 링크"));
+        match undoes {
+            true => {
+                run.click(cx, "되돌리기");
+                assert_eq!(run.asked(), ["put back lab"], "{number}");
+                run.wait(cx, 1000);
+            }
+            false => run.wait(cx, 5000),
+        }
+        match number {
+            1 => assert_eq!(run.added(), [invite(1)]),
+            _ => assert!(run.shows(cx, "초대 링크"), "it did not come"),
+        }
+    }
+}
+
 /// The question comes with the folder that is there now, and the box as it was.
 #[gpui_kit::test]
 fn a_folder_that_is_another_by_then_is_asked_about_anew(cx: &mut TestAppContext) {

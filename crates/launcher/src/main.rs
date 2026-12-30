@@ -169,7 +169,7 @@ fn real(link: Option<Invite>, came: Came) {
             let (attending, came) = (updater.clone(), came.clone());
             run(work.clone(), true, heard, move |launcher, cx| {
                 if let Some(invite) = link {
-                    launcher.add(invite, cx);
+                    launcher.take(invite, None, cx);
                 }
                 updates::attend(launcher, cx, attending, came);
             });
@@ -306,7 +306,7 @@ fn run(
                 cx.update(|cx| {
                     launcher.update(cx, |launcher, cx| {
                         if let Heard::Link(invite, taken) = said {
-                            launcher.take(invite, taken, cx);
+                            launcher.take(invite, Some(taken), cx);
                         }
                         launcher.show(cx);
                     });

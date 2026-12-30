@@ -46,8 +46,8 @@ pub use motion::{
     reveal_drawn, turn, usable,
 };
 pub use overlay::{
-    ContextMenu, Dialog, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
-    dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_room,
+    ContextMenu, Dialog, Guard, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
+    dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_offers, toast_room,
 };
 pub use rail::{Mini, folder_face, folder_tile, rail_mark, server_face, server_tile};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc, spinner, turning};

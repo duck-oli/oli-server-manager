@@ -278,12 +278,25 @@ impl Contents {
     /// [`Self::for_friends`], with what was chosen for friends and is not on the
     /// list.
     pub async fn for_friends_told(&self, id: &str) -> Result<(Pack, Vec<Unsent>)> {
+        Ok(self.listed(id).await?.0)
+    }
+
+    /// [`Self::for_friends`], and whether friends are not to have it yet: the
+    /// server's pack is missing on it, whose own file is still to be read, and a
+    /// game may need it. See [`Self::archive_of`].
+    pub async fn for_a_friend(&self, id: &str) -> Result<(Pack, bool)> {
+        let ((pack, _), awaits) = self.listed(id).await?;
+        Ok((pack, awaits))
+    }
+
+    async fn listed(&self, id: &str) -> Result<((Pack, Vec<Unsent>), bool)> {
         let listing = self.listing(id);
         let _turn = listing.turn.lock().await;
         let mods = self.mods_now(id).await?;
+        let awaits = mods.awaits_pack;
         let (id, kept) = (id.to_string(), listing.clone());
-        self.blocking(move |contents| contents.put_together(&id, &kept, mods))
-            .await
+        let made = self.blocking(move |contents| contents.put_together(&id, &kept, mods));
+        Ok((made.await?, awaits))
     }
 
     /// The file with this hash, if it is one of a list that was made for a
@@ -359,6 +372,7 @@ impl Contents {
             server,
             found,
             record,
+            ..
         } = mods;
         let note: Option<PackNote> = record
             .pack
@@ -611,7 +625,7 @@ impl Contents {
 }
 
 /// The mod loader of a server of this kind.
-fn loader_kind(kind: ServerKind, loader: Option<ArclightLoader>) -> Option<LoaderKind> {
+pub(crate) fn loader_kind(kind: ServerKind, loader: Option<ArclightLoader>) -> Option<LoaderKind> {
     match kind {
         ServerKind::Fabric => Some(LoaderKind::Fabric),
         ServerKind::Quilt => Some(LoaderKind::Quilt),

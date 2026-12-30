@@ -92,6 +92,17 @@ SYSTEM32_ONLY = 0x800
 # The features that are for trying out only: with them an exe lets itself be clicked
 # from outside, or takes updates from where the environment says.
 NEVER = {"driver", "test-support", "update-rehearsal"}
+# What the exes are for. Named to cargo each time, so that what a setting of this PC
+# says of it changes nothing.
+TARGET = "x86_64-pc-windows-msvc"
+
+
+def of(package):
+    """What cargo is told of the exe of a package, alike where its parts and their
+    features are looked at and where it is built: what was looked at is what is
+    built. No feature is named for either, so both have the ones a part has by
+    itself."""
+    return ["--locked", "--package", package, "--target", TARGET]
 
 
 def run(*command, env=None):
@@ -99,8 +110,11 @@ def run(*command, env=None):
         sys.exit(f"{command[0]} {command[1]} failed")
 
 
-def ask(*command):
-    done = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8")
+def ask(*command, env=None, shown=False):
+    """What a command says, or None if it fails. With `shown`, what it says beside
+    that is seen as it comes."""
+    done = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                          stderr=None if shown else subprocess.PIPE, encoding="utf-8")
     return done.stdout.strip() if done.returncode == 0 else None
 
 
@@ -144,8 +158,7 @@ def features(package, out):
     """Writes down what the exe of a package is built of and with which features, and
     refuses one that has what is for trying out only. Looked at in the parts of this
     app and in the kit of its windows: elsewhere such a word means something else."""
-    listed = ask("cargo", "tree", "--locked", "--package", package, "--edges", "normal",
-                 "--target", "x86_64-pc-windows-msvc", "--prefix", "none",
+    listed = ask("cargo", "tree", *of(package), "--edges", "normal", "--prefix", "none",
                  "--format", "{p}|{f}")
     parts = {}
     for line in (listed or "").splitlines():
@@ -168,7 +181,9 @@ def features(package, out):
 
 def build(package):
     """The exe of a package, without the names of folders of this PC, and with what it
-    needs of the Visual C++ runtime in it."""
+    needs of the Visual C++ runtime in it. It is the file that this very build names
+    as its exe, and never one that only lies where one is expected: an exe of an
+    earlier build can lie there."""
     cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     flags = [
         f"--remap-path-prefix={cargo}=cargo",
@@ -183,9 +198,24 @@ def build(package):
     }
     # A folder nothing else is built into.
     target = ROOT / "target" / "release-only"
-    run("cargo", "build", "--release", "--locked", "--package", package,
-        "--target-dir", str(target), env=env)
-    return target / "release" / f"{package}.exe"
+    said = ask("cargo", "build", "--release", *of(package), "--target-dir", str(target),
+               "--message-format=json", env=env, shown=True)
+    if said is None:
+        sys.exit(f"cargo could not build {package}")
+    named = []
+    for line in said.splitlines():
+        try:
+            one = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(one, dict) or one.get("reason") != "compiler-artifact":
+            continue
+        of_it = one.get("target") or {}
+        if of_it.get("name") == package and "bin" in (of_it.get("kind") or []):
+            named.append(one.get("executable"))
+    if len(named) != 1 or not named[0] or not Path(named[0]).is_file():
+        sys.exit(f"cargo does not name the one exe of {package} that it built")
+    return Path(named[0])
 
 
 def inno():

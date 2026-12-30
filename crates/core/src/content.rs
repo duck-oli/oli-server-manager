@@ -1,5 +1,6 @@
 //! What is put into a server from outside: mods, plugins, data packs and worlds.
 
+mod archives;
 mod change;
 pub mod choose;
 pub mod facts;
@@ -31,6 +32,7 @@ use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
 
+pub use archives::{Archive, Fetching};
 #[doc(hidden)]
 pub use change::folder_id;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Seen, Told, Why};
@@ -472,8 +474,8 @@ pub struct Contents {
     /// Held while a record is written or removed, so that a late write does not
     /// put an older one in the place of a newer.
     writing: Mutex<()>,
-    /// Held while the file of an old modpack is had to read what it is for.
-    reading_packs: tokio::sync::Mutex<()>,
+    /// What is known of the files of old modpacks.
+    archives: archives::Archives,
     changed: watch::Sender<u64>,
 }
 
@@ -511,6 +513,9 @@ struct Memory {
     /// What gave nothing usable when Modrinth was asked, and until when it is
     /// not asked about again.
     waits: HashMap<Wait, Instant>,
+    /// The version of the modpack, where only the pack's own file says what it is
+    /// for.
+    unclear_pack: Option<Version>,
 }
 
 /// Something that is asked of Modrinth about one file or project.
@@ -568,7 +573,7 @@ impl Contents {
             icons: Arc::default(),
             servers: Mutex::default(),
             writing: Mutex::default(),
-            reading_packs: tokio::sync::Mutex::default(),
+            archives: Default::default(),
             changed: watch::Sender::new(0),
         })
     }
@@ -1030,6 +1035,11 @@ impl Contents {
         let _writing = lock(&self.writing);
         // Not for a server that was taken off the list meanwhile.
         if !self.store.ids().iter().any(|listed| listed == id) {
+            return Ok(false);
+        }
+        // Nor what was noted before that, once it was added again.
+        let now = lock(&self.servers).get(id).cloned();
+        if now.is_none_or(|now| !std::ptr::eq(&*now, held)) {
             return Ok(false);
         }
         let record = lock(&held.memory).record.clone();

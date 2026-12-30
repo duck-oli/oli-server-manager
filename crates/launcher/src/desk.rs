@@ -125,6 +125,9 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn put_back(&self, id: &Id);
 
     async fn add(&self, invite: Invite) -> Result<()>;
+    /// The same for a link that the friend has not agreed to: only if its manager is in the
+    /// list. `false` if it is not, and then nothing is done.
+    async fn add_known(&self, invite: Invite) -> Result<bool>;
     /// What the last game said, for the friend to read and to pass on.
     async fn log(&self, id: &Id) -> String;
     /// The part of it that is passed on. Empty where there is none.
