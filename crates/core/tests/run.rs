@@ -3787,9 +3787,10 @@ async fn a_running_server_is_counted_again_and_again() {
     world.run("a").await;
     world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
-    std::fs::create_dir(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
-    world.seen("a", |now| now.space.folder.logs == 2).await;
+    // Not in the logs: a server that runs as a minute ends gets a line of its record there.
+    std::fs::create_dir(dir.join("mods")).unwrap();
+    std::fs::write(dir.join("mods/one.jar"), "12").unwrap();
+    world.seen("a", |now| now.space.folder.content == 2).await;
 }
 
 /// `options` that count how often a folder is counted.
@@ -3831,23 +3832,24 @@ async fn a_folder_is_counted_only_while_its_room_is_looked_at() {
     // The page that shows it: at once, and again and again while it is shown.
     world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
-    std::fs::create_dir(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
-    world.seen("a", |now| now.space.folder.logs == 2).await;
+    // Not in the logs: a server that runs as a minute ends gets a line of its record there.
+    std::fs::create_dir(dir.join("mods")).unwrap();
+    std::fs::write(dir.join("mods/one.jar"), "12").unwrap();
+    world.seen("a", |now| now.space.folder.content == 2).await;
     assert_eq!(other.borrow().space.folder, FolderSize::default());
 
     // Another page, or no window: what is under way ends, and nothing follows.
     world.supervisor.look_at_room(None);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let before = counts.load(Ordering::SeqCst);
-    std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
+    std::fs::write(dir.join("mods/one.jar"), "1234").unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(counts.load(Ordering::SeqCst), before);
 
     // Back on it the last size is there at once, and it is counted anew.
     world.supervisor.look_at_room(Some("a"));
-    assert_eq!(overview.borrow().space.folder.logs, 2);
-    world.seen("a", |now| now.space.folder.logs == 4).await;
+    assert_eq!(overview.borrow().space.folder.content, 2);
+    world.seen("a", |now| now.space.folder.content == 4).await;
 }
 
 #[tokio::test]
