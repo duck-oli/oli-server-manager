@@ -2,7 +2,7 @@
 //! wait or to fail at any point.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -22,10 +22,10 @@ use mcsm_launcher::{
     account::{Out, Player, Session, Token},
     backend::{Added, Backend, Manager, Reach, Server},
     choices::Choices,
-    desk::{Desk as _, Moved},
+    desk::{Desk as _, Mark, Moved, OnDisk, Seen},
     fit::{self, Ask, Plan},
     game::Offer,
-    hands::{self, Got, Hands, Look, Runs, Set, Site, Tells, Wanted, Way},
+    hands::{self, Got, Hands, InList, Look, Runs, Set, Site, Tells, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::{Ran, Why as Reason},
@@ -247,6 +247,13 @@ pub struct Told {
     pub offline: bool,
     /// Tells that the net is another.
     pub net: watch::Sender<u64>,
+    /// How often another folder came to a path, and the paths where there is none.
+    pub others: HashMap<PathBuf, u64>,
+    pub gone: HashSet<PathBuf>,
+    /// What happens elsewhere right after a folder went to the bin.
+    pub after_bin: Option<Box<dyn FnOnce() + Send>>,
+    /// No folder can be looked at.
+    pub unseen: bool,
     /// What the clock tells, and for how long the PC was awake.
     pub clocks: (Duration, Duration),
     /// How often that was asked.
@@ -366,6 +373,15 @@ impl Fake {
 }
 
 impl Fake {
+    /// The number of a folder is how often another came to its path.
+    fn there_is(&self, folder: &Path) -> OnDisk {
+        self.told(|told| match told.others.get(folder) {
+            _ if told.gone.contains(folder) => OnDisk::Nothing,
+            _ if told.unseen => OnDisk::Unread,
+            number => OnDisk::Folder((1, number.copied().unwrap_or(0), 0)),
+        })
+    }
+
     /// Waits where a test holds this point, and is no call.
     async fn wait(&self, point: &'static str) {
         let mut held = self.held.subscribe();
@@ -749,11 +765,44 @@ impl Hands for Fake {
         self.told(|told| told.free)
     }
 
-    async fn to_bin(&self, site: &Site) -> Result<()> {
-        self.pass("to_bin", &site.id.server).await
+    async fn to_bin(&self, site: &Site, mark: Mark, listed: InList) -> Result<()> {
+        // Whose it is is looked at, it waits for its turn, and there is work before it goes.
+        for point in ["whose", "turn", "before the bin"] {
+            self.wait(point).await;
+        }
+        let now = self.there_is(&self.folder(site));
+        if now != OnDisk::Folder(mark) {
+            return Err(Error::OtherFolder);
+        }
+        match listed() {
+            true => self.pass("to_bin", &site.id.server).await?,
+            false => return Err(Error::FolderTaken),
+        }
+        if let Some(after) = self.told(|told| told.after_bin.take()) {
+            after();
+        }
+        Ok(())
+    }
+
+    async fn there(&self, folder: &Path) -> OnDisk {
+        self.there_is(folder)
+    }
+
+    async fn is_there(&self, folder: &Path) -> bool {
+        let is_there = !self.told(|told| told.gone.contains(folder));
+        if !is_there {
+            self.wait("not there").await;
+        }
+        is_there
+    }
+
+    async fn open_exactly(&self, folder: &Path) -> bool {
+        self.open_folder(folder);
+        !self.told(|told| told.gone.contains(folder))
     }
 
     async fn can_hold(&self, folder: &Path) -> Moved {
+        self.wait("can_hold").await;
         match folder.file_name().and_then(|name| name.to_str()) {
             Some("full") => Moved::No,
             Some("closed") => Moved::Closed,
@@ -964,8 +1013,8 @@ impl World {
     }
 
     /// The folder of the game as it is shown, for the question about it.
-    pub fn folder(&self, server: &str) -> Option<PathBuf> {
-        Some(self.now().of.get(&id(server))?.folder.clone())
+    pub async fn folder(&self, server: &str) -> Option<Seen> {
+        Some(self.work.see_folder(&id(server)).await)
     }
 
     pub fn notices(&self) -> Vec<String> {

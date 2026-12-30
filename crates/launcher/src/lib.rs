@@ -24,6 +24,7 @@ pub mod paths;
 pub mod place;
 pub mod play;
 mod rail;
+mod server_menu;
 pub mod servers;
 pub mod setup;
 mod shell;

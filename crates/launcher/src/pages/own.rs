@@ -1,13 +1,17 @@
 //! What the friend sets for a server in place of what its manager recommends, where its
 //! game is, and taking it out of the list.
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    component::WindowExt as _, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::run::split_args;
 use mcsm_ui::{
@@ -16,13 +20,13 @@ use mcsm_ui::{
     dialog,
     fields::InputEvent,
     keyed_focus, reveal, reveal_drawn, slider, text_input, toast,
-    tokens::{StyledText as _, color, size, text},
+    tokens::{StyledText as _, color, motion, size, text},
     whole_words, with_scrollbar,
 };
 
 use crate::{
     app::{Page, Tab},
-    desk::Moved,
+    desk::{Desk, Moved, OnDisk, Seen},
     line::with,
     pages::contents::{waiting, waits},
     parts::{caption, cut, picked, said, setting},
@@ -32,10 +36,14 @@ use crate::{
     shown::{Id, Of, Shown},
 };
 
-const TAKE_OUT: &str = "목록에서 빼기";
+const DELETE: &str = "삭제";
+const NO_FOLDER: &str = "게임 폴더가 아직 없습니다";
+const ONLY_HERE: &str = "내 런처에서만 사라집니다. 서버는 그대로입니다.";
 
 #[derive(Default)]
 pub(crate) struct Settings {
+    /// The server whose folder was looked for since its settings are shown.
+    looked: Option<Id>,
     fields: Option<Fields>,
     scroll: ScrollHandle,
     /// What came of the last folder that was picked.
@@ -76,10 +84,15 @@ pub(crate) fn as_typed(options: &[String]) -> String {
 
 /// Where the game is. One of the launcher's own is told without the name of the user.
 fn shown_folder(of: &Of, place: &Path) -> String {
-    match &of.own.folder {
-        Some(folder) => folder.display().to_string(),
-        None => {
-            let name = of.folder.file_name().unwrap_or_default();
+    let folder = of.own.folder.as_ref().unwrap_or(&of.folder);
+    folder_words(folder, of.own.folder.is_some(), place)
+}
+
+fn folder_words(folder: &Path, chosen: bool, place: &Path) -> String {
+    match chosen {
+        true => folder.display().to_string(),
+        false => {
+            let name = folder.file_name().unwrap_or_default();
             let name = Path::new(&shown_place(place)).join("games").join(name);
             name.display().to_string()
         }
@@ -99,13 +112,95 @@ pub(crate) fn shown_place(place: &Path) -> String {
 }
 
 /// Why the folder and the server itself are to be left alone now.
-fn busy(shown: &Shown, id: &Id) -> Option<&'static str> {
+pub(crate) fn busy(shown: &Shown, id: &Id) -> Option<&'static str> {
     if shown.plays(id) {
         Some("게임이 끝난 뒤 할 수 있습니다")
     } else if shown.does(id) {
         Some("받은 뒤 할 수 있습니다")
+    } else if shown.of.get(id).is_some_and(|of| of.moves > 0) {
+        Some("폴더를 바꾼 뒤 할 수 있습니다")
     } else {
         None
+    }
+}
+
+/// The folder of a game, or why there is none to open.
+pub(crate) fn folder_to_open(shown: &Shown, id: &Id) -> Result<PathBuf, &'static str> {
+    match shown.of.get(id) {
+        // What was not looked for yet is looked for when it is opened.
+        Some(of) if of.there != Some(false) => Ok(of.folder.clone()),
+        _ => Err(NO_FOLDER),
+    }
+}
+
+/// Whether the folder goes to the bin with its server, and which one that is.
+pub(crate) struct Bin {
+    on: bool,
+    /// What was at its path when it was looked at last.
+    there: Option<OnDisk>,
+    /// The one the friend sees and agrees to. `None` while it is looked at.
+    seen: Option<Seen>,
+    /// When its path was drawn first.
+    drawn: Option<Instant>,
+    _looks: Task<()>,
+}
+
+impl Bin {
+    fn new(on: bool, desk: Arc<dyn Desk>, id: Id, cx: &mut Context<Self>) -> Bin {
+        let mut bin = Bin {
+            on: false,
+            there: None,
+            seen: None,
+            drawn: None,
+            _looks: Task::ready(()),
+        };
+        // Also where the box is not ticked: without a folder it cannot be.
+        bin.tick(on, desk, id, cx);
+        bin
+    }
+
+    fn tick(&mut self, on: bool, desk: Arc<dyn Desk>, id: Id, cx: &mut Context<Self>) {
+        (self.on, self.seen, self.drawn) = (on, None, None);
+        self._looks = cx.spawn(async move |bin, cx| {
+            let seen = desk.see_folder(&id).await;
+            let _ = bin.update(cx, |bin, cx| {
+                bin.there = Some(seen.there);
+                bin.on &= matches!(seen.there, OnDisk::Folder(_));
+                bin.seen = bin.on.then_some(seen);
+                cx.refresh_windows();
+            });
+        });
+    }
+
+    /// Without a folder the box stays dim until it is looked at again, as once the friend is
+    /// back. It is not ticked by that.
+    pub(crate) fn look_again(&mut self, desk: Arc<dyn Desk>, id: Id, cx: &mut Context<Self>) {
+        if self.why().is_some() {
+            self.tick(false, desk, id, cx);
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        !self.on || self.seen.is_some()
+    }
+
+    /// Why the box cannot be ticked.
+    fn why(&self) -> Option<&'static str> {
+        match self.there {
+            Some(OnDisk::Nothing) => Some(NO_FOLDER),
+            Some(OnDisk::Unread) => Some("게임 폴더를 확인할 수 없습니다"),
+            Some(OnDisk::Folder(_)) | None => None,
+        }
+    }
+
+    /// Since when all that is agreed to can be read, in a question that `came` then. `None`
+    /// while the path is not there whole.
+    fn read_since(&self, came: Instant, cx: &App) -> Option<Instant> {
+        match (self.on, self.drawn) {
+            (false, _) => Some(came),
+            (true, drawn) if cx.reduce_motion() => drawn,
+            (true, drawn) => drawn.map(|drawn| drawn + motion::ENTER),
+        }
     }
 }
 
@@ -116,8 +211,13 @@ impl Shell {
         let (Page::Server(id), Tab::Settings) = (launcher.page().clone(), launcher.tab()) else {
             self.server.settings.fields = None;
             self.server.settings.moved = None;
+            self.server.settings.looked = None;
             return;
         };
+        if self.server.settings.looked.as_ref() != Some(&id) {
+            self.launcher.read(cx).desk().look_for_folder(&id);
+            self.server.settings.looked = Some(id.clone());
+        }
         let has = self.server.settings.fields.as_ref();
         if has.is_some_and(|fields| fields.of == id) {
             return self.follow_the_manager(&id, window, cx);
@@ -327,19 +427,26 @@ impl Shell {
             None => button,
         };
         let (opened, picked, out) = (id.clone(), id.clone(), id.clone());
+        let to_open = folder_to_open(shown, id);
+        let not_there = to_open.as_ref().err().copied();
+        let open = button("open-folder", "열기", BtnStyle::Secondary)
+            .icon(IconName::FolderOpen)
+            .name("게임 폴더 열기")
+            .track_focus(&opens)
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                if let Ok(folder) = &to_open {
+                    shell.launcher.read(cx).desk().open_folder(&opened, folder);
+                }
+            }));
+        let open = match not_there {
+            Some(why) => open.disabled(true).reason(why),
+            None => open,
+        };
         let folder_buttons = div()
             .flex()
             .flex_none()
             .gap(size::CONTROL_GAP)
-            .child(
-                button("open-folder", "열기", BtnStyle::Secondary)
-                    .icon(IconName::FolderOpen)
-                    .name("게임 폴더 열기")
-                    .track_focus(&opens)
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.launcher.read(cx).desk().open_folder(&opened);
-                    })),
-            )
+            .child(open)
             .child(reasoned(
                 button("change-folder", "바꾸기", BtnStyle::Secondary)
                     .name("게임 폴더 바꾸기")
@@ -372,12 +479,12 @@ impl Shell {
             .into_any_element(),
         ];
         let folder = setting(said("folder", "게임 폴더"), below, Some(folder_buttons));
-        let take_out = reasoned(button("take-out", TAKE_OUT, BtnStyle::Secondary).on_click(
+        let take_out = reasoned(button("take-out", DELETE, BtnStyle::Secondary).on_click(
             cx.listener(move |shell, _, window, cx| {
-                shell.ask_to_take_out(&out, window, cx);
+                shell.ask_to_delete(&out, false, window, cx);
             }),
         ));
-        let take_out = setting("서버 빼기", why("take-out-why"), Some(take_out));
+        let take_out = setting("서버 삭제", why("take-out-why"), Some(take_out));
         let rows = div()
             .id("own-settings")
             .overflow_y_scroll()
@@ -437,31 +544,55 @@ impl Shell {
         .detach();
     }
 
-    fn ask_to_take_out(&self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks whether the server goes: from its settings and from its menu. `bin` is whether
+    /// the box for its folder is ticked at first.
+    pub(crate) fn ask_to_delete(
+        &mut self,
+        id: &Id,
+        bin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shown(cx).find(id).is_none() {
+            return;
+        }
+        if let Some((_, before, _)) = self.asks_to_delete.take() {
+            window.close_dialog_by_id(before, cx);
+        }
         let name = self.shown(cx).name(id).to_string();
-        // The one that is asked about, whichever it is once it is answered.
-        let shown = self.shown(cx);
-        let of = shown.of.get(id);
-        let folder = of.map(|of| of.folder.clone());
-        let path = of.map(|of| shown_folder(of, &shown.place));
-        let path: SharedString = path.unwrap_or_default().into();
-        let bin = cx.new(|_| false);
-        let (ticked, word, answer) = (bin.clone(), bin.clone(), bin);
+        let place = self.shown(cx).place.clone();
+        let desk = self.launcher.read(cx).desk().clone();
+        let bin = cx.new(|cx| Bin::new(bin, desk, id.clone(), cx));
+        let (ticked, word, read) = (bin.clone(), bin.clone(), bin.clone());
+        let (looks, answer) = (bin.downgrade(), bin);
+        let came = cx.background_executor().now();
+        let of = id.clone();
         let (launcher, id) = (self.launcher.clone(), id.clone());
-        let (seen, of_seen) = (self.launcher.clone(), id.clone());
+        let (seen_by, of_seen) = (self.launcher.clone(), id.clone());
         let (can, of_can) = (self.launcher.clone(), id.clone());
+        let home = self.rail.home.clone();
         let quoted = format!("'{name}'");
-        dialog(format!("{} 목록에서 뺄까요?", with(&quoted, "을", "를")))
+        let question = dialog(format!("{} 삭제할까요?", with(&quoted, "을", "를")))
             .body(move |_, cx| {
                 let ticked = ticked.clone();
-                let goes = *ticked.read(cx);
+                let goes = ticked.read(cx).on;
+                let path = ticked.read(cx).seen.as_ref().map(|seen| {
+                    SharedString::from(folder_words(&seen.folder, seen.chosen, &place))
+                });
+                if path.is_some() && ticked.read(cx).drawn.is_none() {
+                    let now = cx.background_executor().now();
+                    ticked.update(cx, |bin, _| bin.drawn = Some(now));
+                }
+                let (no_folder, there) = (ticked.read(cx).why(), ticked.read(cx).there);
+                let (desk, id) = (seen_by.read(cx).desk().clone(), of_seen.clone());
                 let check = checkbox("folder-to-bin", "게임 폴더도 휴지통으로 보내기", goes)
+                    // Nor before it is known.
+                    .disabled(no_folder.is_some() || there.is_none())
                     .on_change(move |on, window, cx| {
-                        ticked.update(cx, |bin, _| *bin = on);
+                        ticked.update(cx, |bin, cx| bin.tick(on, desk.clone(), id.clone(), cx));
                         window.refresh();
                     });
                 // Whole, over as many lines as it takes: it is what goes.
-                let path = goes.then(|| path.clone());
                 let path = reveal("take-out-folder-room", path, |path, _, _| {
                     div()
                         .id("take-out-folder")
@@ -474,43 +605,61 @@ impl Shell {
                         .child(whole_words(path))
                 });
                 // Something can begin while the question stands here.
-                let why = busy(seen.read(cx).shown(), &of_seen);
+                let why = busy(seen_by.read(cx).shown(), &of_seen).or(no_folder);
                 let why = why.map(|why| {
                     let why = caption(said("take-out-not", why));
                     why.pt(size::CONTROL_GAP)
                 });
-                div().child(check).child(path).children(why)
+                let only_here = caption(said("take-out-only-here", ONLY_HERE));
+                div()
+                    .child(only_here.pb(size::CONTENT_GAP))
+                    .child(check)
+                    .child(path)
+                    .children(why)
             })
             .live_action(
                 move |cx| {
-                    let word = match *word.read(cx) {
-                        true => "빼고 휴지통으로 보내기",
-                        false => TAKE_OUT,
+                    let (goes, is_ready) = (word.read(cx).on, word.read(cx).is_ready());
+                    let word = match goes {
+                        true => "삭제하고 휴지통으로 보내기",
+                        false => DELETE,
                     };
                     let is_free = busy(can.read(cx).shown(), &of_can).is_none();
+                    let is_free = is_free && is_ready;
                     (word.into(), is_free)
                 },
                 BtnStyle::Secondary,
                 move |window, cx| {
-                    let bin = *answer.read(cx);
+                    let (bin, seen) = (answer.read(cx).on, answer.read(cx).seen.clone());
+                    if bin && seen.is_none() {
+                        return false;
+                    }
                     let desk = launcher.read(cx).desk().clone();
                     // A game may have come up that is not shown yet. Why it stays is told
                     // once it is.
-                    if !desk.take_out(&id, folder.clone().filter(|_| bin)) {
+                    if !desk.take_out(&id, seen) {
                         return false;
                     }
                     // Of the folder the desk tells itself, once it is gone. It does not
                     // come back with the server, so neither is offered.
                     if !bin {
                         let id = id.clone();
-                        toast(format!("{} 뺐습니다", with(&name, "을", "를")))
+                        toast(format!("{} 삭제했습니다", with(&name, "을", "를")))
                             .action("되돌리기", move |_, _| desk.put_back(&id))
                             .show(window, cx);
+                    }
+                    if window.last_input_was_keyboard() {
+                        // Its line and its tile go. After the window for the question, which
+                        // gives the focus back to them.
+                        let home = home.clone();
+                        window.defer(cx, move |window, cx| home.focus(window, cx));
                     }
                     true
                 },
             )
+            .read_since(move |cx| read.read(cx).read_since(came, cx))
             .open(window, cx);
+        self.asks_to_delete = Some((of, question, looks));
     }
 }
 

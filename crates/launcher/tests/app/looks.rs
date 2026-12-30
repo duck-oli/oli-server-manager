@@ -779,7 +779,7 @@ fn the_folder_that_goes_is_told_whole(cx: &mut TestAppContext) {
     assert_eq!(path.as_deref(), Some(&*folder));
     assert!(at.size.height > px(30.), "over lines: {at:?}");
     assert!(at.right() < px(WIDE) && at.size.width < sizes::DIALOG);
-    assert!(run.shows(cx, "빼고 휴지통으로 보내기"));
+    assert!(run.shows(cx, "삭제하고 휴지통으로 보내기"));
     run.click(cx, "게임 폴더도 휴지통으로 보내기");
     assert!(told(cx).is_none());
 }
