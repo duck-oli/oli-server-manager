@@ -30,7 +30,7 @@ use crate::friends::{Friends, Listing};
 use crate::http::{Http, hex};
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
-use crate::store::{Store, read_json, write_json};
+use crate::store::{Store, read_json, write_json, write_json_through};
 
 pub use archives::{Archive, Fetching};
 #[doc(hidden)]
@@ -1065,7 +1065,7 @@ impl Contents {
                 path: file.clone(),
                 source,
             })
-            .and_then(|()| write_json(&file, &record));
+            .and_then(|()| write_json_through(&file, &record));
         written.map(|()| true)
     }
 }

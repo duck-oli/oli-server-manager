@@ -32,7 +32,7 @@ use crate::rights::{self, Need, Never, Use};
 use crate::run::Records;
 use crate::store::{
     AppSettings, Listed, NewFolders, RUN_FILE, Relation, SETTINGS_FILE, Store, find_related,
-    folder_key, holds_server, listed_in, log_kept, read_json, write_json,
+    folder_key, holds_server, is_known, listed_in, log_kept, read_json, write_json,
 };
 use crate::update::EXE;
 use crate::{Error, Result};
@@ -1628,8 +1628,11 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
             tracing::warn!(kind = error.kind(), "cannot list what is being put back");
             Error::RestoreUnfinished(String::new())
         })?;
-        if let Some(id) = recorded.into_iter().next() {
-            return Err(Error::RestoreUnfinished(id));
+        // Of a server that is neither listed nor there nothing can be put back.
+        for id in recorded {
+            if is_known(base, &id).unwrap_or(true) {
+                return Err(Error::RestoreUnfinished(id));
+            }
         }
     }
     for target in folders {

@@ -1101,6 +1101,30 @@ pub(crate) fn listed_in(state: &Path) -> Result<Vec<Listed>> {
     Ok(entries.into_iter().map(load).collect())
 }
 
+/// Whether the server `id` is listed, or in the folder in which servers are made
+/// without being listed. `state` is where the list is.
+pub(crate) fn is_known(paths: &Paths, id: &str) -> Result<bool> {
+    if listed_now(&paths.state)?.iter().any(|entry| entry.id == id) {
+        return Ok(true);
+    }
+    let settings: Option<AppSettings> = read_json(&paths.state.join(SETTINGS_FILE))?;
+    let chosen = settings.map(|settings| settings.servers_dir);
+    for servers in chosen.iter().chain([&paths.servers]) {
+        let entries = match std::fs::read_dir(servers) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(servers)(error)),
+        };
+        for entry in entries {
+            let (id, dir) = (id.to_string(), entry.map_err(io_error(servers))?.path());
+            if read_server(Entry { id, dir }).is_ok() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Refuses a folder that is listed, lies in a listed one or holds one, and one
 /// that is among `backups`, the folders that backups are kept in, lies in one of
 /// them or holds one. `dir` is a resolved path.
@@ -1473,6 +1497,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     persist(stage(path, bytes)?, path).map_err(io_error(path))
 }
 
+/// `write_atomic` that has the name on the disk too when this returns: what is
+/// moved or removed next can be on another drive, which knows nothing of the
+/// order. If only that last step fails, the new contents are there all the same.
+pub(crate) fn write_through(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = stage(path, bytes)?;
+    let written = staged.as_file().try_clone().map_err(io_error(path))?;
+    persist(staged, path).map_err(io_error(path))?;
+    flush(&written, path)
+}
+
+/// Has the file that is at `path`, with its name, on the disk when this returns.
+pub(crate) fn flush(file: &File, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    at_save::may_flush(path).map_err(io_error(path))?;
+    file.sync_all().map_err(io_error(path))
+}
+
 /// How long a save waits for another program to let go of the file it is to
 /// replace.
 const PERSIST_LIMIT: Duration = if cfg!(test) {
@@ -1761,6 +1802,11 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &to_json(path, value)?)
 }
 
+/// `write_json` as [`write_through`] does it.
+pub(crate) fn write_json_through<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_through(path, &to_json(path, value)?)
+}
+
 /// The bytes of a `server.json`. Larger than it is read, it is not written.
 pub(crate) fn config_bytes<T: Serialize>(file: &Path, config: &T) -> Result<Vec<u8>> {
     let bytes = to_json(file, config)?;
@@ -1914,11 +1960,22 @@ pub(crate) mod at_save {
         /// Whether it cannot be asked which file is held, and which one the path
         /// names.
         pub(crate) static NO_ANSWER: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+        /// The end of the names of files that no drive has for certain.
+        pub(crate) static NO_FLUSH: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
 
     /// Fails as the calls do that a plain drive does not know.
     pub(super) fn on_this_drive() -> std::io::Result<()> {
         known(!PLAIN_DRIVE.get())
+    }
+
+    /// Fails for what is one of `NO_FLUSH`.
+    pub(super) fn may_flush(path: &Path) -> std::io::Result<()> {
+        let is_it = |end| path.to_string_lossy().ends_with(end);
+        match NO_FLUSH.get().is_some_and(is_it) {
+            true => Err(std::io::ErrorKind::Other.into()),
+            false => Ok(()),
+        }
     }
 
     /// Fails if the question that is the `nth` of `NO_ANSWER` has none.
@@ -2001,7 +2058,7 @@ pub(crate) fn write_while_save_waits(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
@@ -2058,7 +2115,7 @@ mod tests {
         calls
     }
 
-    fn config(id: &str) -> ServerConfig {
+    pub(crate) fn config(id: &str) -> ServerConfig {
         ServerConfig {
             schema: 1,
             id: id.into(),

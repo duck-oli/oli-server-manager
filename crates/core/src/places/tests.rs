@@ -1548,7 +1548,9 @@ fn the_records_stay_while_a_restore_is_unfinished() {
     let record = home.base.state.join("restoring").join("a.json");
     std::fs::create_dir_all(record.parent().unwrap()).unwrap();
     std::fs::write(&record, "{}").unwrap();
-    std::fs::write(home.base.state.join("servers.json"), "[]").unwrap();
+    // Its folder is away, and may come back.
+    let list = r#"[{"id": "a", "dir": "C:/none/a"}]"#;
+    std::fs::write(home.base.state.join("servers.json"), list).unwrap();
     let records = |downloads: bool| Removal {
         downloads,
         records: true,
@@ -1577,6 +1579,37 @@ fn the_records_stay_while_a_restore_is_unfinished() {
     std::fs::remove_file(&record).unwrap();
     assert!(remove(&home.base, records(true)).unwrap());
     assert!(!home.base.state.exists());
+}
+
+/// The record of a server that was taken off the list, whose folder was gone,
+/// stays in case that comes back, and is in nobody's way.
+#[test]
+fn a_record_of_a_server_that_is_neither_listed_nor_there_does_not_count() {
+    let home = Home::new();
+    let store = Store::open(&home.base).unwrap();
+    let dir = home.base.servers.join("a");
+    let config = crate::store::tests::config("a");
+    store.add(&dir, &config).unwrap();
+    let record = home.base.state.join("restoring").join("a.json");
+    let list = home.base.state.join("content").join("a.next.json");
+    for file in [&record, &list] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+    }
+    let away = home.base.servers.with_file_name("away");
+    std::fs::rename(&dir, &away).unwrap();
+    let records = Removal {
+        downloads: false,
+        records: true,
+    };
+    assert!(check_removal(&home.base, records).is_err(), "it is listed");
+    store.forget("a").unwrap();
+    assert!(record.is_file() && list.is_file());
+    // Its folder is back, and nobody has listed it yet.
+    std::fs::rename(&away, &dir).unwrap();
+    assert!(check_removal(&home.base, records).is_err(), "it is there");
+    std::fs::rename(&dir, &away).unwrap();
+    check_removal(&home.base, records).unwrap();
 }
 
 /// Whether a restore is unfinished is not known while its records cannot be

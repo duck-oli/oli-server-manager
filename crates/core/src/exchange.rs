@@ -36,7 +36,9 @@ use crate::files::handles::{
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
-use crate::store::{Expected, SERVER_FILE, persist, read_up_to, stage, write_atomic_if};
+use crate::store::{
+    Expected, SERVER_FILE, flush, read_up_to, stage, write_atomic_if, write_through,
+};
 use crate::{Error, Result};
 
 /// The folder among the app's records in which it is written down what is being
@@ -286,6 +288,12 @@ impl<'a> Swap<'a> {
                 })
             }
             Standing::Whole(Some(record)) => {
+                // It may have failed to get to the disk, and nothing goes before
+                // it is there.
+                if let Err(error) = flushed(&file, limit) {
+                    tracing::warn!(server = %id, kind = error.kind(), "what an exchange left stays for now");
+                    return nothing(Recovered::Nothing);
+                }
                 let kept_beside = finish(root, &file, record, limit)?.len();
                 if kept_beside > 0 {
                     tracing::info!(server = %id, kept_beside, "kept what came and was written since");
@@ -660,14 +668,7 @@ fn conclude_lost(state: &Path, id: &str, record: &Path) -> Result<()> {
 fn say(state: &Path, file: &Path, said: &str) -> Result<()> {
     let folder = state.join(RECORDS);
     std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
-    let io = |source| Error::Io {
-        path: file.to_path_buf(),
-        source,
-    };
-    let staged = stage(file, said.as_bytes())?;
-    let written = staged.as_file().try_clone().map_err(io)?;
-    persist(staged, file).map_err(io)?;
-    written.sync_all().map_err(io)
+    write_through(file, said.as_bytes())
 }
 
 /// What came of the last exchange for another core in the folder of the
@@ -1144,12 +1145,16 @@ fn write_record(file: &Path, record: &Record) -> Result<()> {
     let bytes = record.to_bytes(file)?;
     let folder = file.parent().unwrap_or(file);
     std::fs::create_dir_all(folder).map_err(io)?;
-    let staged = stage(file, &bytes)?;
-    let written = staged.as_file().try_clone().map_err(io)?;
-    persist(staged, file).map_err(io)?;
-    // Its name too: what is moved next is on another drive, which knows nothing of
-    // the order.
-    written.sync_all().map_err(io)
+    write_through(file, &bytes)
+}
+
+/// Has what an earlier try wrote or moved to `file` on the disk for certain: that
+/// it can be read says only that it has its name for now.
+fn flushed(file: &Path, limit: Duration) -> Result<()> {
+    patiently(limit, || {
+        let open = OpenOptions::new().read(true).write(true).open(file);
+        flush(&open.map_err(|error| failed(file, error))?, file)
+    })
 }
 
 /// Whether the folder `dir` of the server `id` is between how it was and what was
@@ -1227,7 +1232,11 @@ fn list_back(state: &Path, id: &str, record: &Record, limit: Duration) -> Result
     }
     let (aside, file) = (aside_file(state, id, &record.id)?, list_file(state, id)?);
     if !is_there(&aside)? {
-        return Ok(());
+        // Back by an earlier try, or never moved.
+        return match is_there(&file)? {
+            true => flushed(&file, limit),
+            false => Ok(()),
+        };
     }
     // Nothing of the app writes one while the record is open. What is there all the
     // same is set aside as a list that cannot be read is.
@@ -1254,7 +1263,7 @@ fn list_moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
         let file = open()?;
         move_new(&from_, &to_).map(|()| file)
     })?;
-    file.sync_all().map_err(|error| failed(to, error))
+    flush(&file, to)
 }
 
 /// As `move_new` takes it.
@@ -1276,8 +1285,9 @@ pub(crate) fn open_list(state: &Path, id: &str) -> Result<Option<PathBuf>> {
 
 /// Removes each list that lies aside and whose exchange is over: that has come,
 /// or was given up, and nobody was to be asked about the list again. Not one of
-/// a server whose record is open or cannot be read. What cannot be removed now
-/// says nothing to anyone, and goes the next time.
+/// a server whose record is open, or cannot be read, or is not on the disk for
+/// certain. What cannot be removed now says nothing to anyone, and goes the
+/// next time.
 pub(crate) fn forget_lists(state: &Path) {
     let entries = std::fs::read_dir(state.join(CONTENT));
     for entry in entries.into_iter().flatten().flatten() {
@@ -1287,12 +1297,23 @@ pub(crate) fn forget_lists(state: &Path) {
             continue;
         };
         if is_mark(mark)
-            && !is_open(state, id)
+            && is_over(state, id)
             && let Err(error) = std::fs::remove_file(entry.path())
         {
             tracing::warn!(server = %id, kind = %error.kind(), "what waited is not removed yet");
         }
     }
+}
+
+/// Whether nothing is being exchanged in the folder of the server `id`, and
+/// would not be after the PC goes off either.
+fn is_over(state: &Path, id: &str) -> bool {
+    let Some(file) = record_file(state, id) else {
+        return true;
+    };
+    !is_open(state, id)
+        && (is_there(&file).is_ok_and(|is_there| !is_there)
+            || flushed(&file, Duration::ZERO).is_ok())
 }
 
 /// Whether a record says that something is being exchanged in the folder of the
@@ -4210,6 +4231,65 @@ mod tests {
             forget_lists(&place.state);
             assert_eq!(names_of(&content), [""; 0]);
         }
+    }
+
+    /// The name of a file is there, and nobody knows whether it is on the disk:
+    /// the PC can go off, and what was before is there again.
+    #[test]
+    fn nothing_goes_by_a_record_that_may_not_be_on_the_disk() {
+        for is_done in [false, true] {
+            let place = Place::new();
+            let (before, content) = (place.holds(), waiting(&place));
+            let record = with_list_ended(&place);
+            let file = place.state.join(RECORDS).join("a.json");
+            let old = place.root.join(RESTORE_DIR).join(OLD).join("a.txt");
+            at_save::NO_FLUSH.set(Some("a.json"));
+            if is_done {
+                // It gets its name, and that is all that is known.
+                let read = Record::of(record.to_string().as_bytes()).unwrap();
+                assert!(finish(&place.root, &file, read, Duration::ZERO).is_err());
+                let read = read_record(&file, "a").unwrap().unwrap();
+                assert!(read.done);
+            }
+            let aside = names_of(&content);
+            // The app is started again.
+            forget_lists(&place.state);
+            assert_eq!(names_of(&content), aside);
+            if is_done {
+                place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+                assert_eq!(names_of(&content), aside);
+                assert!(old.is_file() && file.is_file());
+            }
+            at_save::NO_FLUSH.set(None);
+            forget_lists(&place.state);
+            place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+            assert!(!place.has_rest());
+            match is_done {
+                true => assert_eq!(names_of(&content), [""; 0]),
+                false => {
+                    assert_eq!(names_of(&content), ["a.next.json"]);
+                    assert_eq!(place.holds(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_that_may_not_be_back_on_the_disk_keeps_the_record_open() {
+        let place = Place::new();
+        let content = waiting(&place);
+        with_list_ended(&place);
+        at_save::NO_FLUSH.set(Some("a.next.json"));
+        // Moved back at the first look, and only found so at the next.
+        for _ in 0..2 {
+            assert!(place.swap().recover(|| Ok(()), &|_| {}).is_err());
+            assert_eq!(names_of(&content), ["a.next.json"]);
+            assert!(is_open(&place.state, "a"));
+        }
+        at_save::NO_FLUSH.set(None);
+        place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert!(!place.has_rest());
+        assert_eq!(names_of(&content), ["a.next.json"]);
     }
 
     #[test]

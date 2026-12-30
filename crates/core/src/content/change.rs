@@ -51,7 +51,7 @@ use crate::java::windows_name;
 use crate::model::Server;
 use crate::packs::{PackNote, players_dir};
 use crate::paths::is_file_name;
-use crate::store::{read_up_to, write_atomic, write_json};
+use crate::store::{read_up_to, write_json, write_through};
 use crate::{Error, Result, config};
 
 const SCHEMA: u32 = 1;
@@ -1451,7 +1451,9 @@ impl Contents {
                 if bytes.len() as u64 > MAX_NEXT {
                     return Err(failed(&file, ErrorKind::FileTooLarge.into()));
                 }
-                write_atomic(&file, &bytes)?;
+                // Read anew if it cannot be told what is there.
+                *known = None;
+                write_through(&file, &bytes)?;
             }
             None => match std::fs::remove_file(&file) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
@@ -2088,4 +2090,47 @@ pub(crate) fn drop_notes(state: &Path, of: &str) {
     let _ = std::fs::remove_dir_all(content.join(of));
     // With the copy of its modpack's file, if one was made.
     let _ = Friends::at(state).discard(of);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::modrinth::Modrinth;
+    use crate::http::Http;
+    use crate::paths::Paths;
+    use crate::store::{Store, at_save};
+
+    /// The list with what was done and what waits on, and the record: what is
+    /// removed after them would be gone, and they not there yet.
+    #[test]
+    fn what_was_done_is_on_the_disk_before_anything_goes_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let http = Arc::new(Http::new(&paths).unwrap());
+        let store = Arc::new(Store::open(&paths).unwrap());
+        store
+            .add(&paths.servers.join("a"), &crate::store::tests::config("a"))
+            .unwrap();
+        let modrinth = Modrinth::at(http.clone(), "http://127.0.0.1:1".into());
+        let contents = Contents::new(&paths, store, http, modrinth);
+        let held = contents.held("a");
+        let next: Next = serde_json::from_value(serde_json::json!({
+            "schema": 1, "change": "one", "steps": [], "noting": {},
+            "rest": { "change": "two", "steps": [] },
+        }))
+        .unwrap();
+
+        at_save::NO_FLUSH.set(Some("a.next.json"));
+        assert!(contents.write_next("a", &held, Some(&next)).is_err());
+        // It has its name, and is read as what is there.
+        assert_eq!(contents.read_next("a", &held), Some(next.clone()));
+        at_save::NO_FLUSH.set(None);
+        contents.write_next("a", &held, Some(&next)).unwrap();
+
+        contents.record("a", &mut lock(&held.memory));
+        at_save::NO_FLUSH.set(Some("a.json"));
+        assert!(contents.try_save("a", &held).is_err());
+        at_save::NO_FLUSH.set(None);
+        assert!(contents.try_save("a", &held).unwrap());
+    }
 }
