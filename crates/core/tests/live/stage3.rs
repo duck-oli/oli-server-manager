@@ -956,7 +956,7 @@ fn same_as(
 /// Updates the pack to `case.new` as the app does, and notes what came of it.
 async fn update_to_new(trial: &Trial, case: &Case) -> mcsm_core::packs::PackChanged {
     let to = source(&trial.world, case, case.new).await;
-    let concerns = match trial.backups.can_update_pack(&trial.id, &to).await {
+    let concerns = match trial.backups.can_update_pack(&trial.id, &to, None).await {
         CanUpdate::Yes {
             concerns,
             may_exceed,

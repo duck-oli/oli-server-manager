@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{Call, DemoBackend, Inner, ready};
+use super::{Call, DemoBackend, Inner};
 use crate::backend::{Fut, Settings};
 
 #[derive(Default)]
@@ -85,6 +85,13 @@ impl DemoContent {
     fn next_change(&mut self) -> ChangeId {
         self.changes += 1;
         ChangeId::stand_in(&format!("change-{}", self.changes))
+    }
+
+    pub(super) fn drop_next(&mut self, id: &str) {
+        if let Some(folder) = self.folders.get_mut(id) {
+            folder.next = None;
+        }
+        self.tell();
     }
 
     pub(super) fn tell(&self) {
@@ -697,21 +704,19 @@ impl DemoBackend {
         let (inner, id) = (self.inner.clone(), id.to_string());
         later(gate, move || {
             let content = &mut locked(&inner).content;
-            if let Some(folder) = content.folders.get_mut(&id) {
-                folder.next = None;
-            }
-            content.tell();
+            content.drop_next(&id);
             Ok(())
         })
     }
 
-    pub(super) fn dropped_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
-        let waits = self.waits_of(id).1;
-        if waits.is_some() && waits != asked {
-            return ready(Ok(false));
+    /// As the core with a change of the pack: what waits goes, if the user
+    /// said so of that, and nothing is done over anything else.
+    pub(super) fn give_up_with_pack(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<bool> {
+        match self.waits_of(id).1 {
+            None => Ok(false),
+            waits if waits.as_ref() == gives_up => Ok(true),
+            Some(_) => Err(Error::ContentWaits(id.to_string())),
         }
-        let dropped = self.dropped_waiting(id);
-        Box::pin(async move { dropped.await.map(|()| true) })
     }
 
     pub(super) fn settings_of(&self, id: &str, at: &ItemId) -> Fut<Result<Option<Settings>>> {

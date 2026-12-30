@@ -113,14 +113,13 @@ pub(super) struct ContentState {
 }
 
 /// What became of a change to another world.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorldUse {
     Used,
     /// It did not work, and the user was told or had stopped it.
     Not,
-    /// The server has another run than the one that might be stopped: it is as
-    /// it was, and to be asked about anew.
-    AnotherRun,
+    /// The server is not as it was shown when the yes was given: it is as it
+    /// was, and to be asked about anew, or else told of.
+    Refused(Error),
 }
 
 impl AppModel {
@@ -405,7 +404,7 @@ impl AppModel {
     }
 
     /// Has the server open the world `name` from now on, and gives what became
-    /// of it. Only [`WorldUse::AnotherRun`] is not told of yet.
+    /// of it. Only [`WorldUse::Refused`] is not told of yet.
     pub(crate) fn use_world(
         &mut self,
         server: &str,
@@ -433,7 +432,9 @@ impl AppModel {
                 match used {
                     Ok(()) => WorldUse::Used,
                     Err(Error::Cancelled) => WorldUse::Not,
-                    Err(Error::RunSince(_)) => WorldUse::AnotherRun,
+                    Err(error) if model.is_of_another_run(&server, &error, may_stop) => {
+                        WorldUse::Refused(error)
+                    }
                     Err(error) => {
                         model.tell_world_not_used(&server, &error, cx);
                         WorldUse::Not

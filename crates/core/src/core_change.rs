@@ -46,6 +46,7 @@ use crate::install::{
 };
 use crate::java::probe;
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
+use crate::packs::Leave;
 use crate::paths::{is_file_name, may_look_at};
 use crate::run::{RunState, can_start_in};
 use crate::store::{MAX_CONFIG, SERVER_FILE, config_bytes, read_up_to, write_atomic};
@@ -445,7 +446,7 @@ impl Backups {
         let (server, agreed) = (id.to_string(), undo.clone());
         self.run(id, Work::Restore, move |this, job| {
             let is_it = |note: &UndoNote| note.pack.is_none() && is_agreed(note, &agreed);
-            undone(this, job, &server, &is_it, may_stop)
+            undone(this, job, &server, &is_it, &may_stop.into())
         })
         .await
     }
@@ -759,10 +760,11 @@ fn changed(
         this.check_rooms(server, &ready)
     })?;
     job.check()?;
-    let _kept = stopped(this, job, id, may_stop)?;
+    let kept = stopped(this, job, id, may_stop);
     if job.has_stopped() {
         this.note_core_stop(id, true);
     }
+    let _kept = kept?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user, as when a backup is put back.
@@ -808,7 +810,7 @@ fn undone(
     job: &Job,
     id: &str,
     is_agreed: &dyn Fn(&UndoNote) -> bool,
-    may_stop: MayStop,
+    leave: &Leave,
 ) -> Result<()> {
     let state = &this.ctx.paths.state;
     // Not by a note that may be of the change before the last, nor by a way
@@ -851,7 +853,7 @@ fn undone(
             chosen: &chosen,
         }),
     };
-    let done = restore(this, job, id, asked, may_stop);
+    let done = restore(this, job, id, asked, leave.may_stop);
     if done.is_ok() {
         // As after any whole backup that is put back: the world is the one
         // of before the change, whatever became of a run since.
@@ -874,15 +876,17 @@ pub(crate) fn pack_undone(
     job: &Job,
     id: &str,
     (backup, at): (&str, SystemTime),
-    may_stop: MayStop,
+    leave: &Leave,
 ) -> Result<()> {
     let is_it = |note: &UndoNote| {
         note.pack.is_some() && (note.backup.as_str(), note.at) == (backup, millis(at))
     };
-    // Not over what waits for the next start, which is of the new pack:
-    // before anything is stopped, and until all is noted.
-    let _unchanged = this.ctx.contents.hold_for_exchange(id)?;
-    undone(this, job, id, &is_it, may_stop)
+    // Not over what waits for the next start, which is of the new pack, but
+    // what the user gave up: before anything is stopped, and until all is
+    // noted.
+    let contents = &this.ctx.contents;
+    let _unchanged = contents.hold_for_exchange(id, leave.gives_up.as_ref())?;
+    undone(this, job, id, &is_it, leave)
 }
 
 /// Writes down an update of a modpack that is about to be exchanged, as a

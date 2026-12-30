@@ -527,7 +527,7 @@ impl Contents {
             Ok::<bool, Error>(next.is_some_and(|next| next.is_underway() && next.noting.is_none()))
         });
         if begun.await? {
-            self.apply_or_give_up(backups, id, true, None).await?;
+            self.apply_or_give_up(backups, id, true).await?;
             // What was done of it is in the record before it is turned back.
             // While the record cannot be written this is refused, to be
             // tried again: nothing is told as taken back that is not.
@@ -654,57 +654,25 @@ impl Contents {
     /// change that was begun, what is done of it is noted first, and only
     /// the rest is given up: for that the server has to be off.
     pub async fn drop_waiting(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
-        self.give_up_waiting(backups, id, None).await.map(drop)
-    }
-
-    /// [`Contents::drop_waiting`] of what the user was asked about: `asked` is
-    /// the change that [`Contents::waiting_as`] named then. `false`, and
-    /// nothing is given up, where something else waits by now.
-    pub async fn drop_waiting_of(
-        self: &Arc<Self>,
-        backups: &Arc<Backups>,
-        id: &str,
-        asked: Option<&ChangeId>,
-    ) -> Result<bool> {
-        self.give_up_waiting(backups, id, Some(asked.cloned()))
-            .await
-    }
-
-    async fn give_up_waiting(
-        self: &Arc<Self>,
-        backups: &Arc<Backups>,
-        id: &str,
-        asked: Option<Option<ChangeId>>,
-    ) -> Result<bool> {
         let held = self.held(id);
-        let (of, kept, about) = (id.to_string(), held.clone(), asked.clone());
+        let (of, kept) = (id.to_string(), held.clone());
         let underway = {
             let _changing = held.changing.lock().await;
             self.blocking(move |contents| {
                 let next = contents.read_next_anew(&of, &kept)?;
-                // What came since the question is not given up with it.
-                if let (Some(next), Some(about)) = (&next, &about)
-                    && about.as_ref() != Some(&next.change)
-                {
-                    return Ok(None);
-                }
                 let underway = next.is_some_and(|next| next.is_underway());
                 if !underway {
                     contents.write_next(&of, &kept, None)?;
                 }
-                Ok::<Option<bool>, Error>(Some(underway))
+                Ok::<bool, Error>(underway)
             })
             .await?
         };
-        let Some(underway) = underway else {
-            return Ok(false);
-        };
         if underway {
-            let about = asked.flatten();
-            self.apply_or_give_up(backups, id, true, about).await?;
+            self.apply_or_give_up(backups, id, true).await?;
         }
         self.tell();
-        Ok(true)
+        Ok(())
     }
 
     /// Keeps the contents of the server from being changed until what this
@@ -731,24 +699,74 @@ impl Contents {
 
     /// [`Self::alone_for_exchange`] for an exchange that is not done over
     /// what waits for the next start: [`Error::ContentWaits`] if something
-    /// waits to be done with the contents or is not brought to its end.
-    /// What cannot be read says neither, and fails.
-    pub(crate) fn hold_for_exchange(&self, id: &str) -> Result<Alone> {
-        let alone = self.refuse_waiting(id)?;
+    /// waits to be done with the contents or is not brought to its end, unless
+    /// that is the change `gives_up`, which goes with the exchange: see
+    /// [`Self::give_up_for_exchange`]. What cannot be read says neither, and
+    /// fails.
+    pub(crate) fn hold_for_exchange(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<Alone> {
+        let alone = self.refuse_waiting(id, gives_up)?;
         self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
         Ok(alone)
     }
 
     /// Fails as [`Self::hold_for_exchange`] does, and says nothing of an
     /// exchange: for whoever only asks whether there could be one.
-    pub(crate) fn refuse_waiting(&self, id: &str) -> Result<Alone> {
+    pub(crate) fn refuse_waiting(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<Alone> {
         let held = self.held(id);
         let alone = held.changing.clone().try_lock_owned();
         let alone = alone.map_err(|_| Error::Changing(id.to_string()))?;
         match self.read_next_anew(id, &held)? {
-            Some(_) => Err(Error::ContentWaits(id.to_string())),
-            None => Ok(alone),
+            Some(next) if gives_up != Some(&next.change) => {
+                Err(Error::ContentWaits(id.to_string()))
+            }
+            _ => Ok(alone),
         }
+    }
+
+    /// Notes what the app did of a change that was begun and broken off, and
+    /// gives up the rest of it, as [`Self::drop_waiting`] does. For whoever
+    /// holds the contents for an exchange, with the server off and kept so.
+    pub(crate) fn end_begun(&self, backups: &Backups, id: &str) -> Result<()> {
+        let held = self.held(id);
+        let begun = || Ok(self.read_next_anew(id, &held)?.filter(Next::is_underway));
+        let Some(next) = begun()? else {
+            return Ok(());
+        };
+        if next.noting.is_some() {
+            self.note_again(id, &held, &next);
+        } else {
+            let end = |server: &Server| self.apply_to(backups, id, &held, server, true);
+            self.store.with_server(id, end)?;
+        }
+        // It could not be noted: not over that.
+        match begun()? {
+            Some(_) => Err(Error::ContentWaits(id.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Gives up what waits, which whoever holds the contents was told may go:
+    /// right before the first file is moved, so that nothing is given up for
+    /// an exchange that is refused. What this gives waits again with
+    /// [`Self::wait_again`], if the exchange fails.
+    pub(crate) fn give_up_for_exchange(&self, id: &str) -> Result<Option<Next>> {
+        let held = self.held(id);
+        let next = self.read_next_anew(id, &held)?;
+        if next.is_some() {
+            self.write_next(id, &held, None)?;
+            self.tell();
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn wait_again(&self, id: &str, next: Option<Next>) {
+        let Some(next) = next else {
+            return;
+        };
+        if let Err(error) = self.write_next(id, &self.held(id), Some(&next)) {
+            tracing::warn!(server = %id, kind = error.kind(), "what waited is lost");
+        }
+        self.tell();
     }
 
     /// Has `bin` take what is taken out, in place of the Recycle Bin.

@@ -12,11 +12,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, uniform_list,
 };
 use mcsm_core::{
-    backup::MayStop,
-    content::{Item, ItemId, Kind, modrinth::Version},
+    content::{ChangeId, Item, ItemId, Kind, modrinth::Version},
     core_change::Concern,
     model::ServerKind,
-    packs::{PackChanged, PackUndo},
+    packs::{Leave, PackChanged, PackUndo},
 };
 use mcsm_ui::{
     BtnStyle, IconName, button, card, context_menu, dialog, icon_button, keyboard_scroll,
@@ -27,7 +26,7 @@ use mcsm_ui::{
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
 use crate::{
-    app::{CanPack, PackChange, PackDemo, ServerPack, WAITS, Wanted, numbers},
+    app::{AskPack, CanPack, PackChange, PackDemo, ServerPack, WAITS, Wanted, numbers},
     downloads::backup_doing,
     messages::{explain, kind_of},
     pages::{
@@ -35,7 +34,7 @@ use crate::{
         toward,
     },
     shell::line,
-    stops::of_run,
+    stops::{ask_again, of_run},
 };
 
 /// The part of the page that the modpack of the server has.
@@ -203,7 +202,7 @@ impl ContentPage {
                     (PackDemo::Kept, _) => page.show_kept(true, window, cx),
                     (PackDemo::Settings, Some(to)) => {
                         page.model.update(cx, |model, cx| {
-                            model.change_pack(&server, PackChange::Update(to), MayStop::No, cx);
+                            model.change_pack(&server, PackChange::Update(to), false, cx);
                         });
                     }
                     _ => {}
@@ -629,7 +628,9 @@ impl ContentPage {
             let unreachable = (!undo.reachable).then_some("백업이 있는 드라이브를 확인해 주세요");
             menu = menu.entry(
                 menu_entry("pack-back", label, IconName::Undo2, move |window, cx| {
-                    let _ = page.update(cx, |page, cx| page.ask_undo(undo.clone(), window, cx));
+                    let _ = page.update(cx, |page, cx| {
+                        page.ask_undo(undo.clone(), None, window, cx);
+                    });
                 })
                 .reason(busy.or(unreachable)),
             );
@@ -679,7 +680,9 @@ impl ContentPage {
                     return;
                 }
                 match waits.0 {
-                    0 => page.open_update(to, window, cx),
+                    0 => {
+                        page.open_update(to, None, window, cx);
+                    }
                     _ => page.model.update(cx, |model, cx| {
                         model.ask_update_waits(&server, waits, to, cx);
                     }),
@@ -689,11 +692,8 @@ impl ContentPage {
         .detach();
     }
 
-    /// Asks what waits to be asked: for the update, now that what waited for
-    /// the next start was given up, for either change if the server was started
-    /// again meanwhile, and about the kept files, now that they
-    /// are others than were asked about.
-    pub(super) fn ask_wanted_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks about the kept files, now that they are others than were asked about.
+    pub(super) fn ask_wanted_forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone().filter(|_| self.shown) else {
             return;
         };
@@ -705,28 +705,72 @@ impl ContentPage {
             // The files are others now: older ones are told of again.
             self.ask_forget(server.clone(), true, window, cx);
         }
-        let wanted = self.model.read(cx).has_update_wanted(&server);
-        if wanted
-            && let Some(to) = self
-                .model
-                .update(cx, |model, _| model.take_update_wanted(&server))
-        {
-            self.open_update(to, window, cx);
+    }
+
+    /// Asks about a change of the pack: now that the user said that what waits
+    /// for the next start may go, or if the server was started again meanwhile.
+    pub(super) fn ask_wanted_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server = self.server.as_deref().filter(|_| self.shown);
+        if !self.model.read(cx).has_pack_wanted(server) {
+            return;
         }
-        if self.model.read(cx).has_undo_wanted(&server)
-            && let Some(undo) = self
-                .model
-                .update(cx, |model, _| model.take_undo_wanted(&server))
-        {
-            self.ask_undo(undo, window, cx);
-        }
+        let ask = self.model.update(cx, |model, _| model.take_pack_wanted());
+        let Some(ask) = ask else {
+            return;
+        };
+        let AskPack {
+            server,
+            change,
+            gives_up,
+            refused,
+        } = ask;
+        let (page, model) = (cx.entity().downgrade(), self.model.clone());
+        // Once the page is itself again, which this is asked of.
+        window.defer(cx, move |window, cx| {
+            let of = server.clone();
+            let again = change.clone();
+            let ask = move |window: &mut Window, cx: &mut App| {
+                let asked = page.update(cx, |page, cx| {
+                    page.server.as_ref() == Some(&of)
+                        && match again {
+                            PackChange::Update(to) => page.open_update(to, gives_up, window, cx),
+                            PackChange::Undo(undo) => {
+                                page.has_pack_undo(&of, &undo, cx)
+                                    && page.ask_undo(undo, gives_up, window, cx)
+                            }
+                        }
+                });
+                asked.unwrap_or(false)
+            };
+            let Some((origin, error)) = refused else {
+                ask(window, cx);
+                return;
+            };
+            ask_again(&model, &origin, window, cx, ask, |model, cx| {
+                model.tell_pack_refused(&server, &change, &error, cx);
+            });
+        });
+    }
+
+    /// Whether this is what [되돌리기] of the pack would do now.
+    fn has_pack_undo(&self, server: &str, undo: &PackUndo, cx: &App) -> bool {
+        let pack = self.model.read(cx).server_pack(server);
+        pack.is_some_and(|pack| pack.undo.as_ref() == Some(undo))
     }
 
     /// Asks before the pack is exchanged for `to`, says what is to be known
-    /// of that version first, and if the server is stopped for it.
-    fn open_update(&mut self, to: Version, window: &mut Window, cx: &mut Context<Self>) {
+    /// of that version first, and if the server is stopped for it. `gives_up`
+    /// is what the user said may go with it. Gives whether there is still
+    /// something to ask about.
+    fn open_update(
+        &mut self,
+        to: Version,
+        gives_up: Option<ChangeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(server) = self.server.clone() else {
-            return;
+            return false;
         };
         let Some(name) = self
             .model
@@ -734,26 +778,24 @@ impl ContentPage {
             .server_pack(&server)
             .and_then(|pack| Some(pack.about.as_ref()?.name.clone()))
         else {
-            return;
+            return false;
         };
         let title = format!("{name} {}{} 업데이트할까요?", to.number, toward(&to.number));
         let (model, of, told) = (self.model.clone(), server.clone(), to.id.clone());
         let anew = {
             let (page, of, to) = (cx.entity().downgrade(), server.clone(), to.clone());
+            let gives_up = gives_up.clone();
             move |window: &mut Window, cx: &mut App| {
                 let _ = page.update(cx, |page, cx| {
                     if page.server.as_ref() == Some(&of) {
-                        page.open_update(to.clone(), window, cx);
+                        page.open_update(to.clone(), gives_up.clone(), window, cx);
                     }
                 });
             }
         };
         let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
         let label = move |cx: &App| {
-            let label = match shown.leave() {
-                MayStop::No => "업데이트",
-                _ => "끄고 업데이트",
-            };
+            let label = shown.words("끄고 업데이트", "업데이트");
             // Not before it is known what is to be said of it.
             let pack = model.read(cx).server_pack(&of);
             let can = pack.and_then(|pack| pack.can.as_ref());
@@ -766,9 +808,9 @@ impl ContentPage {
         };
         let model = self.model.clone();
         // What is to be said of it first, as before a change of the core.
-        let quieted = self
-            .model
-            .update(cx, |model, cx| model.ask_can_update(&server, &to, cx));
+        let quieted = self.model.update(cx, |model, cx| {
+            model.ask_can_update(&server, &to, gives_up.clone(), cx)
+        });
         let (said, of, version) = (self.model.clone(), server.clone(), to.id.clone());
         let (closed, of_closed) = (self.model.clone(), server.clone());
         // Quilt loads the mods of Fabric: those stay on.
@@ -829,7 +871,11 @@ impl ContentPage {
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
                     let change = PackChange::Update(to.clone());
-                    model.change_pack(&server, change, shown.leave(), cx);
+                    let leave = Leave {
+                        may_stop: shown.leave(),
+                        gives_up: gives_up.clone(),
+                    };
+                    model.change_pack(&server, change, leave, cx);
                 });
                 true
             });
@@ -842,31 +888,37 @@ impl ContentPage {
                 }
             })
             .detach();
+        true
     }
 
-    fn ask_undo(&mut self, undo: PackUndo, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks about `undo` in the same way.
+    fn ask_undo(
+        &mut self,
+        undo: PackUndo,
+        gives_up: Option<ChangeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(server) = self.server.clone() else {
-            return;
+            return false;
         };
         let of = undo.number.clone().unwrap_or_else(|| undo.name.clone());
         let title = format!("{of}{} 되돌릴까요?", toward(&of));
         let (model, of) = (self.model.clone(), server.clone());
         let anew = {
             let (page, of, undo) = (cx.entity().downgrade(), server.clone(), undo.clone());
+            let gives_up = gives_up.clone();
             move |window: &mut Window, cx: &mut App| {
                 let _ = page.update(cx, |page, cx| {
-                    if page.server.as_ref() == Some(&of) {
-                        page.ask_undo(undo.clone(), window, cx);
+                    if page.server.as_ref() == Some(&of) && page.has_pack_undo(&of, &undo, cx) {
+                        page.ask_undo(undo.clone(), gives_up.clone(), window, cx);
                     }
                 });
             }
         };
         let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
         let label = move |cx: &App| {
-            let label = match shown.leave() {
-                MayStop::No => "되돌리기",
-                _ => "끄고 되돌리기",
-            };
+            let label = shown.words("끄고 되돌리기", "되돌리기");
             let held = shown.waits().or(unheld(model.read(cx), &of));
             (label.into(), held.is_none())
         };
@@ -891,11 +943,16 @@ impl ContentPage {
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
                     let change = PackChange::Undo(undo.clone());
-                    model.change_pack(&server, change, shown.leave(), cx);
+                    let leave = Leave {
+                        may_stop: shown.leave(),
+                        gives_up: gives_up.clone(),
+                    };
+                    model.change_pack(&server, change, leave, cx);
                 });
                 true
             })
             .open(window, cx);
+        true
     }
 
     /// Lists the versions of the pack, to take another one.

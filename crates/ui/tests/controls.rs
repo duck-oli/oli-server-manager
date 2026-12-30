@@ -2681,6 +2681,69 @@ fn careful_dialog_focuses_cancel_and_ignores_enter_outside_its_button(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_question_that_is_over_takes_no_answer_and_closed_is_closed(cx: &mut TestAppContext) {
+    let (ran, runs) = counter();
+    let (anew, anews) = counter();
+    let stands = Rc::new(Cell::new(true));
+    let holds = stands.clone();
+    let window = open(cx, move |_, _| {
+        let (ran, anew, stands) = (ran.clone(), anew.clone(), stands.clone());
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let (first, second) = (ran.clone(), ran.clone());
+            let (anew, stands) = (anew.clone(), stands.clone());
+            let name = cx.new(|cx| InputState::new(window, cx));
+            dialog("켤까요?")
+                .body(move |_, _| text_input(&name, "이름", Surface::Card))
+                .aside("따로", BtnStyle::Secondary, move |_, _| {
+                    first.set(first.get() + 1);
+                    true
+                })
+                .action("켜기", BtnStyle::Primary, move |_, _| {
+                    second.set(second.get() + 1);
+                    true
+                })
+                .stands_while(move |_| stands.get(), move |_, _| anew.set(anew.get() + 1))
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    // Enter in the field, the button at the side and that of the answer. The
+    // dialog is not drawn again before the press.
+    for (at, press) in ["enter", "aside", "action"].into_iter().enumerate() {
+        holds.set(true);
+        step(cx, window, |window, cx| window.click("ask", cx));
+        while press == "enter"
+            && !step(cx, window, |window, _| {
+                window.find_by_label("이름").focused() == Some(true)
+            })
+        {
+            step(cx, window, |window, cx| window.press("tab", cx));
+        }
+        step(cx, window, |window, cx| {
+            holds.set(false);
+            match press {
+                "enter" => window.press("enter", cx),
+                "aside" => window.click("dialog-aside", cx),
+                _ => window.click(("dialog-action", 0usize), cx),
+            }
+        });
+        assert_eq!(runs.get(), 0, "{press}");
+        assert_eq!(anews.get(), at + 1, "{press}");
+    }
+
+    // Closed by the user before the next one came: none comes.
+    holds.set(true);
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, cx| {
+        holds.set(false);
+        window.click(("dialog-action", 0usize), cx);
+        window.press("escape", cx);
+    });
+    assert_eq!((runs.get(), anews.get()), (0, 3));
+}
+
+#[gpui_kit::test]
 fn a_dialog_that_starts_on_cancel_gives_no_answer_to_an_enter_off_its_buttons(
     cx: &mut TestAppContext,
 ) {

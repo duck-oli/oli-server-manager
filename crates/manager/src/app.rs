@@ -30,7 +30,7 @@ pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use friends::FriendsDemo;
 pub use layout::HomeDemo;
 pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
-pub(crate) use packs::{CanPack, ServerPack};
+pub(crate) use packs::{AskPack, CanPack, ServerPack};
 pub use packs::{PackChange, PackDemo};
 pub use people::PeopleDemo;
 pub(crate) use people::{
@@ -537,7 +537,7 @@ pub enum Question {
         way: Instead,
     },
     /// Changes of the contents wait, and the pack of the server is about to be
-    /// changed. Yes gives them up and goes on.
+    /// changed. Yes says that they may go with that, and goes on.
     PackWaits {
         id: String,
         /// How many, or 0 where only the core knows of it.
@@ -1642,7 +1642,11 @@ impl AppModel {
                 ..
             } => {
                 if yes {
-                    self.drop_and_change(&id, asked, change, may_stop, cx);
+                    let leave = mcsm_core::packs::Leave {
+                        may_stop,
+                        gives_up: asked,
+                    };
+                    self.change_over_waiting(&id, change, leave, cx);
                 }
             }
             Question::PortsHeld { id, .. } => {

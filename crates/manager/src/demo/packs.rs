@@ -11,10 +11,10 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
-    backup::{BackupJob, MayStop, Stage, Work},
+    backup::{BackupJob, Stage, Work},
     catalog::Cached,
     content::{
-        Item, Kind, Sha512,
+        ChangeId, Item, Kind, Sha512,
         modrinth::{Channel, Found, Page, Query, Version, VersionFile, What},
     },
     core_change::Concern,
@@ -22,7 +22,9 @@ use mcsm_core::{
     install::Step,
     jobs::JobState,
     model::{LaunchSpec, ServerKind},
-    packs::{CanUpdate, KEPT_DIR, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
+    packs::{
+        CanUpdate, KEPT_DIR, Leave, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source,
+    },
     provider::GameVersion,
     run::RunState,
     web_files::WebFile,
@@ -313,6 +315,13 @@ fn cobble_items() -> Vec<(Kind, Item)> {
 
 /// What an update that came leaves behind: the pack's new version, the way
 /// back to the old one, and the user's files that were set aside.
+/// What waited for the contents goes with the pack, and is told as given up.
+fn drop_waiting(shared: &Arc<Mutex<Inner>>, id: &str) {
+    let mut inner = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    inner.calls.push(Call::DropContentWaiting(id.to_string()));
+    inner.content.drop_next(id);
+}
+
 fn apply_update(
     shared: &Arc<Mutex<Inner>>,
     id: &str,
@@ -671,9 +680,9 @@ impl DemoBackend {
         later(gate, move || Ok(newer))
     }
 
-    pub(super) fn can_update(&self, id: &str) -> Fut<CanUpdate> {
+    pub(super) fn can_update(&self, id: &str, gives_up: Option<ChangeId>) -> Fut<CanUpdate> {
         // As the core: not over what waits for the next start.
-        let waits = self.waiting_of(id) > 0;
+        let waits = self.give_up_with_pack(id, gives_up.as_ref()).is_err();
         let packs = &mut self.lock().packs;
         packs.asks += 1;
         let can = match packs.concerns.take() {
@@ -715,20 +724,20 @@ impl DemoBackend {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        leave: MayStop,
+        leave: Leave,
     ) -> Fut<Result<PackChanged>> {
-        let may_stop = self.stops(leave);
+        let may_stop = self.stops(leave.may_stop);
         self.call(Call::UpdatePack(id.to_string(), may_stop));
         let number = number_of(&to);
-        let waits = self.waiting_of(id) > 0;
+        let waits = self.give_up_with_pack(id, leave.gives_up.as_ref());
         let mut inner = self.lock();
         let packs = &mut inner.packs;
         packs.updates.push((id.to_string(), number, may_stop));
         packs.agreed.push(agreed);
-        if waits {
-            let waits = Error::ContentWaits(id.to_string());
-            return later(None, move || Err(waits));
-        }
+        let goes = match waits {
+            Ok(goes) => goes,
+            Err(waits) => return later(None, move || Err(waits)),
+        };
         let changed = packs.update.take().unwrap_or_else(|| {
             Ok(PackChanged {
                 settings_kept: vec!["config/cobblemon/main.json".to_string()],
@@ -740,8 +749,11 @@ impl DemoBackend {
         let shared = self.inner.clone();
         let id = id.to_string();
         later(gate, move || {
-            refuse_another_run(&shared, &id, leave)?;
+            refuse_another_run(&shared, &id, leave.may_stop)?;
             if let Ok(changed) = &changed {
+                if goes {
+                    drop_waiting(&shared, &id);
+                }
                 apply_update(&shared, &id, &to, changed, may_stop);
             }
             changed
@@ -752,8 +764,8 @@ impl DemoBackend {
         self.lock().packs.undo.get(id).cloned()
     }
 
-    pub(super) fn undone(&self, id: &str, undo: PackUndo, leave: MayStop) -> Result<()> {
-        let may_stop = self.stops(leave);
+    pub(super) fn undone(&self, id: &str, undo: PackUndo, leave: Leave) -> Result<()> {
+        let may_stop = self.stops(leave.may_stop);
         self.call(Call::UndoPack(id.to_string(), may_stop));
         let mut inner = self.lock();
         let packs = &mut inner.packs;
@@ -763,8 +775,15 @@ impl DemoBackend {
             return Err(self.failed_restore(id, error));
         }
         drop(inner);
-        if let Err(error) = refuse_another_run(&self.inner, id, leave) {
+        let goes = match self.give_up_with_pack(id, leave.gives_up.as_ref()) {
+            Ok(goes) => goes,
+            Err(error) => return Err(self.failed_restore(id, error)),
+        };
+        if let Err(error) = refuse_another_run(&self.inner, id, leave.may_stop) {
             return Err(self.failed_restore(id, error));
+        }
+        if goes {
+            drop_waiting(&self.inner, id);
         }
         let mut inner = self.lock();
         let packs = &mut inner.packs;

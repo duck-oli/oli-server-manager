@@ -1645,7 +1645,8 @@ fn a_server_that_is_on_by_then_is_asked_about_again(cx: &mut TestAppContext) {
     run.answer(cx, "되살리기");
     assert_eq!(restores(&run), [("a1".to_string(), false)]);
     assert!(run.shows(cx, "오늘 18:00 백업으로 되살릴까요?"));
-    assert!(run.has(cx, "끄고 되살리기"));
+    // Nobody has told yet that it is on: the button says what its yes does.
+    assert!(!run.has(cx, "끄고 되살리기"));
     let since = SystemTime::now();
     run.backend.set_state(OAK, RunState::Running { since });
     cx.run_until_parked();
@@ -1709,6 +1710,40 @@ fn a_restore_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
         matches!(leaves[..], [MayStop::Run(first), MayStop::Run(then)] if then == first + 1),
         "{leaves:?}"
     );
+}
+
+#[gpui_kit::test]
+fn a_refused_restore_is_asked_about_as_the_server_is_by_then(cx: &mut TestAppContext) {
+    let since = SystemTime::now();
+    let question = "오늘 18:00 백업으로 되살릴까요?";
+    let refused = |cx: &mut TestAppContext| {
+        let backend = backend_with_backups();
+        backend.set_state(OAK, RunState::Running { since });
+        let run = launch(cx, backend);
+        run.open_backups(cx);
+        run.click(cx, "오늘 18:00, 되살리기");
+        run.backend.hold_backup_answers();
+        run.backend.fail_next_backup(Error::RunSince(OAK.into()));
+        run.answer(cx, "끄고 되살리기");
+        run
+    };
+    // The other run is over as well.
+    let run = refused(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert!(run.shows(cx, question), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "끄고 되살리기"));
+    run.answer(cx, "되살리기");
+    assert_eq!(run.backend.leaves_to_stop().last(), Some(&MayStop::No));
+
+    // Another question is in the way: it is told.
+    let run = refused(cx);
+    run.step(cx, |window, cx| mcsm_ui::dialog("다른 것").open(window, cx));
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, question));
+    assert!(run.shows(cx, REFUSED), "{:?}", run.names(cx));
 }
 
 #[gpui_kit::test]

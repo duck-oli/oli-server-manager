@@ -28,7 +28,7 @@ use mcsm_core::{
     schedule::Running,
 };
 use mcsm_manager::{
-    AppModel, CoreSeen, Desktop, Notification, Page, Part, Question,
+    AppModel, Backend, CoreSeen, Desktop, Notification, Page, Part, Question,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -1771,6 +1771,35 @@ fn an_undo_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
     cx.run_until_parked();
     run.answer(cx, "끄고 되돌리기");
     assert!(run.shows(cx, "Vanilla 26.3으로 되돌렸습니다"));
+
+    // The user turns to another server, which has a way back of its own, as the
+    // refusal comes: nothing is asked of that one.
+    let demo = DemoBackend::changed_core_mockup();
+    let undo = gpui_kit::block_on(demo.undo_of_core(OAK));
+    demo.set_core_undo("lab", undo);
+    let run = settings_of(cx, demo);
+    run.click(cx, UNDO);
+    run.backend.hold_core_change();
+    run.backend
+        .fail_next_backup(Error::RunSince(OAK.to_string()));
+    run.answer(cx, "끄고 되돌리기");
+    let turns = cx.update(|cx| {
+        cx.observe(&run.model, |model, cx| {
+            model.update(cx, |model, cx| {
+                let is_there = model.selected().is_some_and(|item| item.id == OAK);
+                if is_there && model.core_op(OAK).is_none() {
+                    model.select("lab", cx);
+                }
+            });
+        })
+    });
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    drop(turns);
+    assert!(!run.has(cx, question));
+    assert_eq!(run.told(cx), [NOT_UNDONE]);
+    run.click(cx, "서버 실행");
+    assert!(run.has(cx, UNDO), "the other has its own");
 
     // Another dialog is in the way: then it is told.
     let run = settings_of(cx, DemoBackend::changed_core_mockup());

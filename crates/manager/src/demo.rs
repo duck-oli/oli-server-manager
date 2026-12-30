@@ -42,7 +42,9 @@ use mcsm_core::{
     metrics::{self, FolderSize, Mark, MarkKind, Net, Overview, Reading, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
-    packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
+    packs::{
+        CanUpdate, Leave, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
+    },
     people::{Account, Found as FoundPlayer, People, lists},
     ping::Players,
     places::Kind,
@@ -3718,11 +3720,11 @@ impl Backend for DemoBackend {
         self.newer_of(id)
     }
 
-    fn can_update_pack(&self, id: &str, _: Source) -> Fut<CanUpdate> {
+    fn can_update_pack(&self, id: &str, _: Source, gives_up: Option<ChangeId>) -> Fut<CanUpdate> {
         if let Some(refused) = self.refused_for_rights() {
             return ready(CanUpdate::No(refused));
         }
-        self.can_update(id)
+        self.can_update(id, gives_up)
     }
 
     fn update_pack(
@@ -3730,20 +3732,20 @@ impl Backend for DemoBackend {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: MayStop,
+        leave: Leave,
     ) -> Fut<Result<PackChanged>> {
         if let Some(refused) = self.refused_for_rights() {
             return ready(Err(refused));
         }
-        self.updated(id, to, agreed, may_stop)
+        self.updated(id, to, agreed, leave)
     }
 
     fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
         ready(self.undo_of(id))
     }
 
-    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: MayStop) -> Fut<Result<()>> {
-        ready(self.undone(id, undo, may_stop))
+    fn undo_pack(&self, id: &str, undo: PackUndo, leave: Leave) -> Fut<Result<()>> {
+        ready(self.undone(id, undo, leave))
     }
 
     fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
@@ -3802,10 +3804,6 @@ impl Backend for DemoBackend {
 
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
         self.dropped_waiting(id)
-    }
-
-    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
-        self.dropped_asked(id, asked)
     }
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {

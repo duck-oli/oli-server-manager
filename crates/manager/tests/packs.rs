@@ -1227,7 +1227,6 @@ fn a_way_back_the_core_refuses_for_what_waits_asks_in_one_window(cx: &mut TestAp
 
     assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."));
     run.answer(cx, "버리고 되돌리기");
-    assert!(dropped(&run.backend));
     assert_eq!(run.backend.pack_undos().len(), 2);
     assert!(!run.shows(cx, "되살리지 못했습니다"));
 }
@@ -1260,9 +1259,9 @@ fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut Test
 
     run.click(cx, "Cobblemon 업데이트");
     run.answer(cx, "버리고 업데이트");
-    assert!(dropped(&run.backend));
     // Only then the look, and what is to be said of that version: nothing
-    // was agreed to yet.
+    // was agreed to yet, so nothing is given up.
+    assert!(!dropped(&run.backend));
     assert!(run.backend.pack_updates().is_empty());
     assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
     assert!(run.shows(cx, "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다."));
@@ -1272,6 +1271,77 @@ fn what_waits_is_dropped_before_an_update_only_if_the_user_says_so(cx: &mut Test
     assert_eq!(
         run.backend.pack_agreed(),
         [vec![mcsm_core::core_change::Concern::OlderVersion]]
+    );
+    assert!(dropped(&run.backend));
+}
+
+#[gpui_kit::test]
+fn what_waits_stays_until_nothing_is_in_the_way_of_the_change(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.click(cx, "Lithium 켜기");
+    run.click(cx, "Cobblemon 업데이트");
+    run.answer(cx, "버리고 업데이트");
+    // It was started again, which nobody has told of yet.
+    run.backend.begin_run(COBBLE);
+    run.answer(cx, "끄고 업데이트");
+    let question = "Cobblemon 1.8.5로 업데이트할까요?";
+    assert!(run.shows(cx, question), "{:?}", run.names(cx));
+    assert!(!dropped(&run.backend));
+    // Asked about that run, what was said of the changes still holds.
+    run.backend.set_state(COBBLE, running());
+    cx.run_until_parked();
+    run.answer(cx, "끄고 업데이트");
+    assert!(dropped(&run.backend));
+    assert!(run.shows(cx, "업데이트했습니다"));
+}
+
+#[gpui_kit::test]
+fn what_waits_stays_until_nothing_is_in_the_way_of_the_way_back(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.update(cx, "끄고 업데이트");
+    run.backend.set_state(COBBLE, running());
+    cx.run_until_parked();
+    run.click(cx, "Lithium 켜기");
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.answer(cx, "끄고 되돌리기");
+    run.backend.begin_run(COBBLE);
+    run.answer(cx, "버리고 되돌리기");
+    assert!(run.shows(cx, "1.8.4로 되돌릴까요?"), "{:?}", run.names(cx));
+    assert!(!dropped(&run.backend));
+    run.backend.set_state(COBBLE, running());
+    cx.run_until_parked();
+    run.answer(cx, "끄고 되돌리기");
+    assert!(dropped(&run.backend));
+    assert!(!run.shows(cx, "1.8.4로 되돌릴까요?"));
+}
+
+#[gpui_kit::test]
+fn a_refused_change_of_the_pack_is_not_asked_about_over_another_server(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_server("lab");
+    let run = contents(cx, backend);
+    run.click(cx, "Cobblemon 업데이트");
+    run.backend.hold_pack_updates();
+    run.backend.begin_run(COBBLE);
+    run.answer(cx, "끄고 업데이트");
+    // The user turns to another server as the refusal comes.
+    let _turns = cx.update(|cx| {
+        cx.observe(&run.model, |model, cx| {
+            model.update(cx, |model, cx| {
+                if model.selected().is_some_and(|item| item.id == COBBLE) {
+                    model.select("lab", cx);
+                }
+            });
+        })
+    });
+    run.backend.release_pack_updates();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+    assert!(
+        run.shows(cx, "업데이트하지 못했습니다"),
+        "{:?}",
+        run.names(cx)
     );
 }
 
@@ -1291,8 +1361,9 @@ fn changes_that_are_others_by_then_are_not_dropped_unasked(cx: &mut TestAppConte
     assert!(!dropped(&run.backend));
     assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 2개가 있습니다."));
     run.answer(cx, "버리고 업데이트");
-    assert!(dropped(&run.backend));
     assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+    run.answer(cx, "끄고 업데이트");
+    assert!(dropped(&run.backend));
 }
 
 #[gpui_kit::test]
@@ -1323,7 +1394,6 @@ fn an_update_the_core_refuses_for_what_waits_offers_to_drop_it(cx: &mut TestAppC
     run.update(cx, "업데이트");
     assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."));
     run.answer(cx, "버리고 업데이트");
-    assert!(dropped(&run.backend));
     assert_eq!(run.backend.pack_updates().len(), 2);
     assert!(run.shows(cx, "업데이트했습니다"));
 }
@@ -1807,8 +1877,9 @@ fn an_answer_of_an_earlier_question_does_not_count_for_a_new_one(cx: &mut TestAp
         run.click(cx, "Lithium 켜기");
         run.click(cx, "Cobblemon 업데이트");
         run.answer(cx, "버리고 업데이트");
-        assert!(dropped(&run.backend));
-        // The question of the update comes before anything is stopped.
+        // The question of the update comes before anything is stopped or
+        // given up.
+        assert!(!dropped(&run.backend));
         assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
         assert_eq!(run.backend.pack_updates().len(), 1);
         run.answer(cx, "끄고 업데이트");

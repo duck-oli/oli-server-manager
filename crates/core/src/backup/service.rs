@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2280,6 +2280,8 @@ pub(crate) struct Job {
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
     own_stop: Mutex<Option<OwnStop>>,
+    /// It has told the server to stop.
+    told: AtomicBool,
     /// Why, if it is an automatic backup.
     cause: Mutex<Option<Cause>>,
     has_ended: bool,
@@ -2309,6 +2311,7 @@ impl Job {
             cancel,
             shown: Mutex::default(),
             own_stop: Mutex::default(),
+            told: AtomicBool::new(false),
             cause: Mutex::default(),
             has_ended: false,
         }
@@ -2323,9 +2326,14 @@ impl Job {
         *locked(&self.own_stop) = Some(stop);
     }
 
-    /// Whether it has stopped the server, or was about to.
+    pub(super) fn told_to_stop(&self) {
+        self.told.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the server was told to stop by it: not where that ended by
+    /// itself right before.
     pub(crate) fn has_stopped(&self) -> bool {
-        locked(&self.own_stop).is_some()
+        self.told.load(Ordering::Relaxed)
     }
 
     fn has_backup(&self) {
@@ -2344,6 +2352,7 @@ impl Job {
             cancel,
             shown: Mutex::default(),
             own_stop: Mutex::default(),
+            told: AtomicBool::new(false),
             cause: Mutex::default(),
             has_ended: false,
         }
@@ -2853,6 +2862,23 @@ pub(crate) mod tests {
         backups.check_before_stop("a", Cause::OnStop).await.unwrap();
         assert!(backups.take_failed().is_empty());
         assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
+    }
+
+    #[tokio::test]
+    async fn a_job_has_stopped_only_what_it_told_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let backups = one_server_with(paths);
+        let job = Job::unlisted(CancellationToken::new());
+
+        // The run ends by itself after it was looked at.
+        job.stops(backups.stops_for_itself("a", 1));
+        let stop = backups
+            .supervisor
+            .stop_of("a", Some(1), || job.told_to_stop());
+        assert!(stop.await);
+
+        assert!(!job.has_stopped());
     }
 
     #[tokio::test]

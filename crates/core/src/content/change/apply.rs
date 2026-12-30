@@ -9,8 +9,7 @@ use std::sync::Arc;
 use super::keep::{copy_checked, keep};
 use super::later::{self, There};
 use super::{
-    Applied, ChangeId, Draft, Found, FoundIn, Left, Next, Noting, Standing, Step, Why, find, key,
-    kind_at, turned,
+    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at, turned,
 };
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
@@ -106,18 +105,16 @@ impl Contents {
         backups: &Arc<Backups>,
         id: &str,
     ) -> Result<Applied> {
-        self.apply_or_give_up(backups, id, false, None).await
+        self.apply_or_give_up(backups, id, false).await
     }
 
     /// Does what waits, or with `give_up` only brings to an end what was
-    /// begun: what the app did of it is noted, and the rest is given up. With
-    /// `only`, nothing is done if another change than that one waits by now.
+    /// begun: what the app did of it is noted, and the rest is given up.
     pub(super) async fn apply_or_give_up(
         self: &Arc<Self>,
         backups: &Arc<Backups>,
         id: &str,
         give_up: bool,
-        only: Option<ChangeId>,
     ) -> Result<Applied> {
         let held = self.held(id);
         let _changing = held.changing.lock().await;
@@ -130,10 +127,6 @@ impl Contents {
         let next = self
             .blocking(move |contents| contents.read_next_anew(&of, &kept))
             .await?;
-        let another = |next: &Next| only.as_ref().is_some_and(|only| *only != next.change);
-        if next.as_ref().is_some_and(another) {
-            return Ok(Applied::default());
-        }
         let waits = next.as_ref().is_some_and(|next| !next.steps.is_empty());
         if !waits {
             let (of, kept) = (id.to_string(), held.clone());
@@ -247,7 +240,7 @@ impl Contents {
         })
     }
 
-    fn apply_to(
+    pub(super) fn apply_to(
         &self,
         backups: &Backups,
         id: &str,

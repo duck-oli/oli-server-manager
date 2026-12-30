@@ -7,11 +7,14 @@
 //! the server has another one the question goes, and one about what is there
 //! now takes its place; and when the core finds another one it is asked anew.
 
-use gpui_kit::{App, Entity, Window};
+use gpui_kit::{App, Context, Entity, Window, component::WindowExt as _};
 use mcsm_core::{Error, backup::MayStop, run::RunState};
 use mcsm_ui::Dialog;
 
-use crate::{app::AppModel, server_menu::STARTING};
+use crate::{
+    app::{AppModel, Page},
+    server_menu::STARTING,
+};
 
 /// What a server does as the screens show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,15 @@ impl RunShown {
         match self {
             RunShown::On(run) => MayStop::Run(run),
             RunShown::Off | RunShown::Starting | RunShown::Foreign => MayStop::No,
+        }
+    }
+
+    /// What the button of the yes says: `stopping` where the server is on, so
+    /// that it never says other than the leave that goes with it.
+    pub(crate) fn words(self, stopping: &'static str, else_: &'static str) -> &'static str {
+        match self {
+            RunShown::On(_) | RunShown::Starting => stopping,
+            RunShown::Off | RunShown::Foreign => else_,
         }
     }
 
@@ -62,6 +74,27 @@ impl AppModel {
             }
             _ => false,
         }
+    }
+}
+
+/// The page that was in front as a yes was given, with its server.
+pub(crate) type Origin = (Page, Option<String>);
+
+/// Asks again after the core refused a yes for what [`AppModel::is_of_another_run`]
+/// says: with `ask`, which gives whether what it was about is still there, and
+/// only over the page `origin` and no other question. Else `tell` says that
+/// nothing was done, and no question comes over what the user is at by now.
+pub(crate) fn ask_again(
+    model: &Entity<AppModel>,
+    origin: &Origin,
+    window: &mut Window,
+    cx: &mut App,
+    ask: impl FnOnce(&mut Window, &mut App) -> bool,
+    tell: impl FnOnce(&mut AppModel, &mut Context<AppModel>),
+) {
+    let is_there = model.read(cx).page_in_front() == *origin && !window.has_active_dialog(cx);
+    if !is_there || !ask(window, cx) {
+        model.update(cx, tell);
     }
 }
 

@@ -331,22 +331,25 @@ impl Slot {
     /// Tells the server to stop, or gives up starting it, and waits until it has
     /// ended.
     pub(super) async fn stop(&self) {
-        self.stop_of(None).await;
+        self.stop_of(None, || {}).await;
     }
 
     /// [`Self::stop`] for the run `of` alone, if one is named. `false`, with
-    /// nothing touched, if another one is there or about to be.
-    pub(super) async fn stop_of(&self, of: Option<u64>) -> bool {
+    /// nothing touched, if another one is there or about to be. `stopping` is
+    /// called where this is what stops it.
+    pub(super) async fn stop_of(&self, of: Option<u64>, stopping: impl FnOnce()) -> bool {
         let over = match &mut *self.lock() {
             Phase::Idle => return true,
             Phase::Preparing { .. } if of.is_some() => return false,
             Phase::Live(live) if of.is_some_and(|of| of != live.run) => return false,
             Phase::Preparing { cancel, over } => {
                 cancel.cancel();
+                stopping();
                 over.clone()
             }
             Phase::Live(live) => {
                 if !live.told {
+                    stopping();
                     // If the server has closed its input, the state says so, and
                     // the user can kill it.
                     let _ = self.ask_to_stop(live, StopCommand::Plain);

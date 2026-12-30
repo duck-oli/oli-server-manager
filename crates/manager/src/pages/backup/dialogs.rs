@@ -13,7 +13,11 @@ use mcsm_ui::{
     tokens::{color, size},
 };
 
-use crate::{shell::line, stops::of_run};
+use crate::{
+    app::AppModel,
+    shell::line,
+    stops::{ask_again, of_run},
+};
 
 use super::{BackupPage, text::format_note};
 
@@ -32,9 +36,6 @@ pub(super) struct Restore {
     pub(super) backup: BackupInfo,
     /// What is chosen when the dialog opens.
     pub(super) what: What,
-    /// The server is known to be on, also where the screen has not heard of it
-    /// yet.
-    pub(super) is_on: bool,
 }
 
 impl BackupPage {
@@ -262,28 +263,16 @@ impl BackupPage {
             tab,
             backup,
             what: initial_what,
-            is_on,
         } = asked_for;
         if self.server.as_deref() != Some(server.as_str())
             || !self.is_listed(&server, tab, &backup.id, cx)
         {
             return false;
         }
-        let was_running = is_on
-            || self
-                .model
-                .read(cx)
-                .status_of(&server)
-                .is_some_and(|state| !state.is_off());
         let at = self.time_of(&server, backup.at, SystemTime::now(), cx);
         let title = format!("{at} 백업으로 되살릴까요?");
         let note = format_note(tab, &backup);
         let left_out = backup.left_out;
-        let action_label = if was_running {
-            "끄고 되살리기"
-        } else {
-            "되살리기"
-        };
         let is_manual = tab == Tab::Manual;
         let choice: Entity<usize> = cx.new(|_| match initial_what {
             What::World => 0,
@@ -310,7 +299,6 @@ impl BackupPage {
                     tab,
                     backup: backup.clone(),
                     what,
-                    is_on: false,
                 };
                 let _ = page.update(cx, |page, cx| {
                     page.open_restore_dialog(again, newer, window, cx);
@@ -318,7 +306,8 @@ impl BackupPage {
             }
         };
         let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
-        let state = move |_: &App| (action_label.into(), shown.waits().is_none());
+        let label = shown.words("끄고 되살리기", "되살리기");
+        let state = move |_: &App| (label.into(), shown.waits().is_none());
         let asked = question
             .body(move |_, cx| {
                 let selected = *body_choice.read(cx);
@@ -398,6 +387,7 @@ impl BackupPage {
                 if gone || !listed {
                     return true;
                 }
+                let origin = model.read(cx).page_in_front();
                 let done = model.update(cx, |model, cx| {
                     model.restore_backup(&server, tab, &backup_id, what, shown.leave(), cx)
                 });
@@ -406,7 +396,6 @@ impl BackupPage {
                     tab,
                     backup: backup_for_reopen.clone(),
                     what,
-                    is_on: true,
                 };
                 let (page, model) = (page.clone(), model.clone());
                 window
@@ -416,12 +405,18 @@ impl BackupPage {
                         }
                         let server = again.server.clone();
                         // What the dialog said of the game version still holds.
-                        let asked = page.update_in(cx, |page, window, cx| {
-                            page.open_restore_dialog(again, newer, window, cx)
+                        let ask = |window: &mut Window, cx: &mut App| {
+                            let asked = page.update(cx, |page, cx| {
+                                page.open_restore_dialog(again, newer, window, cx)
+                            });
+                            asked.unwrap_or(false)
+                        };
+                        let tell = |model: &mut AppModel, cx: &mut Context<AppModel>| {
+                            model.tell_restore_refused(&server, cx);
+                        };
+                        let _ = cx.update(|window, cx| {
+                            ask_again(&model, &origin, window, cx, ask, tell);
                         });
-                        if !matches!(asked, Ok(true)) {
-                            model.update(cx, |model, cx| model.tell_restore_refused(&server, cx));
-                        }
                     })
                     .detach();
                 true

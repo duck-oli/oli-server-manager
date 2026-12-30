@@ -1661,36 +1661,6 @@ async fn an_exchange_that_fails_is_told_and_what_waits_stays_for_the_next_start(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_what_the_user_was_asked_about_is_given_up() {
-    let world = World::new(NOWHERE);
-    let dir = world.add(ID);
-    write(&dir, "plugins/alpha.jar", b"alpha");
-    write(&dir, "plugins/beta.jar", b"beta");
-    world.run(ID).await;
-    let alpha = world.item(Kind::Plugin, "alpha.jar").await;
-    let beta = world.item(Kind::Plugin, "beta.jar").await;
-    world.change(vec![Edit::Off(alpha)]).await.unwrap();
-    let (count, asked) = world.contents.waiting_as(ID);
-    assert_eq!(count, 1);
-
-    // Another change while the question is up: nothing is given up.
-    world.change(vec![Edit::Off(beta)]).await.unwrap();
-    let dropped = world
-        .contents
-        .drop_waiting_of(&world.backups, ID, asked.as_ref());
-    assert!(!dropped.await.unwrap());
-    assert_eq!(world.contents.waiting(ID), 2);
-
-    // Asked anew, the answer counts.
-    let (_, asked) = world.contents.waiting_as(ID);
-    let dropped = world
-        .contents
-        .drop_waiting_of(&world.backups, ID, asked.as_ref());
-    assert!(dropped.await.unwrap());
-    assert_eq!(world.contents.waiting(ID), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_cache_that_is_away_keeps_what_waits_and_a_file_that_is_missing_is_left() {
     use mcsm_core::places;
     let files = cdn(&[("one.jar", b"one"), ("two.jar", b"two")]).await;

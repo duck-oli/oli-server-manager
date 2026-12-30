@@ -2067,6 +2067,50 @@ fn a_change_of_the_world_stops_only_the_run_that_was_shown(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_world_refused_for_a_server_that_came_on_is_asked_about_anew(cx: &mut TestAppContext) {
+    let question = "'하늘섬' 월드로 바꿀까요?";
+    let not_used = "월드를 바꾸지 못했습니다";
+    let refused = |cx: &mut TestAppContext| {
+        let backend = DemoBackend::content_mockup();
+        backend.set_state(OAK, RunState::Stopped);
+        let run = shown(cx, backend);
+        run.worlds_tab(cx);
+        run.click(cx, "하늘섬 월드로 바꾸기");
+        run.backend.hold_world_uses();
+        run.backend
+            .fail_world_use(Error::AlreadyRunning(OAK.to_string()));
+        run.answer(cx, "바꾸기");
+        assert!(!run.shows(cx, question));
+        run
+    };
+    let run = refused(cx);
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    run.backend.release_world_uses();
+    cx.run_until_parked();
+    assert!(run.shows(cx, question));
+    assert!(!run.shows(cx, not_used));
+    run.answer(cx, "끄고 바꾸기");
+    assert!(run.shows(cx, "'하늘섬' 월드로 바꿨습니다"));
+
+    // The user turns to another page as the refusal comes: it is told.
+    let run = refused(cx);
+    let _turns = cx.update(|cx| {
+        cx.observe(&run.model, |model, cx| {
+            model.update(cx, |model, cx| {
+                if model.page() == Page::Content {
+                    model.open(Page::Overview, cx);
+                }
+            });
+        })
+    });
+    run.backend.release_world_uses();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, question));
+    assert!(run.shows(cx, not_used));
+}
+
+#[gpui_kit::test]
 fn a_server_that_is_off_has_its_world_changed_with_a_plain_button(cx: &mut TestAppContext) {
     let backend = DemoBackend::content_mockup();
     backend.set_state(OAK, RunState::Stopped);

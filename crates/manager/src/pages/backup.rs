@@ -155,7 +155,6 @@ impl BackupPage {
                                 tab: Tab::Manual,
                                 backup: first,
                                 what: What::World,
-                                is_on: false,
                             };
                             page.ask_restore(asked_for, window, cx);
                         });
@@ -717,7 +716,6 @@ impl BackupPage {
                     tab,
                     backup: restore_info.clone(),
                     what: What::World,
-                    is_on: false,
                 };
                 page.ask_restore(asked_for, window, cx);
             }));

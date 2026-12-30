@@ -199,6 +199,13 @@ pub(crate) fn restore(
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
     crate::core_change::settle_or_drop(this, id, whole)?;
+    let contents = &this.ctx.contents;
+    // With an update of the modpack goes what waits of the new pack: whoever
+    // takes that back has seen to it that it may.
+    let of_pack = asked.of_core.as_ref().is_some_and(|of_core| of_core.pack);
+    if of_pack {
+        contents.end_begun(this, id)?;
+    }
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
@@ -213,16 +220,19 @@ pub(crate) fn restore(
                 // What the backup says of the contents, to be noted once
                 // it has come: on the disk before the first file is moved.
                 None if whole => {
-                    let contents = &this.ctx.contents;
                     contents.note_restored(id, begun.mark(), carried.as_deref())?;
                 }
                 None => {}
             }
             reached(Moment::Unrecorded);
             job.check()?;
-            Ok((units, files, held))
+            let given_up = match of_pack {
+                true => contents.give_up_for_exchange(id)?,
+                false => None,
+            };
+            Ok((units, files, held, given_up))
         });
-        let (units, files, held) = match prepared {
+        let (units, files, held, given_up) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 // Nothing of the server was touched.
@@ -238,6 +248,9 @@ pub(crate) fn restore(
             step => told(this, step),
         };
         let done = begun.run(units, files, &may_go, &on_step);
+        if done.is_err() {
+            contents.wait_again(id, given_up);
+        }
         if done.is_ok() && asked.what == What::Whole {
             this.supervisor.forget_record(id);
         }
@@ -413,19 +426,17 @@ pub(crate) fn stopped<'a>(
         if let Some(run) = run {
             job.stops(this.stops_for_itself(id, run));
         }
-        let stop = async {
-            match may_stop {
-                // It can have changed since it was looked at.
-                MayStop::Run(run) => match this.supervisor.stop_run(id, run).await {
-                    true => Ok(()),
-                    false => Err(another()),
-                },
-                _ => this.supervisor.stop(id).await,
-            }
+        // It can have changed since it was looked at, also to being off.
+        let of = match may_stop {
+            MayStop::Run(run) => Some(run),
+            _ => None,
         };
+        let stop = this.supervisor.stop_of(id, of, || job.told_to_stop());
         let stop = job.cancel.run_until_cancelled(stop);
         let stop = tokio::runtime::Handle::current().block_on(stop);
-        stop.ok_or(Error::Cancelled)??;
+        if !stop.ok_or(Error::Cancelled)? {
+            return Err(another());
+        }
         std::thread::sleep(POLL);
     }
     Err(Error::AlreadyRunning(id.to_string()))

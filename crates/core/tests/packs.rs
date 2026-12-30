@@ -3187,7 +3187,7 @@ mod updating {
     use mcsm_core::catalog::Catalog;
     use mcsm_core::config;
     use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
-    use mcsm_core::content::{Contents, Done, Kind};
+    use mcsm_core::content::{ChangeId, Contents, Done, Kind};
     use mcsm_core::core_change::Concern;
     use mcsm_core::cores::Cores;
     use mcsm_core::http::{Artifact, Http};
@@ -3197,7 +3197,7 @@ mod updating {
     use mcsm_core::model::JavaChoice;
     use mcsm_core::model::ServerConfig;
     use mcsm_core::packs::{
-        CanUpdate, PackChanged, PackRequest, Source, forget_kept_settings, kept_settings,
+        CanUpdate, Leave, PackChanged, PackRequest, Source, forget_kept_settings, kept_settings,
         pack_about, read_kept,
     };
     use mcsm_core::paths::Paths;
@@ -4461,7 +4461,7 @@ mod updating {
         let before = asked().await;
 
         // The question before it has the file of the pack too.
-        let told = world.backups.can_update_pack(&id, &to).await;
+        let told = world.backups.can_update_pack(&id, &to, None).await;
         assert!(
             matches!(told, CanUpdate::No(Error::NoRights(_))),
             "{told:?}"
@@ -4937,6 +4937,15 @@ mod updating {
         options.read(true).share_mode(0).open(file).unwrap()
     }
 
+    /// It can be read as before, and neither moved nor taken away.
+    fn kept_in_place(file: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut options = std::fs::OpenOptions::new();
+        let options = options.read(true).share_mode(FILE_SHARE_READ);
+        options.open(file).unwrap()
+    }
+
     fn record_file(world: &World, id: &str) -> PathBuf {
         world.paths.state.join("content").join(format!("{id}.json"))
     }
@@ -5088,6 +5097,104 @@ mod updating {
         world.update(&id, &three).await.unwrap();
         assert_eq!(world.noted(&id)["number"], "3.0.0");
         assert_eq!(read(&dir, "mods/a-3.jar"), "a 3");
+    }
+
+    #[tokio::test]
+    async fn what_waits_goes_only_with_the_change_of_the_pack_it_was_given_up_for() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&simple(&world, "1.0.0", &[]).await).await;
+        let two = simple(&world, "2.0.0", &[]).await;
+        let to = world.file("Cobble 2.mrpack", &two);
+        let file = world.paths.state.join("content");
+        let file = file.join(format!("{id}.next.json"));
+        // What the next start is to take out, as the app writes it down.
+        let waits = |change: &str, jar: &str, bytes: &[u8]| {
+            let at = format!("mods/{jar}");
+            let step = json!({
+                "kind": "mod",
+                "title": jar,
+                "was": { "path": at, "sha512": sha512(bytes).hex() },
+                "then": null,
+            });
+            let next = json!({ "schema": 1, "change": change, "steps": [step] });
+            std::fs::write(&file, next.to_string()).unwrap();
+        };
+        let known = || world.ctx.contents.waiting_as(&id).1;
+        let one = Some(ChangeId::stand_in("one"));
+        let run_now = || world.supervisor.state(&id).borrow().run.unwrap();
+        let is_on = || matches!(world.state(&id), RunState::Running { .. });
+        let leave = |may_stop, gives_up: &str| Leave {
+            may_stop,
+            gives_up: Some(ChangeId::stand_in(gives_up)),
+        };
+        world.run(&id).await;
+        waits("one", "a-1.jar", b"a 1");
+
+        // Looked at with it, and told of without.
+        let told = world.backups.can_update_pack(&id, &to, None).await;
+        assert!(matches!(told, CanUpdate::No(Error::ContentWaits(_))));
+        let told = world.backups.can_update_pack(&id, &to, one.as_ref());
+        assert!(matches!(told.await, CanUpdate::Yes { .. }));
+        assert_eq!(known(), one);
+
+        // Refused for another run, or since something else waits: all of it
+        // waits on.
+        let other = leave(MayStop::Run(run_now() + 1), "one");
+        let refused = world.backups.update_pack(&id, to.clone(), &[], other).await;
+        assert!(matches!(refused, Err(Error::RunSince(_))), "{refused:?}");
+        assert!(is_on());
+        assert_eq!(known(), one);
+        let other = leave(MayStop::Any, "before");
+        let refused = world.backups.update_pack(&id, to.clone(), &[], other).await;
+        assert!(
+            matches!(refused, Err(Error::ContentWaits(_))),
+            "{refused:?}"
+        );
+        assert!(is_on());
+        assert_eq!(known(), one);
+
+        // So it does if the files cannot be exchanged.
+        let own = || leave(MayStop::Run(run_now()), "one");
+        let open = kept_in_place(&dir.join("mods/a-1.jar"));
+        let failed = world.backups.update_pack(&id, to.clone(), &[], own()).await;
+        assert!(failed.is_err());
+        assert_eq!(read(&dir, "mods/a-1.jar"), "a 1");
+        assert_eq!(known(), one);
+        drop(open);
+
+        world.run(&id).await;
+        let done = world.backups.update_pack(&id, to, &[], own()).await;
+        done.unwrap();
+        assert_eq!(read(&dir, "mods/a-2.jar"), "a 2");
+        assert!(!file.exists());
+        assert_eq!(known(), None);
+
+        // The same of the way back.
+        let undo = world.backups.undo_of_pack(&id).unwrap();
+        world.run(&id).await;
+        waits("two", "a-2.jar", b"a 2");
+        let two = Some(ChangeId::stand_in("two"));
+        let other = leave(MayStop::Run(run_now() + 1), "two");
+        let refused = world.backups.undo_pack(&id, &undo, other).await;
+        assert!(matches!(refused, Err(Error::RunSince(_))), "{refused:?}");
+        let other = leave(MayStop::Any, "one");
+        let refused = world.backups.undo_pack(&id, &undo, other).await;
+        assert!(
+            matches!(refused, Err(Error::ContentWaits(_))),
+            "{refused:?}"
+        );
+        assert!(is_on());
+        assert_eq!(known(), two);
+        let own = || leave(MayStop::Run(run_now()), "two");
+        let open = kept_in_place(&dir.join("mods/a-2.jar"));
+        assert!(world.backups.undo_pack(&id, &undo, own()).await.is_err());
+        assert_eq!(read(&dir, "mods/a-2.jar"), "a 2");
+        assert_eq!(known(), two);
+        drop(open);
+        world.run(&id).await;
+        world.backups.undo_pack(&id, &undo, own()).await.unwrap();
+        assert_eq!(read(&dir, "mods/a-1.jar"), "a 1");
+        assert!(!file.exists());
     }
 
     #[tokio::test]
@@ -6189,7 +6296,7 @@ mod updating {
 
         // A pack for the core there is says nothing.
         let two = world.file("two.mrpack", &simple(&world, "2.0.0", &[]).await);
-        let can = world.backups.can_update_pack(&id, &two).await;
+        let can = world.backups.can_update_pack(&id, &two, None).await;
         let CanUpdate::Yes {
             concerns,
             may_exceed,
@@ -6205,7 +6312,7 @@ mod updating {
         let mut index = index_of("3.0.0", vec![a_mod]);
         index["dependencies"] = json!({ "minecraft": "1.21.4", "neoforge": "21.4.1" });
         let three = world.file("three.mrpack", &mrpack(&index, &[]));
-        let can = world.backups.can_update_pack(&id, &three).await;
+        let can = world.backups.can_update_pack(&id, &three, None).await;
         let CanUpdate::Yes { concerns, .. } = can else {
             panic!("{can:?}");
         };
@@ -6257,7 +6364,7 @@ mod updating {
         index["dependencies"] = json!({ "minecraft": "1.21.4", "neoforge": "21.4.1" });
         let two = world.file("two.mrpack", &mrpack(&index, &[]));
 
-        let can = world.backups.can_update_pack(&id, &two).await;
+        let can = world.backups.can_update_pack(&id, &two, None).await;
 
         let CanUpdate::Yes { concerns, .. } = can else {
             panic!("{can:?}");
@@ -6414,7 +6521,10 @@ mod updating {
         };
         let refused = update(&listed, &all).await;
         assert!(matches!(refused, Err(Error::PackOfAnother)), "{refused:?}");
-        let can = world.backups.can_update_pack(&id, &source(&listed)).await;
+        let can = world
+            .backups
+            .can_update_pack(&id, &source(&listed), None)
+            .await;
         assert!(
             matches!(can, CanUpdate::No(Error::PackOfAnother)),
             "{can:?}"
@@ -6425,7 +6535,10 @@ mod updating {
         let mut both = listed.clone();
         both.loaders = vec!["fabric".to_string(), "neoforge".to_string()];
         both.games = vec!["1.21.4".to_string()];
-        let can = world.backups.can_update_pack(&id, &source(&both)).await;
+        let can = world
+            .backups
+            .can_update_pack(&id, &source(&both), None)
+            .await;
         let CanUpdate::Yes { concerns, .. } = can else {
             panic!("{can:?}");
         };
@@ -6961,7 +7074,7 @@ mod updating {
         let (file, source) = looked("Cobble 2.mrpack", &two).await;
         std::fs::write(&file, &other).unwrap();
         world.run(&id).await;
-        let told = world.backups.can_update_pack(&id, &source).await;
+        let told = world.backups.can_update_pack(&id, &source, None).await;
         assert!(
             matches!(told, CanUpdate::No(Error::Changed { .. })),
             "{told:?}"

@@ -18,7 +18,7 @@ use mcsm_core::{
     },
     core_change::Concern,
     jobs::JobState,
-    packs::{CanUpdate, PackAbout, PackChanged, PackUndo, Source},
+    packs::{CanUpdate, Leave, PackAbout, PackChanged, PackUndo, Source},
 };
 use tokio::sync::oneshot;
 
@@ -27,6 +27,7 @@ use crate::{
     backend::Fut,
     messages::{Notice, explain, kind_of},
     pages::{object, settings::unheld},
+    stops::Origin,
 };
 
 /// A pack is asked about no more often than this, unless it became another.
@@ -55,6 +56,17 @@ impl PackChange {
             PackChange::Undo(_) => "되돌리지 못했습니다",
         }
     }
+}
+
+/// A question about the pack of a server that the page of contents is to ask.
+pub(crate) struct AskPack {
+    pub(crate) server: String,
+    pub(crate) change: PackChange,
+    /// What of the changes that wait the user has said may go with it.
+    pub(crate) gives_up: Option<ChangeId>,
+    /// The yes before this was refused, and where that was given: then it is
+    /// asked there and at once, or that is told.
+    pub(crate) refused: Option<(Origin, Error)>,
 }
 
 /// What `--demo` shows of the modpacks.
@@ -125,11 +137,7 @@ pub(crate) struct KeptAt {
 pub(super) struct PackState {
     servers: HashMap<String, ServerPack>,
     kept_at: Option<KeptAt>,
-    /// The server and the version of its pack that an update is to be asked
-    /// about.
-    update_wanted: Option<(String, Version)>,
-    /// The server whose last update is to be asked about being taken back.
-    undo_wanted: Option<(String, PackUndo)>,
+    wanted: Option<AskPack>,
     /// The server whose kept files are to be asked about anew.
     forget_wanted: Option<String>,
     asked: u64,
@@ -140,6 +148,11 @@ pub(super) struct PackState {
     asking_newer: bool,
     /// Failed restores that a question of a pack speaks for.
     claimed: HashSet<u64>,
+}
+
+/// Whether something waits that is not what the user said may go.
+fn is_other((_, waits): &(usize, Option<ChangeId>), leave: &Leave) -> bool {
+    waits.is_some() && *waits != leave.gives_up
 }
 
 impl AppModel {
@@ -361,6 +374,7 @@ impl AppModel {
         &mut self,
         id: &str,
         to: &Version,
+        gives_up: Option<ChangeId>,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<()> {
         let (quiet, quieted) = oneshot::channel();
@@ -376,7 +390,9 @@ impl AppModel {
             project,
             version: to.clone(),
         };
-        let asked = self.backend.can_update_pack(id, source.clone());
+        let look = self.backend.clone();
+        let look = move |id: &str| look.can_update_pack(id, source.clone(), gives_up.clone());
+        let asked = look(id);
         let (server, of) = (id.to_string(), to.id.clone());
         let looking = cx.spawn(async move |this, cx| {
             let id = server;
@@ -387,10 +403,10 @@ impl AppModel {
                     if !model.may_ask(press.seen) {
                         return Task::ready(Err(Error::Cancelled));
                     }
-                    let (backend, of) = (model.backend.clone(), id.clone());
+                    let of = id.clone();
                     // Looked at once more, as the pack was.
                     let work = move || {
-                        let asked = backend.can_update_pack(&of, source.clone());
+                        let asked = look(&of);
                         async move {
                             match asked.await {
                                 CanUpdate::No(error @ Error::NeedsRights { .. }) => Err(error),
@@ -456,9 +472,9 @@ impl AppModel {
         }
     }
 
-    /// Asks whether what waits for the next start is given up for an update
-    /// to `to`, before the pack is looked at: the core looks at none while
-    /// something waits.
+    /// Asks whether what waits for the next start may be given up for an update
+    /// to `to`, before the pack is looked at: the core looks at none over what
+    /// it was not told may go.
     pub(crate) fn ask_update_waits(
         &mut self,
         id: &str,
@@ -479,51 +495,51 @@ impl AppModel {
         self.packs.forget_wanted.take_if(|of| of == id).is_some()
     }
 
-    pub(crate) fn has_update_wanted(&self, id: &str) -> bool {
-        let wanted = self.packs.update_wanted.as_ref();
-        wanted.is_some_and(|(of, _)| of == id)
+    /// Whether something is to be asked about the pack of `id`, the server the
+    /// page has. What was refused is seen to wherever the user is by now.
+    pub(crate) fn has_pack_wanted(&self, id: Option<&str>) -> bool {
+        let wanted = self.packs.wanted.as_ref();
+        wanted.is_some_and(|ask| ask.refused.is_some() || Some(&*ask.server) == id)
     }
 
-    /// The version the question of an update is to be asked for, now that
-    /// what waited was given up.
-    pub(crate) fn take_update_wanted(&mut self, id: &str) -> Option<Version> {
-        let wanted = self.packs.update_wanted.take_if(|(of, _)| of == id)?;
-        Some(wanted.1)
+    /// What [`Self::has_pack_wanted`] says there is: once.
+    pub(crate) fn take_pack_wanted(&mut self) -> Option<AskPack> {
+        self.packs.wanted.take()
     }
 
-    pub(crate) fn has_undo_wanted(&self, id: &str) -> bool {
-        let wanted = self.packs.undo_wanted.as_ref();
-        wanted.is_some_and(|(of, _)| of == id)
-    }
-
-    /// The way back the question is to be asked for anew.
-    pub(crate) fn take_undo_wanted(&mut self, id: &str) -> Option<PackUndo> {
-        let wanted = self.packs.undo_wanted.take_if(|(of, _)| of == id)?;
-        Some(wanted.1)
+    /// Tells that a change of the pack was refused and is not asked about anew.
+    pub(crate) fn tell_pack_refused(
+        &mut self,
+        id: &str,
+        change: &PackChange,
+        error: &Error,
+        cx: &mut Context<Self>,
+    ) {
+        self.pack_failed(id, change.failed(), error, cx);
     }
 
     /// Exchanges the pack of a server, or takes the last update back. What
-    /// waits to be done with its contents is asked about first; the answer
-    /// counts wherever the user is by then.
+    /// waits to be done with its contents and is not what the `leave` gives up
+    /// is asked about first; the answer counts wherever the user is by then.
+    /// The core gives it up, once nothing is in the way of the change.
     pub(crate) fn change_pack(
         &mut self,
         id: &str,
         change: PackChange,
-        may_stop: MayStop,
+        leave: impl Into<Leave>,
         cx: &mut Context<Self>,
     ) {
-        self.do_change(id, change, may_stop, None, cx);
+        self.do_change(id, change, leave.into(), cx);
     }
 
-    /// Gives up what waits, as the user said, and goes on. An update whose
+    /// Goes on, now that the user said that what waits may go. An update whose
     /// pack was not looked at yet is asked about first: what is to be said of
     /// that version comes before anything is agreed to.
-    pub(super) fn drop_and_change(
+    pub(super) fn change_over_waiting(
         &mut self,
         id: &str,
-        asked: Option<ChangeId>,
         change: PackChange,
-        may_stop: MayStop,
+        leave: Leave,
         cx: &mut Context<Self>,
     ) {
         let pack = self.server_pack(id);
@@ -531,50 +547,37 @@ impl AppModel {
             let can = pack.and_then(|pack| pack.can.as_ref());
             can.is_some_and(|(of, can)| *of == to.id && matches!(can, CanPack::Yes { .. }))
         };
-        let to = match &change {
-            PackChange::Update(to) if !told(to) => to.clone(),
-            _ => return self.do_change(id, change, may_stop, Some(asked), cx),
-        };
+        if !matches!(&change, PackChange::Update(to) if !told(to)) {
+            return self.do_change(id, change, leave, cx);
+        }
         if self.quitting() || unheld(self, id).is_some() {
             return;
         }
         self.set_pack_busy(id, true, cx);
-        let dropped = self.backend.drop_content_asked(id, asked);
-        let dropped = self.holding_for_contents(dropped, cx);
-        let backend = self.backend.clone();
+        let waits = self.backend.content_waits(id);
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            let dropped = dropped.await;
-            // Others by now: asked anew.
-            if let Ok(false) = dropped {
-                let waits = backend.content_waits(&id).await;
-                let _ = this.update(cx, |model, cx| {
-                    model.ask_waits(id, waits, change, may_stop, cx);
-                });
-                return;
-            }
+            let waits = waits.await;
             let _ = this.update(cx, |model, cx| {
-                model.set_pack_busy(&id, false, cx);
-                match dropped {
-                    Ok(_) => {
-                        model.packs.update_wanted = Some((id, to));
-                        cx.notify();
-                    }
-                    Err(error) => model.pack_failed(&id, change.failed(), &error, cx),
+                // Others by now: asked anew.
+                if is_other(&waits, &leave) {
+                    model.ask_waits(id, waits, change, leave.may_stop, cx);
+                    return;
                 }
+                model.set_pack_busy(&id, false, cx);
+                model.packs.wanted = Some(AskPack {
+                    server: id,
+                    change,
+                    gives_up: leave.gives_up,
+                    refused: None,
+                });
+                cx.notify();
             });
         })
         .detach();
     }
 
-    fn do_change(
-        &mut self,
-        id: &str,
-        change: PackChange,
-        may_stop: MayStop,
-        drop_first: Option<Option<ChangeId>>,
-        cx: &mut Context<Self>,
-    ) {
+    fn do_change(&mut self, id: &str, change: PackChange, leave: Leave, cx: &mut Context<Self>) {
         if self.quitting() || unheld(self, id).is_some() {
             return;
         }
@@ -594,39 +597,15 @@ impl AppModel {
         };
         self.set_pack_busy(id, true, cx);
         let backend = self.backend.clone();
-        let dropped = drop_first.map(|asked| {
-            let dropped = backend.drop_content_asked(id, asked);
-            self.holding_for_contents(dropped, cx)
-        });
+        let origin = self.page_in_front();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
-            if let Some(dropped) = dropped {
-                match dropped.await {
-                    Ok(true) => {}
-                    // Others by now: asked anew.
-                    Ok(false) => {
-                        let waits = backend.content_waits(&id).await;
-                        let _ = this.update(cx, |model, cx| {
-                            model.ask_waits(id, waits, change, may_stop, cx);
-                        });
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = this.update(cx, |model, cx| {
-                            model.set_pack_busy(&id, false, cx);
-                            model.pack_failed(&id, change.failed(), &error, cx);
-                        });
-                        return;
-                    }
-                }
-            } else {
-                let waits = backend.content_waits(&id).await;
-                if waits.0 > 0 {
-                    let _ = this.update(cx, |model, cx| {
-                        model.ask_waits(id, waits, change, may_stop, cx);
-                    });
-                    return;
-                }
+            let waits = backend.content_waits(&id).await;
+            if waits.0 > 0 && is_other(&waits, &leave) {
+                let _ = this.update(cx, |model, cx| {
+                    model.ask_waits(id, waits, change, leave.may_stop, cx);
+                });
+                return;
             }
             // The app may have been told to end meanwhile. The jobs there are
             // tell a failure of this one from those before it.
@@ -650,9 +629,10 @@ impl AppModel {
                         version: to,
                     };
                     let Ok(done) = this.update(cx, |model, cx| {
-                        let (backend, of) = (backend.clone(), id.clone());
+                        let (backend, of, leave) = (backend.clone(), id.clone(), leave.clone());
                         let work = move || {
-                            backend.update_pack(&of, source.clone(), agreed.clone(), may_stop)
+                            let (source, agreed) = (source.clone(), agreed.clone());
+                            backend.update_pack(&of, source, agreed, leave.clone())
                         };
                         model.with_rights(Wanted::Pack(id.clone()), work, cx)
                     }) else {
@@ -663,7 +643,7 @@ impl AppModel {
                     done.map(Some)
                 }
                 PackChange::Undo(undo) => {
-                    let done = backend.undo_pack(&id, undo, may_stop).await;
+                    let done = backend.undo_pack(&id, undo, leave.clone()).await;
                     done.map(|()| None)
                 }
             };
@@ -672,35 +652,38 @@ impl AppModel {
                 let _ = this.update(cx, |model, cx| {
                     // What the list of backups has of it is said by this.
                     model.claim_failed_restores(&id, &before);
-                    model.ask_waits(id, waits, change, may_stop, cx);
+                    model.ask_waits(id, waits, change, leave.may_stop, cx);
                 });
                 return;
             }
             // The yes was for the run before: asked anew, or else told below.
-            if let Err(error) = &done {
-                let asks = this.update(cx, |model, cx| {
-                    let in_front = model.is_of_another_run(&id, error, may_stop)
-                        && model.window.is_some()
-                        && model.page == Page::Content
-                        && model.selected.as_deref() == Some(id.as_str());
-                    if in_front {
-                        model.set_pack_busy(&id, false, cx);
-                        match change.clone() {
-                            PackChange::Update(to) => {
-                                model.packs.update_wanted = Some((id.clone(), to));
-                            }
-                            PackChange::Undo(undo) => {
-                                model.packs.undo_wanted = Some((id.clone(), undo));
-                            }
+            let done = match done {
+                Err(error) => {
+                    let asked = this.update(cx, |model, cx| {
+                        let asks = model.is_of_another_run(&id, &error, leave.may_stop)
+                            && model.window.is_some()
+                            && model.page_in_front() == origin
+                            && origin.0 == Page::Content;
+                        if !asks {
+                            return Some(error);
                         }
+                        model.set_pack_busy(&id, false, cx);
+                        model.packs.wanted = Some(AskPack {
+                            server: id.clone(),
+                            change: change.clone(),
+                            gives_up: leave.gives_up.clone(),
+                            refused: Some((origin, error)),
+                        });
                         cx.notify();
+                        None
+                    });
+                    match asked {
+                        Ok(Some(error)) => Err(error),
+                        _ => return,
                     }
-                    in_front
-                });
-                if asks.unwrap_or(true) {
-                    return;
                 }
-            }
+                done => done,
+            };
             // With what it set aside, so that each file of the report can be
             // opened as soon as the report is there.
             let kept = backend.kept_files(&id).await;
@@ -712,7 +695,7 @@ impl AppModel {
         .detach();
     }
 
-    /// Asks whether what waits is to be given up; `count` is 0 where the core
+    /// Asks whether what waits may be given up; `count` is 0 where the core
     /// alone knows of it.
     fn ask_waits(
         &mut self,

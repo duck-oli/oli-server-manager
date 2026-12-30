@@ -64,7 +64,7 @@ use mcsm_core::{
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     packs::{
-        CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
+        CanUpdate, Leave, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
         forget_kept_settings, kept_settings, pack_about, read_kept,
     },
     paths::{Paths, may_look_at},
@@ -741,10 +741,6 @@ pub trait Backend: 'static {
     fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>>;
     /// Gives up what waits for a server, so that it starts as it is.
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
-    /// `drop_content_waiting` of what the user was asked about, as
-    /// `content_waits` named it. `false`, and nothing is given up, where
-    /// something else waits by now.
-    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>>;
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
 
@@ -764,21 +760,22 @@ pub trait Backend: 'static {
     fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>>;
     /// What is to be said before the modpack of a server is exchanged for
     /// `to`, or why it cannot be.
-    fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate>;
+    /// `gives_up` is as in [`Leave`].
+    fn can_update_pack(&self, id: &str, to: Source, gives_up: Option<ChangeId>) -> Fut<CanUpdate>;
     /// Exchanges the modpack of a server, with what the user `agreed` to of
-    /// what `can_update_pack` said. Without `may_stop`, a server that is on
-    /// is not stopped for it.
+    /// what `can_update_pack` said. Only what the `leave` says is stopped or
+    /// given up for it.
     fn update_pack(
         &self,
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: MayStop,
+        leave: Leave,
     ) -> Fut<Result<PackChanged>>;
     /// The modpack the server had before its last update, if that can be
     /// taken back.
     fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>>;
-    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: MayStop) -> Fut<Result<()>>;
+    fn undo_pack(&self, id: &str, undo: PackUndo, leave: Leave) -> Fut<Result<()>>;
     /// The files of the user's own that updates of the modpack took the place
     /// of, by their places.
     fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
@@ -3083,11 +3080,11 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move { backups.newer_pack(&id).await })
     }
 
-    fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate> {
+    fn can_update_pack(&self, id: &str, to: Source, gives_up: Option<ChangeId>) -> Fut<CanUpdate> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
         let asked = self
             .runtime
-            .spawn(async move { backups.can_update_pack(&id, &to).await });
+            .spawn(async move { backups.can_update_pack(&id, &to, gives_up.as_ref()).await });
         // Given up with whoever waits for it: the pack's file is not had for
         // nobody.
         struct Asked(tokio::task::AbortHandle);
@@ -3108,11 +3105,11 @@ impl Backend for CoreBackend {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: MayStop,
+        leave: Leave,
     ) -> Fut<Result<PackChanged>> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
         task(&self.runtime, async move {
-            backups.update_pack(&id, to, &agreed, may_stop).await
+            backups.update_pack(&id, to, &agreed, leave).await
         })
     }
 
@@ -3121,10 +3118,10 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || None, move || backups.undo_of_pack(&id))
     }
 
-    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: MayStop) -> Fut<Result<()>> {
+    fn undo_pack(&self, id: &str, undo: PackUndo, leave: Leave) -> Fut<Result<()>> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
         task(&self.runtime, async move {
-            backups.undo_pack(&id, &undo, may_stop).await
+            backups.undo_pack(&id, &undo, leave).await
         })
     }
 
@@ -3224,16 +3221,6 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             joined.until_ready().await;
             contents.drop_waiting(&joined.backups, &id).await
-        })
-    }
-
-    fn drop_content_asked(&self, id: &str, asked: Option<ChangeId>) -> Fut<Result<bool>> {
-        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
-        let id = id.to_string();
-        task(&self.runtime, async move {
-            joined.until_ready().await;
-            let dropped = contents.drop_waiting_of(&joined.backups, &id, asked.as_ref());
-            dropped.await
         })
     }
 

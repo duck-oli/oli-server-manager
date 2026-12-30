@@ -574,10 +574,13 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Stops the run `run` of a server, if that is on, and waits until it has
-    /// ended. `false`, with nothing touched, if another one is on or about to be.
-    pub(crate) async fn stop_run(&self, id: &str, run: u64) -> bool {
-        self.slot(id).stop_of(Some(run)).await
+    /// [`Self::stop`] for whoever is to know what came of it, and of the run
+    /// `of` alone, if one is named: `false`, with nothing touched, if another
+    /// one is on or about to be. `stopping` is called as the server is told to
+    /// stop, or its start given up: not where it is off, or told to stop by
+    /// somebody else before.
+    pub(crate) async fn stop_of(&self, id: &str, of: Option<u64>, stopping: impl FnOnce()) -> bool {
+        self.slot(id).stop_of(of, stopping).await
     }
 
     /// Stops the run `of` of a server for whoever starts it again, and gives

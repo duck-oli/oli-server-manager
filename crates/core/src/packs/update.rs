@@ -47,7 +47,7 @@ use crate::backup::{Backups, Cause, MayStop, Stage, Work};
 use crate::config::{self, Properties, level_name, world_path};
 use crate::content::facts::facts_of;
 use crate::content::modrinth::{Channel, Version};
-use crate::content::{Kind, Record, Sha512, fit};
+use crate::content::{ChangeId, Kind, Record, Sha512, fit};
 use crate::core_change::{
     Concern, CoreWish, Had, PackPending, PackSide, can_start, copy_core, fetched, forget_pending,
     is_whole, note_pack_pending, pack_undone, planned, refuse_folders, rewritten, same_drive,
@@ -86,6 +86,35 @@ pub struct PackChanged {
     /// Mods of the user's own that are for another loader than the server has
     /// now, and are turned off so that it starts.
     pub mods_off: Vec<String>,
+}
+
+/// What the user gives leave to with a change of the modpack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leave {
+    pub may_stop: MayStop,
+    /// The change of the contents that waits for the next start and goes with
+    /// the pack there is, as [`Contents::waiting_as`] named it when that was
+    /// asked: if something else waits by then nothing is done, and it is
+    /// [`Error::ContentWaits`]. It is given up right before the first file is
+    /// moved, and waits again if the exchange fails.
+    ///
+    /// [`Contents::waiting_as`]: crate::content::Contents::waiting_as
+    pub gives_up: Option<ChangeId>,
+}
+
+impl From<MayStop> for Leave {
+    fn from(may_stop: MayStop) -> Leave {
+        Leave {
+            may_stop,
+            gives_up: None,
+        }
+    }
+}
+
+impl From<bool> for Leave {
+    fn from(may: bool) -> Leave {
+        MayStop::from(may).into()
+    }
 }
 
 /// Whether the modpack of a server can be updated as it is wished.
@@ -220,10 +249,15 @@ impl Backups {
     /// Whether the modpack of a server can be updated to the version `to` of
     /// it, and what is to be said first. The file of the pack is had for
     /// it, which tells the core it is for; nothing else is downloaded, and
-    /// nothing is changed or stopped.
-    pub async fn can_update_pack(self: &Arc<Self>, id: &str, to: &Source) -> CanUpdate {
-        let (this, server) = (self.clone(), id.to_string());
-        let looked = match blocking(move || this.look_at_pack(&server)).await {
+    /// nothing is changed or stopped. `gives_up` is as in [`Leave`].
+    pub async fn can_update_pack(
+        self: &Arc<Self>,
+        id: &str,
+        to: &Source,
+        gives_up: Option<&ChangeId>,
+    ) -> CanUpdate {
+        let (this, server, goes) = (self.clone(), id.to_string(), gives_up.cloned());
+        let looked = match blocking(move || this.look_at_pack(&server, goes.as_ref())).await {
             Ok(looked) => looked,
             Err(error) => return CanUpdate::No(error),
         };
@@ -260,8 +294,9 @@ impl Backups {
     /// started afterwards.
     ///
     /// [`Error::ContentWaits`] if something waits to be done with the contents
-    /// at the next start: that is given up first, or done. Unless it
-    /// `may_stop` the server, one that is on when its turn comes is left on:
+    /// at the next start that is not what the `leave` gives up: that goes with
+    /// the old pack, and only once nothing is in the way of the new one. Unless
+    /// the `leave` says that it may stop the server, one that is on when its turn comes is left on:
     /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
     /// stop one run, another one is left on too: that is [`Error::RunSince`].
     /// [`Error::Changing`] if the server has another pack or core by the time
@@ -281,19 +316,19 @@ impl Backups {
         id: &str,
         to: Source,
         agreed: &[Concern],
-        may_stop: impl Into<MayStop>,
+        leave: impl Into<Leave>,
     ) -> Result<PackChanged> {
-        let may_stop = may_stop.into();
+        let leave = leave.into();
         let agreed = agreed.to_vec();
-        let (this, server) = (self.clone(), id.to_string());
+        let (this, server, goes) = (self.clone(), id.to_string(), leave.gives_up.clone());
         // Before anything is asked of anyone.
-        let looked = blocking(move || this.look_at_pack(&server)).await?;
+        let looked = blocking(move || this.look_at_pack(&server, goes.as_ref())).await?;
         let (this, server) = (self.clone(), id.to_string());
         self.run_after(
             id,
             Work::Pack,
             |cancel, shows| fetch(this, looked, to, agreed, cancel, shows),
-            move |this, job, had| updated(this, job, &server, had, may_stop),
+            move |this, job, had| updated(this, job, &server, had, &leave),
         )
         .await
     }
@@ -322,31 +357,35 @@ impl Backups {
     /// that is not what can be taken back when its turn comes, nothing is
     /// done and it is [`Error::Changing`], as while the server is copied.
     /// [`Error::ContentWaits`], before anything is stopped, if something
-    /// waits to be done with the contents at the next start: that is of the
-    /// new pack. [`Error::PackUnsettled`] as with [`Self::update_pack`].
+    /// waits to be done with the contents at the next start that is not what
+    /// the `leave` gives up: that is of the new pack. [`Error::PackUnsettled`] as with [`Self::update_pack`].
     pub async fn undo_pack(
         self: &Arc<Self>,
         id: &str,
         undo: &PackUndo,
-        may_stop: impl Into<MayStop>,
+        leave: impl Into<Leave>,
     ) -> Result<()> {
-        let may_stop = may_stop.into();
+        let leave = leave.into();
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
         // Not over what waits for the next start, which is of the new pack.
-        let (this, server) = (self.clone(), id.to_string());
-        blocking(move || this.ctx.contents.refuse_waiting(&server).map(drop)).await?;
+        let (this, server, goes) = (self.clone(), id.to_string(), leave.gives_up.clone());
+        blocking(move || {
+            let contents = &this.ctx.contents;
+            contents.refuse_waiting(&server, goes.as_ref()).map(drop)
+        })
+        .await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
-            pack_undone(this, job, &server, (&backup, at), may_stop)
+            pack_undone(this, job, &server, (&backup, at), &leave)
         })
         .await
     }
 
     /// What is in the way of updating the modpack of a server, and else how
     /// the server is.
-    fn look_at_pack(&self, id: &str) -> Result<Looked> {
+    fn look_at_pack(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<Looked> {
         // Something else is done with it, which may take long.
         if self.busy(id) {
             return Err(Error::Changing(id.to_string()));
@@ -359,7 +398,7 @@ impl Backups {
         let state = &self.ctx.paths.state;
         let contents = &self.ctx.contents;
         // Not over what waits for the next start.
-        drop(contents.refuse_waiting(id)?);
+        drop(contents.refuse_waiting(id, gives_up)?);
         let looked = self.ctx.store.with_server(id, |server| {
             if is_unfinished(state, id, &server.dir) {
                 return Err(Error::RestoreUnfinished(id.to_string()));
@@ -1004,10 +1043,11 @@ fn updated(
     job: &Job,
     id: &str,
     had: Fetched,
-    may_stop: MayStop,
+    leave: &Leave,
 ) -> Result<PackChanged> {
     let state = &this.ctx.paths.state;
     let contents = &this.ctx.contents;
+    let gives_up = leave.gives_up.as_ref();
     // Not over what the last change left to be noted.
     settle(this, id)?;
     let ready = had.core.as_ref().map(|had| &had.ready);
@@ -1038,14 +1078,14 @@ fn updated(
         turns(&root, &had, &worlds, is_left, job)?;
         check_rooms(this, server, &had, kept_room(server, &had))
     })?;
-    drop(contents.refuse_waiting(id)?);
+    drop(contents.refuse_waiting(id, gives_up)?);
     job.check()?;
-    let _kept = stopped(this, job, id, may_stop)?;
+    let _kept = stopped(this, job, id, leave.may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user, and nothing is asked of its contents.
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
-    let _unchanged = contents.hold_for_exchange(id)?;
+    let _unchanged = contents.hold_for_exchange(id, gives_up)?;
     // Not over an exchange that was broken off: what that put aside would be
     // lost.
     let (_, kept) = recover_one(this, id).map_err(|error| {
@@ -1056,6 +1096,11 @@ fn updated(
         tracing::info!(server = %id, "took back what was broken off before the modpack is updated");
     }
     settle(this, id)?;
+    contents.end_begun(this, id)?;
+    // What was noted just now can be of files of the pack.
+    if pack_of(&contents.record_now(id)).as_ref() != Some(&had.looked.note) {
+        return Err(Error::Changing(id.to_string()));
+    }
     let noted = noted_core(state, id);
     let done = this
         .ctx
@@ -1429,9 +1474,11 @@ fn exchanged(
         note_pack_pending(state, server, pending)?;
         reached(Moment::Unrecorded);
         job.check()?;
-        Ok((units, stays, files, laid.came, laid.changed))
+        let given_up = this.ctx.contents.give_up_for_exchange(id)?;
+        let of_pack = (laid.came, laid.changed);
+        Ok((units, stays, files, of_pack, given_up))
     };
-    let (units, stays, files, came, changed) = match prepared() {
+    let (units, stays, files, (came, changed), given_up) = match prepared() {
         Ok(prepared) => prepared,
         Err(error) => {
             // Nothing of the server was touched.
@@ -1460,7 +1507,11 @@ fn exchanged(
         }
         Ok(())
     };
-    begun.checking(check).run(units, files, &may_go, &on_step)?;
+    let done = begun.checking(check).run(units, files, &may_go, &on_step);
+    if done.is_err() {
+        this.ctx.contents.wait_again(id, given_up);
+    }
+    done?;
     Ok(changed)
 }
 

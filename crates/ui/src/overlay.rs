@@ -500,7 +500,8 @@ impl Dialog {
 
     /// For a question about something that can be another by the time it is
     /// answered. Once `stands` is not so any more it closes, no answer to it
-    /// counts, and `anew` asks in its place. What `stands` reads has to draw the
+    /// counts, however it is given, and `anew` asks in its place, unless the
+    /// user closes it first. What `stands` reads has to draw the
     /// dialog anew when it changes.
     pub fn stands_while(
         mut self,
@@ -564,16 +565,22 @@ impl Dialog {
         // next one comes, once.
         let is_over: ActionHandler = {
             let (close, closed) = (close.clone(), closed.clone());
+            let goes = Rc::new(Cell::new(false));
             Rc::new(move |window, cx| {
                 let Some((stands, anew)) = &is_of else {
                     return false;
                 };
-                if closed.get() || stands(cx) {
-                    return closed.get();
+                if closed.get() || goes.get() || stands(cx) {
+                    return closed.get() || goes.get();
                 }
-                closed.set(true);
+                goes.set(true);
                 let (close, anew) = (close.clone(), anew.clone());
+                let closed = closed.clone();
                 window.defer(cx, move |window, cx| {
+                    // Closed by the user meanwhile: nobody wants another.
+                    if closed.get() {
+                        return;
+                    }
                     close(window, cx);
                     anew(window, cx);
                 });
@@ -618,10 +625,10 @@ impl Dialog {
                 .justify_end()
                 .gap(size::CONTROL_GAP)
                 .children(aside.clone().map(|aside| {
-                    let close = close.clone();
+                    let (close, is_over) = (close.clone(), is_over.clone());
                     let aside_button = button("dialog-aside", aside.label, aside.style).on_click(
                         move |_, window, cx| {
-                            if (aside.handler)(window, cx) {
+                            if !is_over(window, cx) && (aside.handler)(window, cx) {
                                 close(window, cx);
                             }
                         },
@@ -697,7 +704,7 @@ impl Dialog {
                         answer.into_any_element()
                     }
                 }));
-            let close = close.clone();
+            let (close, is_over) = (close.clone(), is_over.clone());
             let heading = div()
                 .id("dialog-title")
                 .test_support()
@@ -736,6 +743,9 @@ impl Dialog {
                 .text_color(color::TEXT)
                 // `false`: the dialog has closed itself, if it had to.
                 .on_ok(move |_, window, cx| {
+                    if is_over(window, cx) {
+                        return false;
+                    }
                     let answered = confirm.as_ref().is_some_and(|action| {
                         let usable = action.state.as_ref().is_none_or(|state| state(cx).1);
                         // It cannot be told here whether the key was down before.
