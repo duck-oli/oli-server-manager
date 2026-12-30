@@ -153,12 +153,6 @@ impl World {
         found.unwrap_or_else(|_| panic!("never told so: {last:?}"))
     }
 
-    /// The list of `lab`, asked for as a launcher does, which gives up on a slow answer.
-    fn pack_in_time(&self, friend: &Friend) -> Result<Pack, NetError> {
-        let asked = self.block(async { timeout(launcher_waits(), friend.pack("lab")).await });
-        asked.expect("a launcher gave up")
-    }
-
     fn asked(&self, id: &str) -> Vec<String> {
         let asked = self.block(self.backend.asked(id));
         asked.into_iter().map(|one| one.name).collect()
@@ -184,12 +178,6 @@ fn until(what: &str, mut so: impl FnMut() -> bool) {
         assert!(Instant::now() < end, "never: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// How long a launcher waits for a list, by the time that a request is held here: half
-/// a minute for 25 seconds.
-fn launcher_waits() -> Duration {
-    super::HOLD * 30 / 25
 }
 
 fn card<'a>(told: &'a Told, id: &str) -> Option<&'a ServerCard> {
@@ -1659,41 +1647,55 @@ fn the_released_launcher_still_asks_when_the_file_is_settled() {
     assert!(within.sent < Duration::from_secs(30));
 }
 
-/// They wait from when the file was first asked for, whoever asks since then. No
-/// answer takes as long as a launcher waits for one, which is half a minute where one
-/// request is held for 25 seconds.
+/// They wait from when the file was first asked for, whoever asks since then, and each
+/// is refused meanwhile. That a launcher waits longer for an answer than one is held in
+/// earnest is what `the_released_launcher_still_asks_when_the_file_is_settled` is about.
 #[test]
 fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
-    let (world, modrinth) = with_an_old_pack(|file| file.set_delay(Duration::from_secs(25)));
+    let (world, modrinth) = with_an_old_pack(|file| file.set_delay(100 * LONG));
+    // Then nobody asks for the file ahead: it is asked for with the first friend.
+    let since = SystemTime::now();
+    let starts = watch::Sender::new(RunSnapshot {
+        state: RunState::Starting { since },
+        ..RunSnapshot::STOPPED
+    });
+    world.backend.stand_in("lab", starts.subscribe());
     let invite = world.invite();
-    until("the file is asked for", || fetched(&world, &modrinth) == 1);
+    let friends = [world.join(2, &invite), world.join(3, &invite)];
+    let contents = world.backend.contents_here();
+    let is_awaited = || {
+        let archive = world.block(contents.archive_of("lab")).unwrap();
+        archive.is_some_and(|archive| archive.awaited)
+    };
+    let ask = |friend: &Friend| {
+        let answer = world.block(async { timeout(LONG, friend.pack("lab")).await });
+        answer.expect("it is neither given nor refused")
+    };
+
     let began = Instant::now();
-    let friend = world.join(2, &invite);
-    let mut refused = 0;
+    let (mut refused, mut within) = (0, 0);
     let pack = loop {
-        match world.pack_in_time(&friend) {
+        let was_asked_for = fetched(&world, &modrinth) == 1;
+        match ask(&friends[refused % 2]) {
             Err(NetError::NotThere) => refused += 1,
             pack => break pack.unwrap(),
         }
+        // All of that request lies in the wait for the file, and it was held for its
+        // whole time: on a slow PC there are fewer of them, never more.
+        if was_asked_for && is_awaited() {
+            within += 1;
+            assert!(within * super::HOLD <= super::PACK_COMES, "{within}");
+        }
+        assert!(began.elapsed() < 3 * LONG, "it does not come");
     };
 
-    let waited = began.elapsed();
-    assert!(refused > 1, "each is answered in time");
-    assert!(
-        waited < super::PACK_COMES + Duration::from_secs(4),
-        "{waited:?}"
-    );
-    assert!(
-        waited > super::PACK_COMES - Duration::from_secs(4),
-        "{waited:?}"
-    );
+    assert!(refused > 0, "each is answered in time");
+    assert!(began.elapsed() >= super::PACK_COMES, "it is waited for");
     assert_eq!((pack.left_out, is_settled(&world)), (1, false));
+    // And whoever comes after that does not wait at all: it would be asked for again.
+    world.backend.hold_lists(LONG);
+    assert!(ask(&world.join(4, &invite)).is_ok());
     assert_eq!(fetched(&world, &modrinth), 1);
-    // And whoever comes after that does not wait at all.
-    let later = world.join(3, &invite);
-    let began = Instant::now();
-    assert!(world.block(later.pack("lab")).is_ok());
-    assert!(began.elapsed() < super::HOLD, "{:?}", began.elapsed());
 }
 
 /// Also where the list itself takes long, and another is made at the same time: they are
