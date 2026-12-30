@@ -212,7 +212,7 @@ pub(crate) fn restore(
         let swap = swap_in(this, id, &root);
         let begun = swap.new_folder(asked.purpose())?;
         // Nothing writes into the folder while it is looked at.
-        this.supervisor.settle_record(id);
+        let _settled = this.supervisor.settle_record(id);
         let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
         let prepared = prepared.and_then(|(units, files, held, carried)| {
             match &asked.of_core {

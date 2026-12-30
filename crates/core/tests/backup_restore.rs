@@ -2467,12 +2467,14 @@ async fn lines_that_waited_from_before_a_restore_of_the_whole_server_are_given_u
         .unwrap();
     supervisor.stop("a").await.unwrap();
 
-    fs::remove_file(dir.join("performance")).unwrap();
+    // What is in the way goes with the restore, and not before: the server may
+    // still try to write its last line, which would be a line like any other then.
     world
         .backups()
         .restore("a", Tab::Manual, &backup.id, What::Whole, true)
         .await
         .unwrap();
+    assert!(!dir.join("performance").is_file());
 
     // Nobody comes in this run.
     world.run("a").await;
