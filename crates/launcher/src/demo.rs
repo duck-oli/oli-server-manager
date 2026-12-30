@@ -20,7 +20,7 @@ use mcsm_core::{
     web_files::WebFile,
 };
 use mcsm_link::{
-    File, Invite, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who,
+    File, Invite, Kind, Loader, LoaderKind, Pack, Place, Secret, ServerCard, Source, State, Who,
 };
 use mcsm_ui::{
     find::{Finds, Fut},
@@ -319,6 +319,7 @@ fn ready() -> Shown {
             host: HOST,
             reach: Reach::There { relayed: false },
             servers,
+            told_for: None,
             unsaved: false,
         }],
         player: Some(Player {
@@ -511,6 +512,7 @@ fn failed(shown: &mut Shown, failed: Failed) {
 /// All variants of `--demo`, beside those that only open another page.
 pub const VARIANTS: &[&str] = &[
     "home",
+    "invited",
     "ready",
     "set",
     "set-long",
@@ -875,6 +877,14 @@ impl Demo {
                 launcher.open(Page::Home, cx);
             }
             none if none.starts_with("none-") => launcher.open(Page::Home, cx),
+            "invited" => {
+                launcher.open(Page::Home, cx);
+                let invite = Invite {
+                    host: [7; 32],
+                    secret: Secret::new([7; 32]),
+                };
+                launcher.take(invite, None, cx);
+            }
             "app" | "updated" => launcher.open(Page::Settings, cx),
             app if app.starts_with("app-") => launcher.open(Page::Settings, cx),
             "set" | "set-long" => launcher.choose(Tab::Settings, cx),
@@ -1118,6 +1128,11 @@ impl Desk for Demo {
         self.change(|shown| shown.managers[0].servers = servers);
     }
 
+    async fn add_known(&self, invite: Invite) -> Result<bool> {
+        let is_there = |shown: &Shown| shown.managers.iter().any(|one| one.host == invite.host);
+        Ok(is_there(&self.shown.borrow()))
+    }
+
     async fn add(&self, _: Invite) -> Result<()> {
         self.change(|shown| {
             if shown.managers.is_empty() {
@@ -1218,6 +1233,7 @@ mod tests {
         let own_page = |variant: &&&str| {
             let elsewhere = [
                 "home",
+                "invited",
                 "set",
                 "set-long",
                 "app",

@@ -100,6 +100,7 @@ pub fn manager(host: u8, servers: Vec<Server>) -> Manager {
         host: [host; 32],
         reach: Reach::There { relayed: false },
         servers,
+        told_for: Some(player("oli_friend")),
         unsaved: false,
     }
 }
@@ -156,6 +157,17 @@ impl Backend for Managers {
         let slow = *self.slow.lock().unwrap();
         tokio::time::sleep(slow).await;
         Ok(*self.added.lock().unwrap())
+    }
+
+    async fn add_known(&self, invite: Invite) -> Result<Option<Added>> {
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
+        let is_there = |list: &Vec<Manager>| list.iter().any(|one| one.host == invite.host);
+        match is_there(&self.list.borrow()) {
+            true => {}
+            false => return Ok(None),
+        }
+        self.add(invite).await.map(Some)
     }
 
     async fn remove(&self, host: [u8; 32]) -> Result<()> {

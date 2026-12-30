@@ -287,6 +287,15 @@ enum Done {
     Started,
 }
 
+/// What a manager said of being let in was of another player, and says nothing of who
+/// plays now.
+fn forget_let_in(manager: &mut Manager) {
+    let cards = manager.servers.iter_mut();
+    for card in cards.filter_map(|server| server.card.as_mut()) {
+        card.let_in = None;
+    }
+}
+
 impl Work {
     /// Within a tokio runtime, which all of it then runs on.
     pub fn open(
@@ -545,6 +554,9 @@ impl Inner {
             let before = bases(shown);
             shown.managers = managers.to_vec();
             for manager in &mut shown.managers {
+                if manager.told_for != shown.player {
+                    forget_let_in(manager);
+                }
                 let host = manager.host;
                 manager.servers.retain(|server| {
                     let id = Id {
@@ -1943,6 +1955,9 @@ impl Inner {
                 self.change(|shown| {
                     let text = format!("{} 로그인했습니다", to(&player.name));
                     notice(shown, text, true, None);
+                    if shown.player.as_ref() != Some(&player) {
+                        shown.managers.iter_mut().for_each(forget_let_in);
+                    }
                     shown.player = Some(player);
                     shown.login = Login::In;
                 });
@@ -2394,30 +2409,47 @@ impl Inner {
         self.tell("게임 폴더를 휴지통으로 보냈습니다");
     }
 
-    async fn add(self: &Arc<Self>, invite: Invite) -> Result<()> {
+    /// `false` if `only_known` and its manager is not in the list: nothing is done then.
+    async fn add(self: &Arc<Self>, invite: Invite, only_known: bool) -> Result<bool> {
         let host = invite.host;
         let _one = self.members.lock().await;
-        // Before it is added: it can answer at once.
-        let before = {
+        let added = if only_known {
+            // It touches nothing of the links before unless its manager is there.
+            let Some(added) = self.backend.add_known(invite).await? else {
+                return Ok(false);
+            };
             let mut state = lock(&self.state);
             state.number += 1;
-            state.last_link = state.number;
             let link = state.number;
-            state.awaited.insert(host, link)
-        };
-        let added = self.backend.add(invite).await;
-        if !matches!(added, Ok(Added::New)) {
-            let mut state = lock(&self.state);
-            match before {
-                Some(before) => state.awaited.insert(host, before),
-                None => state.awaited.remove(&host),
+            state.last_link = link;
+            // Where its servers are still waited for, it leads to them.
+            if let Some(awaited) = state.awaited.get_mut(&host) {
+                *awaited = link;
+            }
+            added
+        } else {
+            // Before it is added: it can answer at once.
+            let before = {
+                let mut state = lock(&self.state);
+                state.number += 1;
+                state.last_link = state.number;
+                let link = state.number;
+                state.awaited.insert(host, link)
             };
-        }
-        let added = added?;
+            let added = self.backend.add(invite).await;
+            if !matches!(added, Ok(Added::New)) {
+                let mut state = lock(&self.state);
+                match before {
+                    Some(before) => state.awaited.insert(host, before),
+                    None => state.awaited.remove(&host),
+                };
+            }
+            added?
+        };
         if added == Added::Refused {
             // All stays as it is.
             self.tell(REFUSED);
-            return Ok(());
+            return Ok(true);
         }
         let before: HashSet<Id> = self.now().servers().map(|(id, ..)| id).collect();
         lock(&self.choices).show_all(&host);
@@ -2441,7 +2473,7 @@ impl Inner {
         self.merge(&managers);
         if added == Added::New {
             // It is told of once its servers are known.
-            return Ok(());
+            return Ok(true);
         }
         let back: Vec<Id> = self
             .now()
@@ -2455,7 +2487,7 @@ impl Inner {
             _ if back.is_empty() => self.tell("이미 있는 서버입니다"),
             _ => self.tell_of_new(&back, true),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2802,14 +2834,24 @@ impl Desk for Work {
         });
     }
 
+    async fn add_known(&self, invite: Invite) -> Result<bool> {
+        let inner = self.0.clone();
+        let done = self
+            .0
+            .handle
+            .spawn(async move { inner.add(invite, true).await })
+            .await;
+        done.map_err(|_| Error::NotWritten)?
+    }
+
     async fn add(&self, invite: Invite) -> Result<()> {
         let inner = self.0.clone();
         let done = self
             .0
             .handle
-            .spawn(async move { inner.add(invite).await })
+            .spawn(async move { inner.add(invite, false).await })
             .await;
-        done.map_err(|_| Error::NotWritten)?
+        done.map_err(|_| Error::NotWritten)?.map(|_| ())
     }
 
     async fn log(&self, id: &Id) -> String {
@@ -2879,6 +2921,7 @@ impl Desk for Work {
             }
             inner.backend.tell_me(None);
             inner.change(|shown| {
+                shown.managers.iter_mut().for_each(forget_let_in);
                 shown.player = None;
                 shown.login = Login::Out(None);
             });

@@ -35,7 +35,7 @@
 
 ## 쓰기
 
-1. 초대 링크를 누르거나, 복사해 런처의 [+]에 붙여 넣습니다.
+1. 초대 링크를 누르거나, 복사해 런처의 [+]에 붙여 넣고 [추가]를 누릅니다.
 2. [로그인]을 누르면 브라우저에서 Microsoft 계정으로 로그인합니다. 비밀번호는 런처를 거치지 않습니다.
 3. [받고 플레이]를 누릅니다.
 
@@ -83,7 +83,7 @@
 
 | 누구에게 | 무엇을 |
 |---|---|
-| 서버 주인의 PC | 서버 목록, 콘텐츠 목록과 파일, 게임과 음성 접속. 마인크래프트 닉네임과 UUID를 보냅니다 |
+| 서버 주인의 PC | 서버 목록, 콘텐츠 목록과 파일, 게임과 음성 접속. 마인크래프트 닉네임과 UUID를 보냅니다. [추가]를 눌러 링크를 넣은 서버 주인에게만 연결합니다 |
 | iroh의 찾기 서비스와 중계 (`dns.iroh.link`, `*.relay.n0.iroh.link`) | 서버 주인의 PC를 찾고, 바로 이어지지 않으면 암호화된 내용을 중계합니다. 중계와 찾기 서비스는 내 IP 주소를 볼 수 있습니다 |
 | Microsoft, Xbox, Minecraft (`login.microsoftonline.com`, `user.auth.xboxlive.com`, `xsts.auth.xboxlive.com`, `api.minecraftservices.com`) | 로그인. 비밀번호는 브라우저의 Microsoft 화면에만 넣습니다 |
 | Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`) | 버전 목록, 게임 파일, Java |

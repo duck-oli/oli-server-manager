@@ -76,6 +76,7 @@ fn ready() -> Shown {
                 server("lab", "모드 실험실", State::On),
                 server("oak", "참나무 마을", State::On),
             ],
+            told_for: None,
             unsaved: false,
         }],
         player: Some(Player {

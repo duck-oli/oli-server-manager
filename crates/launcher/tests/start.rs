@@ -1935,6 +1935,30 @@ async fn a_game_is_not_told_by_what_the_one_before_has_printed_where_that_is_hel
     assert!(others.iter().all(|other| other.exists()));
 }
 
+/// It is the last there is to send.
+#[tokio::test]
+async fn a_game_without_an_output_leaves_that_of_the_one_before() {
+    let mut world = World::with(&["26.4.1"]);
+    let launch = world.launch("26.4.1");
+    world.orders("exit=0");
+    let ready = world.ready(&launch).await.unwrap();
+    let old = world.game().join("logs/oli-launcher.log");
+    world.put(old.clone(), "of the one before");
+    // No new file can be made there, while what is there can be removed.
+    let denied = Command::new("icacls")
+        .arg(old.parent().unwrap())
+        .args(["/deny", "*S-1-1-0:(WD)", "/Q"])
+        .output()
+        .unwrap();
+    assert!(denied.status.success(), "{denied:?}");
+
+    let mut running = world.start().start(&ready, &session()).await.unwrap();
+
+    assert_eq!(running.output(), None);
+    assert_eq!(fs::read_to_string(&old).unwrap(), "of the one before");
+    running.ended().await;
+}
+
 #[tokio::test]
 async fn a_game_whose_output_no_file_can_be_made_for_runs_and_has_none() {
     let mut world = World::with(&["26.4.1"]);

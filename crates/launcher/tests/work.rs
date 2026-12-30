@@ -30,7 +30,7 @@ use mcsm_launcher::{
 };
 use mcsm_link::{Invite, Net, NetError, Place, State};
 use mcsm_ui::web::Downloads as _;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 const GET: Big = Big::Get { early: false };
 const EARLY: Big = Big::Get { early: true };
@@ -509,6 +509,76 @@ async fn the_managers_are_told_who_plays() {
     let shown = world.until(|shown| shown.login == Login::Out(None)).await;
     assert_eq!(shown.player, None);
     assert_eq!(world.managers.took(), ["me nobody"]);
+}
+
+/// The friend took the last server out, and its manager is being forgotten as a link of
+/// it comes from outside.
+#[tokio::test(start_paused = true)]
+async fn a_link_from_outside_does_not_bring_back_what_is_being_taken_out() {
+    let servers = vec![server("lab", "모드 실험실", State::On)];
+    let world = world_with(vec![manager(1, servers)], |_| ()).await;
+    *world.managers.slow.lock().unwrap() = Duration::from_secs(5);
+    assert!(world.work.take_out(&id("lab"), None));
+    let removing = async {
+        while !world
+            .managers
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&"remove 1".into())
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(600), removing).await.unwrap();
+    assert!(!world.managers.list.borrow().is_empty());
+    let known = timeout(Duration::from_secs(600), world.work.add_known(invite(1, 9))).await;
+    assert!(!known.unwrap().unwrap(), "it was added without a yes");
+    world.rest().await;
+    assert!(world.work.shown().borrow().managers.is_empty());
+}
+
+/// What a manager said of one player is nothing it said of the next.
+#[tokio::test(start_paused = true)]
+async fn whether_one_is_let_in_is_not_known_of_another_player_until_it_is_told() {
+    let world = world_with(two(), |told| {
+        told.player = Some(player("oli_friend"));
+        told.signs = [Ok(player("oli_other"))].into();
+    })
+    .await;
+    let let_in = |let_in: bool| {
+        world.managers.change("lab", |server| {
+            server.card.as_mut().unwrap().let_in = Some(let_in)
+        });
+    };
+    let known = || {
+        let shown = world.work.shown().borrow().clone();
+        let (_, server) = shown.find(&id("lab")).unwrap();
+        server.card.as_ref().unwrap().let_in
+    };
+    let_in(false);
+    world.rest().await;
+    assert_eq!(known(), Some(false));
+
+    world.work.sign_out();
+    world.until(|shown| shown.login == Login::Out(None)).await;
+    assert_eq!(known(), None);
+    world.work.sign_in();
+    world.until(|shown| shown.login == Login::In).await;
+    assert_eq!(known(), None);
+    // Something else of the manager changes: that is still told for the one before.
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().online = 9;
+    });
+    world.rest().await;
+    assert_eq!(known(), None);
+    assert!(!world.text("lab").contains("들여보내지 않았습니다"));
+
+    world.managers.list.send_modify(|list| {
+        list[0].told_for = Some(player("oli_other"));
+    });
+    world.rest().await;
+    assert_eq!(known(), Some(false));
 }
 
 /// What a manager tells by itself can be missed: it is asked anew whenever the friend
@@ -1784,6 +1854,51 @@ async fn the_servers_of_an_older_link_do_not_open_over_a_newer_one() {
         (&*last().text, last().open),
         ("서버 1개를 추가했습니다", None)
     );
+}
+
+/// Any web page can send one while the friend waits for theirs.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_is_only_looked_up_does_not_hold_back_the_servers_of_another() {
+    let world = world().await;
+    world.work.add(invite(2, 2)).await.unwrap();
+    *world.managers.slow.lock().unwrap() = Duration::from_secs(5);
+    let comes = async {
+        sleep(Duration::from_secs(1)).await;
+        let one = manager(2, vec![server("sky", "sky", State::On)]);
+        world.managers.list.send_modify(|list| list.push(one));
+    };
+    let (known, ()) = tokio::join!(world.work.add_known(invite(3, 3)), comes);
+    assert!(!known.unwrap());
+    world.rest().await;
+    let sky = Id {
+        host: [2; 32],
+        server: "sky".into(),
+    };
+    let last = world.now().notices.last().cloned().unwrap();
+    assert_eq!(last.open, Some(Goto::Server(sky)));
+}
+
+/// By hand, and then from outside where it waited.
+#[tokio::test(start_paused = true)]
+async fn the_same_link_again_still_leads_to_the_servers_that_are_to_come() {
+    let world = world().await;
+    world.work.add(invite(2, 2)).await.unwrap();
+    let mut one = manager(2, Vec::new());
+    one.reach = Reach::Connecting;
+    world.managers.list.send_modify(|list| list.push(one));
+    world.rest().await;
+    *world.managers.added.lock().unwrap() = Added::Same;
+    assert!(world.work.add_known(invite(2, 2)).await.unwrap());
+    world.managers.list.send_modify(|list| {
+        list[1] = manager(2, vec![server("sky", "sky", State::On)]);
+    });
+    world.rest().await;
+    let sky = Id {
+        host: [2; 32],
+        server: "sky".into(),
+    };
+    let last = world.now().notices.last().cloned().unwrap();
+    assert_eq!(last.open, Some(Goto::Server(sky)));
 }
 
 #[tokio::test(start_paused = true)]
