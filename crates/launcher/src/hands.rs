@@ -54,6 +54,8 @@ use crate::{
     start::{Ended, Running},
 };
 
+pub use crate::net::Tells;
+
 /// How long the address of a server has to answer before the other way is taken.
 const ANSWERS: Duration = Duration::from_secs(4);
 /// The folder of the lists as they came last, among what is kept.
@@ -248,10 +250,18 @@ pub trait Hands: Send + Sync + 'static {
     fn net_changes(&self) -> watch::Receiver<u64> {
         watch::channel(0).1
     }
-    /// Whether `net_changes` is told of all that makes another way to the net, also of
-    /// each sleep of the PC. Else it has to be looked for.
-    async fn tells_of_net(&self) -> bool {
-        false
+    /// Another number each time this PC is awake again.
+    fn wakes(&self) -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
+    /// What Windows tells of from here on through the two above. What it does not is to
+    /// be looked for.
+    async fn tells(&self) -> Tells {
+        Tells::default()
+    }
+    /// A number that is another where the addresses of this PC are others.
+    fn addresses(&self) -> u64 {
+        0
     }
     /// The time as the clock tells it, and for how long this PC has been awake. Where
     /// the first has gone on further than the second, the PC has slept.
@@ -919,8 +929,16 @@ impl Hands for Real {
         net::changes()
     }
 
-    async fn tells_of_net(&self) -> bool {
+    fn wakes(&self) -> watch::Receiver<u64> {
+        net::wakes()
+    }
+
+    async fn tells(&self) -> Tells {
         net::tells().await
+    }
+
+    fn addresses(&self) -> u64 {
+        net::addresses()
     }
 
     fn clocks(&self) -> (Duration, Duration) {

@@ -28,6 +28,7 @@ use mcsm_ui::{
 use tokio::{
     runtime::Handle,
     sync::{
+        Notify,
         mpsc::{UnboundedReceiver, unbounded_channel},
         watch,
     },
@@ -75,6 +76,9 @@ const NO_WINDOW: Duration = Duration::from_secs(600);
 /// hands know it without asking Windows each time, and tell when it is another:
 /// this is for the case that they were not told.
 const NET: Duration = Duration::from_secs(5);
+/// One change of the net is told of in some parts, one right after the other. For how
+/// long is waited until it is taken as told.
+const SETTLES: Duration = Duration::from_millis(50);
 /// By how much the clock has gone on further than this PC was awake when it has
 /// slept in between.
 const SLEPT: Duration = Duration::from_secs(2);
@@ -157,6 +161,8 @@ struct Inner {
     asking: tokio::sync::Mutex<()>,
     /// The folder of downloads as it was walked through last, and when.
     walked: tokio::sync::Mutex<Option<(Instant, Arc<web_files::Listed>)>>,
+    /// Has it looked now whether this PC is on a net, as a manager went away.
+    look_at_net: Notify,
     /// Ends all that goes on by itself.
     stop: CancellationToken,
 }
@@ -328,6 +334,7 @@ impl Work {
             gone: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
             walked: tokio::sync::Mutex::default(),
+            look_at_net: Notify::new(),
             stop: CancellationToken::new(),
         });
         let mut list = inner.backend.managers();
@@ -342,31 +349,9 @@ impl Work {
                 inner.merge(&now);
             }
         });
-        inner.goes_on(|inner| async move {
-            if inner.hands.tells_of_net().await {
-                return inner.look_at_the_net().await;
-            }
-            let mut clocks = inner.hands.clocks();
-            loop {
-                inner.look_at_the_net().await;
-                sleep(NET).await;
-                let now = inner.hands.clocks();
-                // What was dialled before is of no use, and the wait was set then.
-                if slept(clocks, now) {
-                    inner.backend.hurry(None);
-                    inner.ask_who();
-                }
-                clocks = now;
-            }
-        });
-        let mut net = inner.hands.net_changes();
-        inner.goes_on(|inner| async move {
-            while net.changed().await.is_ok() {
-                inner.look_at_the_net().await;
-                // A manager may be reached again, or by another way.
-                inner.backend.hurry(None);
-            }
-        });
+        // They hear from here on, before anything is asked to tell.
+        let (net, wakes) = (inner.hands.net_changes(), inner.hands.wakes());
+        inner.goes_on(|inner| async move { inner.follow_the_net(net, wakes).await });
         if let Some(updates) = inner.updates.clone() {
             inner.goes_on(|inner| async move { inner.watch_updates(&*updates).await });
         }
@@ -619,7 +604,7 @@ impl Inner {
         self.welcome();
         self.follow_the_list();
         if managers.iter().any(|one| one.reach == Reach::Away) {
-            self.goes_on(|inner| async move { inner.look_at_the_net().await });
+            self.look_at_net.notify_one();
         }
     }
 
@@ -962,15 +947,58 @@ impl Inner {
         self.look_at(&open);
     }
 
-    async fn look_at_the_net(&self) {
+    /// Has each manager looked for at once when it may be reached again, or by another
+    /// way. Nothing else does that for the net, so that it is done once for all that
+    /// comes at the same time.
+    async fn follow_the_net(&self, mut net: watch::Receiver<u64>, mut wakes: watch::Receiver<u64>) {
+        let tells = self.hands.tells().await;
+        let mut clocks = self.hands.clocks();
+        let mut addresses = (!tells.addresses).then(|| self.hands.addresses());
+        self.look_at_the_net().await;
+        loop {
+            let (mut is_another, mut woke) = tokio::select! {
+                Ok(()) = net.changed() => (true, false),
+                Ok(()) = wakes.changed() => (false, true),
+                () = sleep(NET), if !tells.of_all() => (false, false),
+                () = self.look_at_net.notified() => (false, false),
+            };
+            // What the pages say of it is said at once, also where nothing told that the
+            // net is back.
+            is_another |= self.look_at_the_net().await;
+            if is_another || woke {
+                sleep(SETTLES).await;
+                is_another |= net.has_changed().unwrap_or(false);
+                woke |= wakes.has_changed().unwrap_or(false);
+                net.mark_unchanged();
+                wakes.mark_unchanged();
+            }
+            if !tells.wakes {
+                let now = self.hands.clocks();
+                woke |= slept(clocks, now);
+                clocks = now;
+            }
+            if let Some(before) = &mut addresses {
+                let now = self.hands.addresses();
+                is_another |= std::mem::replace(before, now) != now;
+            }
+            // What was dialled before a sleep is of no use, and the wait was set then.
+            if is_another || woke {
+                self.look_at_the_net().await;
+                self.backend.hurry(None);
+            }
+            if woke {
+                self.ask_who();
+            }
+        }
+    }
+
+    /// Whether the net is back.
+    async fn look_at_the_net(&self) -> bool {
         let away = |shown: &Shown| shown.managers.iter().any(|one| one.reach == Reach::Away);
         let offline = away(&self.now()) && self.hands.offline().await;
         let was = self.now().offline;
         self.change(|shown| shown.offline = offline);
-        // Also where nothing told that the net is back.
-        if was && !offline {
-            self.backend.hurry(None);
-        }
+        was && !offline
     }
 
     async fn watch_updates(&self, updates: &dyn Updates) {

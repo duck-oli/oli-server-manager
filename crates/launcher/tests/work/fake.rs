@@ -25,7 +25,7 @@ use mcsm_launcher::{
     desk::{Desk as _, Moved},
     fit::{self, Ask, Plan},
     game::Offer,
-    hands::{self, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
+    hands::{self, Got, Hands, Look, Runs, Set, Site, Tells, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::{Ran, Why as Reason},
@@ -237,8 +237,12 @@ pub struct Told {
     pub clocks: (Duration, Duration),
     /// How often that was asked.
     pub clocks_asked: usize,
-    /// Windows tells of the net and of sleep.
-    pub tells: bool,
+    /// Tells that the PC is awake again.
+    pub wakes: watch::Sender<u64>,
+    /// What Windows tells of.
+    pub tells: Tells,
+    /// Another number where the PC has other addresses.
+    pub addresses: u64,
     pub kept: Option<Pack>,
     /// The server whose game runs before the launcher does.
     pub earlier: Option<String>,
@@ -752,8 +756,16 @@ impl Hands for Fake {
         self.told(|told| told.net.subscribe())
     }
 
-    async fn tells_of_net(&self) -> bool {
+    fn wakes(&self) -> watch::Receiver<u64> {
+        self.told(|told| told.wakes.subscribe())
+    }
+
+    async fn tells(&self) -> Tells {
         self.told(|told| told.tells)
+    }
+
+    fn addresses(&self) -> u64 {
+        self.told(|told| told.addresses)
     }
 
     fn clocks(&self) -> (Duration, Duration) {

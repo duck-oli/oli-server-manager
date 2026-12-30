@@ -1278,16 +1278,23 @@ async fn who_plays_is_said_to_the_manager_and_again_on_each_new_link() {
     let (_, connection, two, alex) = said()[1].clone();
     assert_eq!((connection, alex), (first, player("Alex", 2)));
     assert!(two > one, "{two} after {one}");
+    // Also the same again, on the link there is, as after a sleep: the manager can let
+    // in others by then.
+    friend.hurry();
+    friend.tell_me(player("Alex", 2));
+    wait("the same was not said again", || said().len() == 3).await;
+    let (_, connection, _, alex) = said()[2].clone();
+    assert_eq!((connection, alex), (first, player("Alex", 2)));
 
     host.cut_all();
-    wait("the new link was told nothing", || said().len() == 3).await;
-    let (_, second, again, alex) = said()[2].clone();
+    wait("the new link was told nothing", || said().len() == 4).await;
+    let (_, second, again, alex) = said()[3].clone();
     assert_eq!(alex, player("Alex", 2));
     assert!(second > first, "{second} after {first}");
 
     friend.tell_me(None);
-    wait("that nobody is there was not said", || said().len() == 4).await;
-    let (_, connection, last, nobody) = said()[3].clone();
+    wait("that nobody is there was not said", || said().len() == 5).await;
+    let (_, connection, last, nobody) = said()[4].clone();
     assert_eq!((connection, nobody), (second, None));
     assert!(last > again, "{last} after {again}");
     host.close().await;
