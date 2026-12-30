@@ -5,6 +5,7 @@ mod backup;
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -17,9 +18,15 @@ use mcsm_core::backup::place::{BadPlace, Home};
 use mcsm_core::backup::{Cause, PieceId, Progress, world};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
+    UnmapViewOfFile,
+};
 
 use backup::{
-    HOUR, PIECE, World, all_of, assert_holds, day, noise, piece_files, set_modified, used_pieces,
+    HOUR, PIECE, World, all_of, assert_holds, day, noise, piece_files, set_modified, set_times,
+    unnoticed, used_pieces,
 };
 
 fn junction(link: &Path, to: &Path) {
@@ -487,21 +494,165 @@ fn a_change_that_no_time_tells_is_found_by_the_weekly_look() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
     world.write("world/level.dat", b"old");
-    let time = fs::metadata(world.path("world/level.dat"))
-        .unwrap()
-        .modified()
-        .unwrap();
+    let level = world.path("world/level.dat");
     let home = world.home();
     let first = world.now(&["world"]);
     world.back_up(&home, day(0));
-    fs::write(world.path("world/level.dat"), b"new").unwrap();
-    set_modified(&world.path("world/level.dat"), time);
+    unnoticed(&level, || fs::write(&level, b"new").unwrap());
 
-    // This is what makes a backup short: a file with its old time is not read.
+    // This is what makes a backup short: a file with its old marks is not read.
     let soon = world.back_up(&home, day(6)).info.id;
     assert_holds(&home, &soon, &first);
     let later = world.back_up(&home, day(7)).info.id;
     assert_holds(&home, &later, &world.now(&["world"]));
+}
+
+#[test]
+fn a_change_is_found_whatever_was_done_to_the_time_of_the_file() {
+    let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let written = |level: &Path| {
+        let old = time(level);
+        fs::write(level, b"new").unwrap();
+        set_modified(level, old);
+    };
+    // The other file says itself that nothing was done to it for as long.
+    let replaced = |level: &Path| {
+        let (old, other) = (time(level), level.with_file_name("level.dat_new"));
+        fs::write(&other, b"new").unwrap();
+        fs::rename(&other, level).unwrap();
+        set_times(level, old, old);
+    };
+    // Each alone tells it: that it is longer, and that it was written at another time.
+    let longer = |level: &Path| unnoticed(level, || fs::write(level, b"longer").unwrap());
+    let later = |level: &Path| {
+        let old = time(level);
+        fs::write(level, b"new").unwrap();
+        set_times(level, old - HOUR, old);
+    };
+    // A map in a world is of no kind that the game writes.
+    for name in ["level.dat", "mods/map.bin"] {
+        for change in [&written as &dyn Fn(&Path), &replaced, &longer, &later] {
+            let dir = tempfile::tempdir().unwrap();
+            let world = World::at(dir.path());
+            world.write("world/level.dat", b"level");
+            let at = format!("world/{name}");
+            world.write(&at, b"old");
+            let home = world.home();
+            world.back_up(&home, day(0));
+            change(&world.path(&at));
+            let next = world.back_up(&home, day(0) + HOUR).info.id;
+            assert_holds(&home, &next, &world.now(&["world"]));
+        }
+    }
+}
+
+/// Lists of earlier versions say nothing of the number of a file and of when anything
+/// of it changed, and drives that have none give none.
+#[test]
+fn a_file_is_read_again_where_the_last_list_does_not_tell_enough() {
+    let without = [r#","number":"#, r#","changed":"#];
+    for mark in without {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"old");
+        let level = world.path("world/level.dat");
+        let home = world.home();
+        let first = world.back_up(&home, day(0)).info.id;
+        let list = list_file(&home, &first);
+        let text = fs::read_to_string(&list).unwrap();
+        // The last of them is that of the file.
+        if let Some(from) = text.rfind(mark) {
+            let end = text[from + 1..].find([',', '}']).unwrap();
+            forge(&list, &text[from..from + 1 + end], "");
+        }
+        unnoticed(&level, || fs::write(&level, b"new").unwrap());
+        let next = world.back_up(&home, day(0) + HOUR).info.id;
+        assert_holds(&home, &next, &world.now(&["world"]));
+        // That one says all of it.
+        let expected = world.now(&["world"]);
+        unnoticed(&level, || fs::write(&level, b"odd").unwrap());
+        let last = world.back_up(&home, day(0) + 2 * HOUR).info.id;
+        assert_holds(&home, &last, &expected);
+    }
+}
+
+/// The number of a file is one of its drive: on another, another file may have it.
+#[test]
+fn a_world_that_is_on_another_drive_now_is_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"old");
+    let level = world.path("world/level.dat");
+    let home = world.home();
+    let first = world.back_up(&home, day(0)).info.id;
+    let list = list_file(&home, &first);
+    let text = fs::read_to_string(&list).unwrap();
+    let mark = r#""drive":"#;
+    if let Some(from) = text.find(mark) {
+        let from = from + mark.len();
+        let end = from + text[from..].find([',', '}']).unwrap();
+        let other = text[from..end].parse::<u32>().unwrap() ^ 1;
+        let old = format!("{mark}{}", &text[from..end]);
+        forge(&list, &old, &format!("{mark}{other}"));
+    }
+    unnoticed(&level, || fs::write(&level, b"new").unwrap());
+    let next = world.back_up(&home, day(0) + HOUR).info.id;
+    let expected = world.now(&["world"]);
+    assert_holds(&home, &next, &expected);
+    // That one is of this drive.
+    unnoticed(&level, || fs::write(&level, b"odd").unwrap());
+    let last = world.back_up(&home, day(0) + 2 * HOUR).info.id;
+    assert_holds(&home, &last, &expected);
+}
+
+/// Writes `bytes` at the start of the file through a map of it, as databases do.
+fn write_mapped(path: &Path, bytes: &[u8]) {
+    let mut options = OpenOptions::new();
+    let file = options.read(true).write(true).open(path).unwrap();
+    assert!(bytes.len() as u64 <= file.metadata().unwrap().len());
+    // SAFETY: the file stays open, and nothing else is done with the map than to
+    // write what is in it by its length.
+    unsafe {
+        let map = CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        assert!(!map.is_null());
+        let view = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+        assert!(!view.Value.is_null());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.Value.cast(), bytes.len());
+        assert_ne!(FlushViewOfFile(view.Value, 0), 0);
+        assert_ne!(UnmapViewOfFile(view), 0);
+        CloseHandle(map);
+    }
+}
+
+#[test]
+fn what_a_mod_writes_through_a_map_of_its_file_is_in_the_next_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    world.write("world/a_mod/data.mdb", &noise(1, 5 * 4096));
+    // The game itself writes none of its files so, and those are most of a world.
+    world.write("world/region/r.0.0.mca", &noise(2, 5 * 4096));
+    let home = world.home();
+    world.back_up(&home, day(0));
+    write_mapped(&world.path("world/a_mod/data.mdb"), b"mapped");
+    let region = world.path("world/region/r.0.0.mca");
+    let mut expected = world.now(&["world"]);
+    let next = world.back_up(&home, day(0) + HOUR).info.id;
+    assert_holds(&home, &next, &expected);
+
+    let time = fs::metadata(&region).unwrap().modified().unwrap();
+    unnoticed(&region, || fs::write(&region, noise(3, 5 * 4096)).unwrap());
+    let id = world.back_up(&home, day(0) + 2 * HOUR).info.id;
+    let old = Some((noise(2, 5 * 4096), time));
+    expected.insert("world/region/r.0.0.mca".to_string(), old);
+    assert_holds(&home, &id, &expected);
 }
 
 #[test]
@@ -511,14 +662,25 @@ fn a_file_written_just_before_is_read_again_next_time() {
     let level = world.path("world/level.dat");
     world.write("world/level.dat", b"old");
     let now = SystemTime::now();
-    set_modified(&level, now);
+    set_times(&level, day(0), now);
     let home = world.home();
     world.back_up(&home, day(0));
-    // Written again so soon that the file got no later time by it.
+    // Written again so soon that the file got no later times by it.
     fs::write(&level, b"new").unwrap();
-    set_modified(&level, now);
+    set_times(&level, day(0), now);
     let second = world.back_up(&home, day(0) + HOUR).info.id;
     assert_holds(&home, &second, &world.now(&["world"]));
+
+    // So it is also if the next one is made when that is a while ago.
+    let soon = SystemTime::now() - Duration::from_secs(3);
+    fs::write(&level, b"odd").unwrap();
+    set_times(&level, day(0), soon);
+    world.back_up(&home, day(0) + 2 * HOUR);
+    fs::write(&level, b"end").unwrap();
+    set_times(&level, day(0), soon);
+    std::thread::sleep(Duration::from_millis(1500));
+    let last = world.back_up(&home, day(0) + 3 * HOUR).info.id;
+    assert_holds(&home, &last, &world.now(&["world"]));
 }
 
 #[test]
@@ -641,6 +803,25 @@ fn a_file_in_use_is_read_unless_it_is_kept_from_all() {
     let failed = world.try_back_up(&home, day(1));
     assert!(matches!(failed, Err(Error::InUse { name }) if name == "level.dat"));
     assert_eq!(home.auto_listing().unwrap().backups.len(), 1);
+}
+
+#[test]
+fn a_file_from_later_than_now_is_read_whatever_its_time_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let region = world.path("world/region/r.0.0.mca");
+    world.write("world/level.dat", b"level");
+    world.write("world/region/r.0.0.mca", b"old");
+    let time = SystemTime::now() + 24 * HOUR;
+    set_times(&region, time, time);
+    let home = world.home();
+    let id = world.back_up(&home, day(0)).info.id;
+    // As if the clock had been right then and was put back since.
+    forge(&list_file(&home, &id), ",\"recent\":true", "");
+    fs::write(&region, b"new").unwrap();
+    set_times(&region, time, time);
+    let id = world.back_up(&home, day(1)).info.id;
+    assert_holds(&home, &id, &world.now(&["world"]));
 }
 
 #[test]

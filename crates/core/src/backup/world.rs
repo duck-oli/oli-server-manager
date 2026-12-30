@@ -140,6 +140,37 @@ pub(crate) fn is_below(path: &str, folder: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether the file at `path` in a world is one that Minecraft itself keeps there,
+/// in any of the dimensions, and writes in the plain way. Each such write shows in
+/// the marks of the file at once.
+///
+/// Mods and plugins put files of their own into a world, databases among them,
+/// which may be written through a map of the file. Whatever has another name or
+/// another place than those of the game is taken for one of these.
+pub(super) fn is_games_own(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let Some((name, folders)) = parts.split_last() else {
+        return false;
+    };
+    let folders = match folders {
+        ["DIM-1" | "DIM1", rest @ ..] | ["dimensions", _, _, rest @ ..] => rest,
+        all => all,
+    };
+    let ends = |endings: &[&str]| {
+        let ending = name.rsplit_once('.').map(|(_, ending)| ending);
+        ending.is_some_and(|ending| endings.contains(&ending))
+    };
+    match folders {
+        [] => LEVEL_FILES.contains(name),
+        ["region" | "entities" | "poi"] => ends(&["mca", "mcc"]),
+        // With `players` before them since 26.1.
+        ["playerdata"] | ["players", "data"] => ends(&["dat", "dat_old"]),
+        ["stats" | "advancements"] | ["players", "stats" | "advancements"] => ends(&["json"]),
+        ["data"] | ["data", "minecraft", ..] => ends(&["dat"]),
+        _ => false,
+    }
+}
+
 /// The server folder itself may be reached through a link, as everywhere.
 pub(crate) fn resolved(server_dir: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(server_dir).map_err(|error| failed(server_dir, error))
@@ -333,4 +364,57 @@ pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
         }
     }
     Ok(walked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_game_itself_writes_is_told_from_everything_else() {
+        for path in [
+            "level.dat",
+            "level.dat_old",
+            "region/r.0.-1.mca",
+            "poi/r.0.0.mca",
+            "DIM-1/entities/r.0.0.mca",
+            "DIM1/region/c.10.12.mcc",
+            "DIM1/data/raids_end.dat",
+            "dimensions/minecraft/overworld/region/r.0.0.mca",
+            "dimensions/a_mod/moon/data/a_mod.dat",
+            "dimensions/minecraft/overworld/data/minecraft/raids.dat",
+            "data/map_7.dat",
+            "data/minecraft/maps/last_id.dat",
+            "playerdata/5a.dat",
+            "playerdata/5a.dat_old",
+            "stats/5a.json",
+            "advancements/5a.json",
+            "players/data/5a.dat",
+            "players/stats/5a.json",
+            "players/advancements/5a.json",
+        ] {
+            assert!(is_games_own(path), "{path}");
+        }
+        for path in [
+            "",
+            "level.db",
+            "session.lock",
+            "region/chunks.sqlite",
+            "region/r.0.0.linear",
+            "region/a/r.0.0.mca",
+            "data/map.mv.db",
+            "data/a_mod/things.dat",
+            "data/DistantHorizons.sqlite",
+            "data/DistantHorizons.sqlite-wal",
+            "playerdata/5a.json",
+            "stats/5a",
+            "players/5a.dat",
+            "a_mod/region/r.0.0.mca",
+            "dimensions/minecraft/region/r.0.0.mca",
+            "datapacks/a/data/things.dat",
+            "voxy/000001.ldb",
+        ] {
+            assert!(!is_games_own(path), "{path}");
+        }
+    }
 }

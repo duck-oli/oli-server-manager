@@ -32,7 +32,9 @@ use super::place::Home;
 use super::world::{self, Seen, Walked, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, PieceId, Progress};
 use crate::config::world_path;
-use crate::files::handles::{failed, is_link, open_plain, stamp_of};
+use crate::files::handles::{
+    Marks, failed, identity, is_link, marks_at, marks_of, open_plain, stamp_of,
+};
 use crate::http::{hex, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
@@ -54,6 +56,12 @@ const PAUSE: Duration = Duration::from_millis(500);
 const RECENT: Duration = Duration::from_secs(4);
 /// How many threads read, pack and store.
 const THREADS: usize = 4;
+
+/// A file that may be written through a map, which none of its marks tell, is read
+/// again each time up to this size.
+const MAPPED: u64 = 64 << 20;
+/// Whoever writes a file through a map lays it out in pages of this size.
+const PAGE: u64 = 4096;
 
 /// From 1601, which Windows counts from, to 1970.
 const EPOCH_SECONDS: u64 = 11_644_473_600;
@@ -95,6 +103,9 @@ struct List {
     /// Each before those in it.
     dirs: Vec<String>,
     files: Vec<Listed>,
+    /// The drive that the numbers of the files are of. Without it they tell nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive: Option<u32>,
     /// The hash its file began with when it was read, which tells it from any
     /// other list. Empty of one that was not read.
     #[serde(skip)]
@@ -111,16 +122,46 @@ struct Listed {
     /// whether it was written to again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recent: bool,
+    /// As [`Marks`] has them. 0 in the lists of versions that did not write them down,
+    /// and those pass over them.
+    #[serde(default, skip_serializing_if = "is_none")]
+    number: u64,
+    #[serde(default, skip_serializing_if = "is_none")]
+    changed: u64,
     pieces: Vec<PieceId>,
 }
 
+fn is_none(mark: &u64) -> bool {
+    *mark == 0
+}
+
 impl Listed {
-    fn seen(&self) -> Seen {
-        Seen {
+    fn marks(&self) -> Marks {
+        Marks {
             size: self.size,
             modified: self.modified,
+            number: self.number,
+            changed: self.changed,
         }
     }
+}
+
+/// Whether both are known and the same: only then the numbers of the files can be
+/// compared.
+fn is_same_drive(listed: Option<u32>, now: Option<u32>) -> bool {
+    now.is_some() && listed == now
+}
+
+/// Whether what is written to a file after `now` shows in its marks, which are
+/// `marks` now. Not if it was changed just before, as the time goes in steps, nor by a
+/// time that is yet to come: the clock was put back, and may have been before the last
+/// writes too. Nor on a drive that does not have them all.
+fn do_tell(marks: &Marks, now: SystemTime) -> bool {
+    let long_ago = to_ticks(now).saturating_sub(RECENT.as_nanos() as u64 / 100);
+    marks.number != 0
+        && marks.changed != 0
+        && marks.changed <= long_ago
+        && marks.modified <= long_ago
 }
 
 impl List {
@@ -396,6 +437,8 @@ impl Home {
             .hold_auto()?
             .ok_or(Error::BackupPlace(BadPlace::Missing))?;
         let root = world::resolved(&server.dir)?;
+        // What cannot be told now has every file read.
+        let drive = identity(&root).ok().map(|(drive, ..)| drive);
         let main = world::folder_at(&root, &worlds.level_name)?.ok_or(Error::NoWorld)?;
         if world::loads_programs(&main) {
             return Err(Error::WorldLoadsPrograms(main));
@@ -440,8 +483,10 @@ impl Home {
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {
             root: &root,
+            worlds: &worlds.folders,
             known: previous
                 .iter()
+                .filter(|list| is_same_drive(list.drive, drive))
                 .flat_map(|list| &list.files)
                 .map(|file| (file.path.as_str(), file))
                 .collect(),
@@ -478,6 +523,7 @@ impl Home {
                     new_bytes: 0,
                     dirs,
                     files,
+                    drive,
                     hash: String::new(),
                 };
                 // Such a list would be refused when it is read, the whole backup with it.
@@ -1520,10 +1566,17 @@ pub(crate) fn from_ticks(ticks: u64) -> SystemTime {
     UNIX_EPOCH - Duration::from_secs(EPOCH_SECONDS) + since
 }
 
+/// The time as Windows counts it: 100 ns since 1601.
+pub(super) fn to_ticks(time: SystemTime) -> u64 {
+    let since = time.duration_since(from_ticks(0)).unwrap_or_default();
+    u64::try_from(since.as_nanos() / 100).unwrap_or(i64::MAX as u64)
+}
+
 /// Reads worlds and stores what is in them.
 struct Reader<'a> {
     root: &'a Path,
-    /// The files of the previous backup, for which their size and time are enough.
+    worlds: &'a [String],
+    /// The files of the previous backup, for which their marks are enough.
     /// Empty when all are to be read.
     known: HashMap<&'a str, &'a Listed>,
     writer: &'a Writer,
@@ -1559,10 +1612,10 @@ impl Reader<'_> {
             // what it is.
             dirs = std::mem::take(&mut walked.dirs);
             let mut before = std::mem::take(&mut files);
-            walked.files.retain(|(path, now)| {
+            walked.files.retain(|(path, _)| {
                 let at = world::path_of(self.root, path);
                 match before.remove(path) {
-                    Some(file) if is_as_read(&at, *now, file.seen()) => {
+                    Some(file) if is_as_marked(&at, file.marks()) => {
                         files.insert(path.clone(), file);
                         false
                     }
@@ -1661,17 +1714,15 @@ impl Reader<'_> {
         let now = SystemTime::now();
         // Asked of the file itself: its folder has an old size and time of one that
         // is open, as those of a running server are.
-        let before = stamp_of(&file).map_err(Untaken::Unread)?;
-        let Some((size, modified)) = before.file else {
+        let Some(before) = marks_of(&file).map_err(Untaken::Unread)? else {
             // A folder has taken its place.
             return Err(Untaken::Unread(ErrorKind::NotFound.into()));
         };
-        if let Some(known) = self.known.get(path)
-            && (known.size, known.modified, known.recent) == (size, modified, false)
-            && self.writer.has(&known.pieces)
+        let size = before.size;
+        if (self.is_games_own(path) || !may_be_mapped(size))
+            && let Some(file) = self.unchanged(path, &before, now)
         {
-            self.meter.add(size);
-            return Ok(Some((*known).clone()));
+            return Ok(Some(file));
         }
         let mut pieces = Vec::new();
         let mut read = 0;
@@ -1691,16 +1742,40 @@ impl Reader<'_> {
                 break;
             }
         }
-        if read != size || stamp_of(&file).map_err(Untaken::Unread)? != before {
+        if read != size || marks_of(&file).map_err(Untaken::Unread)? != Some(before) {
             return Ok(None);
         }
         Ok(Some(Listed {
             path: path.to_string(),
             size,
-            modified,
-            recent: from_ticks(modified) + RECENT > now,
+            modified: before.modified,
+            recent: !do_tell(&before, now),
+            number: before.number,
+            changed: before.changed,
             pieces,
         }))
+    }
+
+    fn is_games_own(&self, path: &str) -> bool {
+        self.worlds.iter().any(|world| {
+            let within = path.strip_prefix(world.as_str());
+            let within = within.and_then(|rest| rest.strip_prefix('/'));
+            within.is_some_and(world::is_games_own)
+        })
+    }
+
+    /// What the previous backup has of the file, if its marks, which are `marks` at
+    /// `now`, tell that it is still the same.
+    fn unchanged(&self, path: &str, marks: &Marks, now: SystemTime) -> Option<Listed> {
+        let known = self.known.get(path)?;
+        let is_same = !known.recent
+            && known.marks() == *marks
+            && do_tell(marks, now)
+            && self.writer.has(&known.pieces);
+        is_same.then(|| {
+            self.meter.add(marks.size);
+            (*known).clone()
+        })
     }
 
     /// Fails when the user has stopped it, or another thread has failed.
@@ -1755,6 +1830,23 @@ pub(crate) fn is_as_read(path: &Path, now: Seen, read: Seen) -> bool {
         || open(path)
             .and_then(|file| stamp_of(&file))
             .is_ok_and(|stamp| stamp.file == Some((read.size, read.modified)))
+}
+
+/// Whether a file of this size, which the game has no name for, may be one that a mod
+/// writes through a map: Windows notes no such write, so its marks tell nothing.
+fn may_be_mapped(size: u64) -> bool {
+    size > 0 && size <= MAPPED && size.is_multiple_of(PAGE)
+}
+
+/// Whether the file at `path` is still the one that was `read`. The file itself is
+/// asked, as its folder may have it as it was before.
+fn is_as_marked(path: &Path, read: Marks) -> bool {
+    // What is no plain file is one of OneDrive, or is not what was read.
+    let now = match marks_at(path) {
+        Ok(None) => open(path).and_then(|file| marks_of(&file)),
+        now => now,
+    };
+    now.is_ok_and(|now| now == Some(read))
 }
 
 /// Has `once` take the file `path`, which is at `at`, until it does not change
@@ -1930,6 +2022,7 @@ impl Home {
             worlds: vec!["world".to_string()],
             all_read: at,
             new_bytes: 0,
+            drive: None,
             hash: String::new(),
             dirs: vec!["world".to_string(), "world/region".to_string()],
             files: files
@@ -1939,6 +2032,8 @@ impl Home {
                     size: (pieces.len() * PIECE) as u64,
                     modified: 1,
                     recent: false,
+                    number: 0,
+                    changed: 0,
                     pieces,
                 })
                 .collect(),
@@ -2299,6 +2394,54 @@ mod tests {
         unread.deleted(&ids[3]);
         assert_eq!(home.sweep_known(&mut unread).unwrap(), 0);
         assert!(has(9));
+    }
+
+    #[test]
+    fn marks_tell_only_if_there_are_all_and_none_is_new() {
+        let now = SystemTime::now();
+        let ago = |seconds| to_ticks(now - Duration::from_secs(seconds));
+        let old = Marks {
+            size: 1,
+            modified: ago(9),
+            number: 1,
+            changed: ago(9),
+        };
+        assert!(do_tell(&old, now));
+        let later = to_ticks(now + HOUR);
+        for marks in [
+            Marks { number: 0, ..old },
+            Marks { changed: 0, ..old },
+            Marks {
+                changed: ago(3),
+                ..old
+            },
+            Marks {
+                modified: ago(3),
+                ..old
+            },
+            Marks {
+                changed: later,
+                ..old
+            },
+            Marks {
+                modified: later,
+                ..old
+            },
+        ] {
+            assert!(!do_tell(&marks, now), "{marks:?}");
+        }
+        assert!(is_same_drive(Some(1), Some(1)));
+        for (listed, now) in [
+            (Some(1), Some(2)),
+            (None, Some(1)),
+            (Some(1), None),
+            (None, None),
+        ] {
+            assert!(!is_same_drive(listed, now));
+        }
+        let mapped = [4096, 64 << 20].map(may_be_mapped);
+        let others = [0, 4095, 4097, (64 << 20) + 4096].map(may_be_mapped);
+        assert_eq!((mapped, others), ([true; 2], [false; 4]));
     }
 
     #[test]
