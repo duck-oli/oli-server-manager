@@ -1183,8 +1183,9 @@ async fn files_leave_room_on_the_way() {
     assert_eq!(drain(&mut recv).await, 1 + (256 << 10));
 }
 
-#[tokio::test]
-async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
+/// How long a file of 1.5 MB takes a friend while a stranger, who does not read what is on
+/// its way to them, begins one game after the other.
+async fn beside_one_who_does_not_read() -> Duration {
     let (port, mut comes) = echo().await;
     let door = TestDoor::with(vec![tcp(port)]);
     let folder = tempfile::tempdir().unwrap();
@@ -1206,15 +1207,16 @@ async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
     let friend = join(3, &door, &host).await;
     // Somebody plays all the time by another way, so that all of it is at the pace.
     door.told.send_modify(|told| told.servers[0].online = 1);
-    let mut begun = 0;
-    // They begin until the file has come: if what the stranger has not read was charged
-    // to all with each game, it never would.
+    let has_come = std::cell::Cell::new(false);
+    // Until the file has come, and ten at the least.
     let games = async {
-        loop {
+        let mut begun = 0;
+        while begun < 10 || !has_come.get() {
             let (_send, _recv) = stranger.say(&game(port)).await;
             begun += 1;
             sleep(Duration::from_millis(100)).await;
         }
+        begun
     };
     let began = Instant::now();
     let file = async {
@@ -1222,23 +1224,37 @@ async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
         let mut coming = friend.bytes([5; 64], 0).await.unwrap();
         coming.read_to_end(&mut read).await.unwrap();
         assert_eq!(read.len(), 1_500_000);
+        has_come.set(true);
+        began.elapsed()
     };
-    let came = timeout(Duration::from_secs(60), async {
-        tokio::select! {
-            () = file => {}
-            () = games => {}
-        }
-    });
-    assert!(came.await.is_ok(), "it is held up");
-    let took = began.elapsed();
-    // Each game but the last, which may have been cut off, has come to the server.
-    assert!(begun > 1, "{begun}");
-    for _ in 1..begun {
+    let both = async { tokio::join!(games, file) };
+    let both = timeout(Duration::from_secs(60), both).await;
+    let (begun, took) = both.expect("it is held up");
+    // Each of the games has come to the server.
+    for _ in 0..begun {
         let came = timeout(Duration::from_secs(10), comes.recv()).await;
-        assert!(came.is_ok(), "a game did not begin");
+        assert!(
+            matches!(came, Ok(Some(_))),
+            "a game did not begin: {came:?}"
+        );
     }
-    // 1.5 MB at 1 MB/s. The last piece has not to pass before it is there.
-    assert!(took > Duration::from_millis(1450), "{took:?}");
+    took
+}
+
+#[tokio::test]
+async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
+    // The best of three: a busy PC may be late with one.
+    let mut all = vec![];
+    for _ in 0..3 {
+        let took = beside_one_who_does_not_read().await;
+        // 1.5 MB at 1 MB/s. The last piece has not to pass before it is there.
+        assert!(took > Duration::from_millis(1450), "{took:?}");
+        if took < Duration::from_millis(2600) {
+            return;
+        }
+        all.push(took);
+    }
+    panic!("it is held up: {all:?}");
 }
 
 #[tokio::test]
