@@ -10,12 +10,13 @@ use std::path::Path;
 
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::{Sha512, sha512_of};
+use mcsm_core::packs::PackFile;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
 
 use super::check::{Want, Wanted, folder_of};
-use super::lay::Own;
-use super::record::{self, Brought, Ours, State, is_link, plain_folder, written};
-use super::{Ask, Fetch, Game, Lacks, OFF, Plan, Web, failed, key, path_of, store};
+use super::lay::{Own, is_free, of_index};
+use super::record::{self, Brought, LeftOut, Ours, State, is_link, plain_folder, written};
+use super::{Ask, Fetch, Game, Lacks, OFF, Plan, Web, failed, key, once_each, path_of, store};
 use crate::Result;
 use crate::count::{Does, count};
 
@@ -70,6 +71,9 @@ pub(super) struct Looked {
     pub(super) pack: Option<Modpack>,
     /// Whether it is another version than the one whose settings were laid.
     pub(super) pack_is_new: bool,
+    /// What the modpack has beside its mods and Modrinth did not have when its settings
+    /// were laid, as far as its place is free still.
+    pub(super) left: Vec<PackFile>,
     /// The folders the list names, as they are.
     pub(super) folders: HashMap<Place, Listing>,
 }
@@ -282,6 +286,9 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
     // The file of the pack is read where its settings are not laid, or where
     // it is not known what mods it brings, or one of them is not had.
     let pack_is_new = hex.is_some() && record.pack != hex;
+    let left = record.left.iter().filter(|_| hex.is_some() && !pack_is_new);
+    let left = left.filter(|one| !wanted.listed.contains(&key(&one.at)) && is_free(root, &one.at));
+    let left = left.filter_map(LeftOut::file).collect();
     let lacks = |brought: &Brought| {
         let had = |one: &record::BroughtMod| {
             let sha512 = Sha512::from_hex(&one.sha512);
@@ -299,6 +306,7 @@ pub(super) fn look(game: &Game, wanted: &Wanted) -> Result<Looked> {
         gone,
         pack,
         pack_is_new,
+        left,
         folders,
     })
 }
@@ -441,26 +449,30 @@ impl Looked {
         let files = self.lay.iter().map(|lay| &lay.file);
         let files = files.map(|file| (&file.name, file.sha512, file.size, &file.from, file.must));
         let pack = self.pack.iter();
-        let pack = pack.map(|pack| (&pack.title, pack.sha512, pack.size, &pack.from, true));
-        // One hash can be that of two files.
-        let needed: HashSet<[u8; 64]> = files
+        let pack = pack.map(|pack| {
+            let must = pack.must || !by_hand(&pack.from);
+            (&pack.title, pack.sha512, pack.size, &pack.from, must)
+        });
+        let all = files.chain(pack);
+        // Also by one that the friend downloads.
+        let needed: HashSet<[u8; 64]> = all
             .clone()
             .filter_map(|(_, sha512, .., must)| must.then_some(sha512))
             .collect();
-        let all = files
-            .chain(pack)
-            .map(|(name, sha512, size, from, must)| Fetch {
-                name: name.clone(),
-                sha512: Sha512(sha512),
-                size,
-                part: store::part(store, &Sha512(sha512), size),
-                from: from.clone(),
-                must: must || needed.contains(&sha512),
-            });
-        let mut seen = HashSet::new();
-        all.filter(|one| !by_hand(&one.from) && !store::has(store, &one.sha512, one.size))
-            .filter(|one| seen.insert(one.sha512))
-            .collect()
+        let all = all.filter(|(.., from, _)| !by_hand(from));
+        let all = all.map(|(name, sha512, size, from, _)| Fetch {
+            name: name.clone(),
+            sha512: Sha512(sha512),
+            size,
+            part: store::part(store, &Sha512(sha512), size),
+            from: from.clone(),
+            also: Vec::new(),
+            must: needed.contains(&sha512),
+        });
+        let left = self.left.iter();
+        let all =
+            all.chain(left.map(|one| of_index(&one.at, one.sha512, one.size, &one.url, false)));
+        once_each(all.filter(|one| !store::has(store, &one.sha512, one.size)))
     }
 
     /// What the friend is to download from a page.

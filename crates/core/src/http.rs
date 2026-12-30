@@ -275,14 +275,15 @@ impl Http {
         length.to_str().ok()?.parse().ok()
     }
 
-    /// Whether there is clearly nothing at an address any more. Anything but that and
-    /// that something is there is an error.
-    pub(crate) async fn is_gone(&self, url: &str) -> Result<bool> {
-        let request = self.client.head(url).timeout(SIZE_TIMEOUT);
-        match self.send(request).await {
-            Ok(_) => Ok(false),
-            Err(Error::HttpStatus(404 | 410)) => Ok(true),
-            Err(error) => Err(error),
+    /// Whether there is clearly nothing at an address any more: `None` where there is no
+    /// answer in this time. Anything but that and that something is there is an error.
+    pub(crate) async fn is_gone(&self, url: &str, limit: Duration) -> Result<Option<bool>> {
+        let answer = self.send(self.client.head(url));
+        match tokio::time::timeout(limit, answer).await {
+            Err(_) => Ok(None),
+            Ok(Ok(_)) => Ok(Some(false)),
+            Ok(Err(Error::HttpStatus(404 | 410))) => Ok(Some(true)),
+            Ok(Err(error)) => Err(error),
         }
     }
 

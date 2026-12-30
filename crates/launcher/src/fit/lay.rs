@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use mcsm_core::Error as CoreError;
 use mcsm_core::content::{Sha512, sha512_of};
 use mcsm_core::exchange::{Purpose, Unit, spot};
-use mcsm_core::packs::{Inside, PackFile, for_players, unpack_for_players};
+use mcsm_core::packs::{Inside, PackFile, for_players, still_laid, unpack_for_players};
 use mcsm_core::store::read_up_to;
 use mcsm_link::{Modpack, Place, Source};
 use tokio_util::sync::CancellationToken;
@@ -24,9 +24,9 @@ use windows_sys::Win32::Foundation::{
 use super::check::{Wanted, folder_of};
 use super::look::{Entry, Gone, Lay, Listing, Looked, Over, hash_of, look, mod_id};
 use super::record::{
-    self, Brought, BroughtMod, Coming, Ours, State, Turned, plain_folder, written,
+    self, Brought, BroughtMod, Coming, LeftOut, Ours, State, Turned, plain_folder, written,
 };
-use super::{Fetch, Game, Lost, OFF, failed, key, options, path_of, store};
+use super::{Fetch, Game, Lost, OFF, failed, key, once_each, options, path_of, store};
 use crate::Result;
 use crate::count::{Does, count};
 
@@ -62,15 +62,6 @@ struct PackMod {
     optional: bool,
     /// Where Modrinth has it, for one that the pack does not hold itself.
     url: Option<String>,
-}
-
-/// The place of a mod as it is noted and matched, however a pack writes the
-/// folder: `None` for what is no jar right in the folder of the mods.
-fn mod_at(at: &str) -> Option<String> {
-    let folder = folder_of(Place::Mod);
-    let (above, name) = at.split_once('/')?;
-    let is_mod = key(above) == key(folder) && !name.contains('/') && is_jar(name);
-    is_mod.then(|| format!("{folder}/{name}"))
 }
 
 /// Whether the game only reads what is at this place, so that it can be the
@@ -162,7 +153,7 @@ pub(super) fn own(
     for one in mods {
         let (sha512, size) = store::keep(&game.store, &path_of(work.path(), &one.at))?;
         own.mods.push(PackMod {
-            at: mod_at(&one.at).unwrap_or(one.at),
+            at: still_laid(&one.at).unwrap_or(one.at),
             sha512,
             size,
             optional: false,
@@ -212,11 +203,11 @@ fn read(game: &Game, wanted: &Wanted, modpack: &Modpack, new: bool) -> Result<(O
     let (mods, inside): (Vec<Inside>, Vec<Inside>) = read
         .inside
         .into_iter()
-        .partition(|one| mod_at(&one.at).is_some());
+        .partition(|one| still_laid(&one.at).is_some());
     let (listed, downloads): (Vec<PackFile>, Vec<PackFile>) = read
         .downloads
         .into_iter()
-        .partition(|one| mod_at(&one.at).is_some());
+        .partition(|one| still_laid(&one.at).is_some());
     // What the list names comes by the list, also what is turned off there.
     let free = |at: &str| !wanted.listed.contains(&key(at)) && is_free(&game.folder, at);
     // Settings that are too long to be read are none that are used.
@@ -232,7 +223,7 @@ fn read(game: &Game, wanted: &Wanted, modpack: &Modpack, new: bool) -> Result<(O
     own.mods = listed
         .into_iter()
         .map(|one| PackMod {
-            at: mod_at(&one.at).unwrap_or(one.at),
+            at: still_laid(&one.at).unwrap_or(one.at),
             sha512: one.sha512,
             size: one.size,
             optional: one.optional,
@@ -258,29 +249,15 @@ impl Own {
                 one.optional,
             )
         });
-        let mut seen = HashSet::new();
         let all = settings.chain(mods);
-        // One hash can be that of two files.
+        // Also by one that the pack holds itself.
         let needed = all.clone().filter(|(.., optional)| !optional);
         let needed: HashSet<Sha512> = needed.map(|(_, sha512, ..)| sha512).collect();
         let lacking = all.filter_map(|(at, sha512, size, url, _)| {
-            let url = url?.clone();
-            let lacks = !store::has(store, &sha512, size) && seen.insert(sha512);
-            lacks.then(|| Fetch {
-                name: last(at).to_string(),
-                sha512,
-                size,
-                part: 0,
-                // Read as one of Modrinth's own host, over https.
-                from: Source::Modrinth {
-                    url,
-                    project: String::new(),
-                    version: String::new(),
-                },
-                must: needed.contains(&sha512),
-            })
+            let lacks = !store::has(store, &sha512, size);
+            lacks.then_some(of_index(at, sha512, size, url?, needed.contains(&sha512)))
         });
-        lacking.collect()
+        once_each(lacking)
     }
 
     /// The mods it brings by itself, as they are noted: with what each calls
@@ -307,6 +284,24 @@ impl Own {
     }
 }
 
+/// What an index of a pack names, to be fetched.
+pub(super) fn of_index(at: &str, sha512: Sha512, size: u64, url: &str, must: bool) -> Fetch {
+    Fetch {
+        name: last(at).to_string(),
+        sha512,
+        size,
+        part: 0,
+        // Read as one of Modrinth's own host, over https.
+        from: Source::Modrinth {
+            url: url.to_string(),
+            project: String::new(),
+            version: String::new(),
+        },
+        also: Vec::new(),
+        must,
+    }
+}
+
 /// The last name of a place.
 fn last(at: &str) -> &str {
     at.rsplit('/').next().unwrap_or(at)
@@ -314,7 +309,7 @@ fn last(at: &str) -> &str {
 
 /// Whether nothing is at the place `at` of the folder, and no link or file on
 /// the way to it.
-fn is_free(root: &Path, at: &str) -> bool {
+pub(super) fn is_free(root: &Path, at: &str) -> bool {
     spot(root, at).is_ok_and(|place| !place.is_there)
 }
 
@@ -544,12 +539,14 @@ fn as_it_is(wanted: &Wanted, looked: &Looked, turned_off: Vec<Turned>) -> State 
         agreed: looked.record.agreed.clone(),
         pack: looked.record.pack.clone(),
         brought: wanted.brought.clone().or(looked.record.brought.clone()),
+        left: looked.record.left.clone(),
     }
 }
 
 /// Whether [`lay`] would leave the folder and what is noted of it as they are.
 pub(super) fn is_settled(game: &Game, wanted: &Wanted, looked: &Looked) -> Result<bool> {
-    if looked.first || looked.pack.is_some() || !looked.lay.is_empty() || !looked.gone.is_empty() {
+    let lays = looked.pack.is_some() || !looked.lay.is_empty() || !looked.left.is_empty();
+    if looked.first || lays || !looked.gone.is_empty() {
         return Ok(false);
     }
     let ids = looked.kept.iter().filter_map(|ours| ours.mod_id.clone());
@@ -664,12 +661,23 @@ pub(super) fn lay(
             inside.push(one.clone());
         }
     }
-    for one in read.iter().flat_map(|own| &own.downloads) {
-        // What could not be fetched is not there, as with a pack that never
-        // named it.
+    let of_index = read.iter().flat_map(|own| &own.downloads);
+    for one in of_index.chain(&looked.left) {
+        // What could not be fetched is asked for again another time.
         let had = store::has(store, &one.sha512, one.size);
         if had && free(&places, &one.at) && places.take(&one.at).is_ok() {
             downloads.push(one);
+        }
+    }
+    match read.filter(|_| looked.pack_is_new) {
+        Some(own) => {
+            let lacking = own.downloads.iter();
+            let lacking = lacking.filter(|one| !store::has(store, &one.sha512, one.size));
+            next.left = lacking.map(LeftOut::of).collect();
+        }
+        None => {
+            let is_laid = |one: &LeftOut| downloads.iter().any(|laid| laid.at == one.at);
+            next.left.retain(|one| !is_laid(one));
         }
     }
     let brought = places.0.contains(&key(options::FILE));
@@ -748,12 +756,12 @@ pub(super) fn lay(
             for one in &inside {
                 prepared.comes(root, &one.at)?;
             }
-            for one in &downloads {
-                let file = store::checked(store, &one.sha512, last(&one.at))?;
-                let to = path_of(&new, &one.at);
-                store::lay(&file, &to, &one.sha512, is_only_read(&one.at))?;
-                prepared.comes(root, &one.at)?;
-            }
+        }
+        for one in &downloads {
+            let file = store::checked(store, &one.sha512, last(&one.at))?;
+            let to = path_of(&new, &one.at);
+            store::lay(&file, &to, &one.sha512, is_only_read(&one.at))?;
+            prepared.comes(root, &one.at)?;
         }
         if settings {
             // Those the modpack brought, if it did: a file of this game's own,

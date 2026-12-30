@@ -138,7 +138,27 @@ pub(super) async fn fetch(
     if is_there.await? {
         return Ok(());
     }
-    match &file.from {
+    let mut gone = Ok(());
+    for from in std::iter::once(&file.from).chain(&file.also) {
+        match fetch_from(game, file, from, &turn, on, cancel).await {
+            Err(crate::Error::Gone(name)) => gone = Err(crate::Error::Gone(name)),
+            done => return done,
+        }
+    }
+    gone
+}
+
+/// [`fetch`] from one of its sources, for who has the `turn` of the file.
+async fn fetch_from(
+    game: &Game,
+    file: &Fetch,
+    from: &Source,
+    turn: &Arc<OwnedMutexGuard<()>>,
+    on: &(dyn Fn(u64) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let store = &game.store;
+    match from {
         Source::Modrinth { url, .. } => {
             let artifact = Artifact {
                 url: url.clone(),
@@ -160,7 +180,7 @@ pub(super) async fn fetch(
             let (store, sha512, name) = (store.clone(), file.sha512, file.name.clone());
             blocking(move || checked(&store, &sha512, &name).map(drop)).await
         }
-        Source::Host => from_manager(game, file, &turn, on, cancel).await,
+        Source::Host => from_manager(game, file, turn, on, cancel).await,
         // The friend brings it, see `take`.
         Source::Web { .. } => Ok(()),
     }

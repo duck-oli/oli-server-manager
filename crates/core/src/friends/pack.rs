@@ -31,7 +31,7 @@ use crate::content::{
 use crate::files::handles::is_link;
 use crate::http::hex;
 use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
-use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir};
+use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir, still_laid};
 use crate::provider::neoforge_game;
 use crate::web_files::{curseforge_page, origin, search_for};
 use crate::{Error, Result};
@@ -74,6 +74,10 @@ pub fn recommended_memory(mods: usize) -> u32 {
     }
 }
 
+/// How many addresses in a row may give no answer in time until a look for what is lost
+/// ends, as without a net.
+const SILENT: usize = 3;
+
 /// What the lists for friends of one server keep while the app runs.
 #[derive(Default)]
 pub(crate) struct Listing {
@@ -86,9 +90,9 @@ pub(crate) struct Listing {
     /// The copies of the app's own that were seen to be what they were hashed
     /// as, with their size and time of writing then.
     checked: Mutex<HashMap<PathBuf, (u64, i64)>>,
-    /// What Modrinth was seen to have no more, by the hash, and the address it was asked
-    /// for at.
-    lost: Mutex<HashMap<[u8; 64], String>>,
+    /// What Modrinth was seen to have no more, by the hash and the address: the same bytes
+    /// can be there under another.
+    lost: Mutex<HashSet<([u8; 64], String)>>,
     /// Held while that is looked at.
     looking: tokio::sync::Mutex<()>,
     /// The list that was last looked through for them, and until when that holds.
@@ -372,38 +376,51 @@ impl Contents {
         }
         let files = pack.files.iter().map(|file| (file.sha512, &file.from));
         let modpack = pack.modpack.iter().map(|pack| (pack.sha512, &pack.from));
-        let at_modrinth: HashMap<[u8; 64], &str> = files
-            .chain(modpack)
-            .filter_map(|(sha512, from)| match from {
-                Source::Modrinth { url, .. } => Some((sha512, url.as_str())),
-                _ => None,
-            })
-            .collect();
+        let mut at_modrinth: HashMap<[u8; 64], BTreeSet<&str>> = HashMap::new();
+        for (sha512, from) in files.chain(modpack) {
+            if let Source::Modrinth { url, .. } = from {
+                at_modrinth.entry(sha512).or_default().insert(url);
+            }
+        }
         let before = lock(&listing.lost).clone();
         // Of another address nothing is known.
         let mut lost = before.clone();
-        lost.retain(|sha512, url| at_modrinth.get(sha512) == Some(&url.as_str()));
+        lost.retain(|(sha512, url)| {
+            let urls = at_modrinth.get(sha512);
+            urls.is_some_and(|urls| urls.contains(url.as_str()))
+        });
         let hashes: Vec<Sha512> = at_modrinth.keys().map(|sha512| Sha512(*sha512)).collect();
+        // How many addresses in a row did not answer in time.
+        let mut silent = 0;
         'all: for part in hashes.chunks(HASHES) {
             let Ok(found) = within(self.modrinth().by_hashes(part)).await else {
                 break;
             };
-            for sha512 in part {
-                let url = at_modrinth[&sha512.0];
-                let is_gone = match found.contains_key(sha512) {
-                    true => Ok(false),
-                    // It can be there under its address all the same.
-                    false => self.is_gone(url).await,
+            let (known, unknown): (Vec<&Sha512>, Vec<&Sha512>) =
+                part.iter().partition(|sha512| found.contains_key(sha512));
+            lost.retain(|(sha512, _)| !known.contains(&&Sha512(*sha512)));
+            // Each can be there under its address all the same.
+            let mut addresses = Vec::new();
+            for sha512 in unknown {
+                let urls = at_modrinth[&sha512.0].iter();
+                addresses.extend(urls.map(|url| (sha512.0, url.to_string())));
+            }
+            for one in addresses {
+                let is_gone = self.is_gone(&one.1).await;
+                silent = match is_gone {
+                    Ok(None) => silent + 1,
+                    _ => 0,
                 };
                 match is_gone {
-                    Ok(true) => _ = lost.insert(sha512.0, url.to_string()),
-                    Ok(false) => _ = lost.remove(&sha512.0),
+                    Ok(Some(true)) => _ = lost.insert(one),
+                    Ok(Some(false)) => _ = lost.remove(&one),
                     // Nobody answers any more.
                     Err(Error::Offline | Error::TooManyRequests | Error::HttpStatus(429)) => {
                         break 'all;
                     }
+                    Ok(None) if silent == SILENT => break 'all,
                     // It says nothing of the others.
-                    Err(_) => {}
+                    Ok(None) | Err(_) => {}
                 }
             }
         }
@@ -582,6 +599,17 @@ impl Contents {
             .filter(|file| listed_for_players(file).is_some())
             .map(|file| file.sha512.0)
             .collect();
+        // And what of it also who has the pack already gets.
+        let mods_of_pack: HashSet<[u8; 64]> = brings
+            .filter(|_| modpack.is_some())
+            .into_iter()
+            .flat_map(|note| &note.players.files)
+            .filter(|file| still_laid(&file.at).is_some())
+            .map(|file| file.sha512.0)
+            .collect();
+        let comes_with_pack = |file: &mcsm_link::File| {
+            file.place == Place::Mod && mods_of_pack.contains(&file.sha512)
+        };
         let in_both: HashSet<[u8; 64]> = brings
             .into_iter()
             .flat_map(|note| &note.players.needed_by_both)
@@ -651,9 +679,9 @@ impl Contents {
             let mut missing = missing.clone();
             let mut needs_pack = needs_pack;
             for (file, _) in &dropped {
-                let of_pack = in_pack.contains(&file.sha512);
-                needs_pack |= file.must && (of_pack || in_both.contains(&file.sha512));
-                if !of_pack {
+                let of_pack = in_pack.contains(&file.sha512) || in_both.contains(&file.sha512);
+                needs_pack |= file.must && of_pack;
+                if !comes_with_pack(file) {
                     missing.one(file.must);
                 }
             }
@@ -681,7 +709,7 @@ impl Contents {
         // Also one that stood for the very file of the server, which is dropped.
         for (file, why) in dropped {
             // Friends get it all the same.
-            if in_pack.contains(&file.sha512) {
+            if comes_with_pack(&file) {
                 continue;
             }
             let is = |one: &&Added| one.place == file.place && one.sha512.0 == file.sha512;
@@ -706,8 +734,8 @@ impl Contents {
             }
         }
         let lost = lock(&listing.lost).clone();
-        let is_lost = |from: &Source, sha512| match from {
-            Source::Modrinth { url, .. } => lost.get(sha512) == Some(url),
+        let is_lost = |from: &Source, sha512: &[u8; 64]| match from {
+            Source::Modrinth { url, .. } => lost.contains(&(*sha512, url.clone())),
             _ => false,
         };
         let modpack = pack.modpack.iter();

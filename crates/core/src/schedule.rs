@@ -382,16 +382,15 @@ impl Schedules {
         Ok(true)
     }
 
-    /// What became due since [`Self::hold`] begins now, once.
+    /// What became due since [`Self::hold`] begins now, once. What a server owed from
+    /// before that stays written down.
     pub fn go_on(&self) {
         let mut inner = self.lock();
         if let Some(held) = inner.held.take() {
+            self.settle_note(&mut inner);
             for known in inner.servers.values_mut() {
                 known.owes.get_or_insert(held);
             }
-        }
-        if let Some((file, _)) = inner.note.take() {
-            remove_note(&file);
         }
         drop(inner);
         self.woken.notify_one();

@@ -3197,3 +3197,110 @@ async fn a_slow_look_at_an_older_list_does_not_undo_a_newer_one() {
         [(Place::Mod, "menu-2.jar", NotSent::LeftModrinth)]
     );
 }
+
+/// Who has the pack already gets nothing of it any more but its mods.
+#[tokio::test]
+async fn what_the_list_has_no_room_for_is_lacking_unless_it_is_a_mod_of_the_pack() {
+    let world = World::new(ServerKind::Fabric).await;
+    let look = zipped(&[("pack.mcmeta", "{}")]);
+    // Longer than what the short mods below leave of the room.
+    let name = format!("{}.zip", "z".repeat(120));
+    world.add(Place::ResourcePack, &name, &look);
+    let long = (0..3000).map(|at| for_players(at, 1500, false));
+    let short = (3000..3040).map(|at| for_players(at, 1, false));
+    let mut files: Vec<Value> = long.chain(short).collect();
+    files.push(json!({
+        "at": format!("resourcepacks/{name}"),
+        "url": "https://cdn.modrinth.com/data/look/versions/v/look.zip",
+        "sha512": hex(&look), "size": look.len(), "optional": false,
+    }));
+    note_players(&world, files);
+
+    let (pack, unsent) = world.contents.for_friends_told(ID).await.unwrap();
+
+    assert!(pack.files.len() < 3000);
+    assert_eq!((pack.left_out, pack.needed_out), (1, 1));
+    assert_eq!(
+        why_not(&unsent, OfWhat::Own),
+        [(Place::ResourcePack, name.as_str(), NotSent::TooLarge)]
+    );
+    // Of the mods, which the pack brings, nothing is said.
+    assert_eq!(why_not(&unsent, OfWhat::Server), []);
+}
+
+/// The same bytes can be there under more than one address, and each goes for itself.
+#[tokio::test]
+async fn each_address_of_one_file_has_its_own_verdict() {
+    for is_gone in [Place::ResourcePack, Place::Shader] {
+        let world = World::new(ServerKind::Fabric).await;
+        for place in [Place::ResourcePack, Place::Shader] {
+            let url =
+                |place| format!("https://cdn.modrinth.com/data/menu/versions/{place:?}/a.zip");
+            let Own::Modrinth { title, mut version } = own_at(url(place)) else {
+                unreachable!();
+            };
+            version.files[0].name = "a.zip".to_string();
+            let own = Own::Modrinth { title, version };
+            world.friends.put_over(ID, place, own).unwrap();
+            if place != is_gone {
+                let at = format!("/data/menu/versions/{place:?}/a.zip");
+                let there = Mock::given(method("HEAD")).and(path(at));
+                let there = there.respond_with(ResponseTemplate::new(200));
+                there.mount(&world.modrinth).await;
+            }
+        }
+        let _ = world.contents.look_for_updates(ID).await;
+        let unsent = world.contents.for_friends_told(ID).await.unwrap().1;
+        assert_eq!(
+            why_not(&unsent, OfWhat::Own),
+            [(is_gone, "a.zip", NotSent::LeftModrinth)]
+        );
+    }
+}
+
+/// The names that a look finds gone, and how many addresses it asked, where these of
+/// `all` mods do not answer in time.
+async fn looked_with_slow(all: usize, slow: usize) -> (Vec<String>, usize) {
+    let ids: Vec<String> = (0..all).map(|at| format!("mod{at}")).collect();
+    let jars: Vec<_> = ids.iter().map(|id| jar(id)).collect();
+    let known: Vec<_> = ids
+        .iter()
+        .zip(&jars)
+        .map(|(id, jar)| of(jar, id, "client_and_server"))
+        .collect();
+    let world = World::knowing(ServerKind::Fabric, &known).await;
+    for (id, jar) in ids.iter().zip(&jars) {
+        world.put(&format!("mods/{id}.jar"), jar);
+    }
+    world.pack().await;
+    let forgets = Mock::given(method("POST")).and(path("/v2/version_files"));
+    let forgets = forgets.respond_with(ResponseTemplate::new(200).set_body_json(json!({})));
+    forgets.with_priority(1).mount(&world.modrinth).await;
+    for id in &ids[..slow] {
+        let late = Mock::given(method("HEAD"));
+        let late = late.and(path(format!("/data/{id}/versions/{id}v1/{id}.jar")));
+        let late = late.respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(12)));
+        late.mount(&world.modrinth).await;
+    }
+    let contents = world.again();
+    let _ = contents.look_for_updates(ID).await;
+    let (_, unsent) = contents.for_friends_told(ID).await.unwrap();
+    let mut lost: Vec<String> = unsent.into_iter().map(|one| one.name).collect();
+    lost.sort_unstable();
+    let asked = world.modrinth.received_requests().await.unwrap();
+    let heads = asked.iter().filter(|one| one.method.as_str() == "HEAD");
+    (lost, heads.count())
+}
+
+#[tokio::test]
+async fn an_address_that_does_not_answer_does_not_end_the_look() {
+    let (lost, asked) = looked_with_slow(6, 2).await;
+    assert_eq!(lost, ["mod2.jar", "mod3.jar", "mod4.jar", "mod5.jar"]);
+    assert_eq!(asked, 6);
+}
+
+#[tokio::test]
+async fn three_addresses_in_a_row_that_do_not_answer_end_the_look() {
+    let (lost, asked) = looked_with_slow(5, 5).await;
+    assert_eq!((lost.len(), asked), (0, 3));
+}

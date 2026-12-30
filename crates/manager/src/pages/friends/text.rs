@@ -158,9 +158,19 @@ fn why_not(sent: &Sent, one: &Added) -> Option<NotSent> {
 }
 
 /// The same of one that comes with the server and is on the list. Another of its name can
-/// be one that is not.
-fn listed_and_lost(sent: &Sent, of: OfWhat, sha512: [u8; 64]) -> Option<NotSent> {
-    let is = |one: &&Unsent| one.of == of && one.sha512 == sha512 && one.why.is_listed();
+/// be one that is not, and the same bytes can be there as another file.
+fn listed_and_lost(
+    sent: &Sent,
+    of: OfWhat,
+    place: Place,
+    name: &str,
+    sha512: [u8; 64],
+) -> Option<NotSent> {
+    let is = |one: &&Unsent| {
+        (one.of, one.place, one.name.as_str()) == (of, place, name)
+            && one.sha512 == sha512
+            && one.why.is_listed()
+    };
     sent.unsent.iter().find(is).map(|one| one.why)
 }
 
@@ -183,7 +193,7 @@ pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, V
     let modpack = modpack.map(|pack| {
         let title = &pack.title;
         Row {
-            unsent: listed_and_lost(sent, OfWhat::Modpack, pack.sha512),
+            unsent: listed_and_lost(sent, OfWhat::Modpack, Place::Mod, title, pack.sha512),
             ..Row::server(title, title, &pack.number, &pack.from, false)
         }
     });
@@ -192,7 +202,7 @@ pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, V
     let files = files.map(|file| {
         let next = place == Place::Mod && sent.next_start.contains(&file.name.to_lowercase());
         Row {
-            unsent: listed_and_lost(sent, OfWhat::Server, file.sha512),
+            unsent: listed_and_lost(sent, OfWhat::Server, file.place, &file.name, file.sha512),
             ..Row::server(&file.title, &file.name, &file.number, &file.from, next)
         }
     });
@@ -348,5 +358,31 @@ mod tests {
         assert_eq!(none_of(Place::Mod), "모드가 없습니다");
         assert_eq!(none_of(Place::ResourcePack), "리소스팩이 없습니다");
         assert_eq!(none_of(Place::Shader), "셰이더가 없습니다");
+    }
+
+    /// The same bytes can be there as more than one file, from more than one address.
+    #[test]
+    fn what_modrinth_has_no_more_is_said_of_that_file_alone() {
+        let names = ["here.jar", "gone.jar"];
+        let mut sent = sent(names.map(|name| file(name, 1, Source::Host)).to_vec());
+        assert_eq!(sent.pack.files[0].sha512, sent.pack.files[1].sha512);
+        sent.unsent.push(Unsent {
+            of: OfWhat::Server,
+            place: Place::Mod,
+            name: "gone.jar".to_string(),
+            title: "gone.jar".to_string(),
+            sha512: sent.pack.files[1].sha512,
+            why: NotSent::LeftModrinth,
+        });
+        let choices = Choices {
+            shown: true,
+            own: Vec::new(),
+            defaults: Default::default(),
+            loader: None,
+            way: Default::default(),
+        };
+        let (rows, _) = rows(&choices, &sent, Place::Mod);
+        let said: Vec<bool> = rows.iter().map(|row| row.unsent.is_some()).collect();
+        assert_eq!(said, [false, true]);
     }
 }

@@ -75,6 +75,17 @@ pub struct Pack {
     pub seen: Option<Sha512>,
 }
 
+/// Where a launcher that has read the file of a pack before still lays this of it: only a
+/// mod, right in `mods`. All else is laid once, and is the friend's from then on. What a
+/// friend lacks is counted by this, too.
+pub fn still_laid(at: &str) -> Option<String> {
+    let (above, name) = at.split_once('/')?;
+    let ending = name.len().checked_sub(4).and_then(|at| name.get(at..));
+    let is_jar = ending.is_some_and(|ending| ending.eq_ignore_ascii_case(".jar"));
+    let is_mods = mcsm_link::folded_name(above) == mcsm_link::folded_name("mods");
+    (is_mods && is_jar && !name.contains('/')).then(|| format!("mods/{name}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackFile {
     pub at: String,

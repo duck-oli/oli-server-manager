@@ -927,12 +927,16 @@ impl Contents {
         self.modrinth.is_ours(url)
     }
 
-    /// Whether Modrinth clearly has nothing at the address of a file any more.
-    pub(crate) async fn is_gone(&self, url: &str) -> crate::Result<bool> {
+    /// Whether Modrinth clearly has nothing at the address of a file any more. `None`
+    /// where it does not answer in time.
+    pub(crate) async fn is_gone(&self, url: &str) -> crate::Result<Option<bool>> {
         let below = url.strip_prefix(mcsm_link::MODRINTH_FILES);
         let of_test = self.test_host().zip(below);
         let of_test = of_test.map(|(host, below)| format!("{host}{below}"));
-        self.http.is_gone(of_test.as_deref().unwrap_or(url)).await
+        // The server of a test answers at once, if it does.
+        let limit = Duration::from_secs(if of_test.is_some() { 2 } else { 10 });
+        let url = of_test.as_deref().unwrap_or(url);
+        self.http.is_gone(url, limit).await
     }
 
     /// The server of a test that stands in for the hosts of files, as

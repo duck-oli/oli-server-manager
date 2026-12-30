@@ -578,6 +578,8 @@ async fn fitted(game: &Game, wanted: Wanted, plan: Plan, job: &Job) -> Result<Fi
     let agreed = plan.from_host;
     let pack_unread = own.as_ref().is_some_and(|own| !own.read);
     let work = move || {
+        // The pack can name an address for what the list has at another.
+        gone.retain(|one| !store::has(&game.store, &Sha512(one.sha512), one.size));
         let changed = lay::lay(&game, &wanted, own, &agreed, &gone, &cancel)?;
         Ok(Fitted {
             pack_unread,
@@ -635,8 +637,29 @@ struct Fetch {
     /// How much of it the manager sent already.
     part: u64,
     from: Source,
+    /// Where else it is, for when it is gone from there.
+    also: Vec<Source>,
     /// Whether the game may not be without it.
     must: bool,
+}
+
+/// Each hash once, as it can be that of several files: with the addresses of all, and
+/// needed if one of them is.
+fn once_each(all: impl Iterator<Item = Fetch>) -> Vec<Fetch> {
+    let mut each: Vec<Fetch> = Vec::new();
+    let mut places: HashMap<Sha512, usize> = HashMap::new();
+    for one in all {
+        let place = *places.entry(one.sha512).or_insert(each.len());
+        let Some(had) = each.get_mut(place) else {
+            each.push(one);
+            continue;
+        };
+        had.must |= one.must;
+        if had.from != one.from && !had.also.contains(&one.from) {
+            had.also.push(one.from);
+        }
+    }
+    each
 }
 
 /// How far the fetching of a fit is.

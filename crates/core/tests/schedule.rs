@@ -1583,6 +1583,45 @@ async fn what_is_due_of_plans_that_cannot_be_read_is_kept_for_them_alone() {
     assert!(!file.exists());
 }
 
+/// What was owed from before a move does not go with the next one that fails.
+#[tokio::test(start_paused = true)]
+async fn a_move_that_fails_takes_back_only_that_they_were_held_for_it() {
+    let mut w = World::new().await;
+    w.put("a", start_at_six());
+    settle().await;
+    let file = w.paths.state.join("held.json");
+    assert!(w.schedules.hold(&file).unwrap());
+    let noted = fs::read(&file).unwrap();
+    w.go_to(6, 10, 0).await;
+    let plans = w.paths.state.join("plans").join("a.json");
+    let good = fs::read(&plans).unwrap();
+    fs::write(&plans, "{").unwrap();
+    w.plans = Arc::new(PlanStore::open(&w.paths));
+    w.start_app_anew(&file);
+    w.go_to(9, 0, 0).await;
+
+    assert!(w.schedules.hold(&file).unwrap());
+    w.go_to(9, 5, 0).await;
+    w.schedules.go_on();
+    // Only `a` owes something, and that from when it was held first.
+    let of_a = |bytes: &[u8]| {
+        let note: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        note["a"].clone()
+    };
+    let left = fs::read(&file).expect("what it owes is written down no more");
+    assert_eq!(of_a(&left), of_a(&noted));
+
+    // The app ends before they can be read: only the note tells the next one.
+    w.work.abort();
+    fs::write(&plans, good).unwrap();
+    *w.clock.now.lock().unwrap() += Duration::from_secs(3 * 3600);
+    w.plans = Arc::new(PlanStore::open(&w.paths));
+    w.start_app_anew(&file);
+    settle().await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert!(!file.exists());
+}
+
 #[tokio::test(start_paused = true)]
 async fn they_are_not_held_where_that_cannot_be_written_down() {
     let w = World::new().await;
