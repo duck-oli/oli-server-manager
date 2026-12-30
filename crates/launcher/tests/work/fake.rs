@@ -160,6 +160,8 @@ impl Backend for Managers {
     }
 
     async fn add_known(&self, invite: Invite) -> Result<Option<Added>> {
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
         let is_there = |list: &Vec<Manager>| list.iter().any(|one| one.host == invite.host);
         match is_there(&self.list.borrow()) {
             true => {}

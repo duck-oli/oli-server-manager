@@ -189,10 +189,19 @@ impl Shell {
         self.launcher
             .update(cx, |launcher, _| launcher.link_is_seen());
         if self.adding.is_none() && window.has_active_dialog(cx) {
+            self.launcher
+                .update(cx, |launcher, _| launcher.link_waits());
             self.behind = Some(cx.spawn_in(window, async move |shell, cx| {
                 cx.background_executor().timer(BEHIND).await;
                 let _ = shell.update_in(cx, |shell, window, cx| shell.follow_link(window, cx));
             }));
+            return;
+        }
+        // It comes back here if it is still to be asked about.
+        if self
+            .launcher
+            .update(cx, |launcher, cx| launcher.look_again(cx))
+        {
             return;
         }
         let link = self.launcher.update(cx, |launcher, _| launcher.take_link());

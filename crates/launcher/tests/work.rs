@@ -1856,6 +1856,51 @@ async fn the_servers_of_an_older_link_do_not_open_over_a_newer_one() {
     );
 }
 
+/// Any web page can send one while the friend waits for theirs.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_is_only_looked_up_does_not_hold_back_the_servers_of_another() {
+    let world = world().await;
+    world.work.add(invite(2, 2)).await.unwrap();
+    *world.managers.slow.lock().unwrap() = Duration::from_secs(5);
+    let comes = async {
+        sleep(Duration::from_secs(1)).await;
+        let one = manager(2, vec![server("sky", "sky", State::On)]);
+        world.managers.list.send_modify(|list| list.push(one));
+    };
+    let (known, ()) = tokio::join!(world.work.add_known(invite(3, 3)), comes);
+    assert!(!known.unwrap());
+    world.rest().await;
+    let sky = Id {
+        host: [2; 32],
+        server: "sky".into(),
+    };
+    let last = world.now().notices.last().cloned().unwrap();
+    assert_eq!(last.open, Some(Goto::Server(sky)));
+}
+
+/// By hand, and then from outside where it waited.
+#[tokio::test(start_paused = true)]
+async fn the_same_link_again_still_leads_to_the_servers_that_are_to_come() {
+    let world = world().await;
+    world.work.add(invite(2, 2)).await.unwrap();
+    let mut one = manager(2, Vec::new());
+    one.reach = Reach::Connecting;
+    world.managers.list.send_modify(|list| list.push(one));
+    world.rest().await;
+    *world.managers.added.lock().unwrap() = Added::Same;
+    assert!(world.work.add_known(invite(2, 2)).await.unwrap());
+    world.managers.list.send_modify(|list| {
+        list[1] = manager(2, vec![server("sky", "sky", State::On)]);
+    });
+    world.rest().await;
+    let sky = Id {
+        host: [2; 32],
+        server: "sky".into(),
+    };
+    let last = world.now().notices.last().cloned().unwrap();
+    assert_eq!(last.open, Some(Goto::Server(sky)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_manager_that_is_away_is_looked_for_again() {
     let world = world().await;

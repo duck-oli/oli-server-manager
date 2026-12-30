@@ -2413,29 +2413,38 @@ impl Inner {
     async fn add(self: &Arc<Self>, invite: Invite, only_known: bool) -> Result<bool> {
         let host = invite.host;
         let _one = self.members.lock().await;
-        // Before it is added: it can answer at once.
-        let (last, before) = {
+        let added = if only_known {
+            // It touches nothing of the links before unless its manager is there.
+            let Some(added) = self.backend.add_known(invite).await? else {
+                return Ok(false);
+            };
             let mut state = lock(&self.state);
             state.number += 1;
             let link = state.number;
-            let last = std::mem::replace(&mut state.last_link, link);
-            (last, state.awaited.insert(host, link))
-        };
-        let added = match only_known {
-            true => self.backend.add_known(invite).await,
-            false => self.backend.add(invite).await.map(Some),
-        };
-        if !matches!(added, Ok(Some(Added::New))) {
-            let mut state = lock(&self.state);
-            match before {
-                Some(before) => state.awaited.insert(host, before),
-                None => state.awaited.remove(&host),
+            state.last_link = link;
+            // Where its servers are still waited for, it leads to them.
+            if let Some(awaited) = state.awaited.get_mut(&host) {
+                *awaited = link;
+            }
+            added
+        } else {
+            // Before it is added: it can answer at once.
+            let before = {
+                let mut state = lock(&self.state);
+                state.number += 1;
+                state.last_link = state.number;
+                let link = state.number;
+                state.awaited.insert(host, link)
             };
-        }
-        let Some(added) = added? else {
-            // The link before is still the last.
-            lock(&self.state).last_link = last;
-            return Ok(false);
+            let added = self.backend.add(invite).await;
+            if !matches!(added, Ok(Added::New)) {
+                let mut state = lock(&self.state);
+                match before {
+                    Some(before) => state.awaited.insert(host, before),
+                    None => state.awaited.remove(&host),
+                };
+            }
+            added?
         };
         if added == Added::Refused {
             // All stays as it is.

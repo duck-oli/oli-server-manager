@@ -140,11 +140,14 @@ pub struct Launcher {
     asks_to_quit: bool,
     /// A link from outside that the window is to ask about: the last one only.
     link: Option<Invite>,
+    /// It waits behind another question, or did.
+    waited: bool,
     /// The second starts that wait until it is in the window.
     handed: Vec<Taken>,
     /// The links from outside of which it is being looked up whether their manager is there,
-    /// the number of the last that came, and that of the last that is asked about.
-    looking: usize,
+    /// by their number, each with the second start that waits.
+    looking: Vec<(u64, Option<Taken>)>,
+    /// The number of the last that came, and that of the last that is asked about.
     came: u64,
     asked: u64,
     /// The window is to begin to look for something, as `--demo` shows it.
@@ -191,8 +194,9 @@ impl Launcher {
             since: cx.background_executor().now(),
             asks_to_quit: false,
             link: None,
+            waited: false,
             handed: Vec::new(),
-            looking: 0,
+            looking: Vec::new(),
             came: 0,
             asked: 0,
             asks_to_find: None,
@@ -552,6 +556,14 @@ impl Launcher {
         if self.quits {
             return;
         }
+        self.came += 1;
+        self.looking.push((self.came, taken));
+        self.look_up(invite, self.came, cx);
+    }
+
+    /// Adds the manager of a link from outside, the `number`th that came, if it is there,
+    /// and has the friend asked about it if not. It stands in `looking` until then.
+    fn look_up(&mut self, invite: Invite, number: u64, cx: &mut Context<Self>) {
         let of_it = {
             let shown = self.desk.shown();
             let shown = shown.borrow();
@@ -570,16 +582,19 @@ impl Launcher {
             [one] => self.open(Page::Server(one.clone()), cx),
             _ => self.open(Page::Home, cx),
         }
-        self.came += 1;
-        self.looking += 1;
-        let (number, desk) = (self.came, self.desk.clone());
+        let desk = self.desk.clone();
         cx.spawn(async move |this, cx| {
             // What is on the screen can be behind the list.
             let added = desk.add_known(invite.clone()).await;
             let _ = this.update(cx, |this, cx| {
-                this.looking -= 1;
+                let looked = this.looking.iter().position(|(of, _)| *of == number);
+                let looked = looked.map(|at| this.looking.swap_remove(at).1);
+                // The window failed meanwhile, and none is tried again.
+                let is_lost = looked.is_none() && this.window.is_none() && !this.opens;
+                let taken = looked.flatten();
                 match added {
                     Ok(true) => taken.into_iter().for_each(Taken::answer),
+                    Ok(false) if is_lost => {}
                     Ok(false) => this.ask_about(invite, number, taken, cx),
                     // One that came while closing is not answered: the second start then
                     // tries again.
@@ -607,7 +622,7 @@ impl Launcher {
             return;
         }
         // A later one can have been looked up sooner.
-        if number > self.asked {
+        if number >= self.asked {
             self.asked = number;
             self.link = Some(invite);
         }
@@ -617,7 +632,26 @@ impl Launcher {
 
     /// Whether a link from outside is still to be asked about.
     pub(crate) fn has_link(&self) -> bool {
-        self.link.is_some() || self.looking > 0
+        self.link.is_some() || !self.looking.is_empty()
+    }
+
+    /// The window asks something else now.
+    pub(crate) fn link_waits(&mut self) {
+        self.waited = true;
+    }
+
+    /// Looks the link up anew if it has waited: its manager can be there by now. `false` if
+    /// it is to be shown as it is.
+    pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if !std::mem::take(&mut self.waited) {
+            return false;
+        }
+        if let Some(invite) = self.link.take() {
+            // A later one that is still being looked up goes before it.
+            self.looking.push((self.asked, None));
+            self.look_up(invite, self.asked, cx);
+        }
+        true
     }
 
     /// There is a window that asks about the last link, or will after another question.
@@ -693,6 +727,7 @@ impl Launcher {
         // Nobody will see the link here: who handed it over tries again.
         self.link = None;
         self.handed.clear();
+        self.looking.clear();
         if !self.goes_on() || !self.desktop.stay() {
             self.quit(cx);
         }
