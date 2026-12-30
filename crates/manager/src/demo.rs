@@ -65,7 +65,7 @@ use crate::{
     backend::{
         AddressNews, Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreSeen, FilesApi,
         Fut, KeptIn, NoAddress, ParentFolder, ScheduleChange, ServerChanges, ServerEntry, Settings,
-        WayBack, apply_schedule_change,
+        WayBack, Who, apply_schedule_change,
     },
     link::chosen::{Choices, Put, Sent},
     messages::explain,
@@ -4071,7 +4071,7 @@ impl Backend for DemoBackend {
         self.friends.count.subscribe()
     }
 
-    fn cut_off_by_end(&self) -> usize {
+    fn cut_off_by_end(&self) -> HashSet<Who> {
         self.friends.cut_off()
     }
 

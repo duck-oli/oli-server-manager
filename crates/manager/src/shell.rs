@@ -35,6 +35,7 @@ use crate::{
         AppModel, Content, Instead, PackChange, Page, Question, ServerItem, WAITS, Wanted,
         one_address,
     },
+    backend::Who,
     downloads,
     eula::{self, eula_dialog},
     pages::{
@@ -492,7 +493,8 @@ impl Shell {
             // With a dialog of its own, whose number follows who comes and goes.
             Question::NewLink => {
                 let friends = model.backend().friends();
-                let friends = Rc::new(move || *friends.borrow());
+                let one = |ix| Who::Unnamed(String::new(), ix);
+                let friends = Rc::new(move || (0..*friends.borrow()).map(one).collect());
                 return new_link_dialog(friends, answer, window, cx);
             }
             // With the dialog of its own, whose yes only a press gives.
@@ -507,6 +509,10 @@ impl Shell {
             }
         };
 
+        let mut lines: Vec<String> = lines;
+        if let Some(on) = model.end_stops_more(number) {
+            lines.push(format!("켜져 있는 서버 {on}개도 끕니다."));
+        }
         let on = friends.clone();
         let mut asking = dialog(title)
             .body(move |_, _| {
@@ -545,7 +551,9 @@ impl Shell {
                 if ends {
                     model.read(cx).backend().let_games_in(false);
                 }
-                if friends.as_ref().is_some_and(|on| on.have_just_come(now)) {
+                // Nor is a server stopped that was off when it was asked.
+                let others = ends && model.read(cx).end_stops_others(number);
+                if others || friends.as_ref().is_some_and(|on| on.have_just_come(now)) {
                     model.read(cx).backend().let_games_in(true);
                     let _ = shell.update(cx, |shell, _| {
                         shell.asked = None;

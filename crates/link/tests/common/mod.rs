@@ -20,8 +20,8 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
 use mcsm_link::{
-    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, Net, Pack, Player, Port, Proto, Reachable,
-    Secret, ServerCard, State, Told, VERSION,
+    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, Pack, Player, Port, Proto,
+    Reachable, Secret, ServerCard, State, Told, VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -92,6 +92,10 @@ pub struct TestDoor {
     pub packs: Mutex<HashMap<String, Pack>>,
     /// Whether the lists are not to be had yet.
     pub not_yet: watch::Sender<bool>,
+    /// How long a list may take, if not as long as ever.
+    pub within: Mutex<Option<ListWithin>>,
+    /// Whether the server of a list is taken from the friends.
+    pub withdrawn: watch::Sender<bool>,
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
     pub kept: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
@@ -119,6 +123,8 @@ impl TestDoor {
             hidden: AtomicBool::new(false),
             packs: Mutex::default(),
             not_yet: watch::Sender::new(false),
+            within: Mutex::default(),
+            withdrawn: watch::Sender::new(false),
             files: Mutex::default(),
             reach: Mutex::default(),
             kept: Mutex::default(),
@@ -178,6 +184,15 @@ impl Door for TestDoor {
 
     async fn shows(&self, _: &str) -> bool {
         !self.hidden.load(Ordering::SeqCst)
+    }
+
+    fn list_within(&self) -> ListWithin {
+        self.within.lock().unwrap().unwrap_or_default()
+    }
+
+    async fn withdrawn(&self, _: &str) {
+        let mut withdrawn = self.withdrawn.subscribe();
+        withdrawn.wait_for(|withdrawn| *withdrawn).await.unwrap();
     }
 
     async fn ready(&self, _: &str) {
@@ -321,6 +336,24 @@ impl Stranger {
         let (_, mut recv) = stranger.say(&first(door)).await;
         assert!(!recv.read_to_end(1 << 20).await.unwrap().is_empty());
         stranger
+    }
+
+    /// Asks for the list of a server and reads what comes at this pace. Gives how much
+    /// came, and whether it came to its end and did not break off.
+    pub async fn reads_list(&self, id: &str, bytes_a_second: usize) -> (usize, bool) {
+        let ask = Ask::Pack { id: id.into() };
+        let (_send, mut recv) = self.say(&ask.frame().unwrap()).await;
+        let (mut read, mut piece) = (0, vec![0; 64 << 10]);
+        let began = std::time::Instant::now();
+        loop {
+            match recv.read(&mut piece).await {
+                Ok(Some(more)) => read += more,
+                Ok(None) => return (read, true),
+                Err(_) => return (read, false),
+            }
+            let due = Duration::from_secs_f64(read as f64 / bytes_a_second as f64);
+            tokio::time::sleep(due.saturating_sub(began.elapsed())).await;
+        }
     }
 
     /// How it was thrown out, in full.

@@ -14,6 +14,8 @@ update-rehearsal = []
 [dependencies]
 # The schedules ask for what they do to a server as a trait with `async fn`.
 async-trait.workspace = true
+# Waits for several things of the friends' files at once.
+futures-util.workspace = true
 gpui-kit.workspace = true
 mcsm-core = { path = "../core" }
 # What friends come over: the connection itself, with `net`.

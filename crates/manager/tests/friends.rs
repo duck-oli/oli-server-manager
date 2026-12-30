@@ -333,6 +333,84 @@ fn the_end_is_asked_about_once_more_if_a_friend_has_just_come(cx: &mut TestAppCo
     assert_eq!(run.question(cx), None, "only once more");
 }
 
+/// The answer is about those who were shown: one more, or another in their place, is
+/// asked about once more, with a time of its own to read it.
+#[gpui_kit::test]
+fn the_end_is_asked_about_once_more_if_anybody_else_is_cut_off(cx: &mut TestAppContext) {
+    for after in [&["Steve", "Alex"][..], &["Alex"]] {
+        let run = launch(cx, one_server());
+        run.backend.set_players(&["Steve"]);
+        run.close(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+
+        run.backend.set_players(after);
+        run.click(cx, "끝내기");
+
+        assert_eq!(run.quits(), 0, "{after:?}");
+        assert!(matches!(run.question(cx), Some(Question::Friends(_))));
+        let line = format!("{}명의 접속이 끊깁니다.", after.len());
+        assert!(run.has(cx, &line), "{after:?}");
+        run.click_second(cx, "끝내기");
+        assert_eq!(run.quits(), 0, "it was pressed for the one before");
+        cx.executor().advance_clock(mcsm_ui::tokens::motion::ARM);
+        run.click(cx, "끝내기");
+        assert_eq!(run.quits(), 1);
+    }
+}
+
+/// Also where the question has said so, but only since a moment ago.
+#[gpui_kit::test]
+fn who_has_come_a_moment_ago_beside_another_is_asked_about_once_more(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.backend.set_players(&["Steve"]);
+    run.close(cx);
+    run.backend.set_players(&["Steve", "Alex"]);
+    cx.executor().advance_clock(LOOKS);
+    cx.run_until_parked();
+    assert!(run.has(cx, "2명의 접속이 끊깁니다."));
+    run.click(cx, "끝내기");
+    assert_eq!(run.quits(), 0);
+
+    // Who goes is no reason to ask again.
+    run.backend.set_players(&["Alex"]);
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::ARM);
+    run.click(cx, "끝내기");
+    assert_eq!(run.quits(), 1);
+}
+
+/// A server that was off when the end was asked about is not stopped by that answer.
+#[gpui_kit::test]
+fn a_server_that_starts_while_the_end_is_asked_about_is_asked_about(cx: &mut TestAppContext) {
+    for downloads in [false, true] {
+        let run = launch(cx, one_server());
+        let yes = match downloads {
+            true => "취소하고 끝내기",
+            false => "끝내기",
+        };
+        run.backend.set_players(&["Steve"]);
+        if downloads {
+            run.set_jobs(cx, JobState::Active);
+        }
+        run.quit_from_tray(cx);
+        assert!(!run.has(cx, "켜져 있는 서버 1개도 끕니다."));
+
+        run.start(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        run.click(cx, yes);
+
+        assert_eq!(run.stops(), 0, "{downloads}");
+        assert!(run.question(cx).is_some());
+        assert!(run.has(cx, "켜져 있는 서버 1개도 끕니다."));
+        cx.executor().advance_clock(mcsm_ui::tokens::motion::ARM);
+        run.click(cx, yes);
+        assert_eq!(run.stops(), 1, "{downloads}");
+    }
+}
+
 #[gpui_kit::test]
 fn an_end_that_waited_for_downloads_asks_when_it_comes(cx: &mut TestAppContext) {
     let run = launch(cx, one_server());

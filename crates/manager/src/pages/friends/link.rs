@@ -2,7 +2,8 @@
 //! who came by the one before. The link goes to the clipboard and nowhere else.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -17,7 +18,7 @@ use mcsm_ui::{
 };
 
 use super::{FriendsPage, text};
-use crate::shell::line;
+use crate::{backend::Who, shell::line};
 
 impl FriendsPage {
     /// Puts the link on the clipboard, and says how many servers it shows.
@@ -74,8 +75,8 @@ const READ: Duration = Duration::from_secs(1);
 /// How often it is looked who is on while a question says it.
 const LOOK: Duration = Duration::from_millis(250);
 
-/// How many are on, by what is so whenever it is called.
-type On = Rc<dyn Fn() -> usize>;
+/// Who is on, by what is so whenever it is called.
+type On = Rc<dyn Fn() -> HashSet<Who>>;
 
 /// How many are cut off by the answer, as a question that is open says it.
 pub(crate) struct FriendsOn {
@@ -86,30 +87,31 @@ pub(crate) struct FriendsOn {
 }
 
 struct Shown {
-    on: Cell<usize>,
-    /// When the first of them came, if that was while it is asked.
+    on: RefCell<HashSet<Who>>,
+    /// When the last of them came, if that was while it is asked.
     came: Cell<Option<Instant>>,
 }
 
 impl FriendsOn {
     /// How many the question says, if any.
     pub(crate) fn cut_off(&self) -> Option<usize> {
-        Some(self.shown.on.get()).filter(|on| *on > 0)
+        Some(self.shown.on.borrow().len()).filter(|on| *on > 0)
     }
 
-    /// Whether anyone is on and the question says so only since a moment ago, or
-    /// not yet.
+    /// Whether anyone is on whom the question does not count, or only since a moment
+    /// ago. An answer to it is none about them.
     pub(crate) fn have_just_come(&self, now: Instant) -> bool {
         let came = self.shown.came.get();
         let is_new = came.is_some_and(|came| now.saturating_duration_since(came) < READ);
-        (self.now)() > 0 && (self.shown.on.get() == 0 || is_new)
+        let on = (self.now)();
+        !on.is_empty() && (is_new || !on.is_subset(&self.shown.on.borrow()))
     }
 }
 
 /// Follows who comes and goes while a question is open.
 pub(crate) fn follow_friends(now: On, window: &mut Window, cx: &mut App) -> Rc<FriendsOn> {
     let shown = Rc::new(Shown {
-        on: Cell::new(now()),
+        on: RefCell::new(now()),
         came: Cell::new(None),
     });
     let (watched, looks) = (Rc::downgrade(&shown), now.clone());
@@ -120,14 +122,13 @@ pub(crate) fn follow_friends(now: On, window: &mut Window, cx: &mut App) -> Rc<F
                 break;
             };
             let on = looks();
-            let before = shown.on.replace(on);
+            let before = shown.on.replace(on.clone());
             if before == on {
                 continue;
             }
             let refreshed = cx.update(|window, cx| {
-                if before == 0 || on == 0 {
-                    let now = cx.background_executor().now();
-                    shown.came.set((on > 0).then_some(now));
+                if !on.is_subset(&before) {
+                    shown.came.set(Some(cx.background_executor().now()));
                 }
                 window.refresh();
             });

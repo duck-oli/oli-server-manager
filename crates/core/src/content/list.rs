@@ -1547,12 +1547,11 @@ fn is_for_another(version: &Version, config: &ServerConfig) -> bool {
     other_game || all_known && loaders.all(|loader| loader != of_server)
 }
 
-/// The game and the kind of server a version of a modpack is for, if it names no
-/// more than one of each.
+/// The game and the kind of server a version of a modpack is for, if it names one of
+/// each and nothing beside them, not even a word that is not known.
 fn only_for(version: &Version) -> Option<(&str, ServerKind)> {
-    let mut kinds = kinds_of(version);
-    match (&version.games[..], kinds.next(), kinds.next()) {
-        ([game], Some(kind), None) => Some((game, kind)),
+    match (&version.games[..], &version.loaders[..]) {
+        ([game], [_]) => Some((game, kinds_of(version).next()?)),
         _ => None,
     }
 }

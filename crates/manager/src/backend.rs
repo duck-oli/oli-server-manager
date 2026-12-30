@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -398,6 +398,23 @@ pub enum ConnectionChange {
     RemovePort(PortKey),
     /// Whether a port is one of those to open.
     OpenPort(PortKey, bool),
+}
+
+/// One whom something cuts off, as far as it is known who that is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Who {
+    /// The name in the game, in small letters.
+    Named(String),
+    /// The launcher of a friend who has not said who plays there.
+    Friend([u8; 32]),
+    /// The server of this id counts them and names them not.
+    Unnamed(String, usize),
+}
+
+impl Who {
+    pub fn named(name: &str) -> Who {
+        Who::Named(name.to_lowercase())
+    }
 }
 
 pub trait Backend: 'static {
@@ -906,7 +923,7 @@ pub trait Backend: 'static {
     /// How many the end of the app cuts off, by what is so at this moment: all on the
     /// servers that it stops, and on one that goes on, as an earlier run left it, those
     /// whose game goes through this app. Each once.
-    fn cut_off_by_end(&self) -> usize;
+    fn cut_off_by_end(&self) -> HashSet<Who>;
     /// Whether a friend may begin a game through this app from now on. For the end of
     /// the app: from when it is looked whom it cuts off. [`Self::take_starts`] does it
     /// too.
@@ -1513,6 +1530,8 @@ impl CoreBackend {
             looked_at: Mutex::default(),
             session: Mutex::new(false),
             closing: Mutex::default(),
+            games_held: Mutex::default(),
+            starting: Arc::default(),
             turns: Mutex::default(),
             noting: Mutex::default(),
             unmet: Mutex::default(),
@@ -1581,6 +1600,13 @@ impl CoreBackend {
                     let starts = matches!(state.borrow().state, RunState::Starting { .. });
                     starts
                 };
+                // From when it was asked for, and also a copy or a new server.
+                if joined.starting.load(Ordering::SeqCst) > 0
+                    || *joined.in_hand.borrow() > 0
+                    || joined.ctx.jobs.active() > 0
+                {
+                    return true;
+                }
                 let ids = joined.ctx.store.ids();
                 ids.iter().any(|id| starts(id) || joined.backups.busy(id))
             })
@@ -1657,6 +1683,12 @@ impl CoreBackend {
     #[cfg(test)]
     pub(crate) fn stand_in_process(&self, id: &str, pid: u32) {
         locked(&self.joined.processes).insert(id.to_string(), pid);
+    }
+
+    /// The turn that a start of the server has to wait for.
+    #[cfg(test)]
+    pub(crate) fn turn_of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.joined.turn_of(id)
     }
 
     #[cfg(test)]
@@ -1747,12 +1779,24 @@ impl CoreBackend {
     /// Runs a start or restart. That it was asked for is noted before this
     /// returns, on the thread that asks, so that a stop asked for later counts
     /// whatever tokio runs first.
+    /// Whether friends get into a game now: not while the app or Windows ends, nor
+    /// while it is looked whom the end cuts off.
+    fn settle_games(&self) {
+        // Held throughout, so that what is looked at last is what holds.
+        let held = locked(&self.joined.games_held);
+        let closing = *locked(&self.joined.closing);
+        let session = *locked(&self.joined.session);
+        self.link.games().let_in(!(*held || closing || session));
+    }
+
     fn start_of(
         &self,
         id: &str,
         start: impl Future<Output = Result<(), StartError>> + Send + 'static,
     ) -> Fut<Result<(), StartError>> {
         let stops = self.joined.hears_stops(id);
+        // From the press on, and not only once there is a process.
+        let starting = StartingOne::of(&self.joined);
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         #[cfg(test)]
         let held = self.held.lock().unwrap().clone();
@@ -1761,7 +1805,10 @@ impl CoreBackend {
             if let Some(mut held) = held {
                 let _ = held.wait_for(|held| !*held).await;
             }
-            unless_stopped(stops, start, async move { supervisor.stop(&id).await }).await
+            let started = unless_stopped(stops, start, async move { supervisor.stop(&id).await });
+            let started = started.await;
+            drop(starting);
+            started
         })
     }
 
@@ -2203,7 +2250,10 @@ impl Backend for CoreBackend {
 
     fn take_starts(&self, takes: bool) {
         *locked(&self.joined.closing) = !takes;
-        self.let_games_in(takes);
+        if takes {
+            *locked(&self.joined.games_held) = false;
+        }
+        self.settle_games();
         if !takes {
             for starts in self.joined.stops().values() {
                 starts.send_modify(|_| ());
@@ -2230,6 +2280,7 @@ impl Backend for CoreBackend {
         // that is asked for from now on sees this, and one that is under way
         // hears of the stop.
         *locked(&self.joined.session) = true;
+        self.settle_games();
         for starts in self.joined.stops().values() {
             starts.send_modify(|count| *count += 1);
         }
@@ -2283,6 +2334,7 @@ impl Backend for CoreBackend {
 
     fn session_goes_on(&self) {
         let ended = std::mem::take(&mut *locked(&self.joined.session));
+        self.settle_games();
         if ended {
             let joined = self.joined.clone();
             let in_hand = InHand::of(&joined);
@@ -3415,9 +3467,8 @@ impl Backend for CoreBackend {
         self.link.count()
     }
 
-    fn cut_off_by_end(&self) -> usize {
-        let (mut names, mut friends) = (HashSet::new(), HashSet::new());
-        let mut unnamed = 0;
+    fn cut_off_by_end(&self) -> HashSet<Who> {
+        let mut all = HashSet::new();
         for id in self.ctx.store.ids() {
             let state = self.joined.state_of(&id).borrow().state.clone();
             let told = match state {
@@ -3427,18 +3478,23 @@ impl Backend for CoreBackend {
             };
             match told {
                 Some(players) => {
-                    unnamed += (players.online as usize).saturating_sub(players.names.len());
-                    names.extend(players.names.iter().map(|name| name.to_lowercase()));
+                    let unnamed = (players.online as usize).saturating_sub(players.names.len());
+                    all.extend((0..unnamed).map(|ix| Who::Unnamed(id.clone(), ix)));
+                    all.extend(players.names.iter().map(|name| Who::named(name)));
                 }
                 // Nobody else tells who is there.
-                None => friends.extend(self.link.games().of(&id)),
+                None => all.extend(self.link.games().of(&id).into_iter().map(|friend| {
+                    let name = self.link.name_of(&friend);
+                    name.map_or(Who::Friend(friend), |name| Who::named(&name))
+                })),
             }
         }
-        names.len() + unnamed + friends.len()
+        all
     }
 
     fn let_games_in(&self, may: bool) {
-        self.link.games().let_in(may);
+        *locked(&self.joined.games_held) = !may;
+        self.settle_games();
     }
 
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {
@@ -3635,6 +3691,22 @@ impl Drop for InHand {
     }
 }
 
+/// A start is under way as long as this is there.
+struct StartingOne(Arc<AtomicUsize>);
+
+impl StartingOne {
+    fn of(joined: &Joined) -> StartingOne {
+        joined.starting.fetch_add(1, Ordering::SeqCst);
+        StartingOne(joined.starting.clone())
+    }
+}
+
+impl Drop for StartingOne {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Whether what was refused because the folder of its server is being changed
 /// is tried again.
 struct Again(bool);
@@ -3815,6 +3887,10 @@ struct Joined {
     session: Mutex<bool>,
     /// The app is about to end by itself: no server is started any more.
     closing: Mutex<bool>,
+    /// It is looked whom the end of the app cuts off: no game begins meanwhile.
+    games_held: Mutex<bool>,
+    /// How many starts are under way, from when each was asked for.
+    starting: Arc<AtomicUsize>,
     /// Whose turn it is to start each server: one start at a time looks at how
     /// the run before ended and takes the place of the next.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -4044,6 +4120,7 @@ impl Joined {
         ignore_low_memory: bool,
         crashed: Option<u64>,
     ) -> Result<(), StartError> {
+        let _starting = StartingOne::of(self);
         self.until_ready().await;
         // One start of a server at a time: no other run begins between the
         // look at the one before and the start.

@@ -26,7 +26,7 @@ use crate::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct Archive {
     pub(super) version: Version,
-    pub(super) sha512: Sha512,
+    pub sha512: Sha512,
     /// Whether a friend's game may need what it brings, and it was not tried in vain:
     /// friends wait for such a one.
     pub awaited: bool,

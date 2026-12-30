@@ -449,6 +449,14 @@ pub(crate) fn one_address(servers: &[MovedServer]) -> Option<&str> {
     same.then_some(first.as_str())
 }
 
+/// A question about the end of the app, and what it was about.
+struct EndAsked {
+    /// The servers that were on.
+    on: HashSet<String>,
+    /// It was asked again as others were on by then, and says so.
+    more: bool,
+}
+
 /// Something the user has to answer, one at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
@@ -570,6 +578,8 @@ pub struct AppModel {
     questions: VecDeque<(u64, Question)>,
     /// The number of the latest question.
     numbered: u64,
+    /// The questions about the end of the app, by their numbers.
+    ends: HashMap<u64, EndAsked>,
     intent: Intent,
     /// Windows shuts down or the user signs out, beside whatever the user
     /// intends, which is still meant if Windows calls it off.
@@ -698,6 +708,7 @@ impl AppModel {
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
                 numbered: 0,
+                ends: HashMap::new(),
                 intent: Intent::Run,
                 session: false,
                 awaited: Vec::new(),
@@ -1533,6 +1544,7 @@ impl AppModel {
         let Some((_, question)) = self.questions.remove(at) else {
             return;
         };
+        self.ends.remove(&asked);
         match question {
             Question::Overdue(stuck) => {
                 for Stuck { id, since, .. } in stuck {
@@ -1787,7 +1799,7 @@ impl AppModel {
     fn asks_for_friends(&mut self, cx: &mut Context<Self>) -> bool {
         // First, so that nobody comes between the look and the end.
         self.backend.let_games_in(false);
-        let friends = self.backend.cut_off_by_end();
+        let friends = self.backend.cut_off_by_end().len();
         if friends > 0 {
             self.backend.let_games_in(true);
         }
@@ -3115,16 +3127,46 @@ impl AppModel {
     /// Asks the same again in its place: what it says has only just changed.
     pub(crate) fn ask_again(&mut self, asked: u64, cx: &mut Context<Self>) {
         let anew = self.number();
+        let more = self.end_stops_others(asked) || self.end_stops_more(asked).is_some();
         let question = self.questions.iter_mut().find(|(of, _)| *of == asked);
         if let Some((number, _)) = question {
             *number = anew;
+            if self.ends.remove(&asked).is_some() {
+                let on = self.on_now();
+                self.ends.insert(anew, EndAsked { on, more });
+            }
             cx.notify();
         }
+    }
+
+    /// The servers that the end of the app stops, by what the backend says at this
+    /// moment.
+    fn on_now(&self) -> HashSet<String> {
+        let ids = self.servers.iter().map(|item| item.id.clone());
+        ids.filter(|id| self.backend.state(id).borrow().state.is_ours())
+            .collect()
+    }
+
+    /// Whether a yes to this question about the end would stop a server that was off
+    /// when it was asked: a schedule can have started one since.
+    pub(crate) fn end_stops_others(&self, asked: u64) -> bool {
+        let end = self.ends.get(&asked);
+        end.is_some_and(|end| !self.on_now().is_subset(&end.on))
+    }
+
+    /// How many servers it stops, if it is asked again as there are more of them.
+    pub(crate) fn end_stops_more(&self, asked: u64) -> Option<usize> {
+        let end = self.ends.get(&asked)?;
+        (end.more && !end.on.is_empty()).then_some(end.on.len())
     }
 
     fn ask(&mut self, question: Question, cx: &mut Context<Self>) {
         if !self.questions.iter().any(|(_, asked)| *asked == question) {
             let number = self.number();
+            if matches!(question, Question::Friends(_) | Question::CancelDownloads) {
+                let (on, more) = (self.on_now(), false);
+                self.ends.insert(number, EndAsked { on, more });
+            }
             self.questions.push_back((number, question));
         }
         if self.window.is_none() {

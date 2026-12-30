@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +21,7 @@ use tokio::sync::watch;
 
 use super::{DemoBackend, config, past, ready};
 use crate::{
+    backend::Who,
     backend::{Fut, WayBack},
     link::chosen::{Choices, Put, Sent},
 };
@@ -31,7 +32,7 @@ const LOADER: &str = "0.18.4";
 #[derive(Default)]
 pub(super) struct DemoLink {
     pub(super) count: watch::Sender<usize>,
-    playing: AtomicUsize,
+    playing: Mutex<HashSet<Who>>,
     /// Whether nobody gets into a game any more.
     shut: AtomicBool,
     kept: Mutex<Kept>,
@@ -240,8 +241,8 @@ impl DemoLink {
         }
     }
 
-    pub(super) fn cut_off(&self) -> usize {
-        self.playing.load(Ordering::SeqCst)
+    pub(super) fn cut_off(&self) -> HashSet<Who> {
+        self.playing.lock().unwrap().clone()
     }
 
     pub(super) fn let_games_in(&self, may: bool) {
@@ -261,7 +262,14 @@ impl DemoBackend {
 
     /// So many play now whom the end of the app cuts off, and their launchers are on.
     pub fn set_playing(&self, friends: usize) {
-        self.friends.playing.store(friends, Ordering::SeqCst);
+        let names: Vec<String> = (1..=friends).map(|ix| format!("Friend{ix}")).collect();
+        self.set_players(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    /// The same, by their names.
+    pub fn set_players(&self, names: &[&str]) {
+        let friends = names.len();
+        *self.friends.playing.lock().unwrap() = names.iter().map(|name| Who::named(name)).collect();
         self.friends.count.send_if_modified(|on| {
             let more = friends > *on;
             *on = friends.max(*on);

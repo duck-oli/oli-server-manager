@@ -170,7 +170,7 @@ impl World {
 
     /// Whom the end of the app cuts off.
     fn cut_off(&self) -> usize {
-        self.backend.cut_off_by_end()
+        self.backend.cut_off_by_end().len()
     }
 
     fn record(&self) -> PathBuf {
@@ -432,6 +432,49 @@ fn who_plays_on_a_server_of_this_run_is_told_by_the_server() {
     assert_eq!(world.cut_off(), 3);
     states.send_replace(RunSnapshot::STOPPED);
     assert_eq!(world.cut_off(), 2);
+    playing.close();
+}
+
+/// Who has told who plays there is held against the names, so that nobody is two.
+#[test]
+fn a_friend_who_has_said_their_name_is_one_with_the_player_of_that_name() {
+    let playing = Playing::new(std::process::id());
+    let world = &playing.world;
+    // Nobody tells who is on that server.
+    let _game = playing.connect().unwrap();
+    world.add("b", "vanilla", "");
+    let states = watch::Sender::new(running());
+    world.backend.stand_in("b", states.subscribe());
+    world.backend.stand_in_players("b", on(&["steve"], 1));
+    assert_eq!(world.cut_off(), 2, "it is not known who that is");
+
+    playing.friend.tell_me(player("Steve", STEVE));
+    until("they are one", || world.cut_off() == 1);
+    playing.friend.tell_me(player("Alex", ALEX));
+    until("they are another", || world.cut_off() == 2);
+    playing.close();
+}
+
+/// From the first word of Windows on, and until it says that it goes on.
+#[test]
+fn no_game_begins_while_windows_ends() {
+    let playing = Playing::new(std::process::id());
+    let world = &playing.world;
+    let backend = &world.backend;
+
+    drop(backend.stop_all(Duration::from_secs(1)));
+    assert!(playing.connect().is_err());
+    // A question that is answered meanwhile does not open it.
+    backend.let_games_in(true);
+    assert!(playing.connect().is_err());
+    backend.session_goes_on();
+    assert!(playing.connect().is_ok());
+
+    // An end of the app that stands goes on.
+    drop(backend.stop_all(Duration::from_secs(1)));
+    backend.take_starts(false);
+    backend.session_goes_on();
+    assert!(playing.connect().is_err());
     playing.close();
 }
 
@@ -1548,6 +1591,28 @@ fn the_file_of_an_old_pack_is_had_before_a_friend_asks() {
     assert_eq!(fetched(&world, &modrinth), 1);
 }
 
+/// From the press on, while the server only waits for its turn or its Java is got.
+#[test]
+fn no_file_of_an_old_pack_is_had_ahead_while_a_start_is_prepared() {
+    let (world, modrinth) = with_an_old_pack(|file| file);
+    world.add("b", "vanilla", "");
+    let turn = world.block(world.backend.turn_of("b").lock_owned());
+    let start = world.backend.start("b", false);
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| {
+        card(told, "lab").is_some_and(|it| it.list > 0)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fetched(&world, &modrinth), 0, "a server is being started");
+
+    // It is given up before anything is got for it.
+    world.backend.take_starts(false);
+    drop(turn);
+    assert!(world.block(start).is_err());
+    until("the file is had", || is_settled(&world));
+}
+
 /// They wait from when the file was first asked for, whoever asks since then. No
 /// answer takes as long as a launcher waits for one, which is half a minute where one
 /// request is held for 25 seconds.
@@ -1653,6 +1718,40 @@ fn who_waits_for_a_list_is_refused_once_the_server_is_not_shown() {
     }
 }
 
+/// The same where the list itself takes long.
+#[test]
+fn who_waits_for_a_list_that_takes_long_is_refused_once_the_server_is_not_shown() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    let (world, modrinth) = with_an_old_pack(|file| file);
+    let invite = world.invite();
+    until("the pack is settled", || is_settled(&world));
+    let slow = ResponseTemplate::new(200).set_body_json(serde_json::json!({}));
+    let slow = Mock::given(path("/v2/version_files"))
+        .respond_with(slow.set_delay(super::HOLD * 9))
+        .mount(&modrinth);
+    world.block(slow);
+    let mods = world.temp.path().join("lab").join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::copy(jar_of(world.temp.path(), "one.jar"), mods.join("one.jar")).unwrap();
+    let friend = world.join(2, &invite);
+    world.block(async {
+        let asked = async {
+            let refused = friend.pack("lab").await;
+            assert!(matches!(refused, Err(NetError::NotThere)), "{refused:?}");
+            Instant::now()
+        };
+        let hides = async {
+            tokio::time::sleep(super::HOLD / 4).await;
+            let hidden = world.backend.show_to_friends("lab", false);
+            hidden.await.unwrap();
+            Instant::now()
+        };
+        let (refused, hidden) = tokio::join!(asked, hides);
+        let after = refused.saturating_duration_since(hidden);
+        assert!(after < super::HOLD / 4, "{after:?}");
+    });
+}
+
 /// A manager with these servers, each of a pack of its own of an earlier version of the
 /// app, whose files come so late.
 fn with_old_packs(ids: &[&str], late: Duration) -> (World, wiremock::MockServer) {
@@ -1739,6 +1838,41 @@ fn files_are_had_ahead_one_at_a_time_and_what_a_friend_waits_for_goes_first() {
     until("the other two come too", || {
         files_asked(&world, &modrinth).len() == 4
     });
+}
+
+/// A file that a friend has asked for is given up once no server that is shown wants
+/// it, and makes room for the next.
+#[test]
+fn a_file_that_no_server_wants_any_more_is_given_up() {
+    for removed in [false, true] {
+        let (world, modrinth) = with_old_packs(&["one", "two"], Duration::from_secs(9));
+        let invite = world.invite();
+        let friend = world.join(2, &invite);
+        world.block(friend.pack("one")).unwrap_err();
+        world.block(friend.pack("one")).unwrap_err();
+        let of_one = |world: &World| {
+            let asked = files_asked(world, &modrinth);
+            asked.iter().filter(|id| *id == "one").count()
+        };
+        assert_eq!(
+            of_one(&world),
+            1,
+            "one task for it, also between the requests"
+        );
+        let two = files_asked(&world, &modrinth).len();
+
+        let gone = match removed {
+            true => world.backend.forget("one"),
+            false => world.backend.show_to_friends("one", false),
+        };
+        world.block(gone).unwrap();
+        let since = Instant::now();
+        until("the other is had ahead", || {
+            files_asked(&world, &modrinth).len() > two
+        });
+        assert!(since.elapsed() < Duration::from_secs(4), "{removed}");
+        assert_eq!(of_one(&world), 1);
+    }
 }
 
 #[test]

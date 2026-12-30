@@ -22,7 +22,7 @@ use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket},
     sync::{Semaphore, oneshot, watch},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -72,6 +72,26 @@ const LOOK: Duration = Duration::from_secs(1);
 /// The game goes before the files within a connection.
 const GAME_FIRST: i32 = 1;
 
+/// How long the answer to a friend who asks for a list may take, from when they ask.
+#[derive(Debug, Clone, Copy)]
+pub struct ListWithin {
+    /// Until the list is made, with all that is waited for.
+    pub made: Duration,
+    /// Until the last byte of it has arrived.
+    pub sent: Duration,
+}
+
+impl Default for ListWithin {
+    /// A launcher gives up on one that has not come to its end in half a minute, and
+    /// asks again for one that was refused.
+    fn default() -> ListWithin {
+        ListWithin {
+            made: Duration::from_secs(20),
+            sent: Duration::from_secs(27),
+        }
+    }
+}
+
 /// What the manager answers, of the servers that friends may see. All but `pack`,
 /// `reaches` and `bytes` are called where nothing may wait.
 #[async_trait]
@@ -87,11 +107,14 @@ pub trait Door: Send + Sync {
     /// `number` is larger for each that is said on a connection, and they can
     /// come out of order.
     fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>);
-    /// How long a friend waits for a list, with all that is done for it, before they
-    /// are refused. A launcher asks again then; it gives up on one that it hears
-    /// nothing of for half a minute.
-    fn list_within(&self) -> Duration {
-        Duration::from_secs(25)
+    /// After which time a friend who asks for a list is refused.
+    fn list_within(&self) -> ListWithin {
+        ListWithin::default()
+    }
+    /// Returns once friends do not see the server any more. Who waits for its list is
+    /// refused then, wherever that is by then.
+    async fn withdrawn(&self, _id: &str) {
+        std::future::pending().await
     }
     /// Waits for what the list of the server still lacks. It is asked before each
     /// list, and nothing of the friend's waits with it. Dropped if they do not wait
@@ -810,21 +833,32 @@ impl Guest {
 
     async fn pack(&self, mut stream: Stream, id: &str) -> NetResult<()> {
         let door = &self.house.door;
-        let made = async {
-            door.ready(id).await;
-            let one = self.long.acquire().await;
-            Some((one, door.pack(id).await?))
-        };
+        let (within, since) = (door.list_within(), stream.since);
         let stopped = stream.send.stopped();
-        // All of it, from when it was asked.
-        let made = tokio::select! {
-            made = timeout(door.list_within(), made) => made.ok().flatten(),
-            _ = stopped => None,
+        // All of it, from when it was asked until the last byte is there.
+        let sent = async {
+            let made = async {
+                door.ready(id).await;
+                let one = self.long.acquire().await;
+                Some((one, door.pack(id).await?))
+            };
+            let made = timeout_at(since + within.made, made).await;
+            let (one, pack) = made.ok().flatten().ok_or(NetError::NotThere)?;
+            send(&mut stream, &pack.frame()?).await?;
+            drop(one);
+            stream.end();
+            stream.send.stopped().await.ok();
+            Ok(())
         };
-        let (_one, pack) = made.ok_or(NetError::NotThere)?;
-        send(&mut stream, &pack.frame()?).await?;
-        stream.end();
-        Ok(())
+        let sent = tokio::select! {
+            sent = timeout_at(since + within.sent, sent) => sent.unwrap_or(Err(NetError::NotThere)),
+            _ = stopped => Ok(()),
+            () = door.withdrawn(id) => Err(NetError::NotThere),
+        };
+        if sent.is_err() {
+            stream.break_off();
+        }
+        sent
     }
 
     /// One byte that it comes, and then the file. The friend says how much was read, so

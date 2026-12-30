@@ -1927,7 +1927,7 @@ async fn a_list_does_not_wait_for_the_file_of_an_old_pack() {
 #[tokio::test]
 async fn friends_wait_for_an_old_pack_unless_its_version_proves_it_for_another() {
     let both = ["1.21.11", "26.4.1"];
-    let cases: [(&[&str], &[&str], ServerKind, bool); 11] = [
+    let cases: [(&[&str], &[&str], ServerKind, bool); 13] = [
         (&both, &["fabric", "quilt"], ServerKind::Fabric, true),
         (&both, &["fabric", "quilt"], ServerKind::Forge, false),
         (&both, &["fabric", "quilt"], ServerKind::Paper, false),
@@ -1945,6 +1945,19 @@ async fn friends_wait_for_an_old_pack_unless_its_version_proves_it_for_another()
         (&[], &[], ServerKind::Paper, true),
         (&["26.4.1"], &["new-loader"], ServerKind::Fabric, true),
         (&both, &["quilt", "new-loader"], ServerKind::Fabric, true),
+        // One that is known beside one that is not settles nothing either.
+        (
+            &["26.4.1"],
+            &["quilt", "new-loader"],
+            ServerKind::Fabric,
+            true,
+        ),
+        (
+            &["26.4.1"],
+            &["new-loader", "fabric"],
+            ServerKind::Fabric,
+            true,
+        ),
     ];
     for (games, loaders, kind, waits) in cases {
         let world = World::new(ServerKind::Fabric).await;
