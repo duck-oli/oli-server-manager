@@ -2226,6 +2226,83 @@ async fn a_left_server_has_a_state_of_its_own_until_it_ends() {
     world.run("a").await;
 }
 
+/// Who waits for a server that was left goes with the supervisor, at once, whether or
+/// not the server goes on.
+#[tokio::test]
+async fn nothing_of_a_supervisor_that_is_gone_waits_for_what_was_left() {
+    let mut world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    let (over, is_over) = mpsc::channel();
+    let options = Options {
+        on_thread: Arc::new(move |work| {
+            let over = over.clone();
+            std::thread::spawn(move || {
+                work();
+                over.send(()).unwrap();
+            });
+            Ok(())
+        }),
+        ..options()
+    };
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options);
+    assert!(matches!(world.now("a"), RunState::Left { .. }));
+    is_over
+        .recv_timeout(Duration::from_millis(300))
+        .expect_err("nobody waits for it");
+    world.start_app_anew();
+    is_over.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(is_running(&world));
+}
+
+/// Windows can have no thread left. Who heard of the server before hears of its end all the
+/// same, whether or not there is a thread again, and without asking anew.
+#[tokio::test]
+async fn a_left_server_without_a_thread_to_wait_for_it_is_followed_later() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    let has_threads = Arc::new(AtomicBool::new(false));
+    let has = has_threads.clone();
+    let options = Options {
+        on_thread: Arc::new(move |work| {
+            if !has.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            std::thread::spawn(work);
+            Ok(())
+        }),
+        ..options()
+    };
+    // Also what was left is not known at first.
+    let record = std::fs::read(world.run_json()).unwrap();
+    std::fs::remove_file(world.run_json()).unwrap();
+    std::fs::create_dir(world.run_json()).unwrap();
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options.clone());
+    let mut state = world.supervisor.state("a");
+    assert_eq!(state.borrow().state, RunState::Unknown);
+    std::fs::remove_dir(world.run_json()).unwrap();
+    std::fs::write(world.run_json(), &record).unwrap();
+    until(&mut state, |state| matches!(state, RunState::Left { .. })).await;
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    until(&mut state, |state| *state == RunState::Stopped).await;
+
+    // And once there is a thread, that waits.
+    std::fs::remove_file(dir.join("end-of-test")).unwrap();
+    world.start_app_anew();
+    world.run("a").await;
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options);
+    let mut state = world.supervisor.state("a");
+    assert!(matches!(state.borrow().state, RunState::Left { .. }));
+    has_threads.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    let ends = until(&mut state, |state| *state == RunState::Stopped);
+    tokio::time::timeout(Duration::from_secs(3), ends)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_left_server_that_is_ended_is_off_at_once() {
     let mut world = World::new().await;
@@ -3710,9 +3787,10 @@ async fn a_running_server_is_counted_again_and_again() {
     world.run("a").await;
     world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
-    std::fs::create_dir(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
-    world.seen("a", |now| now.space.folder.logs == 2).await;
+    // Not in the logs: a server that runs as a minute ends gets a line of its record there.
+    std::fs::create_dir(dir.join("mods")).unwrap();
+    std::fs::write(dir.join("mods/one.jar"), "12").unwrap();
+    world.seen("a", |now| now.space.folder.content == 2).await;
 }
 
 /// `options` that count how often a folder is counted.
@@ -3754,23 +3832,24 @@ async fn a_folder_is_counted_only_while_its_room_is_looked_at() {
     // The page that shows it: at once, and again and again while it is shown.
     world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
-    std::fs::create_dir(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
-    world.seen("a", |now| now.space.folder.logs == 2).await;
+    // Not in the logs: a server that runs as a minute ends gets a line of its record there.
+    std::fs::create_dir(dir.join("mods")).unwrap();
+    std::fs::write(dir.join("mods/one.jar"), "12").unwrap();
+    world.seen("a", |now| now.space.folder.content == 2).await;
     assert_eq!(other.borrow().space.folder, FolderSize::default());
 
     // Another page, or no window: what is under way ends, and nothing follows.
     world.supervisor.look_at_room(None);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let before = counts.load(Ordering::SeqCst);
-    std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
+    std::fs::write(dir.join("mods/one.jar"), "1234").unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(counts.load(Ordering::SeqCst), before);
 
     // Back on it the last size is there at once, and it is counted anew.
     world.supervisor.look_at_room(Some("a"));
-    assert_eq!(overview.borrow().space.folder.logs, 2);
-    world.seen("a", |now| now.space.folder.logs == 4).await;
+    assert_eq!(overview.borrow().space.folder.content, 2);
+    world.seen("a", |now| now.space.folder.content == 4).await;
 }
 
 #[tokio::test]
@@ -3875,6 +3954,14 @@ async fn a_size_is_old_once_the_folder_was_exchanged() {
     std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
     world.supervisor.end_is_known("a");
     world.seen("a", |now| now.space.folder.logs == 4).await;
+}
+
+/// Off tokio nobody would do what Windows has no thread for: that is seen at once.
+#[tokio::test]
+async fn a_supervisor_is_only_made_on_tokio() {
+    let ctx = World::new().await.ctx.clone();
+    let elsewhere = std::thread::spawn(move || drop(Supervisor::new(ctx)));
+    assert!(elsewhere.join().is_err());
 }
 
 /// A server that answers before it has said that it is ready is noted as ready,

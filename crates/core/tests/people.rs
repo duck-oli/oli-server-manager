@@ -3,6 +3,7 @@
 //! tests the fake one of the tests of running, and Mojang a local one.
 
 mod fake;
+mod on_tokio;
 
 use std::fs;
 use std::net::IpAddr;
@@ -32,6 +33,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use fake::{config, fake_server, free_port, java_exe};
+use on_tokio::on_tokio;
 
 const PROPERTIES: &str = "server.properties";
 const OPS: &str = "ops.json";
@@ -1060,7 +1062,7 @@ async fn a_running_server_is_not_edited_by_its_files() {
         program_data: None,
         ..Options::default()
     };
-    let supervisor = Supervisor::with_options(ctx.clone(), options);
+    let supervisor = on_tokio(|| Supervisor::with_options(ctx.clone(), options));
     let folder = paths.servers.join("a");
     ctx.store.add(&folder, &config("a", "")).unwrap();
     let port = free_port();
@@ -1132,7 +1134,7 @@ fn off_server(settings: &str) -> (Arc<Supervisor>, PathBuf, TempDir) {
         reach: mcsm_core::reach::Reach::open(&paths),
         http,
     };
-    let supervisor = Supervisor::with_options(ctx.clone(), Options::default());
+    let supervisor = on_tokio(|| Supervisor::with_options(ctx.clone(), Options::default()));
     let folder = paths.servers.join("a");
     ctx.store.add(&folder, &config("a", "")).unwrap();
     fs::write(folder.join(PROPERTIES), settings).unwrap();

@@ -13,11 +13,13 @@ mod spigot;
 mod vanilla;
 
 use std::collections::HashMap;
+use std::fmt;
+use std::marker::PhantomData;
 
 use async_trait::async_trait;
 use reqwest::Url;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Deserializer, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::http::{Artifact, Fetch, Hash};
@@ -148,22 +150,55 @@ async fn get_json<T: DeserializeOwned>(f: &dyn Fetch, url: &str) -> Result<T> {
 // Lists are read entry by entry: one broken row must not take the rest with it.
 // A record an install plan is made from is read as a whole instead.
 
-/// The entries that have the shape of `T`.
+/// The entries of a list that have the shape of `T`, and how many it has in all. What
+/// else is in them is let go while the list is read: some publishers send whole texts
+/// with each entry.
+struct Listed<T> {
+    fitting: Vec<T>,
+    count: usize,
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Listed<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries<T>(PhantomData<T>);
+
+        impl<'de, T: DeserializeOwned> Visitor<'de> for Entries<T> {
+            type Value = Listed<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Listed<T>, A::Error> {
+                let (mut fitting, mut count) = (Vec::new(), 0);
+                // By way of a `Value`, as all of the list was before: it takes the last of
+                // two members of one name, and refuses what cannot be read of the rest too.
+                while let Some(entry) = list.next_element::<Value>()? {
+                    count += 1;
+                    fitting.extend(serde_json::from_value::<T>(entry).ok());
+                }
+                Ok(Listed { fitting, count })
+            }
+        }
+
+        deserializer.deserialize_seq(Entries(PhantomData))
+    }
+}
+
+/// The entries that have the shape of `T`, of what may be a list.
 fn fitting<T: DeserializeOwned>(list: Vec<Value>) -> Vec<T> {
     list.into_iter()
         .filter_map(|entry| serde_json::from_value(entry).ok())
         .collect()
 }
 
-/// `fitting`, where a list of which nothing fits is a `BadAnswer`. An empty list
+/// The entries, where a list of which nothing fits is a `BadAnswer`. An empty list
 /// stays empty: what that means is for the caller to say.
-fn entries<T: DeserializeOwned>(url: &str, list: Vec<Value>) -> Result<Vec<T>> {
-    let listed = list.len();
-    let entries = fitting(list);
-    if listed > 0 && entries.is_empty() {
+fn entries<T>(url: &str, list: Listed<T>) -> Result<Vec<T>> {
+    if list.count > 0 && list.fitting.is_empty() {
         return Err(bad_answer(url, "no usable entries"));
     }
-    Ok(entries)
+    Ok(list.fitting)
 }
 
 /// The entries of the list that is the whole answer at `url`.

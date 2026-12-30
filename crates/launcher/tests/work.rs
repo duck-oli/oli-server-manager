@@ -20,6 +20,7 @@ use mcsm_launcher::{
     choices::Choices,
     desk::{Desk as _, Moved, OnDisk},
     fit::{self, Ask, Web},
+    hands::Tells,
     line::{Act, Big, Line, Mark, line},
     logs::Why as Reason,
     own::{At, Why},
@@ -1987,6 +1988,126 @@ async fn a_manager_is_looked_for_at_once_when_the_net_is_back_or_the_pc_has_slep
         .told(|told| told.clocks = (65 * second, 10 * second));
     sleep(6 * second).await;
     assert!(world.managers.took_hurried().is_empty());
+}
+
+const ALL_TOLD: Tells = Tells {
+    level: true,
+    addresses: true,
+    wakes: true,
+};
+
+/// Where Windows tells of all, nothing looks for it while nothing happens.
+#[tokio::test(start_paused = true)]
+async fn where_it_is_told_of_the_net_and_of_sleep_nobody_looks_for_them() {
+    let world = world_with(two(), |told| told.tells = ALL_TOLD).await;
+    world.rest().await;
+    let asked = world.fake.told(|told| told.clocks_asked);
+    world.managers.took_hurried();
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(world.fake.told(|told| told.clocks_asked), asked);
+    assert!(world.managers.took_hurried().is_empty());
+    let tell = |told: &mut Told| told.net.send_modify(|times| *times += 1);
+    world.fake.told(tell);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.managers.took_hurried(), [None]);
+}
+
+/// A manager can let in another account by then, which a link that has held does not
+/// tell.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_each_sleep_looks_for_the_managers_and_asks_who_is_let_in_once() {
+    let world = world_with(two(), |told| told.tells = ALL_TOLD).await;
+    world.rest().await;
+    for _ in 0..2 {
+        world.managers.took();
+        world.managers.took_hurried();
+        let tell = |told: &mut Told| told.wakes.send_modify(|times| *times += 1);
+        world.fake.told(tell);
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(world.managers.took_hurried(), [None]);
+        assert_eq!(world.managers.took(), ["me oli_friend"]);
+    }
+}
+
+/// The net, its addresses and the end of a sleep are told of one by one.
+#[tokio::test(start_paused = true)]
+async fn what_comes_with_one_change_of_the_net_has_the_managers_looked_for_once() {
+    let world = world_with(two(), |told| {
+        told.tells = ALL_TOLD;
+        told.offline = true;
+    })
+    .await;
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::Away);
+    let net = |told: &mut Told| told.net.send_modify(|times| *times += 1);
+    world.fake.told(net);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.text("lab"), "인터넷에 연결되어 있지 않습니다");
+    world.managers.took_hurried();
+    world
+        .fake
+        .told(|told| told.wakes.send_modify(|times| *times += 1));
+    sleep(Duration::from_millis(20)).await;
+    world.fake.told(|told| told.offline = false);
+    world.fake.told(net);
+    sleep(Duration::from_millis(20)).await;
+    world.fake.told(net);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.text("lab"), "서버 주인의 PC에 연결할 수 없습니다");
+    assert_eq!(world.managers.took_hurried(), [None]);
+}
+
+/// Windows can fail to tell of one of them while it tells of the others.
+#[tokio::test(start_paused = true)]
+async fn what_windows_does_not_tell_of_is_looked_for() {
+    type Change = fn(&mut Told);
+    let second = Duration::from_secs(1);
+    let missing: [(Tells, Change); 3] = [
+        (
+            Tells {
+                level: false,
+                ..ALL_TOLD
+            },
+            |told| told.offline = false,
+        ),
+        (
+            Tells {
+                addresses: false,
+                ..ALL_TOLD
+            },
+            |told| told.addresses = 7,
+        ),
+        (
+            Tells {
+                wakes: false,
+                ..ALL_TOLD
+            },
+            |told| told.clocks = (Duration::from_secs(60), Duration::from_secs(5)),
+        ),
+    ];
+    for (tells, happens) in missing {
+        let world = world_with(two(), |told| {
+            told.tells = tells;
+            told.offline = !tells.level;
+        })
+        .await;
+        world
+            .managers
+            .list
+            .send_modify(|list| list[0].reach = Reach::Away);
+        sleep(12 * second).await;
+        world.managers.took();
+        world.managers.took_hurried();
+        sleep(12 * second).await;
+        assert!(world.managers.took_hurried().is_empty(), "{tells:?}");
+        world.fake.told(happens);
+        sleep(6 * second).await;
+        assert_eq!(world.managers.took_hurried(), [None], "{tells:?}");
+        let asked = world.managers.took() == ["me oli_friend"];
+        assert_eq!(asked, !tells.wakes, "{tells:?}");
+    }
 }
 
 /// Looking for it anew would shut the door of the game.

@@ -93,6 +93,35 @@ pub struct Running {
     pub until: Option<SystemTime>,
 }
 
+/// What the app has to stay for although nobody has it open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keepers {
+    /// A schedule may do something whether its server is on or not.
+    always: bool,
+    /// The servers whose schedules do something only while they are on.
+    while_on: Vec<String>,
+}
+
+impl Keepers {
+    /// Whether it is so with the servers as they are now.
+    pub fn keep_app(&self, state: impl Fn(&str) -> watch::Receiver<RunSnapshot>) -> bool {
+        let mut servers = self.while_on.iter();
+        self.always || servers.any(|id| is_on(&state(id).borrow().state))
+    }
+}
+
+/// What the schedules come to, as one look has found it.
+#[derive(Debug, Clone)]
+pub struct Ahead {
+    /// When each schedule that is on is due next, by server and by schedule.
+    pub due: HashMap<String, HashMap<String, SystemTime>>,
+    pub keepers: Keepers,
+    /// By which clock that was counted: when it was, and what the clock on the wall
+    /// shows at each of these times.
+    seen: SystemTime,
+    walls: Vec<(SystemTime, Local)>,
+}
+
 /// What the user has to hear of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
@@ -124,6 +153,8 @@ pub struct Schedules {
     /// who has this one never waits for that.
     starts: Arc<tokio::sync::Mutex<()>>,
     running: watch::Sender<Vec<Running>>,
+    /// Another number each time `work` has seen to what is due.
+    looked: watch::Sender<u64>,
     /// How many starts after a crash are still to come or under way.
     reviving: AtomicUsize,
     told: broadcast::Sender<Told>,
@@ -245,6 +276,7 @@ impl Schedules {
             numbers: AtomicU64::new(0),
             starts: Arc::default(),
             running: watch::Sender::new(Vec::new()),
+            looked: watch::Sender::new(0),
             reviving: AtomicUsize::new(0),
             told: broadcast::Sender::new(TOLD),
         })
@@ -262,6 +294,7 @@ impl Schedules {
             for (id, lane, gone) in self.take_new_servers() {
                 tasks.spawn(self.clone().look_after(id, lane, gone));
             }
+            self.looked.send_modify(|times| *times += 1);
             // Without the store of the plans, which is ours, `changed` would end.
             tokio::select! {
                 _ = changed.changed() => {}
@@ -279,14 +312,7 @@ impl Schedules {
 
     /// When each schedule that is on is due next, by server and by schedule.
     pub fn due(&self) -> HashMap<String, HashMap<String, SystemTime>> {
-        let inner = self.refreshed();
-        let of = |known: &Known| {
-            let on = known.schedules.iter();
-            on.filter_map(|one| Some((one.schedule.id.clone(), one.due?)))
-                .collect()
-        };
-        let servers = inner.servers.iter();
-        servers.map(|(id, known)| (id.clone(), of(known))).collect()
+        self.refreshed().due()
     }
 
     /// Does a schedule once now, also one that is off. Nothing happens if it goes
@@ -333,6 +359,12 @@ impl Schedules {
         self.running.subscribe()
     }
 
+    /// Told each time [`Schedules::work`] has seen to what is due, after which
+    /// [`Schedules::ahead`] may say something else.
+    pub fn looked(&self) -> watch::Receiver<u64> {
+        self.looked.subscribe()
+    }
+
     pub fn told(&self) -> broadcast::Receiver<Told> {
         self.told.subscribe()
     }
@@ -350,16 +382,37 @@ impl Schedules {
     /// Whether the app has to stay although no server is on: something goes on, or
     /// a schedule may do something to a server as it is.
     pub fn keeps_app(&self) -> bool {
+        let (goes_on, keepers) = {
+            let inner = self.refreshed();
+            (!inner.active.is_empty(), inner.keepers())
+        };
+        goes_on || keepers.keep_app(|id| self.hands.state(id))
+    }
+
+    /// What is due and whose schedules the app has to stay for, beside a run that goes
+    /// on: both as they are at one moment.
+    pub fn ahead(&self) -> Ahead {
         let inner = self.refreshed();
-        !inner.active.is_empty()
-            || inner.servers.iter().any(|(id, known)| {
-                let mut on = known.schedules.iter().filter(|one| one.due.is_some());
-                on.any(|one| {
-                    !one.schedule.only_running
-                        || one.schedule.steps.iter().any(may_start)
-                        || is_on(&self.hands.state(id).borrow().state)
-                })
-            })
+        let walls = inner
+            .planned()
+            .filter_map(|one| Some((one.due?, one.wall?)));
+        Ahead {
+            due: inner.due(),
+            keepers: inner.keepers(),
+            seen: inner.seen,
+            walls: walls.collect(),
+        }
+    }
+
+    /// Whether the clock and the time zone are still those by which this was counted.
+    /// Never waits.
+    pub fn is_by_this_clock(&self, ahead: &Ahead) -> bool {
+        let now = self.clock.now();
+        let is_set_back = now + SET_BACK < ahead.seen;
+        // What was due before the time zone changed stays so.
+        let to_come = |due: SystemTime| due > now;
+        let mut walls = ahead.walls.iter().filter(|(due, _)| to_come(*due));
+        !is_set_back && walls.all(|(due, wall)| self.clock.local(*due) == *wall)
     }
 
     /// The runs that are to begin now, each with its place in the line, so that
@@ -663,6 +716,32 @@ impl Schedules {
 impl Inner {
     fn planned(&self) -> impl Iterator<Item = &Planned> {
         self.servers.values().flat_map(|known| &known.schedules)
+    }
+
+    fn due(&self) -> HashMap<String, HashMap<String, SystemTime>> {
+        let of = |known: &Known| {
+            let on = known.schedules.iter();
+            on.filter_map(|one| Some((one.schedule.id.clone(), one.due?)))
+                .collect()
+        };
+        let servers = self.servers.iter();
+        servers.map(|(id, known)| (id.clone(), of(known))).collect()
+    }
+
+    fn keepers(&self) -> Keepers {
+        let mut keepers = Keepers::default();
+        for (id, known) in &self.servers {
+            let mut on = known.schedules.iter().filter(|one| one.due.is_some());
+            if on
+                .clone()
+                .any(|one| !one.schedule.only_running || one.schedule.steps.iter().any(may_start))
+            {
+                keepers.always = true;
+            } else if on.next().is_some() {
+                keepers.while_on.push(id.clone());
+            }
+        }
+        keepers
     }
 }
 

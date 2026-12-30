@@ -175,32 +175,14 @@ pub struct SchedulePage {
     /// The notice of the step that was taken out last.
     toast: Option<Notified>,
     scroll: ScrollHandle,
-    _tick: Task<()>,
+    /// Writes anew how long a wait still takes, while one is seen.
+    ticking: Option<Task<()>>,
 }
 
 impl SchedulePage {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_in(&model, window, |page, _, window, cx| page.sync(window, cx))
             .detach();
-        let tick = cx.spawn(async move |page, cx| {
-            loop {
-                cx.background_executor().timer(TICK).await;
-                let keep = page.update(cx, |page, cx| {
-                    let model = page.model.read(cx);
-                    let waiting = model.page() == Page::Schedule
-                        && page
-                            .server
-                            .as_deref()
-                            .is_some_and(|id| model.has_waiting_schedule(id));
-                    if waiting {
-                        cx.notify();
-                    }
-                });
-                if keep.is_err() {
-                    break;
-                }
-            }
-        });
         let mut page = SchedulePage {
             model,
             server: None,
@@ -219,10 +201,21 @@ impl SchedulePage {
             demo_applied: false,
             toast: None,
             scroll: ScrollHandle::new(),
-            _tick: tick,
+            ticking: None,
         };
         page.sync(window, cx);
         page
+    }
+
+    fn tick(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |page, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if page.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -246,6 +239,15 @@ impl SchedulePage {
             self.edit = None;
             self.focus_step = None;
         }
+        let waits = model.page() == Page::Schedule
+            && model.window_seen()
+            && id.is_some_and(|id| model.has_waiting_schedule(&id));
+        if !waits {
+            self.ticking = None;
+        } else if self.ticking.is_none() {
+            self.ticking = Some(Self::tick(cx));
+        }
+        let model = self.model.read(cx);
         if let Some((seq, server, sched_id)) = model.added_schedule()
             && seq != self.seen_added
             && self.server.as_deref() == Some(server)

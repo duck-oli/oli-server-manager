@@ -312,6 +312,11 @@ fn an_update_waits_for_backups_and_schedules(cx: &mut TestAppContext) {
     assert!(run.has(cx, "예약이 끝나면 바꿉니다"));
 
     run.backend.set_schedule_due(false);
+    run.backend.set_schedule_due_now(true);
+    run.pass(cx, LONG);
+    assert!(!run.left(), "one is due by the clock as it is now");
+
+    run.backend.set_schedule_due_now(false);
     run.backend.set_reviving(true);
     run.pass(cx, LONG);
     assert!(!run.left(), "a server that crashed is started again soon");

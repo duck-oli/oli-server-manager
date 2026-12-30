@@ -43,6 +43,8 @@ pub const TITLE: &str = "연결";
 /// How often it is read anew while the page is in front: the server, Windows and
 /// the user can change what it shows.
 const EVERY: Duration = Duration::from_secs(10);
+/// How long one of a server that was chosen before is waited for.
+const PATIENCE: Duration = Duration::from_secs(1);
 const CANCELLED: &str = "허용을 취소했습니다";
 
 /// What changing in the model says that it is to be read anew.
@@ -59,6 +61,14 @@ pub struct ConnectionPage {
     reading: bool,
     /// Something changed while a reading was under way.
     again: bool,
+    /// How many are under way, with those of a server that was chosen before.
+    under_way: usize,
+    /// Runs out once one of another server was waited for long enough.
+    patience: Option<Task<()>>,
+    waited: bool,
+    /// Whether the page is seen. Nothing is read for one that is not: it is read anew
+    /// when it is.
+    is_seen: bool,
     ticking: Option<Task<()>>,
     seen: Seen,
     /// Takes back that the address was copied.
@@ -98,6 +108,10 @@ impl ConnectionPage {
             asked: 0,
             reading: false,
             again: false,
+            under_way: 0,
+            patience: None,
+            waited: false,
+            is_seen: false,
             ticking: None,
             seen: (0, None),
             copied: None,
@@ -115,6 +129,7 @@ impl ConnectionPage {
         let told = self.model.update(cx, |model, _| model.take_told_of_reach());
         let model = self.model.read(cx);
         let front = model.page() == Page::Connection;
+        let is_seen = front && model.window_seen();
         let selected = model.selected().filter(|item| item.view().is_some());
         let server = selected.map(|item| item.id.clone());
         let state = selected.and_then(|item| {
@@ -128,21 +143,25 @@ impl ConnectionPage {
         if other {
             self.server = server;
             self.read = None;
+            // What one that goes on finds is of no use any more.
             self.asked += 1;
             self.reading = false;
             self.again = false;
+            self.patience = None;
+            self.waited = false;
             self.copied = None;
             self.scroll = ScrollHandle::new();
         }
-        let opened = front && (other || self.ticking.is_none());
+        self.is_seen = is_seen;
+        let opened = is_seen && (other || self.ticking.is_none());
         let is_new = seen != self.seen;
         self.seen = seen;
-        if !front {
+        if !is_seen {
             self.ticking = None;
         } else if opened {
             self.ticking = Some(Self::tick(window, cx));
         }
-        if front && (opened || is_new) {
+        if is_seen && (opened || is_new) {
             self.load(window, cx);
         }
 
@@ -173,21 +192,35 @@ impl ConnectionPage {
 
     /// Reads anew what is shown of the server.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(server) = self.server.clone() else {
+        let Some(server) = self.server.clone().filter(|_| self.is_seen) else {
             return;
         };
-        if self.reading {
+        // One of another server is waited for, but not for ever, and a third never begins.
+        let is_held = self.under_way > 0 && !self.waited;
+        if self.reading || is_held || self.under_way > 1 {
             self.again = true;
+            if !self.reading && is_held && self.patience.is_none() {
+                self.patience = Some(cx.spawn_in(window, async move |page, cx| {
+                    cx.background_executor().timer(PATIENCE).await;
+                    let _ = page.update_in(cx, |page, window, cx| {
+                        page.waited = true;
+                        page.load_again(window, cx);
+                    });
+                }));
+            }
             return;
         }
         self.reading = true;
+        self.under_way += 1;
         self.asked += 1;
         let asked = self.asked;
         let connection = self.model.read(cx).backend().connection(&server);
         cx.spawn_in(window, async move |page, cx| {
             let connection = connection.await;
             let _ = page.update_in(cx, |page, window, cx| {
+                page.under_way -= 1;
                 if page.asked != asked {
+                    page.load_again(window, cx);
                     return;
                 }
                 page.reading = false;
@@ -203,14 +236,19 @@ impl ConnectionPage {
                     page.model
                         .update(cx, |model, cx| model.address_may_have_changed(cx));
                 }
-                if std::mem::take(&mut page.again) {
-                    page.load(window, cx);
-                }
+                page.load_again(window, cx);
                 page.show_demo(window, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Reads what could not be read yet, but not beside one of the same server.
+    fn load_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.reading && std::mem::take(&mut self.again) {
+            self.load(window, cx);
+        }
     }
 
     fn connection(&self) -> Option<&Connection> {

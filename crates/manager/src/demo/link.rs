@@ -45,6 +45,9 @@ struct Kept {
     /// How often the link was made anew.
     renewed: u8,
     asked: HashMap<String, Vec<Asked>>,
+    /// How often who came was read.
+    asked_reads: usize,
+    held_asked: Option<watch::Sender<bool>>,
     trouble: Option<Error>,
     servers: HashMap<String, DemoFriends>,
     /// What the next change of what is chosen answers with.
@@ -221,8 +224,14 @@ impl DemoLink {
         !self.kept().hidden
     }
 
-    pub(super) fn asked(&self, id: &str) -> Vec<Asked> {
-        self.kept().asked.get(id).cloned().unwrap_or_default()
+    pub(super) fn asked(&self, id: &str) -> Fut<Vec<Asked>> {
+        let mut kept = self.kept();
+        kept.asked_reads += 1;
+        let asked = kept.asked.get(id).cloned().unwrap_or_default();
+        past(
+            kept.held_asked.as_ref().map(watch::Sender::subscribe),
+            asked,
+        )
     }
 
     pub(super) fn forget(&self, id: &str, name: &str) -> Option<Asked> {
@@ -285,6 +294,22 @@ impl DemoBackend {
     /// Who came to the server and is not on its whitelist.
     pub fn set_asked(&self, id: &str, asked: Vec<Asked>) {
         self.friends.kept().asked.insert(id.to_string(), asked);
+    }
+
+    /// How often who came was read.
+    pub fn asked_reads(&self) -> usize {
+        self.friends.kept().asked_reads
+    }
+
+    /// From now on who came is not given until it is let go.
+    pub fn hold_asked(&self) {
+        self.friends.kept().held_asked = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_asked(&self) {
+        if let Some(gate) = self.friends.kept().held_asked.take() {
+            gate.send_replace(false);
+        }
     }
 
     /// The link that was made cannot be read.

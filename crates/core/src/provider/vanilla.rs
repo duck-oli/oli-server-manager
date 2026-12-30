@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, dotted,
-    entries, get_json, https,
+    Build, Channel, GameVersion, InstallPlan, Listed, Method, Provider, bad_answer, checksum,
+    dotted, entries, get_json, https,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -19,8 +19,8 @@ const FIRST_SERVER: [u32; 3] = [1, 2, 5];
 
 #[derive(Deserialize)]
 struct Manifest {
-    /// `Entry`s, newest first.
-    versions: Vec<Value>,
+    /// Newest first.
+    versions: Listed<Entry>,
 }
 
 #[derive(Deserialize)]

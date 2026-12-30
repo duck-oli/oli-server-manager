@@ -4,6 +4,7 @@
 //! is taken out goes to a folder that stands in for the Recycle Bin.
 
 mod fake;
+mod on_tokio;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -44,6 +45,7 @@ use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use fake::{Unwritable, config, fake_server, free_port, java_exe};
+use on_tokio::on_tokio;
 
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The one server of most tests.
@@ -120,7 +122,7 @@ impl World {
             program_data: None,
             ..run::Options::default()
         };
-        let supervisor = Supervisor::with_options(ctx.clone(), options);
+        let supervisor = on_tokio(|| Supervisor::with_options(ctx.clone(), options));
         let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
         let free = Arc::new(Mutex::new(Some(1 << 40)));
         let (hooked, told) = (hook.clone(), free.clone());

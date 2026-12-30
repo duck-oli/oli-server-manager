@@ -182,6 +182,16 @@ impl AppModel {
                 };
                 quiet = if held { 0 } else { quiet + 1 };
                 if quiet >= QUIET {
+                    // What is known of the schedules can be from before the clock was
+                    // set: they are asked once more, right before.
+                    let due = this.update(cx, |model, _| model.backend.schedule_due_now(SOON));
+                    let Ok(due) = due else {
+                        return;
+                    };
+                    if due.await {
+                        quiet = 0;
+                        continue;
+                    }
                     let left = this.update(cx, |model, cx| model.leave_for_update(&release, cx));
                     if left.unwrap_or(true) {
                         return;

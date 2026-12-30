@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -82,7 +82,7 @@ use mcsm_core::{
     run::{
         ConsoleLine, Orphan, ProcessId, RunSnapshot, RunState, RunsWith, StartError, Supervisor,
     },
-    schedule::{Hands, Running, Schedules, Told, WindowsClock},
+    schedule::{Ahead, Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
     web_files::{self, WebFile, gone_of, watch_folder},
@@ -108,8 +108,6 @@ const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 const MAX_ICON: u64 = 1024 * 1024;
 /// The most it may be wide or high.
 const MAX_ICON_SIDE: u32 = 1024;
-/// How often it is looked at when the schedules are due, for the screen.
-const OUTLOOK_INTERVAL: Duration = Duration::from_secs(1);
 /// Names the servers that stopped and are still to be backed up for that, one a
 /// line.
 const NOTE_FILE: &str = "backup-on-start.txt";
@@ -654,6 +652,8 @@ pub trait Backend: 'static {
     fn schedules_told(&self) -> broadcast::Receiver<Told>;
     /// Whether a schedule is due before this much time has gone by. Never waits.
     fn schedule_due(&self, within: Duration) -> bool;
+    /// The same, asked of the schedules themselves by the clock as it is now.
+    fn schedule_due_now(&self, within: Duration) -> Fut<bool>;
     /// Whether a server that crashed is still to be started again. Never waits.
     fn is_reviving(&self) -> bool;
     /// Whether the app has to stay for the schedules although no server is on.
@@ -1482,7 +1482,7 @@ pub struct CoreBackend {
     joined: Arc<Joined>,
     schedules: Arc<Schedules>,
     /// When the schedules are due, as it was looked at last.
-    outlook: Arc<Mutex<Outlook>>,
+    outlook: Arc<Outlook>,
     /// What goes on as long as this is there.
     tasks: Vec<JoinHandle<()>>,
     feed: Feed,
@@ -1513,7 +1513,11 @@ impl CoreBackend {
         options: backup::service::Options,
         released: bool,
     ) -> CoreBackend {
-        let supervisor = Supervisor::new(ctx.clone());
+        let supervisor = {
+            // Its tasks go here.
+            let _here = runtime.enter();
+            Supervisor::new(ctx.clone())
+        };
         let backups = Backups::with_options(ctx.clone(), supervisor.clone(), options);
         let joined = Arc::new_cyclic(|me| Joined {
             me: me.clone(),
@@ -1560,7 +1564,9 @@ impl CoreBackend {
             // Read anew each time, so that what the user chooses counts at once.
             Arc::new(move || store.settings()),
         );
-        let outlook: Arc<Mutex<Outlook>> = Arc::default();
+        let outlook: Arc<Outlook> = Arc::default();
+        // It hears from here on, before there is anything to tell.
+        let mut told = schedules.looked();
         let (starting, working) = (joined.clone(), schedules.clone());
         let looking = outlook.clone();
         // In hand from now on, before any of it has begun and until the last
@@ -1630,8 +1636,10 @@ impl CoreBackend {
         let look = runtime.spawn(async move {
             awaited.until_ready().await;
             drop(awaited);
-            loop {
-                tokio::time::sleep(OUTLOOK_INTERVAL).await;
+            // The schedules tell when it may be another: an app in which nothing
+            // happens is not woken each second for it.
+            while told.changed().await.is_ok() {
+                looking.changes.fetch_add(1, Ordering::SeqCst);
                 look_ahead(&looked, &looking).await;
             }
         });
@@ -1778,10 +1786,30 @@ impl CoreBackend {
         Box::pin(async move { opened.await.unwrap_or(Err(OpenError::Failed)) })
     }
 
-    /// Reads anew when the schedules are due, after something of them changed.
+    /// Whether the clock or the time zone is another since it was looked at what is due.
+    /// Then it is looked again, beside what is done here.
+    fn look_again_by_another_clock(&self) -> bool {
+        let known = locked(&self.outlook.known);
+        let is_other = known
+            .as_ref()
+            .is_some_and(|known| !self.schedules.is_by_this_clock(known));
+        drop(known);
+        if is_other && !self.outlook.waits.swap(true, Ordering::SeqCst) {
+            let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
+            self.runtime
+                .spawn_blocking(move || look_ahead_now(&schedules, &outlook, None));
+        }
+        is_other
+    }
+
+    /// Looks anew once this is called, with all that was done before then.
     fn looks_ahead(&self) -> impl FnOnce() + Send + 'static {
         let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
-        move || look_ahead_now(&schedules, &outlook)
+        move || {
+            outlook.changes.fetch_add(1, Ordering::SeqCst);
+            let since = outlook.looks.load(Ordering::SeqCst);
+            look_ahead_now(&schedules, &outlook, Some(since));
+        }
     }
 
     /// Whether friends get into a game now: not while the app or Windows ends, nor
@@ -1875,11 +1903,18 @@ impl CoreBackend {
 impl Backend for CoreBackend {
     fn servers(&self) -> Fut<Vec<ServerEntry>> {
         let (store, joined) = (self.ctx.store.clone(), self.joined.clone());
+        let looks_ahead = self.looks_ahead();
         let listed = self.runtime.spawn(async move {
             // A folder that is between how it was and a backup is not shown as
             // it is.
             joined.until_ready().await;
-            tokio::task::spawn_blocking(move || list(&store)).await
+            tokio::task::spawn_blocking(move || {
+                let listed = list(&store);
+                // A new one can have brought schedules along.
+                looks_ahead();
+                listed
+            })
+            .await
         });
         Box::pin(async move { listed.await.ok().and_then(Result::ok).unwrap_or_default() })
     }
@@ -2797,7 +2832,13 @@ impl Backend for CoreBackend {
 
     fn plans(&self, id: &str) -> Fut<Result<Plans>> {
         let (plans, id) = (self.ctx.plans.clone(), id.to_string());
-        result(&self.runtime, move || plans.get(&id))
+        let looks_ahead = self.looks_ahead();
+        result(&self.runtime, move || {
+            let read = plans.get(&id);
+            // When they are due is shown beside them.
+            looks_ahead();
+            read
+        })
     }
 
     fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>> {
@@ -2811,10 +2852,11 @@ impl Backend for CoreBackend {
     }
 
     fn schedule_next(&self, id: &str) -> HashMap<String, SystemTime> {
-        locked(&self.outlook)
-            .due
-            .get(id)
-            .cloned()
+        self.look_again_by_another_clock();
+        let known = locked(&self.outlook.known);
+        let known = known.as_ref();
+        known
+            .and_then(|known| known.due.get(id).cloned())
             .unwrap_or_default()
     }
 
@@ -2841,10 +2883,19 @@ impl Backend for CoreBackend {
     }
 
     fn schedule_due(&self, within: Duration) -> bool {
-        let end = SystemTime::now() + within;
-        let outlook = locked(&self.outlook);
-        let mut due = outlook.due.values().flat_map(HashMap::values);
-        due.any(|due| *due <= end)
+        // By another clock any can be, until it is looked again.
+        self.look_again_by_another_clock() || self.outlook.is_due(SystemTime::now() + within)
+    }
+
+    fn schedule_due_now(&self, within: Duration) -> Fut<bool> {
+        let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
+        let since = outlook.looks.load(Ordering::SeqCst);
+        let asked = self.runtime.spawn_blocking(move || {
+            look_ahead_now(&schedules, &outlook, Some(since));
+            outlook.is_due(SystemTime::now() + within)
+        });
+        // Rather wait than miss one.
+        Box::pin(async move { asked.await.unwrap_or(true) })
     }
 
     fn is_reviving(&self) -> bool {
@@ -2852,9 +2903,15 @@ impl Backend for CoreBackend {
     }
 
     fn schedules_keep_app(&self) -> bool {
-        let outlook = locked(&self.outlook);
         // Until it is known, the app stays rather than miss a schedule.
-        !outlook.known || outlook.keeps_app
+        let known = locked(&self.outlook.known);
+        let Some(keepers) = known.as_ref().map(|known| known.keepers.clone()) else {
+            return true;
+        };
+        drop(known);
+        // What runs is asked now: it can be another since that was looked at.
+        !self.schedules.running().borrow().is_empty()
+            || keepers.keep_app(|id| self.joined.state_of(id))
     }
 
     // Backups
@@ -3665,24 +3722,54 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// schedules themselves can wait for the list of servers.
 #[derive(Default)]
 struct Outlook {
-    due: HashMap<String, HashMap<String, SystemTime>>,
-    keeps_app: bool,
-    /// Whether it was looked at yet.
-    known: bool,
+    /// `None` until it was looked at.
+    known: Mutex<Option<Ahead>>,
+    /// Held during a look, so that an earlier one does not take the place of a later.
+    looking: Mutex<()>,
+    /// How many looks are over.
+    looks: AtomicU64,
+    /// How often something was changed of what they look at, and how much of that the last
+    /// look knew as it began.
+    changes: AtomicU64,
+    known_changes: AtomicU64,
+    /// One is to come for the sake of the clock.
+    waits: AtomicBool,
 }
 
-fn look_ahead_now(schedules: &Schedules, outlook: &Mutex<Outlook>) {
-    let now = Outlook {
-        due: schedules.due(),
-        keeps_app: schedules.keeps_app(),
-        known: true,
-    };
-    *locked(outlook) = now;
+impl Outlook {
+    fn is_due(&self, by: SystemTime) -> bool {
+        let known = locked(&self.known);
+        let mut due = known.iter().flat_map(|known| known.due.values());
+        due.any(|of| of.values().any(|due| *due <= by))
+    }
 }
 
-async fn look_ahead(schedules: &Arc<Schedules>, outlook: &Arc<Mutex<Outlook>>) {
+/// Looks anew, but for what another look has found meanwhile: `since` is how many were over
+/// when this was asked for. That one has to be by the clock of now, and to have begun after
+/// the last change.
+fn look_ahead_now(schedules: &Schedules, outlook: &Outlook, since: Option<u64>) {
+    let _one = locked(&outlook.looking);
+    outlook.waits.store(false, Ordering::SeqCst);
+    let is_later = since.is_none_or(|since| outlook.looks.load(Ordering::SeqCst) > since);
+    let is_known = locked(&outlook.known)
+        .as_ref()
+        .is_some_and(|known| schedules.is_by_this_clock(known));
+    let changes = outlook.changes.load(Ordering::SeqCst);
+    let is_whole = outlook.known_changes.load(Ordering::SeqCst) == changes;
+    if is_later && is_known && is_whole {
+        return;
+    }
+    let now = schedules.ahead();
+    *locked(&outlook.known) = Some(now);
+    outlook.known_changes.store(changes, Ordering::SeqCst);
+    outlook.looks.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn look_ahead(schedules: &Arc<Schedules>, outlook: &Arc<Outlook>) {
     let (schedules, outlook) = (schedules.clone(), outlook.clone());
-    let looked = tokio::task::spawn_blocking(move || look_ahead_now(&schedules, &outlook));
+    let since = outlook.looks.load(Ordering::SeqCst);
+    let looked =
+        tokio::task::spawn_blocking(move || look_ahead_now(&schedules, &outlook, Some(since)));
     let _ = looked.await;
 }
 
@@ -7407,6 +7494,161 @@ mod tests {
         go_on.send(()).unwrap();
         let _ = gpui_kit::block_on(first);
         let _ = runtime.block_on(second);
+    }
+
+    #[test]
+    fn nothing_is_looked_at_each_second_while_nothing_happens() {
+        let (temp, _runtime, backend) = core();
+        add(&backend, &temp.path().join("a"), "a");
+        gpui_kit::block_on(backend.servers());
+        std::thread::sleep(Duration::from_millis(300));
+        let looks = || backend.outlook.looks.load(Ordering::SeqCst);
+        let before = looks();
+        std::thread::sleep(Duration::from_secs(4));
+        // The schedules look at the clock every ten seconds.
+        assert!(looks() - before <= 1, "{} looks", looks() - before);
+    }
+
+    /// What the schedules tell right after the folders are whole is heard, not only what
+    /// they tell ten seconds later.
+    #[test]
+    fn the_first_word_of_the_schedules_is_heard() {
+        let (_temp, _runtime, backend) = core();
+        let looks = || backend.outlook.looks.load(Ordering::SeqCst);
+        // One is of the start.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while looks() < 2 {
+            assert!(std::time::Instant::now() < end, "{} looks", looks());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Many can ask while it is still looked, by a clock that was set anew too.
+    #[test]
+    fn those_who_ask_at_the_same_time_share_one_look() {
+        struct Tomorrow;
+        impl mcsm_core::schedule::Clock for Tomorrow {
+            fn now(&self) -> SystemTime {
+                SystemTime::now() + Duration::from_secs(24 * 3600)
+            }
+
+            fn local(&self, at: SystemTime) -> mcsm_core::schedule::Local {
+                WindowsClock.local(at)
+            }
+        }
+        let (_temp, _runtime, backend) = core();
+        std::thread::sleep(Duration::from_millis(500));
+        let looks = || backend.outlook.looks.load(Ordering::SeqCst);
+        let store = backend.ctx.store.clone();
+        let other = Schedules::new(
+            backend.ctx.plans.clone(),
+            backend.joined.clone(),
+            Arc::new(Tomorrow),
+            Arc::new(move || store.settings()),
+        );
+        *locked(&backend.outlook.known) = Some(other.ahead());
+
+        let before = looks();
+        let held = locked(&backend.outlook.looking);
+        for _ in 0..20 {
+            assert!(backend.schedule_due(Duration::ZERO), "by another clock");
+        }
+        drop(held);
+        until("it is looked", || !backend.schedule_due(Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(looks() - before, 1);
+
+        let before = looks();
+        let held = locked(&backend.outlook.looking);
+        let asked: Vec<_> = (0..20)
+            .map(|_| backend.schedule_due_now(Duration::ZERO))
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+        for one in asked {
+            assert!(!gpui_kit::block_on(one));
+        }
+        assert_eq!(looks() - before, 1);
+    }
+
+    /// Who comes while it is looked takes what is found, unless something was changed since
+    /// that look began: then one more is for all of them.
+    #[test]
+    fn a_look_that_is_under_way_is_for_those_who_come_meanwhile() {
+        use std::sync::mpsc;
+
+        /// Stands still once each time it is told to.
+        struct Gate(Mutex<mpsc::Receiver<()>>, AtomicBool);
+        impl mcsm_core::schedule::Clock for Gate {
+            fn now(&self) -> SystemTime {
+                if self.1.swap(false, Ordering::SeqCst) {
+                    let _ = locked(&self.0).recv_timeout(PATIENCE);
+                }
+                SystemTime::now()
+            }
+
+            fn local(&self, at: SystemTime) -> mcsm_core::schedule::Local {
+                WindowsClock.local(at)
+            }
+        }
+        let (_temp, _runtime, backend) = core();
+        let (go_on, waits) = mpsc::channel();
+        let clock = Arc::new(Gate(Mutex::new(waits), AtomicBool::new(false)));
+        let store = backend.ctx.store.clone();
+        let schedules = Schedules::new(
+            backend.ctx.plans.clone(),
+            backend.joined.clone(),
+            clock.clone(),
+            Arc::new(move || store.settings()),
+        );
+        for (is_changed, looks) in [(false, 1), (true, 2)] {
+            let outlook = Outlook::default();
+            clock.1.store(true, Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                scope.spawn(|| look_ahead_now(&schedules, &outlook, Some(0)));
+                until("it is looked", || !clock.1.load(Ordering::SeqCst));
+                if is_changed {
+                    outlook.changes.fetch_add(1, Ordering::SeqCst);
+                }
+                for _ in 0..5 {
+                    let since = outlook.looks.load(Ordering::SeqCst);
+                    let (schedules, outlook) = (&schedules, &outlook);
+                    scope.spawn(move || look_ahead_now(schedules, outlook, Some(since)));
+                }
+                go_on.send(()).unwrap();
+            });
+            assert_eq!(outlook.looks.load(Ordering::SeqCst), looks);
+        }
+    }
+
+    /// Whether the app stays is asked when the window is closed: the server can have
+    /// come on or gone off just before.
+    #[test]
+    fn a_schedule_for_a_server_that_is_on_keeps_the_app_from_that_moment() {
+        let (temp, _runtime, backend) = core();
+        add(&backend, &temp.path().join("a"), "a");
+        let state = watch::Sender::new(RunSnapshot {
+            state: RunState::Stopped,
+            run: None,
+            last_run: None,
+            killed: false,
+            asked: false,
+        });
+        backend.stand_in("a", state.subscribe());
+        gpui_kit::block_on(backend.servers());
+        let add = ScheduleChange::Add(Template::DailyRestart);
+        let mut plan = gpui_kit::block_on(backend.change_schedules("a", add)).unwrap();
+        let mut one = plan.schedules.remove(0);
+        one.only_running = true;
+        one.steps = vec![mcsm_core::plans::Step::Backup];
+        let change = ScheduleChange::Save(one);
+        gpui_kit::block_on(backend.change_schedules("a", change)).unwrap();
+        assert!(!backend.schedules_keep_app(), "it is off");
+        let since = SystemTime::now();
+        state.send_modify(|now| now.state = RunState::Running { since });
+        assert!(backend.schedules_keep_app());
+        state.send_modify(|now| now.state = RunState::Stopped);
+        assert!(!backend.schedules_keep_app());
     }
 
     #[test]

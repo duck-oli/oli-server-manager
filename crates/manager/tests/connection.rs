@@ -2231,3 +2231,80 @@ fn a_ring_is_there_until_the_connection_is_read(cx: &mut TestAppContext) {
     assert!(!run.has(cx, "연결을 확인하는 중"));
     assert!(run.has(cx, "포트 추가"));
 }
+
+/// One server can take long to be read. Another that is chosen meanwhile is read after it.
+#[gpui_kit::test]
+fn one_connection_is_read_at_a_time_also_of_another_server(cx: &mut TestAppContext) {
+    let run = page_of(
+        cx,
+        DemoBackend::reach_mockup().with_server("birch", "자작나무"),
+    );
+    let reads = |run: &Run| run.backend.connection_reads();
+    run.backend.hold_reads();
+    let before = reads(&run);
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 1);
+    for id in ["birch", OAK, "birch"] {
+        run.model.update(cx, |model, cx| model.select(id, cx));
+        cx.run_until_parked();
+        run.model
+            .update(cx, |model, cx| model.open(Page::Connection, cx));
+        cx.run_until_parked();
+    }
+    assert_eq!(reads(&run), before + 1, "two at a time");
+    run.backend.release_reads();
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 2, "it is read once the other is over");
+    assert!(!run.has(cx, "연결을 확인하는 중"));
+
+    // One that hangs holds up the page of another server for a second, and a third waits.
+    run.backend.hold_reads();
+    let before = reads(&run);
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 1);
+    for (id, more) in [(OAK, 2), ("birch", 2)] {
+        run.model.update(cx, |model, cx| model.select(id, cx));
+        cx.run_until_parked();
+        run.model
+            .update(cx, |model, cx| model.open(Page::Connection, cx));
+        cx.run_until_parked();
+        let so_far = reads(&run);
+        cx.executor().advance_clock(Duration::from_millis(900));
+        cx.run_until_parked();
+        assert_eq!(reads(&run), so_far, "it is waited for");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(reads(&run), before + more);
+    }
+    run.backend.release_reads();
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 3);
+    assert!(!run.has(cx, "연결을 확인하는 중"));
+}
+
+/// What waits for the reading that is under way does not begin once nobody sees it.
+#[gpui_kit::test]
+fn nothing_is_read_for_a_minimized_window_also_not_what_waited(cx: &mut TestAppContext) {
+    let run = page_of(cx, DemoBackend::reach_mockup());
+    let window = cx.read(|cx| run.model.read(cx).window()).unwrap();
+    let reads = |run: &Run| run.backend.connection_reads();
+    run.backend.hold_reads();
+    let before = reads(&run);
+    // The look that is taken every so often begins one, and the next waits for it.
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+    }
+    assert_eq!(reads(&run), before + 1);
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    run.backend.release_reads();
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 1, "read for a window nobody sees");
+
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 2);
+}
