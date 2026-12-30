@@ -183,10 +183,10 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
                 Entry::Explorer(folder) => shown.live_reason(move |cx| {
                     let shell = seen_by.upgrade()?;
                     let shown = shell.read(cx).shown(cx);
-                    // What is known of another is no reason for this one.
-                    let is_that = shown.of.get(&of).is_none_or(|of| of.folder == folder);
-                    let why = folder_to_open(shown, &of).err();
-                    why.filter(|_| is_that).map(Into::into)
+                    match shown.of.get(&of) {
+                        Some(of) if of.folder != folder => Some("게임 폴더가 바뀌었습니다".into()),
+                        _ => folder_to_open(shown, &of).err().map(Into::into),
+                    }
                 }),
                 _ => shown.reason(why),
             };

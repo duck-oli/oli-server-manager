@@ -514,6 +514,11 @@ impl Inner {
             choices.set(id, own.clone());
             own
         };
+        self.show_own(id, own);
+    }
+
+    /// Shows what was set for a server, and saves it.
+    fn show_own(self: &Arc<Self>, id: &Id, own: Own) {
         let folder = self.hands.folder(&Site {
             id: id.clone(),
             own: own.clone(),
@@ -2382,6 +2387,28 @@ impl Inner {
         }
     }
 
+    /// Forgets all that was chosen for a server and takes it out: the next time it is a
+    /// folder of the launcher's own again. Of one that its owner has hidden by now all
+    /// stays for when it is back, and it is `false`.
+    fn clear(self: &Arc<Self>, id: &Id) -> bool {
+        let own = Own {
+            hidden: true,
+            ..Own::default()
+        };
+        let managers = self.backend.managers();
+        {
+            // The list itself, which may be ahead of what is shown. It cannot change while
+            // it is borrowed.
+            let managers = managers.borrow();
+            if !managers.iter().flat_map(ids).any(|one| one == *id) {
+                return false;
+            }
+            lock(&self.choices).set(id, own.clone());
+        }
+        self.show_own(id, own);
+        true
+    }
+
     /// Forgets the managers of which every server was taken out.
     async fn forget_the_taken_out(self: &Arc<Self>) {
         let managers = self.backend.managers().borrow().clone();
@@ -2501,10 +2528,7 @@ impl Inner {
                 of.sized = None;
             }
         });
-        // Of one that its owner has hidden by now, what was chosen stays for when it is back.
-        if is_listed() {
-            // The next time it is a folder of the launcher's own again.
-            self.set(id, |own| *own = Own::default());
+        if self.clear(id) {
             self.hide(id, true);
         }
         self.tell("게임 폴더를 휴지통으로 보냈습니다");

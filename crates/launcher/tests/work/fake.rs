@@ -236,6 +236,8 @@ pub struct Told {
     /// How often another folder came to a path, and the paths where there is none.
     pub others: HashMap<PathBuf, u64>,
     pub gone: HashSet<PathBuf>,
+    /// What happens elsewhere right after a folder went to the bin.
+    pub after_bin: Option<Box<dyn FnOnce() + Send>>,
     /// No folder can be looked at.
     pub unseen: bool,
     /// What the clock tells, and for how long the PC was awake.
@@ -748,9 +750,13 @@ impl Hands for Fake {
             return Err(Error::OtherFolder);
         }
         match listed() {
-            true => self.pass("to_bin", &site.id.server).await,
-            false => Err(Error::FolderTaken),
+            true => self.pass("to_bin", &site.id.server).await?,
+            false => return Err(Error::FolderTaken),
         }
+        if let Some(after) = self.told(|told| told.after_bin.take()) {
+            after();
+        }
+        Ok(())
     }
 
     async fn there(&self, folder: &Path) -> OnDisk {

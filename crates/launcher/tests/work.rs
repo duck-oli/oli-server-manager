@@ -2943,6 +2943,34 @@ async fn a_server_that_is_hidden_on_the_way_to_the_bin_keeps_all() {
     }
 }
 
+/// The list is another already and nobody was told yet: the list itself is asked before
+/// what was chosen is forgotten.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_hidden_while_its_folder_goes_keeps_what_was_chosen() {
+    let world = world().await;
+    let lab = id("lab");
+    world.work.set_memory(&lab, Some(3072));
+    let seen = world.folder("lab").await;
+    let (managers, shown) = (world.managers.clone(), world.work.shown());
+    let hides = move || {
+        managers
+            .list
+            .send_modify(|list| list[0].servers.retain(|one| one.id != "lab"));
+        assert!(shown.borrow().find(&id("lab")).is_some(), "still shown");
+    };
+    world
+        .fake
+        .told(|told| told.after_bin = Some(Box::new(hides)));
+    assert!(world.work.take_out(&lab, seen));
+    world.rest().await;
+    assert_eq!(count(&world, "to_bin lab"), 1);
+    assert!(world.now().find(&lab).is_none());
+    relist(&world.managers, "lab");
+    world.rest().await;
+    assert!(world.now().find(&lab).is_some());
+    assert_eq!(world.now().of[&lab].own.memory_mb, Some(3072));
+}
+
 /// A drive that wakes up answers the first question after the second.
 #[tokio::test(start_paused = true)]
 async fn of_several_looks_for_a_folder_the_last_one_counts() {

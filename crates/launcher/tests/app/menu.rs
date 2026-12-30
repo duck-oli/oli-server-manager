@@ -302,6 +302,8 @@ fn the_folder_of_a_game_is_opened_where_there_is_one(cx: &mut TestAppContext) {
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().folder = "D:/games/new".into();
     });
+    let why = entries(&run, cx)[2].1.clone();
+    assert_eq!(why.as_deref(), Some("게임 폴더가 바뀌었습니다"));
     use_it(&run, cx, "menu-explorer");
     assert!(run.asked().is_empty());
 }
