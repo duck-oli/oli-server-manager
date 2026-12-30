@@ -639,7 +639,8 @@ impl Record {
         Record::with(clock, Box::new(|file, bytes| file.write_all(bytes)))
     }
 
-    /// One for which no time goes by.
+    /// One for which no time goes by. It stands in the middle of a minute: a reading
+    /// that ends right after the full one would be of two.
     #[cfg(test)]
     pub(super) fn at_one_moment() -> Record {
         struct Stands(SystemTime);
@@ -651,7 +652,9 @@ impl Record {
                 WindowsClock.local(at)
             }
         }
-        Record::with_clock(Arc::new(Stands(SystemTime::now())))
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let half = Duration::from_secs(now.as_secs() / 60 * 60 + 30);
+        Record::with_clock(Arc::new(Stands(UNIX_EPOCH + half)))
     }
 
     fn with(clock: Arc<dyn Clock>, put: Box<Put>) -> Record {
