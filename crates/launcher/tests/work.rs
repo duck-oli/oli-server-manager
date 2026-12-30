@@ -19,7 +19,7 @@ use mcsm_launcher::{
     backend::{Added, Backend as _, Reach, Real, Server},
     choices::Choices,
     desk::{Desk as _, Moved},
-    fit::{self, Ask, Web},
+    fit::{self, Ask, Lacks, Web},
     line::{Act, Big, Line, Mark, line},
     logs::Why as Reason,
     own::{At, Why},
@@ -2694,7 +2694,7 @@ async fn the_game_goes_to_the_address_that_was_found_last() {
 async fn a_modpack_that_is_not_read_stops_the_game_and_a_mod_that_is_lacking_does_not() {
     let world = world_with(two(), |told| {
         let mut lacking = plan(Ask::Nothing, 0, vec![]);
-        lacking.lacking = true;
+        lacking.lacking = Lacks::Owner(Some(1));
         told.plans.insert("lab".into(), lacking);
         told.fitted = vec!["lab".into()];
         told.unread = true;

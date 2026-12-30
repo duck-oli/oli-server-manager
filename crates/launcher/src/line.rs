@@ -10,7 +10,7 @@ use mcsm_ui::bar::format_size;
 use crate::{
     account::Out,
     backend::{Manager, Reach, Server},
-    fit::{Ask, Plan, Web},
+    fit::{Ask, Lacks, Plan, Web},
     shown::{Bytes, Failed, Files, Id, Login, Shown, Stage, Step, Update},
 };
 
@@ -363,6 +363,7 @@ impl At<'_> {
             .or_else(|| self.fetched())
             .or_else(|| self.elsewhere())
             .or_else(|| self.last_time())
+            .or_else(|| self.lacking(self.can_play()))
             .unwrap_or_else(|| self.calm(self.can_play()))
     }
 
@@ -375,6 +376,27 @@ impl At<'_> {
 
     fn state(&self) -> Option<State> {
         self.server.card.as_ref().map(|card| card.state)
+    }
+
+    /// Something is needed and does not come. It may be tried all the same, as the
+    /// friend can have it among their own mods.
+    fn lacking(&self, big: Big) -> Option<Line> {
+        match self.plan()?.lacking {
+            Lacks::Nothing => None,
+            Lacks::Newer => Some(Line {
+                big,
+                ..outdated(self.shown)
+            }),
+            Lacks::Owner(many) => {
+                let many = many.map(|many| format!(" {many}개")).unwrap_or_default();
+                // "파일을", and "파일 3개를".
+                let of = if many.is_empty() { "을" } else { "를" };
+                let text = format!(
+                    "필요한 파일{many}{of} 받을 수 없습니다. 서버 주인에게 알려 주세요"
+                );
+                Some(Line::new(big, text).mark(Mark::Fail))
+            }
+        }
     }
 
     /// Nothing stands in the way, or only the server itself.
@@ -674,7 +696,19 @@ impl At<'_> {
                     Some(_) => (get, Mark::None),
                     None => (sizing, Mark::Turns),
                 };
-                let line = Line::new(big, "처음 받는 서버입니다").mark(mark);
+                let line = match self.lacking(big) {
+                    // The update is on its way, and what is asked is asked after it.
+                    Some(line) if !matches!(line.mark, Mark::None | Mark::Fail) => {
+                        return Some(Line {
+                            big: Big::Dead,
+                            ..line
+                        });
+                    }
+                    Some(line) if mark == Mark::None => line,
+                    Some(line) => line.mark(mark),
+                    None => Line::new(big, "처음 받는 서버입니다").mark(mark),
+                };
+                // What is agreed to is told in any case.
                 Some(line.aside(format!("{sent}{size}")))
             }
             Ask::NewFromHost(names) => {
@@ -746,7 +780,10 @@ impl At<'_> {
             }
             _ if !is_on => return None,
             Some(Failed::Way) => ended(NO_WAY),
-            Some(Failed::ShutOut) => ended(SHUT_OUT),
+            // What is lacking says why, if something is.
+            Some(Failed::ShutOut) if self.plan().is_none_or(|it| it.lacking == Lacks::Nothing) => {
+                ended(SHUT_OUT)
+            }
             _ => return None,
         })
     }

@@ -160,14 +160,14 @@ struct Entry {
 #[derive(Default)]
 struct Missing {
     count: usize,
-    /// Something the game may not be without is among it.
-    needed: bool,
+    /// How much of it the game may not be without.
+    needed: usize,
 }
 
 impl Missing {
     fn one(&mut self, needed: bool) {
         self.count += 1;
-        self.needed |= needed;
+        self.needed += usize::from(needed);
     }
 }
 
@@ -419,18 +419,21 @@ impl Contents {
         if for_friends.is_some_and(|note| lacks_pack(note, modpack.is_some())) {
             gathered.missing.one(false);
         }
+        // Also what both sides need that is not sent by itself.
+        let both = brings.into_iter();
+        let both = both.flat_map(|note| &note.players.needed_by_both);
+        let unlisted = both.filter(|sha512| {
+            let mut listed = gathered.entries.iter();
+            !listed.any(|one| one.file.sha512 == sha512.0)
+        });
+        let only_in_pack: Vec<bool> = only_in_pack
+            .into_iter()
+            .chain(unlisted.map(|_| true))
+            .collect();
         // Without the pack's own file nobody brings what only it has.
         if modpack.is_none() {
-            for must in only_in_pack {
-                gathered.missing.one(must);
-            }
-            // Also what both sides need that is not sent by itself.
-            let both = brings.into_iter();
-            for sha512 in both.flat_map(|note| &note.players.needed_by_both) {
-                let mut listed = gathered.entries.iter();
-                if !listed.any(|one| one.file.sha512 == sha512.0) {
-                    gathered.missing.one(true);
-                }
+            for must in &only_in_pack {
+                gathered.missing.one(*must);
             }
         }
         let mut given = HashMap::new();
@@ -438,7 +441,13 @@ impl Contents {
             if let Some(one) = one {
                 given.insert(modpack.sha512, one);
             }
-            modpack
+            // Said only of one that the friend has to download: any other is
+            // fetched with the rest.
+            let is_by_hand = matches!(modpack.from, Source::Web { .. });
+            Modpack {
+                must: is_by_hand && only_in_pack.contains(&true),
+                ..modpack
+            }
         });
 
         let mut pack = Pack {
@@ -451,6 +460,9 @@ impl Contents {
             files: Vec::new(),
             left_out: usize::MAX,
             left_out_needed: false,
+            // As long as they get, for how much room is left.
+            needed_out: usize::MAX,
+            unread_out: 0,
         };
         let Gathered {
             entries,
@@ -483,7 +495,8 @@ impl Contents {
         let memory = memory.unwrap_or_else(|| recommended_memory(mods.count()));
         pack.memory_mb = memory.clamp(MEMORY.0, MEMORY.1);
         pack.left_out = missing.count;
-        pack.left_out_needed = missing.needed;
+        pack.left_out_needed = missing.needed > 0;
+        pack.needed_out = missing.needed;
         pack.list = 0;
         // Names, numbers and addresses: nothing of it fails to be written.
         let written = serde_json::to_vec(&pack).unwrap_or_default();
@@ -618,6 +631,7 @@ impl Contents {
             number: numbered(note.number.as_deref()),
             size: players.size,
             sha512: sha512.0,
+            must: false,
             from,
         };
         (modpack.size <= MAX_SIZE && modpack.from.is_sendable()).then_some((modpack, given))
@@ -957,6 +971,8 @@ mod tests {
             }],
             left_out: 0,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
         let mut asked = false;
 

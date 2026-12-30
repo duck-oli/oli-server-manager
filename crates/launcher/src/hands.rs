@@ -572,7 +572,14 @@ impl Hands for Real {
 
     fn keep_pack(&self, id: &Id, pack: &Pack) {
         let keep = || {
-            let (file, frame) = (self.kept(id)?, pack.frame().ok()?);
+            // What this launcher does not know may be known by the next one, which
+            // then asks for the list again: no server's list has this number.
+            let anew = (pack.unread_out > 0).then(|| Pack {
+                list: 0,
+                ..pack.clone()
+            });
+            let frame = anew.as_ref().unwrap_or(pack).frame().ok()?;
+            let file = self.kept(id)?;
             std::fs::create_dir_all(file.parent()?).ok()?;
             let mut bytes = whose(id).into_bytes();
             // Without the four bytes that say how long it is.

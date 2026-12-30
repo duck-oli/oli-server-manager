@@ -606,6 +606,8 @@ async fn only_what_is_listed_is_sent() {
         files: vec![],
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     door.packs.lock().unwrap().insert("one".into(), pack);
     let host = open(&door).await;
@@ -633,6 +635,8 @@ async fn who_waits_for_a_list_still_hears_of_the_servers() {
         files: vec![],
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     door.packs.lock().unwrap().insert("one".into(), pack);
     door.not_yet.send_replace(true);
@@ -687,6 +691,8 @@ fn long_list() -> Pack {
         files: (0..4000).map(file).collect(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 

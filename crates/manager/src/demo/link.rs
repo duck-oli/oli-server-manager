@@ -506,6 +506,8 @@ impl DemoBackend {
             files,
             left_out: 0,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
         let sent = Sent {
             pack,

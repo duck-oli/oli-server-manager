@@ -159,6 +159,23 @@ pub struct Pack {
     pub left_out: usize,
     /// Whether something the game may not be without was among them.
     pub left_out_needed: bool,
+    /// How many of those the sender left out the game may not be without. None,
+    /// where some are said to be, is a number that is not known: a manager of
+    /// before did not tell it.
+    #[serde(skip_serializing_if = "is_none")]
+    pub needed_out: usize,
+    /// How many entries that the game may not be without were read here and are
+    /// of a kind this program does not know: a newer one would.
+    #[serde(skip)]
+    pub unread_out: usize,
+}
+
+fn is_none(many: &usize) -> bool {
+    *many == 0
+}
+
+fn is_not(so: &bool) -> bool {
+    !so
 }
 
 /// The modpack the server was made of, whose settings the friend takes over.
@@ -169,6 +186,10 @@ pub struct Modpack {
     pub size: u64,
     #[serde(serialize_with = "hex::serialize")]
     pub sha512: [u8; 64],
+    /// Whether the friend has to download it, as it alone brings something the
+    /// game may not be without.
+    #[serde(skip_serializing_if = "is_not")]
+    pub must: bool,
     pub from: Source,
 }
 

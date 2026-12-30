@@ -34,7 +34,7 @@ use crate::{
     app::{Find, Launcher, Page, Tab},
     backend::{Manager, Reach, Server},
     desk::{Desk, Moved},
-    fit::{Ask, Plan, Web},
+    fit::{Ask, Lacks, Plan, Web},
     hands::lock,
     line::{Act, Big, with},
     own::{At, Bad, Doubt, List, Mine, Project},
@@ -251,6 +251,8 @@ fn pack(files: Vec<File>, memory_mb: u32) -> Arc<Pack> {
         files,
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     })
 }
 
@@ -265,7 +267,7 @@ fn plan(ask: Ask, fetch: Vec<File>) -> Files {
             from_host: from_host.map(|file| file.sha512).collect(),
             settled: false,
             ask,
-            lacking: false,
+            lacking: Lacks::Nothing,
             more: false,
             fetch,
         }),

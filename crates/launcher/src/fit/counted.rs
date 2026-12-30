@@ -94,6 +94,8 @@ fn world(mods: usize) -> World {
         files: files.collect(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     let game = Game::of(&paths, &[1; 32], "lab", Arc::new(Sends(jars))).unwrap();
     let folder = game.folder.join("mods");

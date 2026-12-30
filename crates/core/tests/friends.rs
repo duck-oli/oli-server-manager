@@ -582,7 +582,10 @@ async fn files_under_names_that_would_not_do_are_left_out() {
     let pack = world.pack().await;
 
     assert_eq!(names(&pack), ["good.jar"]);
-    assert_eq!((pack.left_out, pack.left_out_needed), (3, true));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (3, true, 3)
+    );
     let title = &pack.files[0].title;
     assert_eq!(title.chars().count(), 200);
     assert!(title.starts_with("Lineone 가"), "{title}");
@@ -1661,13 +1664,19 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
     // told as missing, and so is the file whose name another has.
     assert_eq!(told.modpack, None);
     // With them what only the pack would have brought.
-    assert_eq!((told.left_out, told.left_out_needed), (4, true));
+    assert_eq!(
+        (told.left_out, told.left_out_needed, told.needed_out),
+        (4, true, 3)
+    );
 
     // The server has another game by now: nothing of the pack is for it, so
     // nothing of it is missing.
     fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
     let older = pack_of(&world.again()).await;
-    assert_eq!((older.left_out, older.left_out_needed), (0, false));
+    assert_eq!(
+        (older.left_out, older.left_out_needed, older.needed_out),
+        (0, false, 0)
+    );
     assert_eq!(names(&older), ["optional.jar", "shared.jar"]);
 }
 
@@ -2272,7 +2281,10 @@ async fn a_name_that_another_has_is_told_as_left_out() {
     world.add(Place::Mod, "Menu.jar", &jar("another"));
     let pack = world.pack().await;
     assert_eq!(names(&pack), ["menu.jar"]);
-    assert_eq!((pack.left_out, pack.left_out_needed), (1, true));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (1, true, 1)
+    );
 
     // One that need not be there.
     world
@@ -2280,7 +2292,10 @@ async fn a_name_that_another_has_is_told_as_left_out() {
         .must(ID, Place::Mod, "Menu.jar", false)
         .unwrap();
     let pack = world.pack().await;
-    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (1, false, 0)
+    );
 }
 
 /// A file for players of a pack, at an address of this length.
@@ -2335,6 +2350,7 @@ async fn a_list_is_held_to_what_can_be_sent_and_tells_what_is_not_on_it() {
     let told = pack_of(&world.again()).await;
     assert_eq!(told.left_out, all - told.files.len());
     assert!(told.left_out > 0 && told.left_out_needed);
+    assert_eq!(told.needed_out, told.left_out);
 }
 
 #[tokio::test]
@@ -2346,7 +2362,10 @@ async fn a_list_has_no_more_files_than_one_may() {
     let pack = world.pack().await;
 
     assert_eq!(pack.files.len(), mcsm_link::MAX_FILES);
-    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+    assert_eq!(
+        (pack.left_out, pack.left_out_needed, pack.needed_out),
+        (1, false, 0)
+    );
 }
 
 #[tokio::test]
@@ -2519,6 +2538,40 @@ async fn two_files_of_one_project_are_both_sent() {
     assert_eq!(pack.left_out, 0);
 }
 
+/// A friend goes on without a pack they have to download, unless only that
+/// brings what the game may not be without.
+#[tokio::test]
+async fn a_pack_of_curseforge_is_needed_where_only_it_has_what_is_needed() {
+    let elsewhere = |at: &str, optional: bool| {
+        json!({
+            "at": at, "url": "https://github.com/a/b", "sha512": hex(at.as_bytes()),
+            "size": 5, "optional": optional,
+        })
+    };
+    let cases = [
+        (vec![elsewhere("mods/a.jar", false)], vec![], true),
+        (vec![elsewhere("mods/a.jar", true)], vec![], false),
+        (vec![for_players(1, 1, false)], vec![], false),
+        (vec![], vec![hex(b"both")], true),
+        (vec![], vec![], false),
+    ];
+    for (files, both, needed) in cases {
+        let world = World::new(ServerKind::Fabric).await;
+        let players = json!({
+            "game": "26.4.1", "kind": ServerKind::Fabric, "size": 5, "curseforge": true,
+            "sha512": hex(b"pack"), "url": null, "files": files, "needed_by_both": both,
+        });
+        note_pack(&world, json!({ "sided": true, "players": players }));
+
+        let pack = world.pack().await;
+
+        let modpack = pack.modpack.expect("the pack");
+        assert!(matches!(modpack.from, Source::Web { .. }));
+        assert_eq!(modpack.must, needed, "{files:?} {both:?}");
+        assert_eq!(pack.left_out, 0);
+    }
+}
+
 #[tokio::test]
 async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
     // What the list itself cannot name: a file Modrinth does not have, and
@@ -2541,12 +2594,12 @@ async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
                 ("config/c", false),
             ],
             4,
-            true,
+            2,
         ),
-        (vec![("resourcepacks/b.zip", true)], 2, false),
+        (vec![("resourcepacks/b.zip", true)], 2, 0),
         // What the copy would leave out anyway.
-        (vec![("datapacks/d.zip", false)], 1, false),
-        (Vec::new(), 1, false),
+        (vec![("datapacks/d.zip", false)], 1, 0),
+        (Vec::new(), 1, 0),
     ];
     for (files, missing, needed) in cases {
         let world = World::new(ServerKind::Fabric).await;
@@ -2563,7 +2616,8 @@ async fn what_players_must_have_of_a_pack_that_cannot_be_sent_is_told() {
         let pack = world.pack().await;
 
         assert_eq!(pack.modpack, None);
-        assert_eq!((pack.left_out, pack.left_out_needed), (missing, needed));
+        assert_eq!((pack.left_out, pack.needed_out), (missing, needed));
+        assert_eq!(pack.left_out_needed, needed > 0);
     }
 }
 

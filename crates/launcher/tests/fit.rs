@@ -18,7 +18,7 @@ use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::http::Artifact;
 use mcsm_launcher::Error;
 use mcsm_launcher::fit::{
-    Ask, Fitted, Game, Job, OnBytes, Outside, Plan, fit, plan, take, take_away, turn, was_fitted,
+    Ask, Fitted, Game, Job, Lacks, OnBytes, Outside, Plan, fit, plan, take, take_away, turn, was_fitted,
 };
 use mcsm_launcher::paths::Paths;
 use mcsm_link::{File, Modpack, Pack, Place, Source};
@@ -330,6 +330,8 @@ fn pack(files: Vec<File>) -> Pack {
         files,
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 
@@ -462,7 +464,7 @@ async fn the_first_time_all_is_fetched_and_laid_at_once() {
     assert_eq!(planned.fetch, files);
     assert_eq!(planned.bytes, 5 + 5 + 6 + 7);
     assert_eq!(planned.ask, Ask::First);
-    assert!(planned.gone.is_empty() && planned.by_hand.is_empty() && !planned.lacking);
+    assert!(planned.gone.is_empty() && planned.by_hand.is_empty() && planned.lacking == Lacks::Nothing);
     // Nothing is made or asked before the friend agrees.
     assert!(!world.folder().exists());
     assert!(world.asked().is_empty());
@@ -532,7 +534,7 @@ async fn where_nothing_changed_nothing_is_fetched_or_asked() {
         by_hand: Vec::new(),
         ask: Ask::Nothing,
         from_host: Vec::new(),
-        lacking: false,
+        lacking: Lacks::Nothing,
         more: false,
         settled: true,
     };
@@ -1034,7 +1036,7 @@ async fn a_list_is_a_strangers_word() {
             by_hand: Vec::new(),
             ask: Ask::First,
             from_host: Vec::new(),
-            lacking: false,
+            lacking: Lacks::Nothing,
             more: false,
             settled: false,
         };
@@ -1153,6 +1155,7 @@ async fn the_settings_of_a_modpack_are_laid_once_and_never_over_the_friends() {
             number: None,
             size: bytes.len() as u64,
             sha512: sha(bytes),
+            must: false,
             from: Source::Host,
         })
     };
@@ -1224,6 +1227,7 @@ fn sent_pack(world: &World, bytes: &[u8]) -> Option<Modpack> {
         number: None,
         size: bytes.len() as u64,
         sha512: sha(bytes),
+        must: false,
         from: Source::Host,
     })
 }
@@ -1288,7 +1292,7 @@ async fn the_plan_names_what_a_modpack_that_is_there_has_downloaded() {
     let planned = plan(&game, &pack, &cancel).await.unwrap();
 
     assert_eq!((planned.bytes, planned.more), (11, false));
-    assert!(!planned.lacking);
+    assert!(planned.lacking == Lacks::Nothing);
 }
 
 #[tokio::test]
@@ -1307,6 +1311,7 @@ async fn of_a_modpack_that_is_not_read_nothing_is_laid_and_that_is_told() {
         number: None,
         size: bytes.len() as u64,
         sha512: sha(&bytes),
+        must: false,
         from: Source::Host,
     });
 
@@ -1320,7 +1325,7 @@ async fn of_a_modpack_that_is_not_read_nothing_is_laid_and_that_is_told() {
     let planned = plan(&world.game(), &pack, &CancellationToken::new())
         .await
         .unwrap();
-    assert!(planned.lacking);
+    assert_eq!(planned.lacking, Lacks::Owner(None));
     assert_eq!((planned.bytes, planned.ask), (0, Ask::Nothing));
 }
 
@@ -1400,14 +1405,56 @@ async fn a_file_by_hand_that_the_game_may_be_without_holds_nothing_up() {
 async fn the_plan_says_that_something_needed_is_not_on_the_list() {
     let world = World::new();
     let mut pack = pack(Vec::new());
-    pack.left_out = 2;
-    pack.left_out_needed = true;
-    assert!(
-        plan(&world.game(), &pack, &CancellationToken::new())
-            .await
-            .unwrap()
-            .lacking
-    );
+    let cancel = CancellationToken::new();
+    for (left_out, needed, unread, lacks) in [
+        (3, Some(2), 0, Lacks::Owner(Some(2))),
+        // A manager of before tells no number.
+        (3, Some(0), 0, Lacks::Owner(None)),
+        // What a newer launcher reads is the friend's to mend, and comes first.
+        (3, Some(2), 1, Lacks::Newer),
+        (3, None, 0, Lacks::Nothing),
+    ] {
+        pack.left_out = left_out;
+        pack.left_out_needed = needed.is_some();
+        pack.needed_out = needed.unwrap_or(0);
+        pack.unread_out = unread;
+        let planned = plan(&world.game(), &pack, &cancel).await.unwrap();
+        assert_eq!(planned.lacking, lacks);
+    }
+}
+
+#[tokio::test]
+async fn a_modpack_by_hand_holds_the_game_up_only_if_it_alone_has_what_is_needed() {
+    let page = "https://www.curseforge.com/minecraft/modpacks/a".to_string();
+    let bytes = zipped(&[("modrinth.index.json", INDEX), ("overrides/config/a.toml", b"a")]);
+    for must in [false, true] {
+        let world = World::new();
+        let mut pack = pack(vec![world.modrinth(Place::Mod, "a.jar", b"mod a")]);
+        pack.modpack = Some(Modpack {
+            title: "a pack".to_string(),
+            number: None,
+            size: bytes.len() as u64,
+            sha512: sha(&bytes),
+            must,
+            from: Source::Web { page: page.clone() },
+        });
+        let game = world.game();
+        let cancel = CancellationToken::new();
+        let planned = plan(&game, &pack, &cancel).await.unwrap();
+        assert_eq!(planned.by_hand.len(), 1);
+        assert_eq!(planned.by_hand[0].must, must);
+
+        let fitted = fit(&game, &pack, planned, &job()).await;
+
+        assert_eq!(matches!(fitted, Err(Error::ByHand)), must, "{fitted:?}");
+        assert_eq!(world.files().is_empty(), must);
+        // Once it was downloaded, all of it is laid.
+        let came = world.dir.path().join("pack.mrpack");
+        fs::write(&came, &bytes).unwrap();
+        assert!(take(&game, &pack, &came).await.unwrap());
+        world.fit(&pack).await.unwrap();
+        assert!(world.files().contains_key("config/a.toml"));
+    }
 }
 
 #[tokio::test]
@@ -1459,6 +1506,7 @@ fn modpack_of(world: &World, bytes: &[u8]) -> Option<Modpack> {
         number: None,
         size: bytes.len() as u64,
         sha512: sha(bytes),
+        must: false,
         from: Source::Host,
     })
 }

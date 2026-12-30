@@ -270,12 +270,21 @@ pub struct Plan {
     /// would be laid and that the friend has not agreed to yet, also those the
     /// store has already. [`fit`] lays no other.
     pub from_host: Vec<[u8; 64]>,
-    /// Something the game may not be without is not on the list, or the file of
-    /// the modpack is none that is read, so the game may not get onto the
-    /// server.
-    pub lacking: bool,
+    pub lacking: Lacks,
     /// The game has all of it, and [`fit`] would do nothing.
     pub settled: bool,
+}
+
+/// Whether something the game may not be without is not on the list, or cannot be
+/// read, so that the game may not get onto the server. It may be tried: the friend
+/// can have it among their own mods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lacks {
+    Nothing,
+    /// The list names something this launcher does not know. A newer one would.
+    Newer,
+    /// So many, as far as their number is known. Only the owner can mend it.
+    Owner(Option<usize>),
 }
 
 /// What the friend is asked before [`fit`]: calling it with the plan says that

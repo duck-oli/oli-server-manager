@@ -299,6 +299,8 @@ async fn a_list_that_is_kept_is_only_that_of_its_manager() {
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     world.hands.keep_pack(&world.id, &pack);
     assert_eq!(world.hands.kept_pack(&world.id).await, Some(pack.clone()));
@@ -315,7 +317,17 @@ async fn a_list_that_is_kept_is_only_that_of_its_manager() {
     assert_eq!(written(), before);
     let next = Pack { list: 8, ..pack };
     world.hands.keep_pack(&world.id, &next);
-    assert_eq!(world.hands.kept_pack(&world.id).await, Some(next));
+    assert_eq!(world.hands.kept_pack(&world.id).await, Some(next.clone()));
+    // One this launcher does not know all of is asked for again by the next.
+    let unread = Pack {
+        left_out: 1,
+        left_out_needed: true,
+        unread_out: 1,
+        ..next.clone()
+    };
+    world.hands.keep_pack(&world.id, &unread);
+    let kept = world.hands.kept_pack(&world.id).await.unwrap();
+    assert_eq!((kept.list, kept.files), (0, next.files.clone()));
     // Its number begins alike, and so its file has the same name.
     let mut other = world.id.clone();
     other.host[31] ^= 1;
@@ -357,6 +369,8 @@ async fn what_a_kept_list_names_stays_in_the_store() {
         }],
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     world.hands.keep_pack(&world.id, &pack);
     let had = Had {
@@ -652,6 +666,8 @@ async fn a_folder_that_became_minecraft_while_the_turn_was_waited_for_is_left_al
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     let turn = fit::turn(&above.join("game")).await;
     let never = CancellationToken::new();
@@ -706,6 +722,8 @@ async fn no_settings_are_written_into_a_folder_that_is_anothers() {
         }],
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     let turn = mcsm_launcher::fit::turn(&link.join("game")).await;
     let server = card("lab", "lab", State::On);
@@ -732,6 +750,8 @@ async fn a_new_game_reads_of_the_friends_options_what_its_manager_says_it_can() 
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     };
     let site = world.site(None);
     let job = Job {

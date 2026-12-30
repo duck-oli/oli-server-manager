@@ -15,7 +15,7 @@ use mcsm_link::{File, Modpack, Pack, Place, Source};
 use super::check::{Want, Wanted, folder_of};
 use super::lay::Own;
 use super::record::{self, Brought, Ours, State, is_link, plain_folder, written};
-use super::{Ask, Fetch, Game, OFF, Plan, Web, failed, key, path_of, store};
+use super::{Ask, Fetch, Game, Lacks, OFF, Plan, Web, failed, key, path_of, store};
 use crate::Result;
 use crate::count::{Does, count};
 
@@ -461,7 +461,7 @@ impl Looked {
         let files = self.lay.iter().map(|lay| &lay.file);
         let files = files.map(|file| (&file.title, file.sha512, file.size, file.must, &file.from));
         let pack = self.pack.iter();
-        let pack = pack.map(|pack| (&pack.title, pack.sha512, pack.size, false, &pack.from));
+        let pack = pack.map(|pack| (&pack.title, pack.sha512, pack.size, pack.must, &pack.from));
         let all = files
             .chain(pack)
             .filter_map(|(title, sha512, size, must, from)| {
@@ -517,7 +517,15 @@ impl Looked {
                 (false, false) => Ask::NewFromHost(names),
             },
             from_host: new.into_iter().map(|(_, sha512)| sha512).collect(),
-            lacking: pack.left_out_needed || own.is_some_and(|own| !own.read),
+            lacking: match own.is_some_and(|own| !own.read) {
+                // First what the friend can mend.
+                _ if pack.unread_out > 0 => Lacks::Newer,
+                true => Lacks::Owner(None),
+                false if pack.left_out_needed => {
+                    Lacks::Owner((pack.needed_out > 0).then_some(pack.needed_out))
+                }
+                false => Lacks::Nothing,
+            },
             more: own.is_none() && self.pack.as_ref().is_some_and(|it| !by_hand(&it.from)),
             settled,
         }

@@ -2498,6 +2498,7 @@ mod making {
         // It, and the two that both need and only it would bring.
         assert_eq!(told.modpack, None);
         assert_eq!((told.left_out, told.left_out_needed), (3, true));
+        assert_eq!(told.needed_out, 2);
 
         // One that is sent by itself is not missing.
         let friends = mcsm_core::friends::Friends::open(&world.paths);
@@ -2509,6 +2510,7 @@ mod making {
             .unwrap();
         let told = contents.for_friends(&id).await.unwrap();
         assert_eq!((told.left_out, told.left_out_needed), (2, true));
+        assert_eq!(told.needed_out, 1);
     }
 
     #[tokio::test]
