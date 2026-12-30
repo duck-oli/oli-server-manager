@@ -1862,6 +1862,9 @@ fn files_are_had_ahead_one_at_a_time_and_what_a_friend_waits_for_goes_first() {
     let wanted = wanted.unwrap();
     let friend = world.join(2, &invite);
     world.block(friend.pack(wanted)).unwrap_err();
+    until("the one that is waited for is asked for", || {
+        files_asked(&world, &modrinth).len() > 1
+    });
     assert_eq!(files_asked(&world, &modrinth), [&ahead[0], wanted]);
     // It is had though no request waits for it all of that time, and only then is the
     // one that was given up for it begun anew.
@@ -1880,33 +1883,38 @@ fn files_are_had_ahead_one_at_a_time_and_what_a_friend_waits_for_goes_first() {
 #[test]
 fn a_file_that_no_server_wants_any_more_is_given_up() {
     for removed in [false, true] {
-        let (world, modrinth) = with_old_packs(&["one", "two"], Duration::from_secs(9));
+        let (world, modrinth) = with_old_packs(&["one", "two"], LONG);
+        // The other is wanted only once the friend waits for the first: however long the
+        // friend takes to come, nothing is had by then.
+        Friends::open(&world.paths).show("two", false).unwrap();
         let invite = world.invite();
         let friend = world.join(2, &invite);
         world.block(friend.pack("one")).unwrap_err();
+        // On a busy PC the request can end before the file is asked for.
+        until("the file is asked for", || {
+            !files_asked(&world, &modrinth).is_empty()
+        });
+        let since = Instant::now();
+        let shown = world.backend.show_to_friends("two", true);
+        world.block(shown).unwrap();
         world.block(friend.pack("one")).unwrap_err();
-        let of_one = |world: &World| {
-            let asked = files_asked(world, &modrinth);
-            asked.iter().filter(|id| *id == "one").count()
-        };
         assert_eq!(
-            of_one(&world),
-            1,
+            files_asked(&world, &modrinth),
+            ["one"],
             "one task for it, also between the requests"
         );
-        let two = files_asked(&world, &modrinth).len();
 
         let gone = match removed {
             true => world.backend.forget("one"),
             false => world.backend.show_to_friends("one", false),
         };
         world.block(gone).unwrap();
-        let since = Instant::now();
         until("the other is had ahead", || {
-            files_asked(&world, &modrinth).len() > two
+            files_asked(&world, &modrinth).len() > 1
         });
-        assert!(since.elapsed() < Duration::from_secs(4), "{removed}");
-        assert_eq!(of_one(&world), 1);
+        // Its time was not over by itself.
+        assert!(since.elapsed() < super::PACK_COMES, "{removed}");
+        assert_eq!(files_asked(&world, &modrinth), ["one", "two"]);
     }
 }
 
@@ -1928,7 +1936,9 @@ fn a_file_is_given_up_though_another_server_does_not_answer() {
         let mut paths = requests.iter().map(|one| one.url.path());
         paths.any(|path| path == "/v2/version_files")
     });
-    assert_eq!(files_asked(&world, &modrinth).len(), 1);
+    until("the file is asked for", || {
+        files_asked(&world, &modrinth).len() == 1
+    });
 
     world
         .block(world.backend.show_to_friends("one", false))
@@ -1938,7 +1948,9 @@ fn a_file_is_given_up_though_another_server_does_not_answer() {
         .block(world.backend.show_to_friends("one", true))
         .unwrap();
     world.block(friend.pack("one")).unwrap_err();
-    assert_eq!(files_asked(&world, &modrinth).len(), 2, "it went on");
+    until("it is asked for anew, and did not go on", || {
+        files_asked(&world, &modrinth).len() == 2
+    });
 }
 
 #[test]

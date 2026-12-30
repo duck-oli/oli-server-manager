@@ -1610,7 +1610,9 @@ mod tests {
         let before = looks() - 1;
         tokio::time::sleep(EVERY + Duration::from_millis(200)).await;
         assert_eq!(looks() - before, 1);
-        // While something is carried it is asked again in time, by itself.
+        // While something is carried it is asked again in time, by itself. What the
+        // second of the looks above had to say is not taken for that.
+        flows[3].answers.borrow_and_update();
         flows[0].carried();
         assert!(told(&mut flows[3]).await.good().is_some());
         let since = std::time::Instant::now();
