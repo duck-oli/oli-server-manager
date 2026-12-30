@@ -5,17 +5,17 @@
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FocusHandle, Image,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, Image,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
     div, img, prelude::FluentBuilder as _,
 };
 use mcsm_core::{layout::Item, metrics::Overview, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, MenuAt, Open, Rise as _, Side, Surface, arriving, button,
-    card, focus_mark, icon, icon_button, keyed_focus, menu_area, newcomers, segmented, status_dot,
-    text_input,
+    BtnStyle, Dot, Ended, IconName, InputState, MenuAt, NameField, Open, Rise as _, Side, Surface,
+    arriving, button, card, focus_mark, folder_heading, icon, icon_button, keyed_focus, menu_area,
+    newcomers, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -24,9 +24,7 @@ use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem, WAITS, Wanted},
     pages::{clearing, nothing_found, settings::AskFirst},
     put_off,
-    server_menu::{
-        Ended, NameField, Named, Rename, ask_delete, group_menu, name_field, server_menu,
-    },
+    server_menu::{Named, Rename, ask_delete, group_menu, name_field, server_menu},
     shell::{kind_name, lasting, letter, line, state_word},
 };
 
@@ -45,7 +43,7 @@ pub struct HomePage {
     scroll: ScrollHandle,
     demo_applied: bool,
     /// The name that is being changed in its row or heading.
-    renaming: Option<(Entity<NameField>, Subscription)>,
+    renaming: Option<(Named, Entity<NameField>, Subscription)>,
     _search_sub: Subscription,
     _tick: Task<()>,
 }
@@ -402,16 +400,20 @@ impl HomePage {
         if self.model.read(cx).page() != Page::Home {
             return;
         }
-        let Some(field) = name_field(&self.model, of, false, window, cx) else {
+        let Some(field) = name_field(&self.model, &of, window, cx) else {
             return;
         };
         let ended = cx.subscribe(&field, |page: &mut HomePage, field, _: &Ended, cx| {
-            if page.renaming.as_ref().is_some_and(|(of, _)| *of == field) {
+            if page
+                .renaming
+                .as_ref()
+                .is_some_and(|(_, of, _)| *of == field)
+            {
                 page.renaming = None;
                 cx.notify();
             }
         });
-        self.renaming = Some((field, ended));
+        self.renaming = Some((of, field, ended));
         cx.notify();
     }
 
@@ -438,9 +440,9 @@ impl HomePage {
     }
 
     /// The field for the name of `of`, if it is the one being changed.
-    fn field_for(&self, of: &Named, cx: &App) -> Option<Entity<NameField>> {
-        let (field, _) = self.renaming.as_ref()?;
-        (field.read(cx).of() == of).then(|| field.clone())
+    fn field_for(&self, of: &Named) -> Option<Entity<NameField>> {
+        let (named, field, _) = self.renaming.as_ref()?;
+        (named == of).then(|| field.clone())
     }
 
     fn sections(&self, cx: &Context<Self>) -> Vec<Section> {
@@ -455,7 +457,7 @@ impl HomePage {
             .map(|(ix, item)| (item.id.as_str(), (ix, item)))
             .collect();
 
-        let renamed = self.renaming.as_ref().map(|(field, _)| field.read(cx).of());
+        let renamed = self.renaming.as_ref().map(|(of, ..)| of);
         let matches = |id: &str| -> Option<RowData> {
             let &(ix, item) = by_id.get(id)?;
             // Its field must not leave the page while something is typed in it.
@@ -542,7 +544,7 @@ impl HomePage {
                 None => this.child(row.letter),
             });
 
-        let field = self.field_for(&Named::Server(id.clone()), cx);
+        let field = self.field_for(&Named::Server(id.clone()));
         let renaming = field.is_some();
         let name_col = div()
             .flex_1()
@@ -778,39 +780,18 @@ impl HomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let heading_id = SharedString::from(format!("home-group-{id}"));
-        let focus: FocusHandle = keyed_focus(&heading_id.clone().into(), window, cx);
-        let field = self.field_for(&Named::Folder(id.to_string()), cx);
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(size::CONTROL_GAP)
-            .px(size::HOME_GROUP_PAD_X)
-            .mb(size::HOME_GROUP_BELOW)
-            .text(text::BADGE)
-            .text_color(color::DIM)
-            .child(icon(IconName::Folder, size::HOME_GROUP_ICON, color::DIM));
-        if let Some(field) = field {
-            return head
-                .child(div().w(size::CONTEXT_MENU).child(field))
-                .into_any_element();
+        let field = self.field_for(&Named::Folder(id.to_string()));
+        let renaming = field.is_some();
+        let head = folder_heading(format!("home-group-{id}"), name, field, window, cx);
+        if renaming {
+            return head.into_any_element();
         }
-        let named = div()
-            .id(heading_id.clone())
-            .test_support()
-            .role(Role::Heading)
-            .aria_label(name.clone())
-            .track_focus(&focus.clone().tab_stop(true))
-            .relative()
-            .rounded(radius::BADGE)
-            .child(name)
-            .children(focus_mark(&focus, radius::BADGE, window));
         let rename = self.in_row(Named::Folder(id.to_string()), cx);
         let (model, group) = (self.model.clone(), id.to_string());
         menu_area(
             format!("home-group-area-{id}"),
             Side::Below,
-            head.child(named),
+            head,
             move |at, window, cx| {
                 group_menu(&model, &group, at, rename.clone(), window, cx);
             },

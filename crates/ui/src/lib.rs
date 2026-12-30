@@ -15,7 +15,9 @@ pub mod icons;
 mod lines;
 pub mod menu;
 pub mod motion;
+pub mod names;
 pub mod numbers;
+pub mod order;
 pub mod overlay;
 pub mod rail;
 pub mod ring;
@@ -45,11 +47,15 @@ pub use motion::{
     Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
     reveal_drawn, turn, usable,
 };
+pub use names::{Ended, NAME_MAX, NameField, NameOf, name_beside, name_field, wrong_name};
+pub use order::{Held, RowState, ServerRow, folder, folder_of, one_step, row_spill, tile_of};
 pub use overlay::{
     ContextMenu, Dialog, Guard, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
     dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_offers, toast_room,
 };
-pub use rail::{Mini, folder_face, folder_tile, rail_mark, server_face, server_tile};
+pub use rail::{
+    Mini, folder_face, folder_heading, folder_tile, rail_mark, server_face, server_tile,
+};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc, spinner, turning};
 pub use title_bar::{
     WindowButtons, WindowState, title_bar, title_bar_in, title_bar_with_actions, window_options,

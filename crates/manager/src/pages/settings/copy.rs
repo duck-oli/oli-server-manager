@@ -16,16 +16,14 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, InputState, Surface,
+    BtnStyle, InputState, NAME_MAX, Surface,
     bar::format_size,
     checkbox, dialog, text_input,
     tokens::{StyledText as _, color, size, text},
+    wrong_name,
 };
 
-use super::{
-    SettingsPage, once,
-    run::{NAME_MAX, wrong_name},
-};
+use super::{SettingsPage, once};
 use crate::{
     app::{AppModel, Content},
     eula::eula_dialog,

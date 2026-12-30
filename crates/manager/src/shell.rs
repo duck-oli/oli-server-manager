@@ -22,8 +22,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, Reveal, Rise as _, WindowButtons, arriving, button, card,
-    dialog, glide, icon_button, nav_item, nav_menu, reveal, spinner, status_dot,
+    Badge, BtnStyle, Dot, IconName, Reveal, Rise as _, ServerRow as _, WindowButtons, arriving,
+    button, card, dialog, glide, icon_button, nav_item, nav_menu, reveal, spinner, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
