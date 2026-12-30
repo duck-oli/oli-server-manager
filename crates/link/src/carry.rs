@@ -2,7 +2,7 @@
 //! connection through the other.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::pending,
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -18,9 +18,9 @@ use socket2::{Domain, SockRef, Socket, Type};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Semaphore, watch},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
@@ -28,7 +28,7 @@ use crate::{
     friend::Line,
     net::{NetError, NetResult, Stream},
     owner::{self, Answer, GOOD, Keeps, Kept},
-    udp::{self, Came, Inlet, Outlet},
+    udp::{self, Inlet, Outlet, Stamp},
     words::{Ask, Port, Proto, Told},
 };
 
@@ -44,10 +44,12 @@ const MAX_CONNECTIONS: usize = 32;
 /// After this without a datagram of the program's a flow ends, whatever comes for it:
 /// it may be gone, and its port another program's.
 const QUIET: Duration = Duration::from_secs(60);
-/// How long a flow that was refused is not asked for again.
+/// How long a program whose flow was refused is not asked about again.
 const REFUSED: Duration = Duration::from_secs(1);
-/// How long a new flow has until Windows has said whose its socket is. Then its
-/// place is free again.
+/// How many such programs are remembered at a port.
+const MAX_RESTING: usize = 64;
+/// How long a new flow has, from its first datagram, until Windows has said
+/// whose its socket is. An answer after that does not count.
 const LET_IN: Duration = Duration::from_secs(2);
 /// How long a flow may take to open, up to the manager's answer.
 const OPENING: Duration = Duration::from_secs(10);
@@ -348,11 +350,36 @@ impl Room {
     }
 }
 
+/// The programs at a port whose flow was refused or did not open, each until its
+/// rest is over. They go on sending, and Windows would be asked about each
+/// datagram. Apart from the places of the flows: one that rests takes none.
+#[derive(Default)]
+struct Resting(VecDeque<(SocketAddr, Instant)>);
+
+impl Resting {
+    /// From `now` on. Where there are too many the oldest is forgotten.
+    fn rest(&mut self, program: SocketAddr, now: Instant) {
+        if self.0.len() == MAX_RESTING {
+            self.0.pop_front();
+        }
+        self.0.push_back((program, now + REFUSED));
+    }
+
+    fn rests(&mut self, program: SocketAddr, now: Instant) -> bool {
+        while self.0.front().is_some_and(|(_, until)| *until <= now) {
+            self.0.pop_front();
+        }
+        self.0.iter().any(|(resting, _)| *resting == program)
+    }
+}
+
 /// One of the server's UDP ports: a flow for each program that sends to it.
 async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let socket = Arc::new(socket);
     let mut flows: HashMap<SocketAddr, Inlet> = HashMap::new();
-    // A place for each flow that is let in, from then until it ends.
+    let mut resting = Resting::default();
+    // A place for each flow that is let in, from then until it has ended and what
+    // was held of Windows for it is taken down.
     let places = Arc::new(Semaphore::new(MAX_FLOWS));
     let mut tasks = JoinSet::new();
     let mut room = Room::default();
@@ -361,7 +388,11 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     loop {
         tokio::select! {
             Some(ended) = tasks.join_next() => {
-                reap(&mut flows, ended.ok());
+                let ended: Option<(SocketAddr, bool)> = ended.ok();
+                reap(&mut flows, ended.map(|(program, _)| program));
+                if let Some((program, true)) = ended {
+                    resting.rest(program, Instant::now());
+                }
                 continue;
             }
             () = datagram_comes(&socket) => {}
@@ -379,14 +410,16 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             continue;
         }
-        // Those that Windows has not said to be the user's, or said no to, do not
-        // take the places of those that go, and are no more than those.
+        if resting.rests(from, Instant::now()) {
+            continue;
+        }
+        // Those that Windows has not said to be the user's do not take the places
+        // of those that go, and are no more than those.
         let going = MAX_FLOWS - places.available_permits();
         if going < MAX_FLOWS && flows.len().saturating_sub(going) < MAX_FLOWS {
             // Whose the program is, is asked of Windows off this loop: what it
             // sends waits for the answer in its flow, and what the others send
-            // goes on meanwhile. A flow that is refused rests, and is not asked
-            // for again for each datagram.
+            // goes on meanwhile.
             let (inlet, outlet) = udp::queue(&waiting);
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             flows.insert(from, inlet);
@@ -404,9 +437,8 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     }
 }
 
-/// Forgets the flow of the program whose task has ended, and no other: one that
-/// rests after a refusal takes nothing either, and is still not asked for again.
-/// `None` for a task that did not come to its end.
+/// Forgets the flow of the program whose task has ended, and no other. `None` for
+/// a task that did not come to its end.
 fn reap(flows: &mut HashMap<SocketAddr, Inlet>, ended: Option<SocketAddr>) {
     match ended {
         Some(program) => drop(flows.remove(&program)),
@@ -425,8 +457,10 @@ fn reap(flows: &mut HashMap<SocketAddr, Inlet>, ended: Option<SocketAddr>) {
 struct Looks {
     program: SocketAddr,
     kept: Kept,
-    /// Whether Windows is being asked because something waits for its answer.
-    asked: bool,
+    /// Since when Windows is being asked because something waits for its answer.
+    asked: Option<Instant>,
+    /// Until when the first answer counts.
+    until: Instant,
 }
 
 impl Looks {
@@ -435,14 +469,15 @@ impl Looks {
         Looks {
             program,
             kept: keeper.keep(program),
-            asked: false,
+            asked: None,
+            until: Instant::now() + LET_IN,
         }
     }
 
     /// Until when what Windows said is young enough to carry on by, if it is now.
     fn runs_out(&self) -> Option<Instant> {
-        let (taken, _) = self.kept.answers.borrow().good()?;
-        Some(taken.at + GOOD)
+        let answer = self.kept.answers.borrow();
+        Some(answer.good()?.taken.at + GOOD)
     }
 
     /// Whether the flow is over: the socket is no longer the one that was let in,
@@ -454,23 +489,29 @@ impl Looks {
     /// Whether a datagram that came then may go, at this very moment: this is
     /// looked at right before each sending, which does not wait.
     ///
-    /// One that came before Windows was asked, or as it was, was not sent by the socket the
-    /// answer is about, unless that socket had the port then already: it may go
-    /// only if the socket was opened before it came. Where the clock of the day
-    /// does not let that be told, as after it was set back, it is thrown away.
-    fn passes(&self, came: &Came) -> bool {
+    /// What was read before the answer was there can be of the socket that had
+    /// the port before the one the answer is about: it may go only if that one
+    /// was opened before it came. Where the clock of the day does not let that be
+    /// told, as after it was set back, it is thrown away.
+    fn passes(&self, came: &Stamp) -> bool {
         let answer = self.kept.answers.borrow();
         answer
             .good()
-            .is_some_and(|(taken, opened)| came.at > taken.at || opened <= came.day)
+            .is_some_and(|ours| came.at > ours.there || ours.opened <= came.day)
     }
 
-    /// Has Windows asked now, once.
+    /// Has Windows asked now, if it is not being asked.
     fn ask(&mut self) {
-        if !self.asked {
-            self.asked = true;
-            self.kept.look();
+        if self.asked.is_none() {
+            self.ask_again();
         }
+    }
+
+    /// Has Windows asked, though it is being asked: if the thread that asks hangs,
+    /// this has another one begun.
+    fn ask_again(&mut self) {
+        self.asked = Some(Instant::now());
+        self.kept.look();
     }
 
     /// Until the next that is known of the socket: what Windows says, or that
@@ -480,7 +521,7 @@ impl Looks {
             // Nobody answers any more: nothing goes.
             pending::<()>().await;
         }
-        self.asked = false;
+        self.asked = None;
     }
 
     async fn until_lost(&mut self) {
@@ -490,7 +531,8 @@ impl Looks {
     }
 }
 
-/// Returns whose it was.
+/// Returns whose it was, and whether it was refused or did not open: then the
+/// program rests.
 async fn flow(
     way: Arc<Way>,
     socket: Arc<UdpSocket>,
@@ -498,46 +540,39 @@ async fn flow(
     places: Arc<Semaphore>,
     port: u16,
     mut outlet: Outlet,
-) -> SocketAddr {
+) -> (SocketAddr, bool) {
     let program = looks.program;
     let gone = go(&way, &socket, &mut looks, &places, port, &mut outlet).await;
-    ended(gone, outlet).await;
-    program
-}
-
-/// What waited for a flow counts no longer as soon as the flow has ended, however it
-/// did. Apart from that, one that was refused or did not open rests.
-async fn ended(gone: NetResult<()>, outlet: Outlet) {
-    drop(outlet);
-    if gone.is_err() {
-        // The program goes on sending. It would be asked for each datagram.
-        sleep(REFUSED).await;
-    }
+    (program, gone.is_err())
 }
 
 /// Until Windows has said that the socket is the user's, and there is a place
-/// for the flow. What the program sends meanwhile waits, and what becomes too
-/// old for that is let go.
-async fn let_in(
-    looks: &mut Looks,
-    outlet: &mut Outlet,
-    places: &Arc<Semaphore>,
-) -> NetResult<OwnedSemaphorePermit> {
+/// for the flow, which is the keeper's from then on. What the program sends
+/// meanwhile waits, and what becomes too old for that is let go.
+async fn let_in(looks: &mut Looks, outlet: &mut Outlet, places: &Arc<Semaphore>) -> NetResult<()> {
+    let until = looks.until;
     let first = async {
         while matches!(*looks.kept.answers.borrow(), Answer::Asked) {
-            looks.changed().await;
+            tokio::select! {
+                () = looks.changed() => {}
+                () = sleep(GOOD) => looks.ask_again(),
+            }
         }
     };
     tokio::select! {
         biased;
-        told = timeout(LET_IN, first) => told.map_err(|_| NetError::NotThere)?,
+        told = timeout_at(until, first) => told.map_err(|_| NetError::NotThere)?,
         never = outlet.shed() => match never {},
     }
-    if looks.runs_out().is_none() {
+    // An answer after its time does not count, however late this is looked at.
+    if Instant::now() >= until || looks.runs_out().is_none() {
         return Err(NetError::NotThere);
     }
     let place = places.clone().try_acquire_owned();
-    place.map_err(|_| NetError::NotThere)
+    looks
+        .kept
+        .give(Box::new(place.map_err(|_| NetError::NotThere)?));
+    Ok(())
 }
 
 /// Until the way of a flow is open at the manager, which `open` does. `None` if
@@ -569,7 +604,7 @@ async fn go(
 ) -> NetResult<()> {
     let program = looks.program;
     // Whose it is comes before all else.
-    let _place = let_in(looks, outlet, places).await?;
+    let_in(looks, outlet, places).await?;
     let line = way.line()?;
     let ask = Ask::Udp {
         id: way.id.clone(),
@@ -614,15 +649,37 @@ async fn waits(outlet: &mut Outlet, shed: bool) {
     }
 }
 
+/// Until a datagram waits in one of the queues: whether it is the one of the
+/// program. Where both have one, it is the one of the program if `up`.
+async fn either(
+    from_program: &mut Outlet,
+    from_manager: &mut Outlet,
+    shed: bool,
+    up: bool,
+) -> bool {
+    match up {
+        true => tokio::select! {
+            biased;
+            () = waits(from_program, shed) => true,
+            () = waits(from_manager, shed) => false,
+        },
+        false => tokio::select! {
+            biased;
+            () = waits(from_manager, shed) => false,
+            () = waits(from_program, shed) => true,
+        },
+    }
+}
+
 /// Carries what the program sends to the manager and what comes back to the
 /// program, until the program has been `quiet`, or `broken` ends, or the socket is
 /// no longer the one that was let in.
 ///
 /// First comes the end of the process, then the end of the answer, and only then
-/// a datagram: one that is ready together with one of those does not go. A
-/// datagram is taken from its queue only while the answer is young enough, and
-/// that is looked at again right before it is sent: otherwise it stays, has
-/// Windows asked, and waits for the answer.
+/// a datagram, of the two directions in turn: one that is ready together with one
+/// of those does not go. A datagram is taken from its queue only while the answer
+/// is young enough, and that is looked at again right before it is sent:
+/// otherwise it stays, has Windows asked, and waits for the answer.
 async fn carry(
     looks: &mut Looks,
     from_program: &mut Outlet,
@@ -634,6 +691,8 @@ async fn carry(
 ) -> NetResult<()> {
     let mut broken = pin!(broken);
     let mut last = Instant::now();
+    // Which direction is looked at first.
+    let mut up = true;
     loop {
         // The flow ends both ways, and with it the one at the manager. Without a
         // rest: whatever sends from that address next is a new flow, and Windows is
@@ -642,34 +701,36 @@ async fn carry(
             return Ok(());
         }
         let runs_out = looks.runs_out();
-        let shed = runs_out.is_none() && looks.asked;
+        let asked = looks.asked.filter(|_| runs_out.is_none());
+        let shed = asked.is_some();
         tokio::select! {
             biased;
             () = looks.changed() => {}
             // From then on nothing is taken.
             () = sleep_until(runs_out.unwrap_or(last)), if runs_out.is_some() => {}
+            // No answer for so long: asked again.
+            () = sleep_until(asked.unwrap_or(last) + GOOD), if shed => looks.ask_again(),
             () = sleep_until(last + quiet) => return Ok(()),
             () = &mut broken => return Err(NetError::NotThere),
-            () = waits(from_program, shed) => {
+            program = either(from_program, from_manager, shed, up) => {
                 // The flow may have been woken late.
                 if looks.runs_out().is_none() {
                     looks.ask();
-                } else if let Some((came, datagram)) = from_program.taken() {
-                    last = Instant::now();
+                } else if program {
+                    if let Some((came, datagram)) = from_program.taken() {
+                        last = Instant::now();
+                        up = false;
+                        if looks.passes(&came) {
+                            to_manager(&datagram);
+                            looks.kept.carried();
+                        }
+                    }
+                } else if let Some((came, datagram)) = from_manager.taken() {
+                    up = true;
                     if looks.passes(&came) {
-                        to_manager(&datagram);
+                        to_program(&datagram);
                         looks.kept.carried();
                     }
-                }
-            }
-            () = waits(from_manager, shed) => {
-                if looks.runs_out().is_none() {
-                    looks.ask();
-                } else if let Some((came, datagram)) = from_manager.taken()
-                    && looks.passes(&came)
-                {
-                    to_program(&datagram);
-                    looks.kept.carried();
                 }
             }
         }
@@ -689,7 +750,7 @@ mod tests {
     use super::*;
     use crate::{
         counted,
-        owner::{Ours, Stamp, Want},
+        owner::{Ours, Place, Want},
     };
 
     #[tokio::test]
@@ -765,6 +826,10 @@ mod tests {
         wants: Arc<Mutex<Vec<(SocketAddr, Want)>>>,
         /// Whether each is said to be the user's as soon as it comes.
         at_once: AtomicBool,
+        /// The places it was given, each until the flow has ended.
+        places: Arc<Mutex<Vec<(SocketAddr, Place)>>>,
+        /// Whether it keeps them after that: as while it takes something down.
+        keeps_places: Arc<AtomicBool>,
     }
 
     impl Keeps for MadeUp {
@@ -774,11 +839,16 @@ mod tests {
                 tell.send_replace(ours(SystemTime::UNIX_EPOCH).0);
             }
             self.flows.lock().unwrap().push((from, Arc::new(tell)));
-            let wants = self.wants.clone();
-            Kept::new(
-                answers,
-                Box::new(move |want| wants.lock().unwrap().push((from, want))),
-            )
+            let (wants, places) = (self.wants.clone(), self.places.clone());
+            let (given, keeps) = (self.places.clone(), self.keeps_places.clone());
+            let wants = move |want| {
+                wants.lock().unwrap().push((from, want));
+                if want == Want::Gone && !keeps.load(SeqCst) {
+                    places.lock().unwrap().retain(|(of, _)| *of != from);
+                }
+            };
+            let gives = move |place| given.lock().unwrap().push((from, place));
+            Kept::new(answers, Box::new(wants), Box::new(gives))
         }
     }
 
@@ -805,6 +875,7 @@ mod tests {
         let ended = Arc::<AtomicBool>::default();
         let ours = Ours {
             taken: Stamp::now(),
+            there: Instant::now(),
             opened,
             ended: ended.clone(),
         };
@@ -822,6 +893,8 @@ mod tests {
         manager: Inlet,
         to_manager: Arc<Mutex<Vec<u8>>>,
         to_program: Arc<Mutex<Vec<u8>>>,
+        /// Both, in the order they went.
+        order: Arc<Mutex<Vec<u8>>>,
         waiting: udp::Count,
         task: tokio::task::JoinHandle<NetResult<()>>,
     }
@@ -834,12 +907,20 @@ mod tests {
         let mut looks = Looks::new(&*keeper, PROGRAM);
         let to_manager = Arc::<Mutex<Vec<u8>>>::default();
         let to_program = Arc::<Mutex<Vec<u8>>>::default();
+        let order = Arc::<Mutex<Vec<u8>>>::default();
         let (up, down) = (to_manager.clone(), to_program.clone());
+        let (first, second) = (order.clone(), order.clone());
         let task = tokio::spawn(async move {
             let places = Arc::new(Semaphore::new(MAX_FLOWS));
-            let _place = let_in(&mut looks, &mut from_program, &places).await?;
-            let up = |datagram: &[u8]| up.lock().unwrap().push(datagram[0]);
-            let down = |datagram: &[u8]| down.lock().unwrap().push(datagram[0]);
+            let_in(&mut looks, &mut from_program, &places).await?;
+            let up = |datagram: &[u8]| {
+                up.lock().unwrap().push(datagram[0]);
+                first.lock().unwrap().push(datagram[0]);
+            };
+            let down = |datagram: &[u8]| {
+                down.lock().unwrap().push(datagram[0]);
+                second.lock().unwrap().push(datagram[0]);
+            };
             let (program, manager) = (&mut from_program, &mut from_manager);
             carry(&mut looks, program, manager, up, down, QUIET, pending()).await
         });
@@ -849,6 +930,7 @@ mod tests {
             manager,
             to_manager,
             to_program,
+            order,
             waiting,
             task,
         }
@@ -1068,23 +1150,121 @@ mod tests {
         assert_eq!(places.available_permits(), MAX_FLOWS);
         // What it sent meanwhile was not held for longer than it is of use.
         assert_eq!(waiting.load(SeqCst), 0);
+        // It asked again by itself while it waited: if the thread that asks
+        // hangs, that has another one begun.
+        assert!(keeper.wanted(Want::Look) >= 3);
+        // Its time is counted from when it came. An answer after that does not
+        // count, though it is there when the flow looks.
+        let mut looks = Looks::new(&keeper, PROGRAM);
+        tokio::time::advance(LET_IN).await;
+        keeper.tell(PROGRAM, ours(LONG_AGO).0);
+        assert!(let_in(&mut looks, &mut outlet, &places).await.is_err());
+        assert_eq!(places.available_permits(), MAX_FLOWS);
         // Not the user's: refused at once.
         let mut looks = Looks::new(&keeper, PROGRAM);
         keeper.tell(PROGRAM, Answer::Lost);
         let began = Instant::now();
         assert!(let_in(&mut looks, &mut outlet, &places).await.is_err());
         assert_eq!(began.elapsed(), Duration::ZERO);
+        drop(looks);
         // Forty that Windows answers for at the same moment: sixteen go.
         let mut all: Vec<Looks> = (0..40).map(|_| Looks::new(&keeper, PROGRAM)).collect();
         keeper.tell(PROGRAM, ours(LONG_AGO).0);
-        let mut let_go = Vec::new();
+        let mut let_go = 0;
         for looks in &mut all {
-            let_go.extend(let_in(looks, &mut outlet, &places).await.ok());
+            let_go += usize::from(let_in(looks, &mut outlet, &places).await.is_ok());
         }
-        assert_eq!(let_go.len(), MAX_FLOWS);
-        // A place is free again as soon as a flow ends.
-        let_go.pop();
-        assert!(let_in(&mut all[39], &mut outlet, &places).await.is_ok());
+        assert_eq!(let_go, MAX_FLOWS);
+        assert_eq!(places.available_permits(), 0);
+        // The places are the keeper's: while it has something to take down for a
+        // flow that has ended, the place is not free.
+        keeper.keeps_places.store(true, SeqCst);
+        all.clear();
+        assert_eq!(places.available_permits(), 0);
+        let mut next = Looks::new(&keeper, PROGRAM);
+        keeper.tell(PROGRAM, ours(LONG_AGO).0);
+        assert!(let_in(&mut next, &mut outlet, &places).await.is_err());
+        // It gives them back.
+        keeper.places.lock().unwrap().clear();
+        assert_eq!(places.available_permits(), MAX_FLOWS);
+        let mut next = Looks::new(&keeper, PROGRAM);
+        keeper.tell(PROGRAM, ours(LONG_AGO).0);
+        assert!(let_in(&mut next, &mut outlet, &places).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_read_before_the_answer_was_there_is_held_against_the_socket() {
+        let later = || SystemTime::now() + Duration::from_secs(3600);
+        let flow = carrying();
+        flow.tell(ours(LONG_AGO).0);
+        assert_eq!(flow.went().await, (vec![], vec![]));
+        tokio::time::advance(GOOD).await;
+        // Windows is being asked. A datagram comes after that began, and before
+        // the look at the sockets: of a socket that is closed right after.
+        let taken = Stamp::now();
+        let ten = Duration::from_millis(10);
+        tokio::time::advance(ten).await;
+        flow.program_sends(1);
+        assert_eq!(flow.went().await.0, [0u8; 0]);
+        tokio::time::advance(ten).await;
+        // The answer is about the socket that has the port now, opened since.
+        let answer = |opened| Ours {
+            taken,
+            there: Instant::now(),
+            opened,
+            ended: Arc::default(),
+        };
+        flow.tell(Answer::Ours(Arc::new(answer(later()))));
+        assert_eq!(flow.went().await.0, [0u8; 0]);
+        // Had the socket been there before, it would have gone.
+        tokio::time::advance(GOOD).await;
+        let taken = Stamp::now();
+        tokio::time::advance(ten).await;
+        flow.program_sends(2);
+        assert_eq!(flow.went().await.0, [0u8; 0]);
+        tokio::time::advance(ten).await;
+        flow.tell(Answer::Ours(Arc::new(Ours {
+            taken,
+            ..answer(LONG_AGO)
+        })));
+        assert_eq!(flow.went().await.0, [2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_waits_for_an_answer_asks_again_by_itself() {
+        let flow = carrying();
+        flow.tell(ours(LONG_AGO).0);
+        assert_eq!(flow.went().await, (vec![], vec![]));
+        tokio::time::advance(GOOD).await;
+        flow.program_sends(1);
+        flow.went().await;
+        assert_eq!(flow.keeper.wanted(Want::Look), 1);
+        // Nothing comes, and nobody else asks.
+        for asked in 2..5 {
+            tokio::time::advance(GOOD).await;
+            flow.went().await;
+            assert_eq!(flow.keeper.wanted(Want::Look), asked);
+        }
+        // With the answer it is quiet again.
+        flow.tell(ours(LONG_AGO).0);
+        tokio::time::advance(4 * GOOD).await;
+        flow.went().await;
+        assert_eq!(flow.keeper.wanted(Want::Look), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_two_directions_take_turns() {
+        let flow = carrying();
+        flow.tell(ours(LONG_AGO).0);
+        assert_eq!(flow.went().await, (vec![], vec![]));
+        // Both have more waiting than goes at once.
+        for number in 1..=5 {
+            flow.program_sends(number);
+            flow.manager_sends(10 + number);
+        }
+        flow.went().await;
+        let order = flow.order.lock().unwrap().clone();
+        assert_eq!(order, [1, 11, 2, 12, 3, 13, 4, 14, 5, 15]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1158,9 +1338,19 @@ mod tests {
         sleep(Duration::from_millis(200)).await;
         // No more wait than can go at a time, and none is asked about twice.
         assert_eq!(keeper.kept(), MAX_FLOWS);
-        // Their time is over, and their rest: sixteen that Windows answers for
-        // all find a place.
-        sleep(LET_IN + REFUSED + Duration::from_millis(200)).await;
+        // Their time is over, counted from when each came: sixteen that Windows
+        // answers for all find a place, while the first still rest.
+        sleep(LET_IN - Duration::from_millis(400) + Duration::from_millis(200)).await;
+        // Those that were refused rest, and are not asked about again meanwhile.
+        let refused: Vec<SocketAddr> = {
+            let flows = keeper.flows.lock().unwrap();
+            flows.iter().map(|(program, _)| *program).collect()
+        };
+        for program in &programs {
+            if refused.contains(&program.local_addr().unwrap()) {
+                program.send_to(&[4; 8], to).await.unwrap();
+            }
+        }
         keeper.at_once.store(true, SeqCst);
         let mut good = Vec::new();
         for _ in 0..MAX_FLOWS {
@@ -1193,28 +1383,26 @@ mod tests {
         assert_eq!(flows.len(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_flow_that_was_refused_lets_go_at_once_and_rests_apart_from_that() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let waiting = udp::Count::default();
-        for (gone, rests) in [(Err(NetError::NotThere), true), (Ok(()), false)] {
-            let (inlet, outlet) = udp::queue(&waiting);
-            for _ in 0..4 {
-                inlet.put(Instant::now(), Bytes::from_static(&[0; 65_507]));
-            }
-            assert_eq!(waiting.load(SeqCst), 4 * 65_507);
-            let began = Instant::now();
-            let mut ended = std::pin::pin!(ended(gone, outlet));
-            let at_once = timeout(Duration::from_millis(1), &mut ended).await;
-            assert_eq!(at_once.is_err(), rests);
-            assert_eq!(waiting.load(SeqCst), 0);
-            // What the program sends on meanwhile is not held either.
-            inlet.put(Instant::now(), Bytes::from_static(&[0; 100]));
-            assert_eq!(waiting.load(SeqCst), 0);
-            if rests {
-                ended.await;
-                assert_eq!(began.elapsed(), REFUSED);
-            }
+    #[test]
+    fn a_program_that_was_refused_rests_apart_from_the_places_and_few_are_remembered() {
+        let program = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let now = Instant::now();
+        let mut resting = Resting::default();
+        assert!(!resting.rests(program(1), now));
+        resting.rest(program(1), now);
+        assert!(resting.rests(program(1), now));
+        assert!(!resting.rests(program(2), now));
+        // Until its rest is over, and no longer.
+        let nearly = now + REFUSED - Duration::from_millis(1);
+        assert!(resting.rests(program(1), nearly));
+        assert!(!resting.rests(program(1), now + REFUSED));
+        assert!(resting.0.is_empty());
+        // Where more are refused than are remembered, the oldest are forgotten.
+        for port in 0..100 {
+            resting.rest(program(port), now);
         }
+        assert_eq!(resting.0.len(), MAX_RESTING);
+        assert!(!resting.rests(program(35), now));
+        assert!(resting.rests(program(36), now) && resting.rests(program(99), now));
     }
 }

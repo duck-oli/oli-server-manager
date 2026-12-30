@@ -73,19 +73,48 @@ impl Held {
     }
 }
 
-/// When a datagram came: by the clock that only goes on, and by the one of the
-/// day, which is what Windows tells the age of a socket by.
+#[cfg(test)]
+thread_local! {
+    /// How far the clock of the day of a test is ahead.
+    pub(crate) static AHEAD: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// The time of the day, which is what Windows tells the age of a socket by, and
+/// which goes on while the PC sleeps.
+pub(crate) fn day() -> SystemTime {
+    let now = SystemTime::now();
+    #[cfg(test)]
+    let now = now + AHEAD.get();
+    now
+}
+
+/// A moment, by the clock that only goes on and by the one of the day.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Came {
+pub(crate) struct Stamp {
     pub at: Instant,
     pub day: SystemTime,
 }
 
+impl Stamp {
+    pub(crate) fn now() -> Stamp {
+        Stamp {
+            at: Instant::now(),
+            day: day(),
+        }
+    }
+
+    /// How long ago it was. A PC that slept may not have counted that by the one
+    /// clock, and the other may have been set: whichever says more is taken.
+    pub(crate) fn age(&self) -> Duration {
+        let by_day = day().duration_since(self.day).unwrap_or_default();
+        self.at.elapsed().max(by_day)
+    }
+}
+
 /// One that waits, since when. Counted until it is dropped, wherever that is.
 struct Waiting {
-    since: Instant,
-    /// When it was put in, by the clock of the day.
-    day: SystemTime,
+    came: Stamp,
     datagram: Bytes,
     /// As long as the datagram was when it came.
     bytes: usize,
@@ -118,6 +147,12 @@ pub(crate) struct Inlet(mpsc::Sender<Waiting>, Arc<Held>);
 
 impl Inlet {
     pub fn put(&self, since: Instant, datagram: Bytes) {
+        let day = day();
+        self.put_at(Stamp { at: since, day }, datagram);
+    }
+
+    /// One that came at `came`.
+    pub fn put_at(&self, came: Stamp, datagram: Bytes) {
         let bytes = datagram.len();
         if !self.1.takes(bytes) {
             return;
@@ -125,8 +160,7 @@ impl Inlet {
         let held = self.1.clone();
         // One that does not go in is dropped, and so counted no longer.
         let waiting = Waiting {
-            since,
-            day: SystemTime::now(),
+            came,
             datagram,
             bytes,
             held,
@@ -154,7 +188,7 @@ impl Outlet {
                 Some(oldest) => oldest,
                 None => self.queue.recv().await?,
             };
-            if waiting.since.elapsed() <= MAX_AGE {
+            if waiting.came.age() <= MAX_AGE {
                 return Some(std::mem::take(&mut waiting.datagram));
             }
         }
@@ -162,13 +196,10 @@ impl Outlet {
 
     /// The one that `waits` found, with when it came. `None` if it has become
     /// too old since, or there is none.
-    pub fn taken(&mut self) -> Option<(Came, Bytes)> {
+    pub fn taken(&mut self) -> Option<(Stamp, Bytes)> {
         let mut waiting = self.oldest.take()?;
-        let came = Came {
-            at: waiting.since,
-            day: waiting.day,
-        };
-        (waiting.since.elapsed() <= MAX_AGE).then(|| (came, std::mem::take(&mut waiting.datagram)))
+        let came = waiting.came;
+        (came.age() <= MAX_AGE).then(|| (came, std::mem::take(&mut waiting.datagram)))
     }
 
     /// Until one waits that is not too old. It stays there for `next`.
@@ -181,7 +212,7 @@ impl Outlet {
                     None => pending().await,
                 },
             };
-            if oldest.since.elapsed() <= MAX_AGE {
+            if oldest.came.age() <= MAX_AGE {
                 self.oldest = Some(oldest);
                 return;
             }
@@ -199,7 +230,7 @@ impl Outlet {
                     None => pending().await,
                 },
             };
-            let until = oldest.since + MAX_AGE;
+            let until = oldest.came.at + MAX_AGE;
             // Still there for `next` if this is given up meanwhile.
             self.oldest = Some(oldest);
             sleep_until(until).await;
@@ -279,7 +310,7 @@ impl Flows {
             return;
         };
         if let Some((since, whole)) = self.partial.add(part, now) {
-            gate.inlet.put(since, whole);
+            gate.inlet.put_at(since, whole);
         }
     }
 }
@@ -443,17 +474,26 @@ struct Incomplete {
     flow: u16,
     number: u16,
     since: Instant,
+    /// The same by the clock of the day.
+    day: SystemTime,
     parts: Vec<Option<Bytes>>,
     length: usize,
 }
 
 impl Partial {
     /// The whole datagram, if this was the last part of it, and since when it waits.
-    fn add(&mut self, part: Part, now: Instant) -> Option<(Instant, Bytes)> {
+    fn add(&mut self, part: Part, now: Instant) -> Option<(Stamp, Bytes)> {
+        let day = day();
         if part.count == 1 {
-            return (part.bytes.len() <= MAX_DATAGRAM).then_some((now, part.bytes));
+            let came = Stamp { at: now, day };
+            return (part.bytes.len() <= MAX_DATAGRAM).then_some((came, part.bytes));
         }
-        self.0.retain(|one| now - one.since <= MAX_AGE);
+        // By the clock of the day too: the other may not count a sleep of the PC.
+        let young = |one: &Incomplete| {
+            let by_day = day.duration_since(one.day).unwrap_or_default();
+            now - one.since <= MAX_AGE && by_day <= MAX_AGE
+        };
+        self.0.retain(young);
         let same = |one: &Incomplete| (one.flow, one.number) == (part.flow, part.number);
         let at = match self.0.iter().position(same) {
             Some(at) => at,
@@ -465,6 +505,7 @@ impl Partial {
                     flow: part.flow,
                     number: part.number,
                     since: now,
+                    day,
                     parts: vec![None; part.count.into()],
                     length: 0,
                 });
@@ -492,12 +533,30 @@ impl Partial {
             .iter()
             .flatten()
             .for_each(|part| whole.put_slice(part));
-        Some((one.since, whole.freeze()))
+        let came = Stamp {
+            at: one.since,
+            day: one.day,
+        };
+        Some((came, whole.freeze()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn what_waited_through_a_sleep_of_the_pc_is_too_old() {
+        let (inlet, mut outlet) = queue(&Count::default());
+        inlet.put(Instant::now(), Bytes::from_static(b"a"));
+        inlet.put(Instant::now(), Bytes::from_static(b"b"));
+        outlet.waits().await;
+        // The clock that only goes on did not count the sleep.
+        AHEAD.set(MAX_AGE + Duration::from_millis(1));
+        assert!(outlet.taken().is_none());
+        inlet.put(Instant::now(), Bytes::from_static(b"c"));
+        assert_eq!(outlet.next().await.unwrap(), "c");
+        AHEAD.set(Duration::ZERO);
+    }
+
     use super::*;
 
     fn parts(number: u16, datagram: &[u8], room: usize) -> Vec<Part> {

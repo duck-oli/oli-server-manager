@@ -23,7 +23,9 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR},
+    Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0,
+    },
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
         MIB_UDP6ROW_OWNER_MODULE, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_MODULE,
@@ -35,10 +37,13 @@ use windows_sys::Win32::{
     System::Threading::{
         GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-        RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
+        RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE, WaitForSingleObject,
     },
 };
 
+pub(crate) use crate::udp::Stamp;
+#[cfg(test)]
+pub(crate) use crate::udp::{AHEAD, day};
 use crate::words::{Port, Proto};
 
 /// The number of a process.
@@ -78,37 +83,22 @@ pub(crate) fn is_ours(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
 }
 
 /// How old what Windows said of the socket of a flow may be: nothing goes either
-/// way on an older answer.
+/// way on an older answer. Counted from before Windows was asked.
 pub(crate) const GOOD: Duration = Duration::from_millis(500);
-/// How often Windows is asked while a flow carries, early enough that nothing
-/// waits for the answer. One look is for all flows, and took up to 113 millionths
-/// of a second of a processor for one flow and up to 190 for sixteen in a release
-/// build here: with this it stays below 0.05 % of one core. See
-/// `how_much_a_look_costs_for_many_flows`.
+/// How often Windows is asked while a flow carries, from one beginning to the
+/// next: early enough that nothing waits for the answer. One look is for all
+/// flows, and took up to 113 millionths of a second of a processor for one flow
+/// and up to 190 for sixteen in a release build here: with this it stays below
+/// 0.05 % of one core. See `how_much_a_look_costs_for_many_flows`.
 const EVERY: Duration = Duration::from_millis(400);
-/// Two looks are this far apart at the least, however many new programs send: a
-/// flood of them does not keep the thread busy.
+/// After a look the thread rests this long at the least, however many new
+/// programs send: a flood of them does not keep it busy.
 const APART: Duration = Duration::from_millis(10);
-/// A look that has not come back after this has hung.
+/// A thread that has not come back from Windows after this has hung.
 const HUNG: Duration = Duration::from_secs(2);
 
 /// A UDP socket: the process that has it and when it was opened, as Windows counts.
 pub(crate) type Socket = (u32, u64);
-
-#[cfg(test)]
-thread_local! {
-    /// How far the clock of the day of a test is ahead.
-    pub(crate) static AHEAD: std::cell::Cell<Duration> =
-        const { std::cell::Cell::new(Duration::ZERO) };
-}
-
-/// The time of the day, which is what Windows tells the age of a socket by.
-pub(crate) fn day() -> SystemTime {
-    let now = SystemTime::now();
-    #[cfg(test)]
-    let now = now + AHEAD.get();
-    now
-}
 
 /// The time of the day that Windows counts as `time`.
 fn day_of(time: u64) -> SystemTime {
@@ -121,29 +111,6 @@ fn day_of(time: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH
         .checked_add(since)
         .unwrap_or_else(latest)
-}
-
-/// A moment, by the clock that only goes on and by the one of the day.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Stamp {
-    pub at: Instant,
-    pub day: SystemTime,
-}
-
-impl Stamp {
-    pub(crate) fn now() -> Stamp {
-        Stamp {
-            at: Instant::now(),
-            day: day(),
-        }
-    }
-
-    /// How long ago it was. A PC that slept may not have counted that by the one
-    /// clock, and the other may have been set: whichever says more is taken.
-    pub(crate) fn age(&self) -> Duration {
-        let by_day = day().duration_since(self.day).unwrap_or_default();
-        self.at.elapsed().max(by_day)
-    }
 }
 
 /// What is known of the sockets that a flow's datagrams come from.
@@ -163,20 +130,22 @@ pub(crate) enum Answer {
 pub(crate) struct Ours {
     /// Taken before Windows was asked: the answer is as old as this.
     pub taken: Stamp,
+    /// When the answer was there. What came before may be of a socket that was
+    /// there before the one the answer is about.
+    pub there: Instant,
     /// When the last of the sockets was opened.
     pub opened: SystemTime,
-    /// Set by Windows, on a thread of its own, when a process that has one ends.
+    /// Set by Windows, on a thread of its own, when a process that has one of the
+    /// sockets of this very answer ends.
     pub ended: Arc<AtomicBool>,
 }
 
 impl Answer {
-    /// What it was taken at and when the sockets were opened, if it says that they
-    /// are the user's, is young enough at this moment, and no process has ended.
-    pub(crate) fn good(&self) -> Option<(Stamp, SystemTime)> {
+    /// The answer, if it says that the sockets are the user's, is young enough at
+    /// this moment, and no process has ended.
+    pub(crate) fn good(&self) -> Option<&Ours> {
         match self {
-            Answer::Ours(ours) if !ours.ended.load(SeqCst) && ours.taken.age() < GOOD => {
-                Some((ours.taken, ours.opened))
-            }
+            Answer::Ours(ours) if !ours.ended.load(SeqCst) && ours.taken.age() < GOOD => Some(ours),
             _ => None,
         }
     }
@@ -202,18 +171,28 @@ pub(crate) enum Want {
     Gone,
 }
 
+/// The place of a flow among those that go at a time. It is free when this is
+/// dropped.
+pub(crate) type Place = Box<dyn std::any::Any + Send>;
+
 /// The answers for one flow, for as long as it is kept.
 pub(crate) struct Kept {
     pub answers: watch::Receiver<Answer>,
     wants: Box<dyn Fn(Want) + Send + Sync>,
+    gives: Box<dyn Fn(Place) + Send + Sync>,
 }
 
 impl Kept {
     pub(crate) fn new(
         answers: watch::Receiver<Answer>,
         wants: Box<dyn Fn(Want) + Send + Sync>,
+        gives: Box<dyn Fn(Place) + Send + Sync>,
     ) -> Kept {
-        Kept { answers, wants }
+        Kept {
+            answers,
+            wants,
+            gives,
+        }
     }
 
     pub(crate) fn look(&self) {
@@ -222,6 +201,13 @@ impl Kept {
 
     pub(crate) fn carried(&self) {
         (self.wants)(Want::Carried);
+    }
+
+    /// The place of the flow is the keeper's from here on: it is given back once
+    /// the flow has ended and what was held of Windows for it is taken down. So
+    /// there is never more to take down than there are places.
+    pub(crate) fn give(&self, place: Place) {
+        (self.gives)(place);
     }
 }
 
@@ -256,8 +242,12 @@ pub(crate) trait Sight: Send + Sync + 'static {
     fn opened(&self, family: u16) -> Opened;
 
     /// Holds the processes that have these sockets, if all are the user's and each
-    /// can be the one that opened its socket. `ended` is called once one ends.
-    fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Self::Held>;
+    /// can be the one that opened its socket: `None` if not. `ended` is called once
+    /// one ends. Nothing is held for sockets of this program alone.
+    fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Option<Self::Held>>;
+
+    /// Whether a process that is held has ended, as far as is known now.
+    fn over(held: &Self::Held) -> bool;
 }
 
 /// One thread that asks for all flows, from one look at the sockets of the PC. It
@@ -265,8 +255,9 @@ pub(crate) trait Sight: Send + Sync + 'static {
 /// waits for their end belong to it, and are taken down by it: never on a thread
 /// that carries.
 ///
-/// If it hangs, no flow gets a new answer, so all stand still, and one thread
-/// more, at the most, takes its place.
+/// If it hangs, with Windows or with taking something down, no flow gets a new
+/// answer, so all stand still, and one thread more, at the most, takes its place
+/// as soon as a flow asks.
 pub(crate) struct Keeper<S: Sight>(Arc<Shared<S>>);
 
 struct Shared<S: Sight> {
@@ -277,30 +268,38 @@ struct Shared<S: Sight> {
     carried: AtomicBool,
 }
 
+/// All of it is read and written under the one lock, and nothing of Windows is
+/// called while that is held, but for `Sight::over`, which does not wait.
 struct State<H> {
     flows: HashMap<u64, Entry<H>>,
     /// The number of the flow that came last.
     last: u64,
     /// Whether a flow waits for an answer.
     wanted: bool,
-    /// Those that have ended, until the thread has taken them down.
+    /// Flows that have ended and hold something of Windows, until the thread has
+    /// taken that down. Each has its place still, so they are no more than places.
     gone: Vec<Entry<H>>,
     /// Which thread is the one that asks: the others end when they see it.
     runs: Option<u64>,
     turn: u64,
-    /// How many threads there are, with those that hang.
+    /// How many threads there are, each until all it had is taken down.
     threads: usize,
-    /// Since when Windows is being asked.
+    /// Since when the thread that asks is away with Windows, asking or taking
+    /// down.
     began: Option<std::time::Instant>,
 }
 
+/// The fields are dropped in this order: the place is free only once what was
+/// held is taken down.
 struct Entry<H> {
     from: SocketAddr,
     tell: Arc<watch::Sender<Answer>>,
-    ended: Arc<AtomicBool>,
     /// What the flow is let in for. None before the first answer.
     sockets: Vec<Socket>,
     held: Option<H>,
+    /// Set when a process ends that is held for the answer the flow has.
+    ended: Arc<AtomicBool>,
+    place: Option<Place>,
     lost: bool,
 }
 
@@ -308,20 +307,57 @@ struct Entry<H> {
 enum Found<H> {
     /// The very sockets it was let in for.
     Same(SystemTime),
-    /// The first time: these, of the user's processes.
-    New(Vec<Socket>, H),
+    /// The first time: these, of the user's processes, with what is held of them
+    /// and what tells that one of them ended.
+    New(Vec<Socket>, Option<H>, Arc<AtomicBool>),
     Lost,
 }
 
 /// When the last of them was opened.
 fn opened_last(sockets: &[Socket]) -> SystemTime {
-    day_of(
-        sockets
-            .iter()
-            .map(|(_, since)| *since)
-            .max()
-            .unwrap_or(u64::MAX),
-    )
+    let last = sockets.iter().map(|(_, since)| *since).max();
+    day_of(last.unwrap_or(u64::MAX))
+}
+
+/// What tells that a process has ended, for one try to hold the processes of a
+/// flow: the mark, and what Windows calls. It ends the flow only if the answer the
+/// flow has is the one of this try: a try of a thread that hung, and that
+/// another took the place of, is nobody's answer.
+fn ended_of(tell: &Arc<watch::Sender<Answer>>) -> (Arc<AtomicBool>, Ended) {
+    let mark = Arc::<AtomicBool>::default();
+    let (ended, tell) = (mark.clone(), tell.clone());
+    let told: Ended = Arc::new(move || {
+        ended.store(true, SeqCst);
+        tell.send_if_modified(|answer| {
+            let its = matches!(answer, Answer::Ours(ours) if Arc::ptr_eq(&ours.ended, &ended));
+            if its {
+                *answer = Answer::Lost;
+            }
+            its
+        });
+    });
+    (mark, told)
+}
+
+/// How long is left of `span` after `since`. Nothing if there was no such moment.
+fn left(since: Option<std::time::Instant>, span: Duration) -> Duration {
+    since.map_or(Duration::ZERO, |since| span.saturating_sub(since.elapsed()))
+}
+
+/// A thread of the keeper counts until this is dropped. Never under the lock.
+struct Counted<'a, S: Sight>(&'a Shared<S>, u64);
+
+impl<S: Sight> Drop for Counted<'_, S> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.threads -= 1;
+        // One that broke off is not the one that asks any more: the next that
+        // wants something has another begun.
+        if std::thread::panicking() && state.runs == Some(self.1) {
+            state.runs = None;
+            state.began = None;
+        }
+    }
 }
 
 impl<S: Sight> Keeper<S> {
@@ -355,9 +391,10 @@ impl<S: Sight> Keeps for Keeper<S> {
         let entry = Entry {
             from,
             tell: Arc::new(tell),
-            ended: Arc::default(),
             sockets: Vec::new(),
             held: None,
+            ended: Arc::default(),
+            place: None,
             lost: false,
         };
         state.flows.insert(id, entry);
@@ -365,7 +402,12 @@ impl<S: Sight> Keeps for Keeper<S> {
         shared.runs(&mut state);
         drop(state);
         shared.wake.notify_all();
-        Kept::new(answers, Box::new(move |want| shared.wants(id, want)))
+        let gives = shared.clone();
+        Kept::new(
+            answers,
+            Box::new(move |want| shared.wants(id, want)),
+            Box::new(move |place| gives.gives(id, place)),
+        )
     }
 }
 
@@ -380,64 +422,108 @@ impl<S: Sight> Shared<S> {
             return;
         }
         let mut state = self.state();
+        let mut gone = None;
         match want {
             Want::Look => state.wanted = true,
             Want::Carried => self.carried.store(true, Relaxed),
-            Want::Gone => {
-                if let Some(entry) = state.flows.remove(&id) {
-                    state.gone.push(entry);
-                }
-            }
+            Want::Gone => match state.flows.remove(&id) {
+                // What holds something of Windows is taken down by the thread.
+                Some(entry) if entry.held.is_some() => state.gone.push(entry),
+                // What holds nothing is let go here and now: it does not pile up
+                // if the thread hangs.
+                entry => gone = entry,
+            },
         }
         self.runs(&mut state);
         drop(state);
+        drop(gone);
         self.wake.notify_all();
     }
 
-    /// Sees to it that a thread asks: a new one if there is none, or if the one
-    /// there is has hung and no other has taken its place yet.
+    fn gives(&self, id: u64, place: Place) {
+        let mut state = self.state();
+        let spare = match state.flows.get_mut(&id) {
+            Some(entry) => entry.place.replace(place),
+            None => Some(place),
+        };
+        drop(state);
+        drop(spare);
+    }
+
+    /// Sees to it that a thread asks if there is something to do: a new one if
+    /// there is none, or if the one there is has hung and no other has taken its
+    /// place yet.
     fn runs(self: &Arc<Self>, state: &mut State<S::Held>) {
         let hung = state.began.is_some_and(|began| began.elapsed() >= HUNG);
-        if (state.runs.is_some() && !hung) || state.threads >= 2 {
+        let idle = state.flows.is_empty() && state.gone.is_empty();
+        if idle || (state.runs.is_some() && !hung) || state.threads >= 2 {
             return;
         }
         state.turn += 1;
         let turn = state.turn;
         let shared = self.clone();
         let thread = std::thread::Builder::new().name("udp owners".to_string());
-        if thread.spawn(move || shared.run(turn)).is_ok() {
-            state.runs = Some(turn);
-            state.began = None;
-            state.threads += 1;
+        // Counted before it runs, and until it has let go of all it had: `run`
+        // comes back only then. If it breaks off, it counts no longer either, and
+        // is taken for hung by the next that asks.
+        let run = move || {
+            let _counted = Counted(&shared, turn);
+            shared.run(turn);
+        };
+        match thread.spawn(run) {
+            Ok(_) => {
+                state.threads += 1;
+                state.runs = Some(turn);
+                state.began = None;
+            }
+            // There is none to ask: the flows stand still until the next asks.
+            Err(_) => tracing::warn!("no thread to ask whose the UDP sockets are"),
         }
     }
 
-    fn run(self: Arc<Self>, turn: u64) {
-        let mut last: Option<std::time::Instant> = None;
+    /// The thread that asks is away with Windows from now on.
+    fn away(&self, state: &mut State<S::Held>) {
+        state.began = Some(std::time::Instant::now());
+    }
+
+    /// It is back, if it is still the one that asks.
+    fn back(&self, turn: u64) -> MutexGuard<'_, State<S::Held>> {
+        let mut state = self.state();
+        if state.runs == Some(turn) {
+            state.began = None;
+        }
+        state
+    }
+
+    fn run(self: &Arc<Self>, turn: u64) {
+        // When the last look began, and when it was over.
+        let mut last: Option<(std::time::Instant, std::time::Instant)> = None;
         loop {
             let mut state = self.state();
             loop {
                 if state.runs != Some(turn) {
-                    state.threads -= 1;
                     return;
                 }
                 if !state.gone.is_empty() {
                     let gone = std::mem::take(&mut state.gone);
+                    // Taking a wait back can wait for Windows: not under the lock,
+                    // and one that is stuck there is stuck as with a look.
+                    self.away(&mut state);
                     drop(state);
-                    // Taking a wait back can wait for Windows: not under the lock.
                     drop(gone);
-                    state = self.state();
+                    state = self.back(turn);
                     continue;
                 }
                 if state.flows.is_empty() {
                     state.runs = None;
-                    state.threads -= 1;
                     return;
                 }
-                let due = if state.wanted {
-                    APART
+                let rested = left(last.map(|(_, over)| over), APART);
+                let rest = if state.wanted {
+                    rested
                 } else if self.carried.load(Relaxed) {
-                    EVERY
+                    // From one beginning to the next, however long a look takes.
+                    left(last.map(|(began, _)| began), EVERY).max(rested)
                 } else {
                     // Nothing is carried and nothing waits: Windows is not asked.
                     state = self
@@ -446,7 +532,6 @@ impl<S: Sight> Shared<S> {
                         .unwrap_or_else(PoisonError::into_inner);
                     continue;
                 };
-                let rest = last.map_or(Duration::ZERO, |last| due.saturating_sub(last.elapsed()));
                 if rest.is_zero() {
                     break;
                 }
@@ -455,36 +540,26 @@ impl<S: Sight> Shared<S> {
             }
             state.wanted = false;
             self.carried.store(false, Relaxed);
-            state.began = Some(std::time::Instant::now());
-            let known = |entry: &Entry<S::Held>| (entry.from, entry.sockets.clone());
+            let began = std::time::Instant::now();
+            self.away(&mut state);
+            let known =
+                |entry: &Entry<S::Held>| (entry.from, entry.sockets.clone(), entry.tell.clone());
             let flows = state.flows.iter().filter(|(_, entry)| !entry.lost);
             let flows: Vec<_> = flows.map(|(id, entry)| (*id, known(entry))).collect();
-            let ended = |entry: &Entry<S::Held>| -> Ended {
-                let (ended, tell) = (entry.ended.clone(), entry.tell.clone());
-                Arc::new(move || {
-                    ended.store(true, SeqCst);
-                    tell.send_replace(Answer::Lost);
-                })
-            };
-            let new = state
-                .flows
-                .iter()
-                .filter(|(_, entry)| entry.sockets.is_empty());
-            let new: HashMap<u64, Ended> = new.map(|(id, entry)| (*id, ended(entry))).collect();
             drop(state);
 
             let taken = Stamp::now();
-            let found = self.look(flows, new);
+            let found = self.look(flows);
 
             let mut state = self.state();
             if state.runs != Some(turn) {
                 // It hung, and another has its place: what it found is too old.
-                state.threads -= 1;
+                // What it holds is taken down before it counts no longer.
                 drop(state);
                 drop(found);
                 return;
             }
-            state.began = None;
+            let there = Instant::now();
             let mut spare = Vec::new();
             for (id, found) in found {
                 let Some(entry) = state.flows.get_mut(&id) else {
@@ -493,17 +568,28 @@ impl<S: Sight> Shared<S> {
                 };
                 let opened = match found {
                     Found::Same(opened) => Some(opened),
-                    Found::New(sockets, held) => {
+                    Found::New(sockets, held, ended) => {
                         let opened = opened_last(&sockets);
                         entry.sockets = sockets;
-                        entry.held = Some(held);
+                        // Nothing is taken down under the lock.
+                        spare.push(Found::New(
+                            Vec::new(),
+                            entry.held.take(),
+                            entry.ended.clone(),
+                        ));
+                        entry.held = held;
+                        entry.ended = ended;
                         Some(opened)
                     }
                     Found::Lost => None,
                 };
-                let answer = match opened.filter(|_| !entry.ended.load(SeqCst)) {
+                // Windows tells the end of a process by itself. Should that come
+                // late, it is seen here, with each look.
+                let over = entry.ended.load(SeqCst) || entry.held.as_ref().is_some_and(S::over);
+                let answer = match opened.filter(|_| !over) {
                     Some(opened) => Answer::Ours(Arc::new(Ours {
                         taken,
+                        there,
                         opened,
                         ended: entry.ended.clone(),
                     })),
@@ -516,32 +602,38 @@ impl<S: Sight> Shared<S> {
             }
             drop(state);
             drop(spare);
-            last = Some(std::time::Instant::now());
+            drop(self.back(turn));
+            last = Some((began, std::time::Instant::now()));
         }
     }
 
     /// One look at the sockets of the PC, for all flows.
+    #[allow(clippy::type_complexity)]
     fn look(
         &self,
-        flows: Vec<(u64, (SocketAddr, Vec<Socket>))>,
-        mut new: HashMap<u64, Ended>,
+        flows: Vec<(u64, (SocketAddr, Vec<Socket>, Arc<watch::Sender<Answer>>))>,
     ) -> Vec<(u64, Found<S::Held>)> {
         let mut seen = Seen::new(&self.sight);
         let mut found = Vec::new();
         let mut held = Vec::new();
-        for (id, (from, sockets)) in flows {
+        for (id, (from, sockets, tell)) in flows {
             let now = seen.senders(from).filter(|now| !now.is_empty());
-            let one = match (now, new.remove(&id)) {
-                (None, _) => Found::Lost,
-                (Some(now), None) if now == sockets => Found::Same(opened_last(&now)),
-                (Some(_), None) => Found::Lost,
-                (Some(now), Some(ended)) => match self.sight.hold(&now, ended) {
-                    Some(hold) => {
-                        held.push((id, from, now, hold));
-                        continue;
-                    }
-                    None => Found::Lost,
+            let one = match now {
+                None => Found::Lost,
+                Some(now) if !sockets.is_empty() => match now == sockets {
+                    true => Found::Same(opened_last(&now)),
+                    false => Found::Lost,
                 },
+                Some(now) => {
+                    let (mark, ended) = ended_of(&tell);
+                    match self.sight.hold(&now, ended) {
+                        Some(hold) => {
+                            held.push((id, from, now, hold, mark));
+                            continue;
+                        }
+                        None => Found::Lost,
+                    }
+                }
             };
             found.push((id, one));
         }
@@ -551,10 +643,10 @@ impl<S: Sight> Shared<S> {
         // Each process is held now, so its number is nobody else's: if the sockets
         // are still its own, it is the process that Windows meant the first time.
         let mut seen = Seen::new(&self.sight);
-        for (id, from, sockets, hold) in held {
+        for (id, from, sockets, hold, mark) in held {
             let still = seen.senders(from).is_some_and(|now| now == sockets);
             let one = match still {
-                true => Found::New(sockets, hold),
+                true => Found::New(sockets, hold, mark),
                 false => Found::Lost,
             };
             found.push((id, one));
@@ -601,22 +693,33 @@ impl Sight for Windows {
         opened(family)
     }
 
-    fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Watch> {
+    fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Option<Watch>> {
         let own = user_of(std::process::id())?;
-        let mut processes: Vec<(u32, OwnedHandle)> = Vec::new();
+        let mut known = Vec::new();
+        let mut processes = Vec::new();
         for (pid, since) in sockets {
-            if *pid == std::process::id() || processes.iter().any(|(known, _)| known == pid) {
+            if known.contains(pid) {
                 continue;
             }
-            let process = open(*pid)?;
-            if user_of_process(process.as_raw_handle())? != own {
-                return None;
-            }
+            known.push(*pid);
+            let began = if *pid == std::process::id() {
+                // SAFETY: takes no pointers. The handle of this process itself needs
+                // no closing: it is a number that means it.
+                began(unsafe { GetCurrentProcess() })?
+            } else {
+                let process = open(*pid)?;
+                if user_of_process(process.as_raw_handle())? != own {
+                    return None;
+                }
+                let began = began(process.as_raw_handle())?;
+                processes.push(process);
+                began
+            };
             // Windows goes on listing a socket under the number of the process that
             // opened it after that has ended, if another inherited the socket, and
-            // the number can be a new process' by then. One that began after the
-            // socket was opened is not the one that opened it.
-            if began(&process)? > *since {
+            // the number can be a new process' by then: this program's, too. One
+            // that began after the socket was opened is not the one that opened it.
+            if began > *since {
                 // So that it can be told from one that is simply not the user's.
                 // Not for each try: a program goes on sending.
                 static TOLD: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -630,10 +733,15 @@ impl Sight for Windows {
                 }
                 return None;
             }
-            processes.push((*pid, process));
         }
-        let processes = processes.into_iter().map(|(_, process)| process).collect();
-        Watch::of(processes, ended).ok()
+        if processes.is_empty() {
+            return Some(None);
+        }
+        Watch::of(processes, ended).ok().map(Some)
+    }
+
+    fn over(held: &Watch) -> bool {
+        held.over()
     }
 }
 
@@ -658,7 +766,7 @@ pub(crate) struct Watch {
     /// are taken back.
     ended: *mut Ended,
     /// Open as long as they are waited for.
-    _processes: Vec<OwnedHandle>,
+    processes: Vec<OwnedHandle>,
 }
 
 // SAFETY: the handles are used only to take the waits back, which any thread may
@@ -670,9 +778,9 @@ impl Watch {
         let mut watch = Watch {
             waits: Vec::new(),
             ended: Box::into_raw(Box::new(ended)),
-            _processes: processes,
+            processes,
         };
-        for process in &watch._processes {
+        for process in &watch.processes {
             let mut wait = std::ptr::null_mut();
             // SAFETY: the process is open as long as `watch` lives, which takes the
             // wait back before it closes it, and `ended` is valid until then.
@@ -692,6 +800,15 @@ impl Watch {
             watch.waits.push(wait);
         }
         Ok(watch)
+    }
+
+    /// Whether one of the processes has ended. Does not wait.
+    fn over(&self) -> bool {
+        // SAFETY: the process is open as long as this value lives.
+        let ended = |process: &OwnedHandle| unsafe {
+            WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0
+        };
+        self.processes.iter().any(ended)
     }
 }
 
@@ -724,11 +841,11 @@ fn open(pid: u32) -> Option<OwnedHandle> {
 }
 
 /// When a process began, as Windows counts time.
-fn began(process: &OwnedHandle) -> Option<u64> {
+fn began(process: HANDLE) -> Option<u64> {
     let mut times = [FILETIME::default(); 4];
     let [began, ended, kernel, user] = &mut times;
     // SAFETY: the process is open, and what is filled in outlives the call.
-    let told = unsafe { GetProcessTimes(process.as_raw_handle(), began, ended, kernel, user) };
+    let told = unsafe { GetProcessTimes(process, began, ended, kernel, user) };
     (told != 0)
         .then(|| u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime))
 }
@@ -1228,26 +1345,69 @@ mod tests {
             .is_err()
     }
 
+    /// A door that is waited at while it is shut.
+    #[derive(Default)]
+    struct Gate {
+        shut: Mutex<bool>,
+        moved: Condvar,
+    }
+
+    impl Gate {
+        fn shut(&self) {
+            *self.shut.lock().unwrap() = true;
+        }
+
+        fn open(&self) {
+            *self.shut.lock().unwrap() = false;
+            self.moved.notify_all();
+        }
+
+        fn pass(&self) {
+            let mut shut = self.shut.lock().unwrap();
+            while *shut {
+                shut = self.moved.wait(shut).unwrap();
+            }
+        }
+    }
+
     /// Sockets that are made up, all of this program. Counts how often it is
     /// looked at, and can hang.
     #[derive(Default)]
     struct MadeUp {
         sockets: Mutex<Vec<(SocketAddr, u32, u64)>>,
         looks: AtomicUsize,
-        /// The next look does not come back until `free` is set.
-        hangs: AtomicBool,
-        free: (Mutex<bool>, Condvar),
+        /// When each look began.
+        began: Mutex<Vec<std::time::Instant>>,
+        /// How long each look takes.
+        slow: Mutex<Duration>,
+        /// The look of this number does not come back while `hung` is shut.
+        hangs_at: AtomicUsize,
+        hung: Gate,
         /// The threads that took down what was held.
         taken_down: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        /// What is held cannot be taken down while this is shut.
+        down: Arc<Gate>,
         /// What the sockets are once a process was held.
         then: Mutex<Option<Vec<(SocketAddr, u32, u64)>>>,
+        /// The sockets are this program's own: nothing is held for them.
+        holds_nothing: AtomicBool,
+        /// What is to be called when a process ends, of each time one was held.
+        ended: Mutex<Vec<Ended>>,
+        /// The processes have ended, and nobody was told.
+        over: Arc<AtomicBool>,
     }
 
-    struct Held(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+    struct Held {
+        taken_down: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        down: Arc<Gate>,
+        over: Arc<AtomicBool>,
+    }
 
     impl Drop for Held {
         fn drop(&mut self) {
-            self.0.lock().unwrap().push(std::thread::current().id());
+            self.down.pass();
+            let taken_down = self.taken_down.lock();
+            taken_down.unwrap().push(std::thread::current().id());
         }
     }
 
@@ -1258,27 +1418,54 @@ mod tests {
             *made_up.sockets.lock().unwrap() = ports.map(one).collect();
             made_up
         }
+
+        /// The look that is the `nth` from now hangs.
+        fn hang_at(&self, nth: usize) {
+            self.hung.shut();
+            self.hangs_at.store(self.looks.load(SeqCst) + nth, SeqCst);
+        }
     }
 
     impl Sight for MadeUp {
         type Held = Held;
 
         fn opened(&self, _: u16) -> Opened {
-            self.looks.fetch_add(1, SeqCst);
-            if self.hangs.swap(false, SeqCst) {
-                let mut free = self.free.0.lock().unwrap();
-                while !*free {
-                    free = self.free.1.wait(free).unwrap();
-                }
+            let look = self.looks.fetch_add(1, SeqCst) + 1;
+            self.began.lock().unwrap().push(std::time::Instant::now());
+            let slow = *self.slow.lock().unwrap();
+            std::thread::sleep(slow);
+            if self.hangs_at.load(SeqCst) == look {
+                self.hung.pass();
             }
             Some(self.sockets.lock().unwrap().clone())
         }
 
-        fn hold(&self, _: &[Socket], _: Ended) -> Option<Held> {
+        fn hold(&self, _: &[Socket], ended: Ended) -> Option<Option<Held>> {
             if let Some(then) = self.then.lock().unwrap().take() {
                 *self.sockets.lock().unwrap() = then;
             }
-            Some(Held(self.taken_down.clone()))
+            if self.holds_nothing.load(SeqCst) {
+                return Some(None);
+            }
+            self.ended.lock().unwrap().push(ended);
+            Some(Some(Held {
+                taken_down: self.taken_down.clone(),
+                down: self.down.clone(),
+                over: self.over.clone(),
+            }))
+        }
+
+        fn over(held: &Held) -> bool {
+            held.over.load(SeqCst)
+        }
+    }
+
+    /// Until so many threads of the keeper are left.
+    async fn threads(keeper: &Keeper<MadeUp>, left: usize) {
+        let since = std::time::Instant::now();
+        while keeper.0.state().threads != left {
+            assert!(since.elapsed() < Duration::from_secs(3), "the threads stay");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -1335,8 +1522,12 @@ mod tests {
             Some(vec![(program(5), self.0, self.1)])
         }
 
-        fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Watch> {
+        fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Option<Watch>> {
             Windows.hold(sockets, ended)
+        }
+
+        fn over(held: &Watch) -> bool {
+            Windows::over(held)
         }
     }
 
@@ -1352,7 +1543,7 @@ mod tests {
             .unwrap();
         // It began before now, and is this user's.
         let process = open(child.id()).unwrap();
-        assert!(began(&process).unwrap() > 0);
+        assert!(began(process.as_raw_handle()).unwrap() > 0);
         assert_eq!(
             user_of_process(process.as_raw_handle()),
             user_of(std::process::id())
@@ -1378,6 +1569,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_socket_that_was_opened_before_this_program_began_is_not_its_own() {
+        // Windows lists it under the number that this program has now: another
+        // opened it, which had that number before, and somebody inherited it.
+        let keeper = Keeper::new(Program(std::process::id(), 1));
+        let mut kept = keeper.keep(program(5));
+        assert!(told(&mut kept).await.lost());
+        let keeper = Keeper::new(Program(std::process::id(), u64::MAX));
+        let mut kept = keeper.keep(program(5));
+        assert!(told(&mut kept).await.good().is_some());
+    }
+
+    #[tokio::test]
     async fn one_thread_looks_once_for_all_flows_and_is_gone_with_them() {
         let keeper = Keeper::new(MadeUp::with_ports(1..=16));
         let looks = || keeper.0.sight.looks.load(SeqCst);
@@ -1397,10 +1600,11 @@ mod tests {
             assert!(told(kept).await.good().is_some());
         }
         // One look for all, or two if it began before all had asked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let asked = looks() - before;
         assert!((1..=2).contains(&asked), "{asked}");
-        let before = looks() - 1;
         // Nothing is carried and nothing waits: Windows is not asked.
+        let before = looks() - 1;
         tokio::time::sleep(EVERY + Duration::from_millis(200)).await;
         assert_eq!(looks() - before, 1);
         // While something is carried it is asked again in time, by itself.
@@ -1451,10 +1655,11 @@ mod tests {
     #[tokio::test]
     async fn a_look_that_hangs_gives_no_answer_and_one_thread_takes_its_place() {
         let keeper = Keeper::new(MadeUp::with_ports(1..=8));
-        let hang = || keeper.0.sight.hangs.store(true, SeqCst);
-        hang();
+        let sight = &keeper.0.sight;
+        let hung = HUNG.as_millis() as u64 + 100;
+        sight.hang_at(1);
         let mut first = keeper.keep(program(1));
-        assert!(quiet(&mut first, HUNG.as_millis() as u64 + 100).await);
+        assert!(quiet(&mut first, hung).await);
         assert!(first.answers.borrow().good().is_none());
         // The next that comes has another thread begun, which answers for both.
         let mut second = keeper.keep(program(2));
@@ -1462,20 +1667,176 @@ mod tests {
         assert!(first.answers.borrow().good().is_some());
         assert_eq!(keeper.0.state().threads, 2);
         // That one hangs too: there is no third.
-        hang();
+        sight.hang_at(1);
         let mut third = keeper.keep(program(3));
-        assert!(quiet(&mut third, HUNG.as_millis() as u64 + 100).await);
+        assert!(quiet(&mut third, hung).await);
         let mut fourth = keeper.keep(program(4));
         assert!(quiet(&mut fourth, 300).await);
         assert_eq!(keeper.0.state().threads, 2);
         // What was good has run out meanwhile: all stand still.
         assert!(first.answers.borrow().good().is_none());
         // Both come back. The first is too late to say anything, and ends.
-        *keeper.0.sight.free.0.lock().unwrap() = true;
-        keeper.0.sight.free.1.notify_all();
+        sight.hung.open();
         assert!(told(&mut fourth).await.good().is_some());
         assert!(third.answers.borrow().good().is_some());
-        assert_eq!(keeper.0.state().threads, 1);
+        threads(&keeper, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_flow_that_asks_again_has_the_place_of_a_stuck_thread_taken() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=8));
+        let sight = &keeper.0.sight;
+        let hung = HUNG.as_millis() as u64 + 100;
+        let mut first = keeper.keep(program(1));
+        assert!(told(&mut first).await.good().is_some());
+        // What was held for it cannot be taken down: the thread is stuck there.
+        sight.down.shut();
+        drop(first);
+        let mut second = keeper.keep(program(2));
+        assert!(quiet(&mut second, hung).await);
+        // No new flow is needed: the one that waits asks again, and with that
+        // another thread begins.
+        second.look();
+        assert!(told(&mut second).await.good().is_some());
+        assert_eq!(keeper.0.state().threads, 2);
+        // That one hangs with Windows, with a process held: there is no third.
+        sight.hang_at(2);
+        let mut third = keeper.keep(program(3));
+        assert!(quiet(&mut third, hung).await);
+        third.look();
+        assert!(quiet(&mut third, 300).await);
+        assert_eq!(keeper.0.state().threads, 2);
+        // The first gets through and ends. Now one may take the place of the
+        // second.
+        sight.down.open();
+        threads(&keeper, 1).await;
+        third.look();
+        assert!(told(&mut third).await.good().is_some());
+        assert_eq!(keeper.0.state().threads, 2);
+        // The second comes back from Windows, too late, and what it holds cannot
+        // be taken down: it is still there, and counted.
+        sight.down.shut();
+        sight.hung.open();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(keeper.0.state().threads, 2);
+        sight.down.open();
+        threads(&keeper, 1).await;
+    }
+
+    #[tokio::test]
+    async fn what_holds_nothing_is_let_go_at_once_and_what_does_keeps_its_place() {
+        struct Place(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+        impl Drop for Place {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push(std::thread::current().id());
+            }
+        }
+        let freed = Arc::<Mutex<Vec<std::thread::ThreadId>>>::default();
+        let place = || Box::new(Place(freed.clone()));
+        let free = || freed.lock().unwrap().clone();
+        let here = std::thread::current().id();
+        let keeper = Keeper::new(MadeUp::with_ports(1..=1));
+        let sight = &keeper.0.sight;
+        // The thread does not come back. Flows that come and go meanwhile leave
+        // nothing behind for it.
+        sight.hang_at(1);
+        for _ in 0..100 {
+            let kept = keeper.keep(program(1));
+            kept.give(place());
+            drop(kept);
+        }
+        assert!(keeper.0.state().gone.is_empty() && keeper.0.state().flows.is_empty());
+        assert_eq!(free(), vec![here; 100]);
+        sight.hung.open();
+        // One that something is held for has its place until that is taken down,
+        // by the thread of the keeper.
+        let mut kept = keeper.keep(program(1));
+        assert!(told(&mut kept).await.good().is_some());
+        kept.give(place());
+        sight.down.shut();
+        drop(kept);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(free().len(), 100);
+        sight.down.open();
+        let since = std::time::Instant::now();
+        while free().len() == 100 {
+            assert!(since.elapsed() < Duration::from_secs(3));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_ne!(free()[100], here);
+        // What was held for it, and what the thread that hung may have held for
+        // a flow that left meanwhile: taken down by a thread of the keeper.
+        let taken_down = sight.taken_down.lock().unwrap().clone();
+        assert!(!taken_down.is_empty() && !taken_down.contains(&here));
+        // Sockets of this program itself: nothing is held, and nothing waits.
+        sight.holds_nothing.store(true, SeqCst);
+        let mut kept = keeper.keep(program(1));
+        assert!(told(&mut kept).await.good().is_some());
+        kept.give(place());
+        drop(kept);
+        assert_eq!(free().len(), 102);
+        assert_eq!(free()[101], here);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_process_counts_only_for_the_answer_it_was_held_for() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=1));
+        let sight = &keeper.0.sight;
+        // The first thread holds a process, and then hangs with Windows.
+        sight.hang_at(2);
+        let mut kept = keeper.keep(program(1));
+        assert!(quiet(&mut kept, HUNG.as_millis() as u64 + 100).await);
+        // Another takes its place, and holds a process for the answer it gives.
+        kept.look();
+        let Answer::Ours(ours) = told(&mut kept).await else {
+            panic!("no answer of the second thread");
+        };
+        let ended = sight.ended.lock().unwrap().clone();
+        assert_eq!(ended.len(), 2);
+        // The process that the first held ends: that is nobody's answer.
+        ended[0]();
+        assert!(quiet(&mut kept, 100).await);
+        assert!(!kept.answers.borrow().lost());
+        kept.look();
+        assert!(told(&mut kept).await.good().is_some());
+        // The one of the answer ends.
+        ended[1]();
+        assert!(told(&mut kept).await.lost());
+        assert!(ours.ended.load(SeqCst));
+        sight.hung.open();
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_process_that_was_not_told_is_seen_with_the_next_look() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=1));
+        let mut kept = keeper.keep(program(1));
+        assert!(told(&mut kept).await.good().is_some());
+        keeper.0.sight.over.store(true, SeqCst);
+        kept.look();
+        assert!(told(&mut kept).await.lost());
+    }
+
+    #[tokio::test]
+    async fn the_next_look_is_counted_from_the_beginning_of_the_last() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=1));
+        let sight = &keeper.0.sight;
+        let mut kept = keeper.keep(program(1));
+        assert!(told(&mut kept).await.good().is_some());
+        // Windows is slow.
+        *sight.slow.lock().unwrap() = Duration::from_millis(250);
+        let since = std::time::Instant::now();
+        while since.elapsed() < Duration::from_millis(3000) {
+            kept.carried();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = sight.began.lock().unwrap().clone();
+        // Without the two looks of the first answer.
+        let mut apart: Vec<Duration> = began[2..].windows(2).map(|two| two[1] - two[0]).collect();
+        assert!(apart.len() >= 4, "{apart:?}");
+        apart.sort_unstable();
+        let middle = apart[apart.len() / 2];
+        let near = Duration::from_millis(100);
+        assert!(middle + near > EVERY && middle < EVERY + near, "{apart:?}");
     }
 
     #[tokio::test]
