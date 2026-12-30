@@ -83,6 +83,35 @@ const SETTLES: Duration = Duration::from_millis(50);
 /// slept in between.
 const SLEPT: Duration = Duration::from_secs(2);
 
+/// What has come and is still to be handled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Came {
+    net: bool,
+    wake: bool,
+}
+
+/// Whether something was told since this was asked last. It is asked and noted in one
+/// step: what is told a moment later is told again by the next.
+fn is_told(of: &mut watch::Receiver<u64>) -> bool {
+    of.borrow_and_update().has_changed()
+}
+
+/// Waits until what belongs to one change is there too, and takes it. What comes later
+/// is left for the next time.
+async fn settled(
+    mut came: Came,
+    net: &mut watch::Receiver<u64>,
+    wakes: &mut watch::Receiver<u64>,
+    settles: impl Future<Output = ()>,
+) -> Came {
+    if came.net || came.wake {
+        settles.await;
+        came.net |= is_told(net);
+        came.wake |= is_told(wakes);
+    }
+    came
+}
+
 /// Whether the PC has slept between two looks at `Hands::clocks`.
 fn slept(before: (Duration, Duration), now: (Duration, Duration)) -> bool {
     let told = now.0.saturating_sub(before.0);
@@ -956,22 +985,20 @@ impl Inner {
         let mut addresses = (!tells.addresses).then(|| self.hands.addresses());
         self.look_at_the_net().await;
         loop {
-            let (mut is_another, mut woke) = tokio::select! {
-                Ok(()) = net.changed() => (true, false),
-                Ok(()) = wakes.changed() => (false, true),
-                () = sleep(NET), if !tells.of_all() => (false, false),
-                () = self.look_at_net.notified() => (false, false),
+            let mut came = tokio::select! {
+                Ok(()) = net.changed() => Came { net: true, wake: false },
+                Ok(()) = wakes.changed() => Came { net: false, wake: true },
+                () = sleep(NET), if !tells.of_all() => Came::default(),
+                () = self.look_at_net.notified() => Came::default(),
             };
             // What the pages say of it is said at once, also where nothing told that the
             // net is back.
-            is_another |= self.look_at_the_net().await;
-            if is_another || woke {
-                sleep(SETTLES).await;
-                is_another |= net.has_changed().unwrap_or(false);
-                woke |= wakes.has_changed().unwrap_or(false);
-                net.mark_unchanged();
-                wakes.mark_unchanged();
-            }
+            came.net |= self.look_at_the_net().await;
+            let settles = sleep(SETTLES);
+            let Came {
+                net: mut is_another,
+                wake: mut woke,
+            } = settled(came, &mut net, &mut wakes, settles).await;
             if !tells.wakes {
                 let now = self.hands.clocks();
                 woke |= slept(clocks, now);
@@ -3269,5 +3296,76 @@ impl Meter {
             Duration::from_secs_f64((time.as_secs_f64() * rest).min(359_999.))
         });
         Bytes { done, total, left }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_is_told_while_it_settles_is_taken_and_what_comes_later_waits() {
+        let (nets, sleeps) = (watch::Sender::new(0), watch::Sender::new(0));
+        let (mut net, mut wakes) = (nets.subscribe(), sleeps.subscribe());
+        let tell = |of: &watch::Sender<u64>| of.send_modify(|count| *count += 1);
+        let of = |net, wake| Came { net, wake };
+        for (came, during, taken) in [
+            (of(true, false), of(false, true), of(true, true)),
+            (of(false, true), of(true, false), of(true, true)),
+            (of(true, false), of(true, false), of(true, false)),
+            (of(false, true), of(false, false), of(false, true)),
+        ] {
+            let settles = async {
+                if during.net {
+                    tell(&nets);
+                }
+                if during.wake {
+                    tell(&sleeps);
+                }
+            };
+            assert_eq!(settled(came, &mut net, &mut wakes, settles).await, taken);
+            assert!(!net.has_changed().unwrap() && !wakes.has_changed().unwrap());
+            tell(&sleeps);
+            assert!(wakes.has_changed().unwrap());
+            assert!(is_told(&mut wakes) && !is_told(&mut wakes));
+        }
+        // Where nothing came there is nothing to wait for.
+        tell(&sleeps);
+        let never = std::future::pending();
+        let none = settled(Came::default(), &mut net, &mut wakes, never).await;
+        assert_eq!(none, Came::default());
+        assert!(wakes.has_changed().unwrap(), "it is handled next");
+    }
+
+    /// Whatever the moment at which it is told: it is taken, or still to be seen.
+    #[test]
+    fn nothing_that_is_told_is_lost() {
+        const ROUNDS: u64 = 200_000;
+        let told = watch::Sender::new(0);
+        let mut hears = told.subscribe();
+        let (round, done) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for now in 1..=ROUNDS {
+                    while round.load(Ordering::SeqCst) < now {
+                        std::hint::spin_loop();
+                    }
+                    told.send_replace(now);
+                    done.store(now, Ordering::SeqCst);
+                }
+            });
+            let mut lost = 0;
+            for now in 1..=ROUNDS {
+                round.store(now, Ordering::SeqCst);
+                let mut taken = false;
+                while done.load(Ordering::SeqCst) < now {
+                    taken |= is_told(&mut hears);
+                }
+                lost += u64::from(!taken && !is_told(&mut hears));
+            }
+            assert_eq!(lost, 0);
+        });
     }
 }
