@@ -1,5 +1,6 @@
 //! Which program of this PC has a port.
 
+use std::collections::HashMap;
 use std::{
     ffi::{OsString, c_void},
     io,
@@ -9,10 +10,17 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{
+            AtomicBool,
+            Ordering::{Relaxed, SeqCst},
+        },
+    },
+    time::{Duration, SystemTime},
 };
 
-use tokio::sync::Notify;
+use tokio::{sync::watch, time::Instant};
 
 use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR},
@@ -64,105 +72,616 @@ pub(crate) fn is_ours(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
         // A program that speaks both families, as Java does, is listed with the new
         // one.
         Proto::Tcp => connected(from, to, connections(AF_INET), connections(AF_INET6)),
-        Proto::Udp => return sender(from).is_some(),
+        Proto::Udp => return sent_by_user(from),
     };
     same_user(owners, user_of)
 }
 
-/// The UDP sockets that a datagram can have come from, all of them the user's.
-/// A flow is let in for these and for no others: one that is opened anew at the same
-/// address is another, and so is one of a process that came after.
+/// How old what Windows said of the socket of a flow may be: nothing goes either
+/// way on an older answer.
+pub(crate) const GOOD: Duration = Duration::from_millis(500);
+/// How often Windows is asked while a flow carries, early enough that nothing
+/// waits for the answer. One look is for all flows, and took up to 113 millionths
+/// of a second of a processor for one flow and up to 190 for sixteen in a release
+/// build here: with this it stays below 0.05 % of one core. See
+/// `how_much_a_look_costs_for_many_flows`.
+const EVERY: Duration = Duration::from_millis(400);
+/// Two looks are this far apart at the least, however many new programs send: a
+/// flood of them does not keep the thread busy.
+const APART: Duration = Duration::from_millis(10);
+/// A look that has not come back after this has hung.
+const HUNG: Duration = Duration::from_secs(2);
+
+/// A UDP socket: the process that has it and when it was opened, as Windows counts.
+pub(crate) type Socket = (u32, u64);
+
+#[cfg(test)]
+thread_local! {
+    /// How far the clock of the day of a test is ahead.
+    pub(crate) static AHEAD: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// The time of the day, which is what Windows tells the age of a socket by.
+pub(crate) fn day() -> SystemTime {
+    let now = SystemTime::now();
+    #[cfg(test)]
+    let now = now + AHEAD.get();
+    now
+}
+
+/// The time of the day that Windows counts as `time`.
+fn day_of(time: u64) -> SystemTime {
+    // In tenths of a microsecond since 1601.
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let since = time.saturating_sub(TO_1970);
+    let since = Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100);
+    // What cannot be told is the latest there is.
+    let latest = || SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) * 2);
+    SystemTime::UNIX_EPOCH
+        .checked_add(since)
+        .unwrap_or_else(latest)
+}
+
+/// A moment, by the clock that only goes on and by the one of the day.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stamp {
+    pub at: Instant,
+    pub day: SystemTime,
+}
+
+impl Stamp {
+    pub(crate) fn now() -> Stamp {
+        Stamp {
+            at: Instant::now(),
+            day: day(),
+        }
+    }
+
+    /// How long ago it was. A PC that slept may not have counted that by the one
+    /// clock, and the other may have been set: whichever says more is taken.
+    pub(crate) fn age(&self) -> Duration {
+        let by_day = day().duration_since(self.day).unwrap_or_default();
+        self.at.elapsed().max(by_day)
+    }
+}
+
+/// What is known of the sockets that a flow's datagrams come from.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Answer {
+    /// Windows has not said anything yet.
+    #[default]
+    Asked,
+    /// They are the user's.
+    Ours(Arc<Ours>),
+    /// They are gone, others, or not the user's, or a process that had one has
+    /// ended.
+    Lost,
+}
+
 #[derive(Debug)]
-pub(crate) struct Sender {
-    /// Of each: the process that has it and when it was opened, as Windows counts.
-    sockets: Vec<(u32, u64)>,
-    /// Tells when one of those processes ends.
-    watch: Watch,
+pub(crate) struct Ours {
+    /// Taken before Windows was asked: the answer is as old as this.
+    pub taken: Stamp,
+    /// When the last of the sockets was opened.
+    pub opened: SystemTime,
+    /// Set by Windows, on a thread of its own, when a process that has one ends.
+    pub ended: Arc<AtomicBool>,
 }
 
-/// The sockets that a datagram from `from` can have come from, if there is one and
-/// all of them are of processes of the user of this one. `None` also where Windows
-/// does not tell.
-pub(crate) fn sender(from: SocketAddr) -> Option<Sender> {
-    let sockets = senders(from, opened(family(from)))?;
-    let own = user_of(std::process::id())?;
-    let mut processes = Vec::new();
-    for (pid, since) in &sockets {
-        if *pid == std::process::id() || processes.iter().any(|(known, _)| known == pid) {
-            continue;
+impl Answer {
+    /// What it was taken at and when the sockets were opened, if it says that they
+    /// are the user's, is young enough at this moment, and no process has ended.
+    pub(crate) fn good(&self) -> Option<(Stamp, SystemTime)> {
+        match self {
+            Answer::Ours(ours) if !ours.ended.load(SeqCst) && ours.taken.age() < GOOD => {
+                Some((ours.taken, ours.opened))
+            }
+            _ => None,
         }
-        let process = open(*pid)?;
-        // A process that began after the socket was opened only has the number of
-        // the one that opened it.
-        let began = began(&process)?;
-        if began > *since || user_of_process(process.as_raw_handle())? != own {
-            return None;
-        }
-        processes.push((*pid, process));
     }
-    let processes = processes.into_iter().map(|(_, process)| process).collect();
-    Sender::of(sockets, processes).ok()
+
+    /// Whether the flow is over.
+    pub(crate) fn lost(&self) -> bool {
+        match self {
+            Answer::Asked => false,
+            Answer::Ours(ours) => ours.ended.load(SeqCst),
+            Answer::Lost => true,
+        }
+    }
 }
 
-impl Sender {
-    /// Of these sockets, which are of these processes.
-    pub(crate) fn of(sockets: Vec<(u32, u64)>, processes: Vec<OwnedHandle>) -> io::Result<Sender> {
-        if sockets.is_empty() {
-            return Err(io::ErrorKind::NotFound.into());
+/// What a flow wants of the keeper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Want {
+    /// To have Windows asked now: something waits for the answer.
+    Look,
+    /// To have it asked again in time: something was carried.
+    Carried,
+    /// Nothing more: the flow has ended.
+    Gone,
+}
+
+/// The answers for one flow, for as long as it is kept.
+pub(crate) struct Kept {
+    pub answers: watch::Receiver<Answer>,
+    wants: Box<dyn Fn(Want) + Send + Sync>,
+}
+
+impl Kept {
+    pub(crate) fn new(
+        answers: watch::Receiver<Answer>,
+        wants: Box<dyn Fn(Want) + Send + Sync>,
+    ) -> Kept {
+        Kept { answers, wants }
+    }
+
+    pub(crate) fn look(&self) {
+        (self.wants)(Want::Look);
+    }
+
+    pub(crate) fn carried(&self) {
+        (self.wants)(Want::Carried);
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        (self.wants)(Want::Gone);
+    }
+}
+
+/// Who asks Windows whose the sockets of the flows are. The tests have their own.
+pub(crate) trait Keeps: Send + Sync {
+    /// From here on it is told whose the sockets are that a datagram from `from`
+    /// can have come from: asked at once, and again as the flow wants it.
+    fn keep(&self, from: SocketAddr) -> Kept;
+}
+
+/// The one that asks Windows, for all flows of this program.
+pub(crate) fn keeper() -> Arc<dyn Keeps> {
+    static KEEPER: LazyLock<Arc<Keeper<Windows>>> = LazyLock::new(|| Keeper::new(Windows));
+    KEEPER.clone()
+}
+
+/// Called when a process that has a socket of a flow ends.
+type Ended = Arc<dyn Fn() + Send + Sync>;
+
+/// What is seen of the sockets of this PC. The tests have their own.
+pub(crate) trait Sight: Send + Sync + 'static {
+    /// What is held of the processes of a flow.
+    type Held: Send + 'static;
+
+    /// The UDP sockets of a family.
+    fn opened(&self, family: u16) -> Opened;
+
+    /// Holds the processes that have these sockets, if all are the user's and each
+    /// can be the one that opened its socket. `ended` is called once one ends.
+    fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Self::Held>;
+}
+
+/// One thread that asks for all flows, from one look at the sockets of the PC. It
+/// is there only while there are flows. The handles of the processes and what
+/// waits for their end belong to it, and are taken down by it: never on a thread
+/// that carries.
+///
+/// If it hangs, no flow gets a new answer, so all stand still, and one thread
+/// more, at the most, takes its place.
+pub(crate) struct Keeper<S: Sight>(Arc<Shared<S>>);
+
+struct Shared<S: Sight> {
+    sight: S,
+    state: Mutex<State<S::Held>>,
+    wake: Condvar,
+    /// Whether a flow carried something since Windows was last asked.
+    carried: AtomicBool,
+}
+
+struct State<H> {
+    flows: HashMap<u64, Entry<H>>,
+    /// The number of the flow that came last.
+    last: u64,
+    /// Whether a flow waits for an answer.
+    wanted: bool,
+    /// Those that have ended, until the thread has taken them down.
+    gone: Vec<Entry<H>>,
+    /// Which thread is the one that asks: the others end when they see it.
+    runs: Option<u64>,
+    turn: u64,
+    /// How many threads there are, with those that hang.
+    threads: usize,
+    /// Since when Windows is being asked.
+    began: Option<std::time::Instant>,
+}
+
+struct Entry<H> {
+    from: SocketAddr,
+    tell: Arc<watch::Sender<Answer>>,
+    ended: Arc<AtomicBool>,
+    /// What the flow is let in for. None before the first answer.
+    sockets: Vec<Socket>,
+    held: Option<H>,
+    lost: bool,
+}
+
+/// What a look found of one flow.
+enum Found<H> {
+    /// The very sockets it was let in for.
+    Same(SystemTime),
+    /// The first time: these, of the user's processes.
+    New(Vec<Socket>, H),
+    Lost,
+}
+
+/// When the last of them was opened.
+fn opened_last(sockets: &[Socket]) -> SystemTime {
+    day_of(
+        sockets
+            .iter()
+            .map(|(_, since)| *since)
+            .max()
+            .unwrap_or(u64::MAX),
+    )
+}
+
+impl<S: Sight> Keeper<S> {
+    pub(crate) fn new(sight: S) -> Arc<Keeper<S>> {
+        let state = State {
+            flows: HashMap::new(),
+            last: 0,
+            wanted: false,
+            gone: Vec::new(),
+            runs: None,
+            turn: 0,
+            threads: 0,
+            began: None,
+        };
+        Arc::new(Keeper(Arc::new(Shared {
+            sight,
+            state: Mutex::new(state),
+            wake: Condvar::new(),
+            carried: AtomicBool::new(false),
+        })))
+    }
+}
+
+impl<S: Sight> Keeps for Keeper<S> {
+    fn keep(&self, from: SocketAddr) -> Kept {
+        let (tell, answers) = watch::channel(Answer::Asked);
+        let shared = self.0.clone();
+        let mut state = shared.state();
+        state.last += 1;
+        let id = state.last;
+        let entry = Entry {
+            from,
+            tell: Arc::new(tell),
+            ended: Arc::default(),
+            sockets: Vec::new(),
+            held: None,
+            lost: false,
+        };
+        state.flows.insert(id, entry);
+        state.wanted = true;
+        shared.runs(&mut state);
+        drop(state);
+        shared.wake.notify_all();
+        Kept::new(answers, Box::new(move |want| shared.wants(id, want)))
+    }
+}
+
+impl<S: Sight> Shared<S> {
+    fn state(&self) -> MutexGuard<'_, State<S::Held>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wants(self: &Arc<Self>, id: u64, want: Want) {
+        // Told for each datagram: only the first since the last look is passed on.
+        if want == Want::Carried && self.carried.load(Relaxed) {
+            return;
         }
-        let watch = Watch::of(processes)?;
-        Ok(Sender { sockets, watch })
+        let mut state = self.state();
+        match want {
+            Want::Look => state.wanted = true,
+            Want::Carried => self.carried.store(true, Relaxed),
+            Want::Gone => {
+                if let Some(entry) = state.flows.remove(&id) {
+                    state.gone.push(entry);
+                }
+            }
+        }
+        self.runs(&mut state);
+        drop(state);
+        self.wake.notify_all();
     }
 
-    /// Whether what can have sent from `from` is still these very sockets and no
-    /// other. Their processes need no second look: each is held, so its number is
-    /// nobody else's, and a process does not change whose it is.
-    pub(crate) fn still(&self, from: SocketAddr) -> bool {
-        senders(from, opened(family(from))).is_some_and(|now| now == self.sockets)
+    /// Sees to it that a thread asks: a new one if there is none, or if the one
+    /// there is has hung and no other has taken its place yet.
+    fn runs(self: &Arc<Self>, state: &mut State<S::Held>) {
+        let hung = state.began.is_some_and(|began| began.elapsed() >= HUNG);
+        if (state.runs.is_some() && !hung) || state.threads >= 2 {
+            return;
+        }
+        state.turn += 1;
+        let turn = state.turn;
+        let shared = self.clone();
+        let thread = std::thread::Builder::new().name("udp owners".to_string());
+        if thread.spawn(move || shared.run(turn)).is_ok() {
+            state.runs = Some(turn);
+            state.began = None;
+            state.threads += 1;
+        }
     }
 
-    /// Ends once one of the processes has ended. Never for sockets of this process
-    /// alone.
-    pub(crate) async fn ended(&self) {
-        self.watch.ended().await;
+    fn run(self: Arc<Self>, turn: u64) {
+        let mut last: Option<std::time::Instant> = None;
+        loop {
+            let mut state = self.state();
+            loop {
+                if state.runs != Some(turn) {
+                    state.threads -= 1;
+                    return;
+                }
+                if !state.gone.is_empty() {
+                    let gone = std::mem::take(&mut state.gone);
+                    drop(state);
+                    // Taking a wait back can wait for Windows: not under the lock.
+                    drop(gone);
+                    state = self.state();
+                    continue;
+                }
+                if state.flows.is_empty() {
+                    state.runs = None;
+                    state.threads -= 1;
+                    return;
+                }
+                let due = if state.wanted {
+                    APART
+                } else if self.carried.load(Relaxed) {
+                    EVERY
+                } else {
+                    // Nothing is carried and nothing waits: Windows is not asked.
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
+                let rest = last.map_or(Duration::ZERO, |last| due.saturating_sub(last.elapsed()));
+                if rest.is_zero() {
+                    break;
+                }
+                let waited = self.wake.wait_timeout(state, rest);
+                state = waited.unwrap_or_else(PoisonError::into_inner).0;
+            }
+            state.wanted = false;
+            self.carried.store(false, Relaxed);
+            state.began = Some(std::time::Instant::now());
+            let known = |entry: &Entry<S::Held>| (entry.from, entry.sockets.clone());
+            let flows = state.flows.iter().filter(|(_, entry)| !entry.lost);
+            let flows: Vec<_> = flows.map(|(id, entry)| (*id, known(entry))).collect();
+            let ended = |entry: &Entry<S::Held>| -> Ended {
+                let (ended, tell) = (entry.ended.clone(), entry.tell.clone());
+                Arc::new(move || {
+                    ended.store(true, SeqCst);
+                    tell.send_replace(Answer::Lost);
+                })
+            };
+            let new = state
+                .flows
+                .iter()
+                .filter(|(_, entry)| entry.sockets.is_empty());
+            let new: HashMap<u64, Ended> = new.map(|(id, entry)| (*id, ended(entry))).collect();
+            drop(state);
+
+            let taken = Stamp::now();
+            let found = self.look(flows, new);
+
+            let mut state = self.state();
+            if state.runs != Some(turn) {
+                // It hung, and another has its place: what it found is too old.
+                state.threads -= 1;
+                drop(state);
+                drop(found);
+                return;
+            }
+            state.began = None;
+            let mut spare = Vec::new();
+            for (id, found) in found {
+                let Some(entry) = state.flows.get_mut(&id) else {
+                    spare.push(found);
+                    continue;
+                };
+                let opened = match found {
+                    Found::Same(opened) => Some(opened),
+                    Found::New(sockets, held) => {
+                        let opened = opened_last(&sockets);
+                        entry.sockets = sockets;
+                        entry.held = Some(held);
+                        Some(opened)
+                    }
+                    Found::Lost => None,
+                };
+                let answer = match opened.filter(|_| !entry.ended.load(SeqCst)) {
+                    Some(opened) => Answer::Ours(Arc::new(Ours {
+                        taken,
+                        opened,
+                        ended: entry.ended.clone(),
+                    })),
+                    None => {
+                        entry.lost = true;
+                        Answer::Lost
+                    }
+                };
+                entry.tell.send_replace(answer);
+            }
+            drop(state);
+            drop(spare);
+            last = Some(std::time::Instant::now());
+        }
     }
+
+    /// One look at the sockets of the PC, for all flows.
+    fn look(
+        &self,
+        flows: Vec<(u64, (SocketAddr, Vec<Socket>))>,
+        mut new: HashMap<u64, Ended>,
+    ) -> Vec<(u64, Found<S::Held>)> {
+        let mut seen = Seen::new(&self.sight);
+        let mut found = Vec::new();
+        let mut held = Vec::new();
+        for (id, (from, sockets)) in flows {
+            let now = seen.senders(from).filter(|now| !now.is_empty());
+            let one = match (now, new.remove(&id)) {
+                (None, _) => Found::Lost,
+                (Some(now), None) if now == sockets => Found::Same(opened_last(&now)),
+                (Some(_), None) => Found::Lost,
+                (Some(now), Some(ended)) => match self.sight.hold(&now, ended) {
+                    Some(hold) => {
+                        held.push((id, from, now, hold));
+                        continue;
+                    }
+                    None => Found::Lost,
+                },
+            };
+            found.push((id, one));
+        }
+        if held.is_empty() {
+            return found;
+        }
+        // Each process is held now, so its number is nobody else's: if the sockets
+        // are still its own, it is the process that Windows meant the first time.
+        let mut seen = Seen::new(&self.sight);
+        for (id, from, sockets, hold) in held {
+            let still = seen.senders(from).is_some_and(|now| now == sockets);
+            let one = match still {
+                true => Found::New(sockets, hold),
+                false => Found::Lost,
+            };
+            found.push((id, one));
+        }
+        found
+    }
+}
+
+/// The sockets of the PC as they are at one moment: each family is asked for once,
+/// and only if a flow needs it.
+struct Seen<'a, S: Sight> {
+    sight: &'a S,
+    old: Option<Opened>,
+    new: Option<Opened>,
+}
+
+impl<'a, S: Sight> Seen<'a, S> {
+    fn new(sight: &'a S) -> Seen<'a, S> {
+        Seen {
+            sight,
+            old: None,
+            new: None,
+        }
+    }
+
+    fn senders(&mut self, from: SocketAddr) -> Option<Vec<Socket>> {
+        let family = family(from);
+        let opened = match family {
+            AF_INET6 => &mut self.new,
+            _ => &mut self.old,
+        };
+        let opened = opened.get_or_insert_with(|| self.sight.opened(family));
+        senders(from, opened.as_deref())
+    }
+}
+
+/// What Windows tells.
+pub(crate) struct Windows;
+
+impl Sight for Windows {
+    type Held = Watch;
+
+    fn opened(&self, family: u16) -> Opened {
+        opened(family)
+    }
+
+    fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Watch> {
+        let own = user_of(std::process::id())?;
+        let mut processes: Vec<(u32, OwnedHandle)> = Vec::new();
+        for (pid, since) in sockets {
+            if *pid == std::process::id() || processes.iter().any(|(known, _)| known == pid) {
+                continue;
+            }
+            let process = open(*pid)?;
+            if user_of_process(process.as_raw_handle())? != own {
+                return None;
+            }
+            // Windows goes on listing a socket under the number of the process that
+            // opened it after that has ended, if another inherited the socket, and
+            // the number can be a new process' by then. One that began after the
+            // socket was opened is not the one that opened it.
+            if began(&process)? > *since {
+                // So that it can be told from one that is simply not the user's.
+                // Not for each try: a program goes on sending.
+                static TOLD: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+                if told.is_none_or(|told| told.elapsed() >= Duration::from_secs(60)) {
+                    *told = Some(std::time::Instant::now());
+                    tracing::warn!(
+                        "a UDP program is not let in: its process began after its socket \
+                         was opened, as it is after the clock was set back"
+                    );
+                }
+                return None;
+            }
+            processes.push((*pid, process));
+        }
+        let processes = processes.into_iter().map(|(_, process)| process).collect();
+        Watch::of(processes, ended).ok()
+    }
+}
+
+/// Whether what can have sent a datagram from `from` are sockets of the user, at
+/// this moment.
+fn sent_by_user(from: SocketAddr) -> bool {
+    let now = || senders(from, opened(family(from)).as_deref());
+    let Some(sockets) = now().filter(|sockets| !sockets.is_empty()) else {
+        return false;
+    };
+    let Some(_held) = Windows.hold(&sockets, Arc::new(|| ())) else {
+        return false;
+    };
+    now() == Some(sockets)
 }
 
 /// Tells when one of some processes ends, for as long as it is kept.
-#[derive(Debug)]
-struct Watch {
+pub(crate) struct Watch {
     /// What Windows waits with for each process.
     waits: Vec<HANDLE>,
-    /// Told by Windows, on a thread of its own. Shared with it until the waits are
-    /// taken back.
-    told: *const Notify,
+    /// Called by Windows, on a thread of its own. Shared with it until the waits
+    /// are taken back.
+    ended: *mut Ended,
     /// Open as long as they are waited for.
     _processes: Vec<OwnedHandle>,
 }
 
 // SAFETY: the handles are used only to take the waits back, which any thread may
-// do, and what `told` points to is shared between threads as it is.
+// do, and what `ended` points to may be called from any thread.
 unsafe impl Send for Watch {}
-// SAFETY: as above.
-unsafe impl Sync for Watch {}
 
 impl Watch {
-    fn of(processes: Vec<OwnedHandle>) -> io::Result<Watch> {
+    fn of(processes: Vec<OwnedHandle>, ended: Ended) -> io::Result<Watch> {
         let mut watch = Watch {
             waits: Vec::new(),
-            told: Arc::into_raw(Arc::new(Notify::new())),
+            ended: Box::into_raw(Box::new(ended)),
             _processes: processes,
         };
         for process in &watch._processes {
             let mut wait = std::ptr::null_mut();
             // SAFETY: the process is open as long as `watch` lives, which takes the
-            // wait back before it closes it, and `told` is valid until then.
+            // wait back before it closes it, and `ended` is valid until then.
             let waits = unsafe {
                 RegisterWaitForSingleObject(
                     &mut wait,
                     process.as_raw_handle(),
-                    Some(ended),
-                    watch.told.cast(),
+                    Some(ended_process),
+                    watch.ended.cast(),
                     INFINITE,
                     WT_EXECUTEONLYONCE,
                 )
@@ -174,30 +693,25 @@ impl Watch {
         }
         Ok(watch)
     }
-
-    async fn ended(&self) {
-        // SAFETY: it is valid as long as this value lives.
-        unsafe { &*self.told }.notified().await;
-    }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         for wait in &self.waits {
             // SAFETY: the wait is this value's own. With this handle Windows returns
-            // only once it calls `ended` no more.
+            // only once it calls `ended_process` no more.
             unsafe { UnregisterWaitEx(*wait, INVALID_HANDLE_VALUE) };
         }
-        // SAFETY: it was made by `Arc::into_raw`, and nobody else has it any more.
-        drop(unsafe { Arc::from_raw(self.told) });
+        // SAFETY: it was made by `Box::into_raw`, and nobody else has it any more.
+        drop(unsafe { Box::from_raw(self.ended) });
     }
 }
 
 /// Called by Windows when a process has ended.
-unsafe extern "system" fn ended(told: *mut c_void, _: bool) {
-    // SAFETY: it is the `Notify` of a `Watch`, which lives until its waits are
+unsafe extern "system" fn ended_process(ended: *mut c_void, _: bool) {
+    // SAFETY: it is the `Ended` of a `Watch`, which lives until its waits are
     // taken back.
-    unsafe { (*told.cast::<Notify>()).notify_one() };
+    unsafe { (*ended.cast::<Ended>())() };
 }
 
 /// The process `pid`, to ask whose it is and to see it end.
@@ -273,12 +787,12 @@ type Opened = Option<Vec<(SocketAddr, u32, u64)>>;
 /// The sockets that can have sent a datagram that came from `from`, among `opened`
 /// of its family: those at that address or at every one. Each with its process and
 /// when it was opened, in order. `None` if Windows does not tell.
-fn senders(from: SocketAddr, opened: Opened) -> Option<Vec<(u32, u64)>> {
+fn senders(from: SocketAddr, opened: Option<&[(SocketAddr, u32, u64)]>) -> Option<Vec<Socket>> {
     let from = plain(from);
     let there = |ip: IpAddr| ip.is_unspecified() || ip == from.ip();
-    let its = opened?.into_iter();
+    let its = opened?.iter();
     let its = its.filter(|(at, _, _)| at.port() == from.port() && there(at.ip()));
-    let mut its: Vec<(u32, u64)> = its.map(|(_, pid, since)| (pid, since)).collect();
+    let mut its: Vec<Socket> = its.map(|(_, pid, since)| (*pid, *since)).collect();
     its.sort_unstable();
     Some(its)
 }
@@ -542,6 +1056,7 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv6Addr;
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -668,8 +1183,9 @@ mod tests {
             let one = |(text, pid, since): &(&str, u32, u64)| (at(text), *pid, *since);
             Some(rows.iter().map(one).collect())
         };
-        let sent =
-            |from: &str, opened: &[(&str, u32, u64)]| senders(at(from), rows(opened)).unwrap();
+        let sent = |from: &str, opened: &[(&str, u32, u64)]| {
+            senders(at(from), rows(opened).as_deref()).unwrap()
+        };
         let old = "127.0.0.1:5";
         assert_eq!(sent(old, &[("127.0.0.1:5", 8, 1)]), [(8, 1)]);
         assert_eq!(sent(old, &[("0.0.0.0:5", 8, 1)]), [(8, 1)]);
@@ -696,62 +1212,403 @@ mod tests {
         assert_eq!(family(at("[::1]:5")), AF_INET6);
     }
 
-    #[test]
-    fn a_socket_that_is_opened_anew_is_not_the_one_that_was_let_in() {
+    /// What the keeper says next of a flow.
+    async fn told(kept: &mut Kept) -> Answer {
+        let limit = Duration::from_secs(3);
+        let changed = tokio::time::timeout(limit, kept.answers.changed()).await;
+        changed.expect("no answer").unwrap();
+        kept.answers.borrow().clone()
+    }
+
+    /// Whether nothing is said of a flow for so long.
+    async fn quiet(kept: &mut Kept, millis: u64) -> bool {
+        let limit = Duration::from_millis(millis);
+        tokio::time::timeout(limit, kept.answers.changed())
+            .await
+            .is_err()
+    }
+
+    /// Sockets that are made up, all of this program. Counts how often it is
+    /// looked at, and can hang.
+    #[derive(Default)]
+    struct MadeUp {
+        sockets: Mutex<Vec<(SocketAddr, u32, u64)>>,
+        looks: AtomicUsize,
+        /// The next look does not come back until `free` is set.
+        hangs: AtomicBool,
+        free: (Mutex<bool>, Condvar),
+        /// The threads that took down what was held.
+        taken_down: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        /// What the sockets are once a process was held.
+        then: Mutex<Option<Vec<(SocketAddr, u32, u64)>>>,
+    }
+
+    struct Held(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push(std::thread::current().id());
+        }
+    }
+
+    impl MadeUp {
+        fn with_ports(ports: std::ops::RangeInclusive<u16>) -> MadeUp {
+            let made_up = MadeUp::default();
+            let one = |port| (SocketAddr::from((Ipv4Addr::LOCALHOST, port)), 7, 1);
+            *made_up.sockets.lock().unwrap() = ports.map(one).collect();
+            made_up
+        }
+    }
+
+    impl Sight for MadeUp {
+        type Held = Held;
+
+        fn opened(&self, _: u16) -> Opened {
+            self.looks.fetch_add(1, SeqCst);
+            if self.hangs.swap(false, SeqCst) {
+                let mut free = self.free.0.lock().unwrap();
+                while !*free {
+                    free = self.free.1.wait(free).unwrap();
+                }
+            }
+            Some(self.sockets.lock().unwrap().clone())
+        }
+
+        fn hold(&self, _: &[Socket], _: Ended) -> Option<Held> {
+            if let Some(then) = self.then.lock().unwrap().take() {
+                *self.sockets.lock().unwrap() = then;
+            }
+            Some(Held(self.taken_down.clone()))
+        }
+    }
+
+    fn program(port: u16) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_is_opened_anew_is_not_the_one_that_was_let_in() {
         let bind = |at: SocketAddr| {
             let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None);
             let socket = socket.unwrap();
             socket.bind(&at.into()).unwrap();
             socket
         };
+        let keeper = Keeper::new(Windows);
         let first = bind(at("127.0.0.1:0"));
         let from = first.local_addr().unwrap().as_socket().unwrap();
-        let let_in = sender(from).unwrap();
-        assert_eq!(let_in.sockets.len(), 1);
-        assert_eq!(let_in.sockets[0].0, std::process::id());
-        assert!(let_in.still(from));
+        let mut kept = keeper.keep(from);
+        let Answer::Ours(ours) = told(&mut kept).await else {
+            panic!("the socket of this program is not let in");
+        };
+        // The answer is as old as the look, and the socket older than that.
+        assert!(ours.taken.age() < GOOD && ours.opened <= day());
+        kept.look();
+        assert!(told(&mut kept).await.good().is_some());
         // Closed, and then nobody's.
         drop(first);
-        assert!(!let_in.still(from));
-        assert!(sender(from).is_none());
+        kept.look();
+        assert!(told(&mut kept).await.lost());
         // The same program opens the port again, as another could.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let _second = bind(from);
-        assert!(!let_in.still(from));
-        let anew = sender(from).unwrap();
-        assert!(anew.still(from));
-        assert_ne!(anew.sockets, let_in.sockets);
+        let mut anew = keeper.keep(from);
+        let Answer::Ours(new) = told(&mut anew).await else {
+            panic!("the new socket is not let in");
+        };
+        assert!(new.opened > ours.opened);
+        // The flow of the old one is over for good.
+        kept.look();
+        assert!(quiet(&mut kept, 100).await && kept.answers.borrow().lost());
+        // A port that nobody has.
+        let mut nobody = keeper.keep(at("127.0.0.1:1"));
+        assert!(told(&mut nobody).await.lost());
+    }
+
+    /// One socket, of a process that there really is.
+    struct Program(u32, u64);
+
+    impl Sight for Program {
+        type Held = Watch;
+
+        fn opened(&self, _: u16) -> Opened {
+            Some(vec![(program(5), self.0, self.1)])
+        }
+
+        fn hold(&self, sockets: &[Socket], ended: Ended) -> Option<Watch> {
+            Windows.hold(sockets, ended)
+        }
     }
 
     #[tokio::test]
     async fn it_is_told_at_once_when_the_program_ends() {
         use std::os::windows::process::CommandExt;
         // Without a window, and for longer than this test.
-        let mut program = std::process::Command::new("ping")
+        let mut child = std::process::Command::new("ping")
             .args(["-n", "60", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()
             .unwrap();
-        let process = open(program.id()).unwrap();
         // It began before now, and is this user's.
+        let process = open(child.id()).unwrap();
         assert!(began(&process).unwrap() > 0);
         assert_eq!(
             user_of_process(process.as_raw_handle()),
             user_of(std::process::id())
         );
-        let let_in = Sender::of(vec![(program.id(), 1)], vec![process]).unwrap();
-        let ended =
-            |limit| tokio::time::timeout(std::time::Duration::from_millis(limit), let_in.ended());
-        assert!(ended(200).await.is_err());
-        program.kill().unwrap();
-        assert!(ended(2000).await.is_ok());
-        program.wait().unwrap();
-        // One of this program alone never ends before the program.
-        let own = Sender::of(vec![(std::process::id(), 1)], Vec::new()).unwrap();
-        let ended = tokio::time::timeout(std::time::Duration::from_millis(100), own.ended());
-        assert!(ended.await.is_err());
-        assert!(Sender::of(Vec::new(), Vec::new()).is_err());
+        // A socket that was opened before its process began was opened by
+        // another, which had the same number: it is not let in.
+        let keeper = Keeper::new(Program(child.id(), 1));
+        let mut kept = keeper.keep(program(5));
+        assert!(told(&mut kept).await.lost());
+        let keeper = Keeper::new(Program(child.id(), u64::MAX));
+        let mut kept = keeper.keep(program(5));
+        let Answer::Ours(ours) = told(&mut kept).await else {
+            panic!("a program of this user is not let in");
+        };
+        assert!(quiet(&mut kept, 200).await);
+        // Nobody asks: Windows tells it by itself.
+        child.kill().unwrap();
+        assert!(told(&mut kept).await.lost());
+        assert!(ours.ended.load(SeqCst));
+        // And what was good is good no more, for one that has not looked yet.
+        assert!(Answer::Ours(ours).good().is_none());
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_thread_looks_once_for_all_flows_and_is_gone_with_them() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=16));
+        let looks = || keeper.0.sight.looks.load(SeqCst);
+        let mut flows: Vec<Kept> = (1..=16).map(|port| keeper.keep(program(port))).collect();
+        for kept in &mut flows {
+            assert!(told(kept).await.good().is_some());
+        }
+        // Not once for each: all that had come by then were answered together,
+        // each time by a look before and one after their processes were held.
+        assert!(looks() <= 6, "{}", looks());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = looks();
+        for kept in &flows {
+            kept.look();
+        }
+        for kept in &mut flows {
+            assert!(told(kept).await.good().is_some());
+        }
+        assert_eq!(looks() - before, 1);
+        // Nothing is carried and nothing waits: Windows is not asked.
+        tokio::time::sleep(EVERY + Duration::from_millis(200)).await;
+        assert_eq!(looks() - before, 1);
+        // While something is carried it is asked again in time, by itself.
+        flows[0].carried();
+        assert!(told(&mut flows[3]).await.good().is_some());
+        let since = std::time::Instant::now();
+        while since.elapsed() < 3 * EVERY {
+            flows[0].carried();
+            assert!(flows[3].answers.borrow().good().is_some());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!((3..=5).contains(&(looks() - before - 1)), "{}", looks());
+        // With the last flow the thread goes, and what was held was taken down by
+        // it, not by the one that let go of the flow.
+        drop(flows);
+        let since = std::time::Instant::now();
+        while keeper.0.state().threads > 0 {
+            assert!(since.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let taken_down = keeper.0.sight.taken_down.lock().unwrap().clone();
+        assert_eq!(taken_down.len(), 16);
+        assert!(!taken_down.contains(&std::thread::current().id()));
+        // And it is there again for the next.
+        let mut next = keeper.keep(program(3));
+        assert!(told(&mut next).await.good().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_is_another_once_its_process_is_held_is_not_let_in() {
+        // Between the look and the opening of the process the socket was closed,
+        // and the port is that of another socket, or of another process.
+        for then in [(program(1), 7, 2), (program(1), 8, 1)] {
+            let keeper = Keeper::new(MadeUp::with_ports(1..=1));
+            *keeper.0.sight.then.lock().unwrap() = Some(vec![then]);
+            let mut kept = keeper.keep(program(1));
+            assert!(told(&mut kept).await.lost());
+            // What was held for it is taken down, by the keeper.
+            drop(kept);
+            let since = std::time::Instant::now();
+            while keeper.0.sight.taken_down.lock().unwrap().is_empty() {
+                assert!(since.elapsed() < Duration::from_secs(2));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_look_that_hangs_gives_no_answer_and_one_thread_takes_its_place() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=8));
+        let hang = || keeper.0.sight.hangs.store(true, SeqCst);
+        hang();
+        let mut first = keeper.keep(program(1));
+        assert!(quiet(&mut first, HUNG.as_millis() as u64 + 100).await);
+        assert!(first.answers.borrow().good().is_none());
+        // The next that comes has another thread begun, which answers for both.
+        let mut second = keeper.keep(program(2));
+        assert!(told(&mut second).await.good().is_some());
+        assert!(first.answers.borrow().good().is_some());
+        assert_eq!(keeper.0.state().threads, 2);
+        // That one hangs too: there is no third.
+        hang();
+        let mut third = keeper.keep(program(3));
+        assert!(quiet(&mut third, HUNG.as_millis() as u64 + 100).await);
+        let mut fourth = keeper.keep(program(4));
+        assert!(quiet(&mut fourth, 300).await);
+        assert_eq!(keeper.0.state().threads, 2);
+        // What was good has run out meanwhile: all stand still.
+        assert!(first.answers.borrow().good().is_none());
+        // Both come back. The first is too late to say anything, and ends.
+        *keeper.0.sight.free.0.lock().unwrap() = true;
+        keeper.0.sight.free.1.notify_all();
+        assert!(told(&mut fourth).await.good().is_some());
+        assert!(third.answers.borrow().good().is_some());
+        assert_eq!(keeper.0.state().threads, 1);
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_new_ports_does_not_delay_the_answers_of_a_flow_that_runs() {
+        let keeper = Keeper::new(MadeUp::with_ports(1..=1));
+        let mut flow = keeper.keep(program(1));
+        assert!(told(&mut flow).await.good().is_some());
+        let since = std::time::Instant::now();
+        let mut oldest = Duration::ZERO;
+        while since.elapsed() < Duration::from_millis(1500) {
+            flow.carried();
+            // Programs that nobody knows, each from a port of its own.
+            for port in 100..150 {
+                drop(keeper.keep(program(port)));
+            }
+            let Answer::Ours(ours) = flow.answers.borrow().clone() else {
+                panic!("the flow that runs is lost");
+            };
+            oldest = oldest.max(ours.taken.age());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(oldest < GOOD, "{oldest:?}");
+        // And the flood had Windows asked no more often than a look in `APART`.
+        let most = 1500 / APART.as_millis() as usize * 2 + 4;
+        assert!(keeper.0.sight.looks.load(SeqCst) <= most);
+    }
+
+    #[test]
+    fn a_pc_that_slept_counts_what_was_said_before_as_old() {
+        let stamp = Stamp::now();
+        assert!(stamp.age() < Duration::from_millis(100));
+        // The clock that only goes on has not counted the sleep; the one of the
+        // day has.
+        AHEAD.set(Duration::from_secs(600));
+        assert!(stamp.age() >= Duration::from_secs(600));
+        // Set back, it says nothing: the other one counts.
+        AHEAD.set(Duration::ZERO);
+        let later = Stamp {
+            at: stamp.at,
+            day: stamp.day + Duration::from_secs(600),
+        };
+        assert!(later.age() < Duration::from_millis(100));
+        // What Windows counts, as the time of the day.
+        let day = day_of(116_444_736_000_000_000 + 15_000_000);
+        assert_eq!(day, SystemTime::UNIX_EPOCH + Duration::from_millis(1500));
+        assert!(day_of(u64::MAX) > SystemTime::now());
+        assert_eq!(day_of(0), SystemTime::UNIX_EPOCH);
+    }
+
+    /// What the processors have done for this program, in cycles.
+    fn cycles() -> u64 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryProcessCycleTime(process: *mut c_void, cycles: *mut u64) -> i32;
+        }
+        let mut cycles = 0u64;
+        // SAFETY: the handle of this process needs no closing, and `cycles`
+        // outlives the call.
+        assert_ne!(
+            unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) },
+            0
+        );
+        cycles
+    }
+
+    /// What one look of the keeper costs with 1, 16 and 100 flows: how much of a
+    /// processor, which `EVERY` is set by, and how long by the clock until the
+    /// answer is there. Prints every time in microseconds, for the record of the
+    /// measurement.
+    #[tokio::test]
+    #[ignore = "measures, and says nothing of right or wrong"]
+    async fn how_much_a_look_costs_for_many_flows() {
+        const LOOKS: u32 = 2000;
+        // How many cycles a microsecond of work is: this thread works for a while.
+        let (since, before) = (std::time::Instant::now(), cycles());
+        while since.elapsed() < Duration::from_millis(300) {
+            std::hint::spin_loop();
+        }
+        let a_microsecond = (cycles() - before) as f64 / since.elapsed().as_micros() as f64;
+        // As between two looks: the thread that asks has gone to rest.
+        let rest = Duration::from_millis(12);
+        // The same without asking, to take away what the waiting alone costs.
+        let before = cycles();
+        for _ in 0..LOOKS {
+            tokio::time::sleep(rest).await;
+        }
+        let waiting = cycles() - before;
+        println!("cycles: {a_microsecond:.0} a microsecond, {waiting} for {LOOKS} waits");
+        for flows in [1, 16, 100] {
+            let keeper = Keeper::new(Windows);
+            let sockets: Vec<_> = (0..flows)
+                .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let mut kept: Vec<Kept> = sockets
+                .iter()
+                .map(|socket| keeper.keep(socket.local_addr().unwrap()))
+                .collect();
+            for kept in &mut kept {
+                while kept.answers.borrow().good().is_none() {
+                    told(kept).await;
+                }
+            }
+            let rows = opened(AF_INET).unwrap().len();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut took = Vec::new();
+            let before = cycles();
+            for _ in 0..LOOKS {
+                let since = std::time::Instant::now();
+                kept[0].answers.borrow_and_update();
+                kept[0].look();
+                assert!(told(&mut kept[0]).await.good().is_some());
+                took.push(since.elapsed().as_nanos() / 100);
+                tokio::time::sleep(rest).await;
+            }
+            let asking = cycles() - before;
+            let each = asking.saturating_sub(waiting) as f64 / f64::from(LOOKS) / a_microsecond;
+            println!(
+                "{flows} flows, {rows} UDP sockets of the old family on this PC: \
+                 {asking} cycles for {LOOKS} waits with a look each"
+            );
+            println!("{flows} flows: a look, of a processor, us: {each:.1}");
+            let tenths = |took: &u128| format!("{:.1}", *took as f64 / 10.0);
+            let all: Vec<String> = took.iter().map(tenths).collect();
+            println!("{flows} flows: a look, by the clock, us: {}", all.join(" "));
+            took.sort_unstable();
+            let at = |part: usize| tenths(&took[(took.len() * part / 100).min(took.len() - 1)]);
+            let mean = took.iter().sum::<u128>() as f64 / took.len() as f64 / 10.0;
+            println!(
+                "{flows} flows: a look, by the clock, us: mean {mean:.1}, median {}, P95 {}, \
+                 P99 {}, highest {}",
+                at(50),
+                at(95),
+                at(99),
+                at(100)
+            );
+        }
     }
 
     #[test]
@@ -795,9 +1652,9 @@ mod tests {
         assert!(is_ours(from, to, Proto::Udp), "{from}");
         assert!(is_ours(to, from, Proto::Udp));
         // The socket for both families is told by the old one, with when it was opened.
-        let java = sender(from).unwrap();
-        assert_eq!(java.sockets.len(), 1);
-        assert!(java.sockets[0].1 > 0);
+        let java = senders(from, opened(family(from)).as_deref()).unwrap();
+        assert_eq!(java.len(), 1);
+        assert!(java[0].1 > 0);
         // A socket of the new family alone with the same number changes nothing.
         let other = both(socket2::Type::DGRAM);
         other.set_only_v6(true).unwrap();
@@ -819,12 +1676,22 @@ mod tests {
     fn how_long_windows_takes_to_tell_whose_a_udp_socket_is() {
         let voice = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let from = voice.local_addr().unwrap();
-        let let_in = sender(from).unwrap();
+        let let_in = senders(from, opened(AF_INET).as_deref()).unwrap();
         let rows = opened(AF_INET).unwrap().len();
         println!("UDP sockets of the old family on this PC: {rows}");
-        let first = || assert!(sender(from).is_some());
-        let again = || assert!(let_in.still(from));
-        let looks: [(&str, &dyn Fn()); 2] = [("first", &first), ("again", &again)];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let _game = std::net::TcpStream::connect(to).unwrap();
+        let (_kept, came) = listener.accept().unwrap();
+        let first = || assert!(sent_by_user(from));
+        let again = || {
+            assert_eq!(
+                senders(from, opened(AF_INET).as_deref()),
+                Some(let_in.clone())
+            )
+        };
+        let tcp = || assert!(is_ours(came, to, Proto::Tcp));
+        let looks: [(&str, &dyn Fn()); 3] = [("first", &first), ("again", &again), ("tcp", &tcp)];
         for (name, look) in looks {
             let mut took = Vec::new();
             for _ in 0..2000 {

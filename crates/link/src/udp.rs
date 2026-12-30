@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -73,9 +73,19 @@ impl Held {
     }
 }
 
+/// When a datagram came: by the clock that only goes on, and by the one of the
+/// day, which is what Windows tells the age of a socket by.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Came {
+    pub at: Instant,
+    pub day: SystemTime,
+}
+
 /// One that waits, since when. Counted until it is dropped, wherever that is.
 struct Waiting {
     since: Instant,
+    /// When it was put in, by the clock of the day.
+    day: SystemTime,
     datagram: Bytes,
     /// As long as the datagram was when it came.
     bytes: usize,
@@ -116,6 +126,7 @@ impl Inlet {
         // One that does not go in is dropped, and so counted no longer.
         let waiting = Waiting {
             since,
+            day: SystemTime::now(),
             datagram,
             bytes,
             held,
@@ -147,6 +158,17 @@ impl Outlet {
                 return Some(std::mem::take(&mut waiting.datagram));
             }
         }
+    }
+
+    /// The one that `waits` found, with when it came. `None` if it has become
+    /// too old since, or there is none.
+    pub fn taken(&mut self) -> Option<(Came, Bytes)> {
+        let mut waiting = self.oldest.take()?;
+        let came = Came {
+            at: waiting.since,
+            day: waiting.day,
+        };
+        (waiting.since.elapsed() <= MAX_AGE).then(|| (came, std::mem::take(&mut waiting.datagram)))
     }
 
     /// Until one waits that is not too old. It stays there for `next`.
@@ -321,9 +343,16 @@ impl Flow {
         self.outlet.next().await
     }
 
-    /// Until one has come that is not too old. It stays there for `next`.
-    pub async fn waits(&mut self) {
-        self.outlet.waits().await;
+    /// What comes for it, and where what goes is sent: for one that takes from the
+    /// first while it sends.
+    pub fn ends(&mut self) -> (&mut Outlet, impl FnMut(&[u8]) + '_) {
+        let Flow {
+            all,
+            number,
+            sent,
+            outlet,
+        } = self;
+        (outlet, move |datagram| send(all, *number, sent, datagram))
     }
 
     /// From here on what comes for it is taken: its way is allowed.
@@ -333,15 +362,20 @@ impl Flow {
 
     /// Never waits: a datagram that cannot go is thrown away.
     pub fn send(&mut self, datagram: &[u8]) {
-        self.sent = self.sent.wrapping_add(1);
-        // The path can become narrower at any time, so it is asked each time.
-        let Some(room) = self.all.connection.max_datagram_size() else {
+        send(&self.all, self.number, &mut self.sent, datagram);
+    }
+}
+
+/// Sends a datagram of the flow `number`, of which `sent` went before.
+fn send(all: &Datagrams, number: u16, sent: &mut u16, datagram: &[u8]) {
+    *sent = sent.wrapping_add(1);
+    // The path can become narrower at any time, so it is asked each time.
+    let Some(room) = all.connection.max_datagram_size() else {
+        return;
+    };
+    for part in split(number, *sent, datagram, room) {
+        if all.connection.send_datagram(part).is_err() {
             return;
-        };
-        for part in split(self.number, self.sent, datagram, room) {
-            if self.all.connection.send_datagram(part).is_err() {
-                return;
-            }
         }
     }
 }
