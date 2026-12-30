@@ -704,6 +704,24 @@ fn without_a_folder_the_box_cannot_be_ticked(cx: &mut TestAppContext) {
     assert!(run.disabled(cx, BOX) && !run.shows(cx, BIN));
 }
 
+/// Nobody knows what would go, so it is said why it stays.
+#[gpui_kit::test]
+fn a_folder_that_cannot_be_read_is_not_offered_to_the_bin(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    *run.desk.unread.lock().unwrap() = true;
+    open_at(&run, cx, "server", "lab");
+    use_it(&run, cx, "menu-delete");
+    assert!(run.disabled(cx, BOX));
+    assert!(run.shows(cx, "게임 폴더를 읽을 수 없습니다"));
+    assert!(!run.shows(cx, "게임 폴더가 아직 없습니다"));
+    run.click(cx, BOX);
+    assert!(!run.shows(cx, BIN));
+    // The server alone can go.
+    run.wait(cx, 600);
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+    assert_eq!(run.asked(), ["take out lab alone"]);
+}
+
 /// The owner hides it: nothing is left to be answered, and no path of another.
 #[gpui_kit::test]
 fn the_question_goes_with_its_server(cx: &mut TestAppContext) {

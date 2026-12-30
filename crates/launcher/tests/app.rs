@@ -72,6 +72,8 @@ struct Asked {
     silent: Mutex<bool>,
     /// Something has begun that is not shown yet.
     busy: Mutex<bool>,
+    /// The folder of a game is there and cannot be read.
+    unread: Mutex<bool>,
 }
 
 impl Asked {
@@ -212,7 +214,11 @@ impl Desk for Asked {
     }
 
     async fn see_folder(&self, id: &Id) -> desk::Seen {
-        self.demo.see_folder(id).await
+        let mut seen = self.demo.see_folder(id).await;
+        if *self.unread.lock().unwrap() {
+            seen.there = desk::OnDisk::Unread;
+        }
+        seen
     }
 
     fn open_place(&self) {
@@ -362,6 +368,7 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         demo: Demo::new(variant),
         added: Mutex::default(),
         asked: Mutex::default(),
+        unread: Mutex::default(),
         searched: Mutex::default(),
         stays: Mutex::default(),
         answer,
