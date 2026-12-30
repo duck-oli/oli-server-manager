@@ -5262,6 +5262,61 @@ mod updating {
         }
     }
 
+    /// The app ended while it did what waited: what was done of it is noted, and
+    /// the rest is lost to no exchange that fails.
+    #[tokio::test]
+    async fn what_was_begun_before_a_change_of_the_pack_waits_on_if_that_fails() {
+        for is_one_done in [false, true] {
+            let world = World::new().await;
+            let (id, dir) = world.make(&first_pack()).await;
+            for name in ["mine", "yours"] {
+                write(&dir, &format!("mods/{name}.jar"), name.as_bytes());
+            }
+            let step = |name: &str| {
+                json!({
+                    "kind": "mod",
+                    "title": name,
+                    "was": {
+                        "path": format!("mods/{name}.jar"),
+                        "sha512": sha512(name.as_bytes()).hex(),
+                    },
+                    "then": null,
+                    "begun": true,
+                })
+            };
+            let steps = [step("mine"), step("yours")];
+            let next = json!({ "schema": 1, "change": "one", "steps": steps });
+            let file = world.paths.state.join("content");
+            let file = file.join(format!("{id}.next.json"));
+            std::fs::write(&file, next.to_string()).unwrap();
+            if is_one_done {
+                std::fs::remove_file(dir.join("mods/mine.jar")).unwrap();
+            }
+            let to = world.file("second.mrpack", &second_pack());
+            let update = async || {
+                let leave = Leave {
+                    may_stop: MayStop::Any,
+                    gives_up: world.ctx.contents.waiting_as(&id).1,
+                };
+                world.backups.update_pack(&id, to.clone(), &[], leave).await
+            };
+
+            let open = kept_in_place(&dir.join("mods/a.jar"));
+            assert!(update().await.is_err());
+            assert_eq!(read(&dir, "mods/a.jar"), "a one");
+            let waits = world.ctx.contents.waiting(&id);
+            assert_eq!(waits, if is_one_done { 1 } else { 2 });
+            assert!(dir.join("mods/yours.jar").exists());
+            drop(open);
+
+            // And it goes with the one that comes.
+            update().await.unwrap();
+            assert_eq!(world.ctx.contents.waiting(&id), 0);
+            assert!(!file.exists());
+            assert_eq!(read(&dir, "mods/yours.jar"), "yours");
+        }
+    }
+
     #[tokio::test]
     async fn what_went_with_a_pack_is_over_though_it_cannot_be_removed_yet() {
         let world = World::new().await;

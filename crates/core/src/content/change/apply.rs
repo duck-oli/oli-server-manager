@@ -503,7 +503,7 @@ fn is_elsewhere(server: &Server, world: Option<&str>, step: &Step) -> bool {
 
 /// How far a step is, by what is on the disk. What is as it should be was
 /// done by the app only if the step was to do when the change was begun.
-fn stand(root: &Path, step: &Step) -> Result<Standing> {
+pub(super) fn stand(root: &Path, step: &Step) -> Result<Standing> {
     use Found::{Is, Missing};
     let done = match step.begun {
         true => Standing::Done,

@@ -729,9 +729,10 @@ impl Contents {
         }
     }
 
-    /// Notes what the app did of a change that was begun and broken off, and
-    /// gives up the rest of it, as [`Self::drop_waiting`] does. For whoever
-    /// holds the contents for an exchange, with the server off and kept so.
+    /// Notes what the app did of a change that was begun and broken off. The
+    /// rest of it waits as if it had not been begun, to go with the exchange,
+    /// or to stay if that fails. For whoever holds the contents for an
+    /// exchange, with the server off and kept so.
     pub(crate) fn end_begun(&self, backups: &Backups, id: &str) -> Result<()> {
         let held = self.held(id);
         let begun = || Ok(self.read_next_anew(id, &held)?.filter(Next::is_underway));
@@ -741,7 +742,7 @@ impl Contents {
         if next.noting.is_some() {
             self.note_again(id, &held, &next);
         } else {
-            let end = |server: &Server| self.apply_to(backups, id, &held, server, true);
+            let end = |server: &Server| self.end_begun_in(backups, id, &held, server, next);
             self.store.with_server(id, end)?;
         }
         // It could not be noted: not over that.
@@ -749,6 +750,44 @@ impl Contents {
             Some(_) => Err(Error::ContentWaits(id.to_string())),
             None => Ok(()),
         }
+    }
+
+    fn end_begun_in(
+        &self,
+        backups: &Backups,
+        id: &str,
+        held: &Arc<Held>,
+        server: &Server,
+        mut next: Next,
+    ) -> Result<()> {
+        let root = resolved(&server.dir)?;
+        let (mut rest, mut is_any_done) = (Vec::new(), false);
+        for step in &next.steps {
+            // What cannot be read and was not begun is not done.
+            let standing = match apply::stand(&root, step) {
+                Err(error) if step.begun => return Err(error),
+                standing => standing.unwrap_or(Standing::Todo),
+            };
+            is_any_done |= standing == Standing::Done;
+            if standing != Standing::Done {
+                rest.push(Step {
+                    begun: false,
+                    ..step.clone()
+                });
+            }
+        }
+        if is_any_done {
+            self.apply_to(backups, id, held, server, true)?;
+            // It could not be noted, and says so where it is written down.
+            if self.read_next_anew(id, held)?.is_some() || rest.is_empty() {
+                return Ok(());
+            }
+            // The record has a change of that name now.
+            next.change = ChangeId::new();
+            next.earlier = None;
+        }
+        next.steps = rest;
+        self.write_next(id, held, Some(&next))
     }
 
     /// Notes of what waits that it goes with the exchange `mark`, for whoever
