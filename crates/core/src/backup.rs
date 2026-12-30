@@ -13,10 +13,12 @@ pub mod auto;
 pub mod full;
 pub mod keep;
 mod live;
+mod look;
 #[cfg(test)]
 mod measure;
 #[doc(hidden)]
 pub mod moment;
+mod past;
 mod pieces;
 pub mod place;
 pub(crate) mod restore;

@@ -3,6 +3,7 @@
 mod backup;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::Error;
-use mcsm_core::backup::auto::Made;
+use mcsm_core::backup::auto::{Known, Made};
 use mcsm_core::backup::keep::{Weighed, over_limit, too_old};
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::backup::place::{BadPlace, Home};
@@ -1369,6 +1370,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         number: None,
         kept,
         clean: true,
+        looked: true,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -1490,6 +1492,7 @@ fn shared_pieces(world: &World, home: &Home, seed: u64) -> Vec<String> {
         ids.push(made.unwrap().info.id);
     }
     home.keep_auto(&ids[3], true).unwrap();
+    assert_eq!(home.look_at_all().unwrap(), 0);
     ids
 }
 
@@ -1540,6 +1543,7 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
         number: Some(newest.number.unwrap() + 1),
         kept: false,
         clean: true,
+        looked: true,
         pieces: newest.pieces.clone(),
     });
     let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
@@ -1653,6 +1657,96 @@ fn how_long_two_gigabytes_take() {
     println!("swept: {:.2?}", start.elapsed());
 }
 
+/// Damages a piece that only the last backup uses, or its list.
+#[test]
+fn one_that_was_not_read_back_neither_goes_nor_lets_another_go() {
+    for what in ["piece", "no piece", "list", "nothing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        world.write("world/level.dat", &noise(1, PIECE));
+        let first = world.back_up(&home, day(0)).info.id;
+        let second = world.back_up(&home, day(1)).info.id;
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let before = piece_files(&home);
+        world.write("world/level.dat", &noise(2, PIECE));
+        let third = world.back_up(&home, day(2)).info.id;
+        let now = piece_files(&home);
+        let new = now.iter().find(|(name, _)| !before.contains_key(*name));
+        let new = new.unwrap().1.clone();
+
+        let of = |all: Vec<Weighed>| {
+            let old = too_old(&all, day(400), 14);
+            assert_eq!(old, over_limit(&all, 0, 0), "{what}");
+            old
+        };
+        let weigh = || of(home.weigh().unwrap().unwrap());
+        assert_eq!(weigh(), std::slice::from_ref(&first), "{what}");
+        // What only that one takes counts as little, however it is counted.
+        let taken = fs::read(before.values().next().unwrap()).unwrap().len() as u64;
+        let weight = home.weight(&HashSet::new(), None).unwrap().unwrap();
+        assert_eq!(weight.bytes, taken);
+        let known = home.weight_known(&mut Known::default());
+        assert_eq!(known.unwrap().unwrap(), weight);
+        let list = list_file(&home, &third);
+        let (piece, whole) = (fs::read(&new).unwrap(), fs::read(&list).unwrap());
+        match what {
+            "piece" => fs::write(&new, b"\0another").unwrap(),
+            "no piece" => fs::remove_file(&new).unwrap(),
+            "list" => fs::write(&list, &whole[..whole.len() - 1]).unwrap(),
+            _ => {}
+        }
+        if what == "nothing" {
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert_eq!(weigh(), [first, second]);
+            // The note is of this very list, and one that is lost is no harm.
+            let notes = home.dir().join("auto").join("looked.json");
+            fs::write(&notes, "{").unwrap();
+            assert!(weigh().is_empty());
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert_eq!(weigh().len(), 2);
+            forge(&list, "26.4.1", "26.4.2");
+            assert_eq!(weigh().len(), 1);
+            continue;
+        }
+        // A list that cannot be read is none that can be looked at.
+        assert_eq!(home.look_at_all().unwrap(), usize::from(what != "list"));
+        fs::write(&list, &whole).unwrap();
+        assert_eq!(weigh(), std::slice::from_ref(&first), "{what}");
+        fs::write(&new, &piece).unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        assert_eq!(weigh(), [first, second], "{what}");
+    }
+}
+
+/// What one that was not read back yet has in common with an older one stays with that.
+#[test]
+fn deleting_an_older_one_frees_nothing_that_one_not_read_back_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    let make = |seed, number| {
+        world.write("world/level.dat", &noise(seed, PIECE));
+        world.back_up(&home, day(number)).info.id
+    };
+    let first = make(1, 0);
+    make(2, 1);
+    assert_eq!(home.look_at_all().unwrap(), 0);
+    let weigh = || {
+        let weight = home.weight(&HashSet::new(), None).unwrap().unwrap();
+        let known = home.weight_known(&mut Known::default());
+        assert_eq!(known.unwrap().unwrap(), weight);
+        let [one] = &weight.may_go[..] else {
+            panic!("{weight:?}");
+        };
+        assert_eq!(one.id, first);
+        one.frees
+    };
+    assert!(weigh() > PIECE as u64);
+    make(1, 2);
+    assert_eq!(weigh(), 0);
+}
+
 /// The world as it was before a backup was put back is only in the last one
 /// from before a restore: it stays however old it is, like the newest.
 #[test]
@@ -1676,6 +1770,9 @@ fn the_last_one_from_before_a_restore_is_never_too_old() {
     let last_before = make(Cause::BeforeRestore, day(2));
     let newest = make(Cause::Manual, day(40));
 
+    // None of them is a reason that another goes before it was looked at.
+    assert!(too_old(&home.weigh_readable().unwrap(), day(41), 7).is_empty());
+    assert_eq!(home.look_at_all().unwrap(), 0);
     let old = too_old(&home.weigh_readable().unwrap(), day(41), 7);
     assert_eq!(old, [first, before]);
     let weighed = home.weigh_readable().unwrap();

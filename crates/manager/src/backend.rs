@@ -1580,6 +1580,8 @@ impl CoreBackend {
                     starting.back_up_noted().await;
                 }
                 drop(in_hand);
+                // Behind all else, and nothing waits for it.
+                starting.backups.look_again().await;
             });
             working.work().await;
         });
@@ -6927,7 +6929,11 @@ mod tests {
         let states = watch::Sender::new(RunSnapshot::STOPPED);
         backend.joined.stand_in("a", states.subscribe());
         backend.joined.follow("a");
-        let count = || automatic(&backend, "a").len();
+        let count = || {
+            // What may go for it goes behind it.
+            runtime.block_on(backend.joined.backups.all_looked_at());
+            automatic(&backend, "a").len()
+        };
         let end = |run, code, how| ends(&backend, &states, run, code, how);
 
         end(1, 0, (true, false));
@@ -6994,6 +7000,7 @@ mod tests {
             assert!(!note.exists());
             // The drive with the backups is not there.
             let dir = backend.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+            runtime.block_on(backend.joined.backups.all_looked_at());
             std::fs::rename(&dir, &away).unwrap();
             ends(&backend, &states, 2, 1, (true, false));
             assert_eq!(failed(&backend).len(), 1);

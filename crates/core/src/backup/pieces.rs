@@ -16,7 +16,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use super::look::is_bad;
 use super::moment::{Moment, reached};
+use super::past;
 use super::place::BadPlace;
 use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete};
 use crate::http::long_path;
@@ -273,12 +275,28 @@ pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(None),
         Err(error) => return Err(failed(&path, error)),
     };
+    Ok(content_of(&stored, id))
+}
+
+/// Whether the drive has the piece `id` as it is to be. Fails if that cannot be told
+/// now.
+pub(super) fn is_on_drive(dir: &Path, id: PieceId) -> Result<bool> {
+    let path = path_of(dir, id);
+    match past::read_within(&path, PIECE as u64 + 1) {
+        Ok(stored) => Ok(content_of(&stored, id).is_some()),
+        Err(error) if is_bad(&error) => Ok(false),
+        Err(error) => Err(failed(&path, error)),
+    }
+}
+
+/// What the piece `id` holds that is `stored` like this, if it is that piece.
+fn content_of(stored: &[u8], id: PieceId) -> Option<Vec<u8>> {
     let content = match stored.split_first() {
         Some((&PLAIN, content)) => Some(content.to_vec()),
         Some((&DEFLATED, packed)) => inflated(packed),
         _ => None,
     };
-    Ok(content.filter(|content| PieceId::of(content) == id))
+    content.filter(|content| PieceId::of(content) == id)
 }
 
 /// `None` if it is not deflated, or is more than a piece holds.
@@ -355,6 +373,11 @@ impl Writer {
                 new: Vec::new(),
             }),
         })
+    }
+
+    /// Has these written again wherever they are wanted, whatever is there of them.
+    pub(super) fn distrust(&self, bad: &HashSet<PieceId>) {
+        self.state().bytes.retain(|id, _| !bad.contains(id));
     }
 
     fn state(&self) -> MutexGuard<'_, Stored> {
@@ -458,6 +481,9 @@ pub(super) fn unwritten(path: &Path, error: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
 
     #[test]
@@ -517,6 +543,29 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
         assert!(read(dir.path(), id).unwrap() == Some(content));
+    }
+
+    #[test]
+    fn a_piece_that_the_drive_has_otherwise_is_told_from_one_that_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let pieces = Writer::new(dir.path().to_path_buf(), HashSet::new(), false).unwrap();
+        let id = pieces.put(b"one", &mut Packer::new()).unwrap();
+        let is_there = || is_on_drive(dir.path(), id);
+        let asked = past::tests::asked_in(dir.path());
+        assert!(is_there().unwrap());
+        assert_eq!(past::tests::asked_in(dir.path()), asked + 1);
+        assert!(!is_on_drive(dir.path(), PieceId::of(b"two")).unwrap());
+        let path = path_of(dir.path(), id);
+        let whole = std::fs::read(&path).unwrap();
+        for bad in [&b"\0two"[..], &whole[..whole.len() - 1], b""] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(!is_there().unwrap());
+        }
+        std::fs::write(&path, &whole).unwrap();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&path);
+        assert!(is_there().is_err());
+        drop(held);
+        assert!(is_there().unwrap());
     }
 
     #[test]

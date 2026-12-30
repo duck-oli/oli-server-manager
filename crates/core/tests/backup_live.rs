@@ -4,9 +4,11 @@
 
 mod fake;
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -199,13 +201,22 @@ impl World {
     }
 
     async fn make(&self, id: &str, cause: Cause) -> BackupInfo {
-        match self.backups.auto(id, cause).await.unwrap() {
+        let made = self.backups.auto(id, cause).await.unwrap();
+        // What goes for it goes behind it.
+        self.looked_at().await;
+        match made {
             Auto::Made(info) => info,
             Auto::Nobody => panic!("nobody was there"),
         }
     }
 
+    async fn looked_at(&self) {
+        let looked = self.backups.all_looked_at();
+        tokio::time::timeout(PATIENCE, looked).await.unwrap();
+    }
+
     async fn listing(&self, id: &str) -> Listing {
+        self.looked_at().await;
         self.backups.overview(id).await.unwrap().auto
     }
 
@@ -258,8 +269,23 @@ impl World {
         Gate { reached, open }
     }
 
+    /// What a backup holds of a file.
+    async fn held(&self, id: &str, backup: &str, path: &str) -> Vec<u8> {
+        // It has the folder for itself until then.
+        self.looked_at().await;
+        let home = Home::open(&self.plan(id).dir.unwrap(), id).unwrap();
+        let mut contents = home.auto_contents(backup).unwrap();
+        let mut entries = contents.entries().iter();
+        let at = entries.position(|entry| entry.path == path).unwrap();
+        let mut bytes = Vec::new();
+        contents.copy(at, &mut bytes).unwrap();
+        bytes
+    }
+
     /// The two halves of the world of a fake server, as they are in a backup.
-    fn halves(&self, id: &str, backup: &str) -> [String; 2] {
+    async fn halves(&self, id: &str, backup: &str) -> [String; 2] {
+        // It has the folder for itself until then.
+        self.looked_at().await;
         let home = Home::open(&self.plan(id).dir.unwrap(), id).unwrap();
         let mut contents = home.auto_contents(backup).unwrap();
         ["world/level.dat", "world/region.mca"].map(|path| {
@@ -273,8 +299,8 @@ impl World {
         })
     }
 
-    fn assert_whole(&self, id: &str, backup: &str) {
-        let [level, region] = self.halves(id, backup);
+    async fn assert_whole(&self, id: &str, backup: &str) {
+        let [level, region] = self.halves(id, backup).await;
         assert_eq!(level, region, "it was written to meanwhile");
     }
 
@@ -384,7 +410,7 @@ async fn a_running_server_is_paused_flushed_copied_and_let_go() {
     };
     assert_eq!(made.cause, EVERY);
     assert_eq!(told(&dir, 3).await, IN_ORDER);
-    world.assert_whole("a", &made.id);
+    world.assert_whole("a", &made.id).await;
     world.assert_no_mark();
     assert!(!world.backups.busy("a"));
     assert!(matches!(world.jobs()[0].state, JobState::Done));
@@ -447,7 +473,7 @@ async fn an_answer_with_the_prefix_of_today_is_understood() {
     world.run("a").await;
     let made = world.make("a", EVERY).await;
     assert_eq!(told(&dir, 3).await, IN_ORDER);
-    world.assert_whole("a", &made.id);
+    world.assert_whole("a", &made.id).await;
     world.assert_no_mark();
     world.backups.manual("a", "").await.unwrap();
 
@@ -456,7 +482,7 @@ async fn an_answer_with_the_prefix_of_today_is_understood() {
     world.run("b").await;
     let made = world.make("b", EVERY).await;
     let last = fs::read_to_string(dir.join("world/level.dat")).unwrap();
-    assert_eq!(world.halves("b", &made.id), [last.clone(), last]);
+    assert_eq!(world.halves("b", &made.id).await, [last.clone(), last]);
 }
 
 #[tokio::test]
@@ -594,7 +620,7 @@ async fn a_server_that_ends_meanwhile_is_backed_up_as_a_stopped_one() {
         // One, and with what the server wrote when it ended.
         assert_eq!(world.listing("a").await.backups.len(), number + 1);
         let last = fs::read_to_string(dir.join("world/level.dat")).unwrap();
-        assert_eq!(world.halves("a", &made.id), [last.clone(), last]);
+        assert_eq!(world.halves("a", &made.id).await, [last.clone(), last]);
         world.assert_no_mark();
         // The next run hears nothing of it.
         world.run("a").await;
@@ -611,7 +637,7 @@ async fn a_server_that_ends_instead_of_saving_is_backed_up_as_a_stopped_one() {
     world.run("a").await;
     let made = world.make("a", EVERY).await;
     let last = fs::read_to_string(dir.join("world/level.dat")).unwrap();
-    assert_eq!(world.halves("a", &made.id), [last.clone(), last]);
+    assert_eq!(world.halves("a", &made.id).await, [last.clone(), last]);
     assert_eq!(world.listing("a").await.backups.len(), 1);
     world.assert_no_mark();
 }
@@ -703,6 +729,78 @@ async fn an_unsettled_backup_does_not_retry_or_tidy_when_the_server_stops() {
     }));
     assert_eq!(saves(&dir), IN_ORDER[..2]);
     world.assert_no_mark();
+}
+
+/// Has the first piece of the backup that is copied next hold something else, as a
+/// drive can have it that said that all is written.
+fn damages_next(world: &World, id: &str, times: usize) -> Arc<AtomicUsize> {
+    let pieces = world.plan(id).dir.unwrap().join("auto/pieces");
+    let there: HashSet<PathBuf> = all_in(&pieces).into_iter().map(|(path, _)| path).collect();
+    let damaged = Arc::new(AtomicUsize::new(0));
+    let count = damaged.clone();
+    world.on_step(move |step| {
+        if step != Step::Copied || count.load(Ordering::SeqCst) == times {
+            return;
+        }
+        let mut now = all_in(&pieces).into_iter().map(|(path, _)| path);
+        let new = now.find(|path| !there.contains(path)).unwrap();
+        fs::write(pieces.join(new), b"\0another").unwrap();
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    damaged
+}
+
+#[tokio::test]
+async fn a_backup_that_the_drive_has_otherwise_is_told_and_made_anew() {
+    let world = World::with(|options| options.gigabyte = 1);
+    let dir = world.add_off("a");
+    world.change_plan("a", |plan| plan.limit_gb = Some(1));
+    let first = world.make("a", EVERY).await.id;
+    fs::write(dir.join("world/region"), noise(82, 300_000)).unwrap();
+    let damaged = damages_next(&world, "a", 1);
+    let made = world.backups.auto("a", EVERY).await.unwrap();
+    let Auto::Made(bad) = made else {
+        panic!("nobody was there");
+    };
+    let listing = world.listing("a").await;
+    assert_eq!(damaged.load(Ordering::SeqCst), 1);
+    // The one before was there until the new one was read back. Now both are gone.
+    let [left] = &listing.backups[..] else {
+        panic!("{listing:?}");
+    };
+    assert!(left.id != first && left.id != bad.id);
+    assert_eq!(left.cause, EVERY);
+    let region = world.held("a", &left.id, "world/region").await;
+    assert!(region == noise(82, 300_000));
+    let failed = world.backups.take_failed();
+    let is_damaged = |job: &BackupJob| matches!(&job.state, JobState::Failed(why) if matches!(**why, Error::BackupDamaged(_)));
+    assert!(failed.len() == 1 && is_damaged(&failed[0]), "{failed:?}");
+}
+
+#[tokio::test]
+async fn one_that_is_bad_again_and_again_takes_the_place_of_none() {
+    let world = World::with(|options| options.gigabyte = 1);
+    let dir = world.add_off("a");
+    world.change_plan("a", |plan| plan.limit_gb = Some(1));
+    let first = world.make("a", EVERY).await.id;
+    fs::write(dir.join("world/region"), noise(83, 300_000)).unwrap();
+    let damaged = damages_next(&world, "a", usize::MAX);
+    world.backups.auto("a", EVERY).await.unwrap();
+    let listing = world.listing("a").await;
+    assert_eq!(damaged.load(Ordering::SeqCst), 2);
+    assert_eq!(world.backups.take_failed().len(), 2);
+    assert_eq!(world.ids(&listing)[1..], [&first]);
+
+    // When the app starts again it looks once more. Now the drive has what it should.
+    world.on_step(|_| {});
+    world.backups.look_again().await;
+    let listing = world.listing("a").await;
+    assert_eq!(listing.backups.len(), 1);
+    let region = world
+        .held("a", &listing.backups[0].id, "world/region")
+        .await;
+    assert!(region == noise(83, 300_000));
+    assert_ne!(listing.backups[0].id, first);
 }
 
 #[tokio::test]
@@ -1557,7 +1655,10 @@ async fn a_queued_move_to_the_same_folder_succeeds() {
     second.await.unwrap().unwrap();
     assert_eq!(world.plan("a"), wanted);
     assert_eq!(world.ids(&world.listing("a").await), [&made.id]);
-    assert_eq!(all_in(&new), files);
+    // What is noted of them comes behind.
+    let mut now = all_in(&new);
+    now.retain(|(path, _)| !path.ends_with("looked.json"));
+    assert_eq!(now, files);
 }
 
 #[tokio::test]
@@ -1776,6 +1877,7 @@ async fn a_move_takes_along_what_is_named_in_other_letters() {
     assert_eq!(now.unreadable, 0);
     assert!(now.backups.iter().any(|one| one.id == first.id && one.kept));
     // Each can be read to its end there.
+    world.looked_at().await;
     let home = Home::open(&new, "a").unwrap();
     for id in [&first.id, &second.id] {
         let mut contents = home.auto_contents(id).unwrap();

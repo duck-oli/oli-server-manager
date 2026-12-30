@@ -141,7 +141,11 @@ impl World {
 
     async fn auto(&self, id: &str) -> BackupInfo {
         match self.backups().auto(id, Cause::Manual).await.unwrap() {
-            Auto::Made(info) => info,
+            Auto::Made(info) => {
+                // It has the folder for itself until then.
+                self.backups().all_looked_at().await;
+                info
+            }
             Auto::Nobody => panic!("nobody was there"),
         }
     }
@@ -825,6 +829,48 @@ async fn a_region_written_late_survives() {
         let now = without(&all_in(&dir), &["world_nether/region"]);
         assert_same(&now, &before);
         assert!(!world.place.record("a").exists());
+    }
+}
+
+/// The world that is there goes by a restore, so what is told of its backup is not
+/// taken on trust.
+#[tokio::test]
+async fn nothing_goes_for_a_restore_until_the_backup_of_it_was_read_back() {
+    for times in [1, 2] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        let backup = world.auto("a").await.id;
+        world.backups().all_looked_at().await;
+        write(&dir, "world/level.dat", b"played on");
+        let before = all_in(&dir);
+        let pieces = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+        let pieces = pieces.join("auto/pieces");
+        let there = all_in(&pieces);
+        let mut done = 0;
+        world.on_step(move |step| {
+            if step == Step::Copied && done < times {
+                done += 1;
+                let now = all_in(&pieces);
+                let new = now.iter().find(|(name, bytes)| {
+                    bytes.is_some() && !there.get(*name).is_some_and(Option::is_some)
+                });
+                fs::write(pieces.join(new.unwrap().0), b"\0another").unwrap();
+            }
+        });
+        let backups = world.backups();
+        let done = backups.restore("a", Tab::Auto, &backup, What::World, true);
+        let done = done.await;
+        if times == 1 {
+            // It is made once more.
+            done.unwrap();
+            assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+            let made = world.listed("a", Tab::Auto).await;
+            assert_eq!(made.len(), 2, "{made:?}");
+            continue;
+        }
+        assert!(matches!(done, Err(Error::BackupDamaged(_))), "{done:?}");
+        assert_same(&all_in(&dir), &before);
     }
 }
 

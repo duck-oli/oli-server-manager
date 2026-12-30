@@ -18,6 +18,9 @@ pub struct Weighed {
     /// Its server was running, or had ended in order. Otherwise the world in it may
     /// be half written.
     pub clean: bool,
+    /// It was read back from the drive. Until then it neither goes nor is a reason
+    /// that another one does: neither for its age nor for the room it takes.
+    pub looked: bool,
     /// Each with what it takes on the disk.
     pub pieces: Vec<(PieceId, u64)>,
 }
@@ -119,13 +122,19 @@ pub fn over_limit(all: &[Weighed], other_bytes: u64, limit: u64) -> Vec<String> 
     // them is gone.
     let mut uses: HashMap<PieceId, usize> = HashMap::new();
     let mut total = other_bytes;
-    for backup in all {
+    for backup in all.iter().filter(|backup| backup.looked) {
         for (piece, bytes) in distinct(backup) {
             let count = uses.entry(piece).or_default();
             if *count == 0 {
                 total += bytes;
             }
             *count += 1;
+        }
+    }
+    // What these use stays, whichever of the others goes.
+    for backup in all.iter().filter(|backup| !backup.looked) {
+        for piece in distinct(backup).keys() {
+            uses.entry(*piece).and_modify(|count| *count += 1);
         }
     }
     let mut gone = Vec::new();
@@ -160,13 +169,19 @@ pub fn over_total(
     let mut total = other_bytes;
     let mut may_go = Vec::new();
     for (server, (_, backups)) in all.iter().enumerate() {
-        for backup in backups {
+        for backup in backups.iter().filter(|backup| backup.looked) {
             for (piece, bytes) in distinct(backup) {
                 let count = uses.entry((server, piece)).or_default();
                 if *count == 0 {
                     total += bytes;
                 }
                 *count += 1;
+            }
+        }
+        for backup in backups.iter().filter(|backup| !backup.looked) {
+            for piece in distinct(backup).keys() {
+                let count = uses.entry((server, *piece));
+                count.and_modify(|count| *count += 1);
             }
         }
         let removable = removable(backups).into_iter();
@@ -205,10 +220,13 @@ const NOT_CLEAN: usize = 3;
 
 /// All but the kept ones, the one made last and the last clean one, the oldest
 /// first. The one with the highest number may be the last, and so may the one with
-/// the latest time: both stay.
+/// the latest time: both stay. Those that were not looked at stay too, and none of
+/// them is any of these.
 pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
+    let all: Vec<&Weighed> = all.iter().filter(|one| one.looked).collect();
     let last = |clean: bool, count: usize| {
-        let mut some: Vec<&Weighed> = all.iter().filter(|one| one.clean || !clean).collect();
+        let some = all.iter().filter(|one| one.clean || !clean);
+        let mut some: Vec<&Weighed> = some.copied().collect();
         some.sort_by(|a, b| made(b).cmp(&made(a)));
         let mut last: Vec<&str> = some.iter().take(count).map(|one| one.id.as_str()).collect();
         some.sort_by(|a, b| latest(b).cmp(&latest(a)));
@@ -217,12 +235,12 @@ pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
     };
     let mut newest = last(false, 1);
     let is_unclean = |backup: &Weighed| !backup.clean && newest.contains(&backup.id.as_str());
-    if all.iter().any(is_unclean) {
+    if all.iter().copied().any(is_unclean) {
         newest = last(false, NOT_CLEAN);
     }
     let last = [newest, last(true, 1)].concat();
     let is_last = |backup: &Weighed| last.contains(&backup.id.as_str());
-    let mut oldest_first: Vec<&Weighed> = all.iter().collect();
+    let mut oldest_first = all.clone();
     oldest_first.sort_by(|a, b| latest(a).cmp(&latest(b)));
     oldest_first.retain(|backup| !backup.kept && !is_last(backup));
     oldest_first

@@ -23,9 +23,10 @@ use zip::write::{ExtendedFileOptions, FileOptions, SimpleFileOptions};
 use zip::{CompressionMethod, DateTime, ExtraField, ZipArchive, ZipWriter};
 
 use super::auto::{
-    MAX_MILLIS, Meter, Untaken, fill, from_millis, from_ticks, gather, give_way, is_as_read,
-    name_of, open, order, settle, take, to_millis,
+    MAX_MILLIS, Meter, Untaken, fill, from_millis, from_ticks, gather, is_as_read, name_of, open,
+    order, settle, take, to_millis,
 };
+use super::past::Past;
 use super::pieces::{self, UNFINISHED, make_folder, unwritten};
 use super::place::{BadPlace, Home};
 use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
@@ -39,6 +40,7 @@ use crate::model::{Server, ServerKind};
 use crate::paths::{is_file_name, is_stored_name};
 use crate::schedule::{Clock, WindowsClock};
 use crate::store::persist_if;
+use crate::together::give_way;
 use crate::{Error, Result};
 
 const SCHEMA: u32 = 1;
@@ -475,7 +477,7 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
             packing.put.insert(path, Some(size));
         }
         let put = packing.finish(Vec::new())?;
-        read_back(&part, &put, Vec::new(), &meter, p.cancel)?;
+        read_back(&part, (&put, &[]), Vec::new(), &meter, p.cancel)?;
         meter.finish();
         // Asked before every try, also while another program has the old one open.
         let go_on = || {
@@ -573,8 +575,14 @@ fn pack_server(
         let too_long = || unwritten(part.path(), ErrorKind::InvalidData.into());
         left.first.take().unwrap_or_else(too_long)
     })?;
-    let put = packing.finish(comment)?;
-    read_back(&part, &put, about.left_out.clone(), &meter, p.cancel)?;
+    let put = packing.finish(comment.clone())?;
+    read_back(
+        &part,
+        (&put, &comment),
+        about.left_out.clone(),
+        &meter,
+        p.cancel,
+    )?;
     meter.finish();
     let on_disk = part
         .as_file()
@@ -675,16 +683,17 @@ fn publish(
 
 /// Reads the zip that was written to the end of every file, which checks their
 /// CRCs, and sees that it holds just what was `put` in, under names that are
-/// taken when it is opened again, with those `left_out` beside them.
+/// taken when it is opened again, with those `left_out` beside them, and says of
+/// itself what it was given to say. All of it comes from the drive.
 fn read_back(
     part: &NamedTempFile,
-    put: &BTreeMap<String, Option<u64>>,
+    (put, comment): (&BTreeMap<String, Option<u64>>, &[u8]),
     left_out: Vec<String>,
     meter: &Meter,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let name = name_of(part.path());
-    let file = File::open(part.path()).map_err(|error| failed(part.path(), error))?;
+    let file = Past::open(part.path()).map_err(|error| failed(part.path(), error))?;
     let mut contents = ZipContents::read(file, &name, SystemTime::UNIX_EPOCH, left_out)?;
     let found = contents.entries.iter().map(|entry| {
         let size = match entry.kind {
@@ -697,6 +706,7 @@ fn read_back(
     if !found
         .into_iter()
         .eq(put.iter().map(|(path, size)| (path, *size)))
+        || contents.zip.comment() != comment
     {
         return Err(Error::BackupDamaged(name));
     }
@@ -938,8 +948,8 @@ impl<W: Write> Write for Watched<'_, W> {
     }
 }
 
-struct ZipContents {
-    zip: ZipArchive<BufReader<File>>,
+struct ZipContents<R> {
+    zip: ZipArchive<BufReader<R>>,
     worlds: Vec<String>,
     level_name: String,
     /// The kind of server it was made of, if whoever read it knows.
@@ -952,10 +962,10 @@ struct ZipContents {
     carries: bool,
 }
 
-impl ZipContents {
+impl<R: Read + Seek> ZipContents<R> {
     /// Looks at every name and size in the zip, which is called `id` when it is
     /// damaged. What has no time of its own gets `made`. It names no worlds.
-    fn read(file: File, id: &str, made: SystemTime, left_out: Vec<String>) -> Result<ZipContents> {
+    fn read(file: R, id: &str, made: SystemTime, left_out: Vec<String>) -> Result<Self> {
         let damaged = || Error::BackupDamaged(id.to_string());
         let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|_| damaged())?;
         // Of two of one name the reader keeps only the last.
@@ -1028,7 +1038,7 @@ impl ZipContents {
     }
 }
 
-impl Contents for ZipContents {
+impl<R: Read + Seek + Send> Contents for ZipContents<R> {
     fn worlds(&self) -> &[String] {
         &self.worlds
     }
@@ -1220,5 +1230,32 @@ mod tests {
             Ok((true, vec![format!("journal {times}")]))
         });
         assert_eq!(gone.unwrap(), ["journal 3"]);
+    }
+
+    /// It may be all that is left of a server once a restore or another core has taken
+    /// its place.
+    #[test]
+    fn a_zip_is_read_back_from_the_drive_with_what_it_says_of_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let meter = Meter::new(&|_, _| {});
+        let read = |said: &[u8], change: &dyn Fn(&Path)| {
+            let part = part_in(dir.path(), UNFINISHED).unwrap();
+            let mut packing = Packing::new(&part, &cancel);
+            packing.add("a", &[7; 5000], 0).unwrap();
+            let put = packing.finish(b"it".to_vec()).unwrap();
+            change(part.path());
+            read_back(&part, (&put, said), Vec::new(), &meter, &cancel)
+        };
+        read(b"it", &|_| {}).unwrap();
+        assert_eq!(super::super::past::tests::asked_in(dir.path()), 1);
+        let other = |path: &Path| {
+            let mut bytes = std::fs::read(path).unwrap();
+            let end = bytes.len() - 1;
+            bytes[end] = b's';
+            std::fs::write(path, bytes).unwrap();
+        };
+        assert!(matches!(read(b"it", &other), Err(Error::BackupDamaged(_))));
+        assert!(read(b"is", &other).is_ok());
     }
 }

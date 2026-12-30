@@ -17,11 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-};
 
 use super::keep::{MayGo, Weighed, Weight, removable};
+use super::look::Notes;
 use super::moment::{Moment, reached};
 use super::pieces::{
     self, PIECE, Packer, PieceFile, Writer, hold_folder, is_unfinished, make_folder, refuse_link,
@@ -40,6 +38,7 @@ use crate::java::Places;
 use crate::model::{Server, ServerKind};
 use crate::paths::{is_file_name, is_stored_name};
 use crate::store::{persist, stage, write_atomic};
+use crate::together::give_way;
 use crate::{Error, Result};
 
 const SCHEMA: u32 = 1;
@@ -55,7 +54,7 @@ const PAUSE: Duration = Duration::from_millis(500);
 /// without its time showing it: FAT counts in steps of two seconds.
 const RECENT: Duration = Duration::from_secs(4);
 /// How many threads read, pack and store.
-const THREADS: usize = 4;
+pub(super) const THREADS: usize = 4;
 
 /// A file that may be written through a map, which none of its marks tell, is read
 /// again each time up to this size.
@@ -70,7 +69,7 @@ pub(super) const MAX_MILLIS: u64 = i64::MAX as u64 / 10_000 - EPOCH_SECONDS * 10
 
 /// The longest a list is written, and read: that of a world of more than 800 GB.
 /// A larger file with the name of a list is not read into memory.
-const MAX_LIST: u64 = 256 << 20;
+pub(super) const MAX_LIST: u64 = 256 << 20;
 
 /// What the file of a list is around the list itself: its hash comes first.
 const START: &[u8] = br#"{"sha256":""#;
@@ -79,7 +78,7 @@ const END: &[u8] = b"}";
 
 /// One backup, as it is on the disk.
 #[derive(Serialize, Deserialize)]
-struct List {
+pub(super) struct List {
     schema: u32,
     /// In milliseconds since 1970.
     at: u64,
@@ -109,7 +108,7 @@ struct List {
     /// The hash its file began with when it was read, which tells it from any
     /// other list. Empty of one that was not read.
     #[serde(skip)]
-    hash: String,
+    pub(super) hash: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -203,7 +202,7 @@ impl List {
         self.files.iter().map(|file| file.size).sum()
     }
 
-    fn pieces(&self) -> impl Iterator<Item = PieceId> {
+    pub(super) fn pieces(&self) -> impl Iterator<Item = PieceId> {
         self.files
             .iter()
             .flat_map(|file| file.pieces.iter().copied())
@@ -239,7 +238,7 @@ impl List {
     }
 
     /// `None` unless it is just what `to_bytes` made, of this version of the app.
-    fn from_bytes(bytes: &[u8]) -> Option<List> {
+    pub(super) fn from_bytes(bytes: &[u8]) -> Option<List> {
         let (hash, rest) = bytes.strip_prefix(START)?.split_at_checked(64)?;
         let body = rest.strip_prefix(MIDDLE)?.strip_suffix(END)?;
         if hex(&Sha256::digest(body)).as_bytes() != hash {
@@ -254,18 +253,18 @@ impl List {
 
 /// What is kept of a list that was read: all but its files, which can be very
 /// many.
-struct Head {
-    id: String,
-    at: u64,
-    number: Option<u64>,
-    unclean: bool,
-    cause: Cause,
+pub(super) struct Head {
+    pub(super) id: String,
+    pub(super) at: u64,
+    pub(super) number: Option<u64>,
+    pub(super) unclean: bool,
+    pub(super) cause: Cause,
     kind: ServerKind,
     game: String,
     new_bytes: u64,
     whole_bytes: u64,
     /// As `List::hash`.
-    hash: String,
+    pub(super) hash: String,
 }
 
 impl Head {
@@ -284,13 +283,14 @@ impl Head {
         }
     }
 
-    fn weighed(&self, kept: bool) -> Weighed {
+    fn weighed(&self, kept: bool, notes: &Notes) -> Weighed {
         Weighed {
             id: self.id.clone(),
             at: from_millis(self.at),
             number: self.number,
             kept,
             clean: !self.unclean,
+            looked: notes.has(self),
             pieces: Vec::new(),
         }
     }
@@ -307,7 +307,7 @@ pub struct Made {
 
 /// What is in the folder of the lists.
 #[derive(Default)]
-struct Lists {
+pub(super) struct Lists {
     readable: Vec<Head>,
     /// Lists that cannot be read, and all that is not known here: it may be a list
     /// that something renamed, whose pieces are still wanted.
@@ -413,18 +413,30 @@ impl Home {
         at: SystemTime,
         p: &Progress,
     ) -> Result<Made> {
-        self.back_up_with(server, worlds, (cause, true), at, p, File::sync_all)
+        self.back_up_with(
+            server,
+            worlds,
+            (cause, true),
+            &HashSet::new(),
+            at,
+            p,
+            File::sync_all,
+        )
     }
 
     /// `clean`: the server runs or has ended in order.
     ///
+    /// The pieces that are `bad` are written again, whatever is there of them.
+    ///
     /// `settle` puts the list on the disk once it has its name, so that a test can
     /// have that fail.
+    #[expect(clippy::too_many_arguments, reason = "all of it is one backup")]
     pub(super) fn back_up_with(
         &self,
         server: &Server,
         worlds: &Worlds,
         (cause, clean): (Cause, bool),
+        bad: &HashSet<PieceId>,
         at: SystemTime,
         p: &Progress,
         settle: impl FnOnce(&File) -> io::Result<()>,
@@ -481,6 +493,8 @@ impl Home {
         let step = NUMBER_LEAP.saturating_mul(unreadable as u64).max(1);
         let number = numbers.max().unwrap_or(0).saturating_add(step);
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
+        writer.distrust(bad);
+        writer.distrust(bad);
         let reader = Reader {
             root: &root,
             worlds: &worlds.folders,
@@ -594,6 +608,7 @@ impl Home {
             .map(|piece| (piece.id, piece.bytes))
             .collect();
         let mut all = Vec::new();
+        let notes = self.looked();
         let lists = self.scan(|head, list| {
             let pieces: HashSet<PieceId> = list.pieces().collect();
             all.push(Weighed {
@@ -601,7 +616,7 @@ impl Home {
                     .into_iter()
                     .map(|piece| (piece, bytes.get(&piece).copied().unwrap_or(0)))
                     .collect(),
-                ..head.weighed(self.is_kept(&head.id))
+                ..head.weighed(self.is_kept(&head.id), &notes)
             });
         })?;
         Ok((lists.unreadable == 0).then_some(all))
@@ -616,11 +631,12 @@ impl Home {
     }
 
     fn weigh_heads(&self, heads: &[&Head]) -> Vec<Weighed> {
+        let notes = self.looked();
         let weighed = heads
             .iter()
-            .map(|head| head.weighed(self.is_kept(&head.id)));
+            .map(|head| head.weighed(self.is_kept(&head.id), &notes));
         let mut all: Vec<Weighed> = weighed.collect();
-        let is_before = |at: &usize| heads[*at].cause == Cause::BeforeRestore;
+        let is_before = |at: &usize| heads[*at].cause == Cause::BeforeRestore && all[*at].looked;
         let before_restore: Vec<usize> = (0..all.len()).filter(is_before).collect();
         for at in last_before_restore(&all, &before_restore) {
             all[at].kept = true;
@@ -650,19 +666,27 @@ impl Home {
             .collect();
         let mut all: Vec<Weighed> = Vec::new();
         let (mut marked, mut before_restore) = (Vec::new(), Vec::new());
+        let notes = self.looked();
         let lists = self.scan(|head, list| {
             if without.contains(&head.id) {
                 return;
             }
             let (kept, at) = (self.is_kept(&head.id), all.len());
-            all.push(head.weighed(kept));
+            let weighed = head.weighed(kept, &notes);
+            let looked = weighed.looked;
+            all.push(weighed);
             marked.push(kept);
-            if head.cause == Cause::BeforeRestore {
+            if head.cause == Cause::BeforeRestore && looked {
                 before_restore.push(at);
             }
             for piece in list.pieces() {
                 let piece = uses.entry(piece).or_insert(Use::of(0));
-                piece.stays |= kept;
+                piece.stays |= kept || !looked;
+                // What only one takes that was not looked at yet is no reason that
+                // another goes.
+                if !looked {
+                    continue;
+                }
                 let is_later = |last: usize| later(&all[at]) > later(&all[last]);
                 if piece.last.is_none_or(is_later) {
                     piece.last = Some(at);
@@ -678,7 +702,8 @@ impl Home {
         // The pieces of those that stay for another reason than their mark are
         // not known to stay yet: these few are read once more. The one that is
         // made next has the pieces of the last.
-        let last_made = (0..all.len()).max_by_key(|at| super::keep::made(&all[*at]));
+        let looked = (0..all.len()).filter(|at| all[*at].looked);
+        let last_made = looked.max_by_key(|at| super::keep::made(&all[*at]));
         let lists = all.len();
         if let (Some(now), Some(last)) = (next, last_made) {
             all.push(Weighed {
@@ -691,6 +716,7 @@ impl Home {
                 ),
                 kept: false,
                 clean: all[last].clean,
+                looked: true,
                 pieces: Vec::new(),
             });
         }
@@ -699,7 +725,7 @@ impl Home {
         let places: Vec<Option<usize>> = all.iter().map(|backup| place_of(&backup.id)).collect();
         for at in 0..lists {
             let is_copied = next.is_some() && last_made == Some(at);
-            if (places[at].is_some() || marked[at]) && !is_copied {
+            if (places[at].is_some() || marked[at] || !all[at].looked) && !is_copied {
                 continue;
             }
             for piece in self.read(&all[at].id)?.pieces() {
@@ -901,7 +927,7 @@ impl Home {
         Ok(Some(held))
     }
 
-    fn auto(&self) -> PathBuf {
+    pub(super) fn auto(&self) -> PathBuf {
         self.dir().join("auto")
     }
 
@@ -909,7 +935,7 @@ impl Home {
         self.auto().join("lists")
     }
 
-    fn pieces_dir(&self) -> PathBuf {
+    pub(super) fn pieces_dir(&self) -> PathBuf {
         self.auto().join("pieces")
     }
 
@@ -931,7 +957,7 @@ impl Home {
     }
 
     /// The path of the list with this id, which comes from outside.
-    fn existing(&self, id: &str) -> Result<PathBuf> {
+    pub(super) fn existing(&self, id: &str) -> Result<PathBuf> {
         let unknown = || Error::UnknownBackup(id.to_string());
         if !is_file_name(id) {
             return Err(unknown());
@@ -963,9 +989,14 @@ impl Home {
 
     /// Looks at all lists, one at a time: `each` is given every one that can be
     /// read, and only its head stays unless `each` keeps the list.
-    fn scan(&self, mut each: impl FnMut(&Head, List)) -> Result<Lists> {
+    pub(super) fn scan(&self, mut each: impl FnMut(&Head, List)) -> Result<Lists> {
         let (lists, paths) = self.listed()?;
         Ok(read_listed(lists, paths, |_, head, list| each(head, list)))
+    }
+
+    /// The ids of the lists that are there, whatever is in them.
+    pub(super) fn ids(&self) -> Result<Vec<String>> {
+        Ok(self.listed()?.0.ids)
     }
 
     /// What is in the folder of the lists by the names of its files, of which
@@ -1192,13 +1223,15 @@ impl Home {
         let (mut marked, mut before_restore) = (Vec::new(), Vec::new());
         // Where the list at each place of those that were read is in `all`.
         let mut at_of: Vec<Option<usize>> = vec![None; read.lists.readable.len()];
+        let notes = self.looked();
         for (place, head) in read.there() {
             let kept = self.is_kept(&head.id);
             at_of[place] = Some(all.len());
-            if head.cause == Cause::BeforeRestore {
+            let weighed = head.weighed(kept, &notes);
+            if head.cause == Cause::BeforeRestore && weighed.looked {
                 before_restore.push(all.len());
             }
-            all.push(head.weighed(kept));
+            all.push(weighed);
             marked.push(kept);
         }
         for at in last_before_restore(&all, &before_restore) {
@@ -1216,6 +1249,9 @@ impl Home {
             let (mut last, mut piece_stays) = (None::<usize>, false);
             for at in bits(users).filter_map(|place| at_of[place]) {
                 piece_stays |= stays(at);
+                if !all[at].looked {
+                    continue;
+                }
                 if last.is_none_or(|last| later(&all[at]) > later(&all[last])) {
                     last = Some(at);
                 }
@@ -1528,12 +1564,6 @@ pub(super) fn settle(path: &Path) {
         .write(true)
         .open(path)
         .and_then(|file| file.sync_all());
-}
-
-/// Lets the game go first.
-pub(super) fn give_way() {
-    // SAFETY: the handle always stands for the thread that uses it.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 fn keep_marker(meta: &Metadata) -> bool {
@@ -2039,7 +2069,11 @@ impl Home {
                 .collect(),
         };
         let path = self.list_path(&id);
-        std::fs::write(&path, list.to_bytes(&path).unwrap()).unwrap();
+        let bytes = list.to_bytes(&path).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        // Its pieces hold nothing, so it cannot be looked at.
+        self.note(&id, &List::from_bytes(&bytes).unwrap().hash)
+            .unwrap();
         id
     }
 
@@ -2052,43 +2086,43 @@ impl Home {
     }
 }
 
+/// A server with a world of one small file, in `root`.
+#[cfg(test)]
+pub(super) fn a_server(root: &Path) -> Server {
+    let server = Server {
+        dir: root.join("server"),
+        config: crate::model::ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "oak".to_string(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "26.4.1".to_string(),
+            build: String::new(),
+            java: crate::model::JavaChoice::Auto,
+            java_major: 25,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: crate::model::LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: true,
+        },
+    };
+    let world = server.dir.join("world");
+    std::fs::create_dir_all(&world).unwrap();
+    std::fs::write(world.join("level.dat"), "level").unwrap();
+    server
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::keep::too_old;
     use super::*;
-    use crate::model::{JavaChoice, LaunchSpec, ServerConfig};
 
     const HOUR: Duration = Duration::from_secs(3600);
     const DAY: Duration = Duration::from_secs(24 * 3600);
-
-    /// A server with a world of one small file, in `root`.
-    fn a_server(root: &Path) -> Server {
-        let server = Server {
-            dir: root.join("server"),
-            config: ServerConfig {
-                schema: 1,
-                id: "a".to_string(),
-                name: "oak".to_string(),
-                kind: ServerKind::Paper,
-                loader: None,
-                game: "26.4.1".to_string(),
-                build: String::new(),
-                java: JavaChoice::Auto,
-                java_major: 25,
-                memory_mb: 1024,
-                jvm_args: String::new(),
-                launch: LaunchSpec::Jar {
-                    file: "server.jar".to_string(),
-                },
-                color: 0,
-                settings_ready: true,
-            },
-        };
-        let world = server.dir.join("world");
-        std::fs::create_dir_all(&world).unwrap();
-        std::fs::write(world.join("level.dat"), "level").unwrap();
-        server
-    }
 
     /// How many lists `work` reads, or tries to.
     fn reads(work: impl FnOnce()) -> usize {
@@ -2188,7 +2222,15 @@ mod tests {
         let now = SystemTime::now();
         let back_up = |before: u64| {
             let (at, cause) = (now - Duration::from_secs(before), (Cause::Manual, true));
-            let made = home.back_up_with(&server, &worlds, cause, at, &progress, File::sync_all);
+            let made = home.back_up_with(
+                &server,
+                &worlds,
+                cause,
+                &HashSet::new(),
+                at,
+                &progress,
+                File::sync_all,
+            );
             made.unwrap().info
         };
         for before in [3, 2, 1] {
@@ -2447,30 +2489,7 @@ mod tests {
     #[test]
     fn a_list_that_may_not_be_on_the_disk_is_no_success_and_stays() {
         let dir = tempfile::tempdir().unwrap();
-        let server = Server {
-            dir: dir.path().join("server"),
-            config: ServerConfig {
-                schema: 1,
-                id: "a".to_string(),
-                name: "oak".to_string(),
-                kind: ServerKind::Paper,
-                loader: None,
-                game: "26.4.1".to_string(),
-                build: String::new(),
-                java: JavaChoice::Auto,
-                java_major: 25,
-                memory_mb: 1024,
-                jvm_args: String::new(),
-                launch: LaunchSpec::Jar {
-                    file: "server.jar".to_string(),
-                },
-                color: 0,
-                settings_ready: true,
-            },
-        };
-        let world = server.dir.join("world");
-        std::fs::create_dir_all(&world).unwrap();
-        std::fs::write(world.join("level.dat"), "level").unwrap();
+        let server = a_server(dir.path());
         let home = Home::create(&dir.path().join("backups"), &server).unwrap();
         let worlds = world::find(&server.dir, "world").unwrap();
         let progress = Progress {
@@ -2483,6 +2502,7 @@ mod tests {
             &server,
             &worlds,
             (Cause::Manual, true),
+            &HashSet::new(),
             at,
             &progress,
             unsettled,

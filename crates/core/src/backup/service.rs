@@ -15,11 +15,12 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{Known, Newest, ToMove, is_mark, list_to_move, locked};
+use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
+use super::look::{Found as Looked, Looks, NOTES, Way};
+use super::pieces::{self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
@@ -209,6 +210,7 @@ pub struct Backups {
     /// Held while what is over the limit of all servers is deleted.
     tidying: Mutex<()>,
     marks: Marks,
+    pub(super) looks: Looks,
     board: Arc<Board>,
     own_stops: Arc<OwnStops>,
     /// The servers that are read for a copy of them, which is no job of the board.
@@ -230,6 +232,7 @@ impl Backups {
     ) -> Arc<Backups> {
         Arc::new(Backups {
             marks: Marks::open(&ctx.paths),
+            looks: Looks::default(),
             ctx,
             supervisor,
             options,
@@ -356,22 +359,22 @@ impl Backups {
         }
     }
 
-    /// Makes an automatic backup, of a running server as of one that is off, and
-    /// then deletes those that are too old or too many.
+    /// Makes an automatic backup, of a running server as of one that is off. Behind
+    /// this it is looked at once more, and then those go that are too old or too many.
     ///
     /// Letting go of this while it waits for its turn gives it up. Later it changes
     /// nothing, as with all that is asked for here.
     ///
-    /// After one that was made, what the backups of all servers take over their
-    /// limit goes too, if there is one.
+    /// What the backups of all servers take over their limit goes then too, if there
+    /// is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
         self.auto_of(id, cause, true).await
     }
 
     async fn auto_of(self: &Arc<Self>, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let server = id.to_string();
-        // Otherwise the one that is put back could be among those that go.
-        let tidies_all = cause != Cause::BeforeRestore;
+        // One of the older ones is about to be put back then, so none may go now.
+        let tidies = cause != Cause::BeforeRestore;
         let made = self
             .run(id, Work::Auto, move |this, job| {
                 job.made_for(cause.clone());
@@ -382,8 +385,8 @@ impl Backups {
                 Ok(made)
             })
             .await?;
-        if tidies_all && matches!(made, Auto::Made(_)) {
-            self.tidy_all().await;
+        if tidies && matches!(made, Auto::Made(_)) {
+            self.look_behind(id);
         }
         Ok(made)
     }
@@ -554,7 +557,8 @@ impl Backups {
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
             let mut all = home.weigh_readable()?;
-            let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
+            let looked = all.iter().filter(|backup| backup.looked);
+            let Some(newest) = looked.max_by_key(|backup| made(backup)) else {
                 return Ok(Vec::new());
             };
             let clean = newest.clean;
@@ -564,6 +568,7 @@ impl Backups {
                 number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
                 kept: false,
                 clean,
+                looked: true,
                 pieces: Vec::new(),
             });
             let old: HashSet<String> = match plan.keep_days {
@@ -648,7 +653,9 @@ impl Backups {
         self.run(id, Work::Move, move |this, job| {
             this.change_folder(job, &server, &plan, &to, take_along)
         })
-        .await
+        .await?;
+        self.look_behind(id);
+        Ok(())
     }
 
     /// Puts a backup back into the folder of the server: its worlds in the place of
@@ -864,6 +871,27 @@ impl Backups {
         self.auto_of_world(job, id, cause, clean, None)
     }
 
+    /// An automatic backup in the place of one with pieces that are `bad`, also if
+    /// nobody was on the server since.
+    pub(super) fn auto_anew(
+        &self,
+        job: &Job,
+        id: &str,
+        cause: Cause,
+        clean: bool,
+        bad: HashSet<PieceId>,
+    ) -> Result<Auto> {
+        self.auto_with(job, id, cause, (clean, None), Some(bad))
+    }
+
+    /// Shows that the automatic backup of `cause` failed, though it was told as made.
+    pub(super) fn tell_failed(&self, id: &str, cause: &Cause, error: &Error) {
+        let job = Job::begin(&self.board, id, Work::Auto);
+        job.made_for(cause.clone());
+        job.end(Some(error));
+        self.has_changed();
+    }
+
     /// [`Backups::auto_now`] of the world `ran` that a server was started with,
     /// which the settings need not name any more once it is stopped.
     pub(crate) fn auto_of_world(
@@ -874,6 +902,19 @@ impl Backups {
         clean: bool,
         ran: Option<&str>,
     ) -> Result<Auto> {
+        self.auto_with(job, id, cause, (clean, ran), None)
+    }
+
+    /// `again` has the pieces that are to be written again, if it is made in the place
+    /// of another.
+    fn auto_with(
+        &self,
+        job: &Job,
+        id: &str,
+        cause: Cause,
+        (clean, ran): (bool, Option<&str>),
+        again: Option<HashSet<PieceId>>,
+    ) -> Result<Auto> {
         let home = self.home(id)?;
         // The newest backup there is, for both that ask for it: read once, where
         // the first of them asked before, and only that one of all the lists.
@@ -881,7 +922,8 @@ impl Backups {
             Cause::Every { .. } => Some(home.newest()?),
             _ => None,
         };
-        if let Some(newest) = &newest
+        if again.is_none()
+            && let Some(newest) = &newest
             && self.is_nobody_new(id, newest.as_ref())
         {
             return Ok(Auto::Nobody);
@@ -900,42 +942,80 @@ impl Backups {
             };
             self.check_room(home.dir(), changed_bytes(newest.as_ref(), server, &worlds)?)
         })?;
-        let made = self.copy(
-            job,
-            id,
-            &Copying {
-                reads_back: false,
-                ran,
-                take: &|server, worlds, running, at, p| {
-                    let is_bad = self.supervisor.ended_badly(id);
-                    home.back_up_with(
-                        server,
-                        worlds,
-                        (cause.clone(), running || clean && !is_bad),
-                        at,
-                        p,
-                        &*self.options.settle_auto,
-                    )
+        let make = |bad: &HashSet<PieceId>| {
+            self.copy(
+                job,
+                id,
+                &Copying {
+                    reads_back: false,
+                    ran,
+                    take: &|server, worlds, running, at, p| {
+                        let is_bad = self.supervisor.ended_badly(id);
+                        home.back_up_with(
+                            server,
+                            worlds,
+                            (cause.clone(), running || clean && !is_bad),
+                            bad,
+                            at,
+                            p,
+                            &*self.options.settle_auto,
+                        )
+                    },
+                    discard: &|made| home.delete_auto(&made.info.id),
                 },
-                discard: &|made| home.delete_auto(&made.info.id),
-            },
-        )?;
-        self.supervisor.mark_backup(id, false);
-        // Whatever it stopped the server for: it is backed up by this.
-        if matches!(
+            )
+        };
+        let mut made = make(&again.unwrap_or_default())?;
+        // What is on the server is about to go then, so this may be all that is left
+        // of it.
+        let is_relied_on = matches!(
             cause,
             Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld | Cause::BeforePack
-        ) {
+        );
+        if is_relied_on && let Some(bad) = self.bad_in(job, &home, &made.info.id)? {
+            let first = made.info.id;
+            made = make(&bad)?;
+            // Its list may have been bad.
+            let _ = home.delete_auto(&first);
+            if self.bad_in(job, &home, &made.info.id)?.is_some() {
+                return Err(Error::BackupDamaged(made.info.id));
+            }
+        }
+        self.supervisor.mark_backup(id, false);
+        // Whatever it stopped the server for: it is backed up by this.
+        if is_relied_on {
             job.has_backup();
         }
-        // Otherwise the one that is put back could be among those that go.
-        if cause != Cause::BeforeRestore {
+        // Otherwise the one that is put back could be among those that go. The others
+        // are looked at first, behind this.
+        if is_relied_on && cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
             if let Err(error) = self.tidy(id, &home) {
                 tracing::warn!(server = %id, kind = kind(&error), "cannot tidy the backups");
             }
         }
         Ok(Auto::Made(made.info))
+    }
+
+    /// Reads what is new in this backup back from the drive. Gives the pieces of it
+    /// that are bad, or none if only its list is, and `None` if all is well.
+    fn bad_in(&self, job: &Job, home: &Home, id: &str) -> Result<Option<HashSet<PieceId>>> {
+        job.stage(Stage::Checking);
+        let mut looking = home.looking()?;
+        let one = looking.left.iter().position(|one| one.id == id);
+        // Its list cannot be read even now.
+        let Some(one) = one.map(|at| looking.left.swap_remove(at)) else {
+            return Ok(Some(HashSet::new()));
+        };
+        let on = |done, total| {
+            job.show(done, total, false);
+        };
+        let way = Way::new(THREADS, &job.cancel, &on);
+        Ok(match looking.look_at(home, &one, &way)? {
+            Looked::Whole => None,
+            Looked::Bad(bad) => Some(bad),
+            Looked::Gone | Looked::BadList => Some(HashSet::new()),
+        })
     }
 
     /// Makes a whole backup now, like `auto_now`.
@@ -1195,7 +1275,7 @@ impl Backups {
     /// that is handed on. Nothing is deleted by it alone: a list that is to go
     /// is looked at once more itself, and before pieces go all lists are read
     /// afresh. A tidying that removes nothing reads no more: see [`Known`].
-    fn tidy(&self, id: &str, home: &Home) -> Result<()> {
+    pub(super) fn tidy(&self, id: &str, home: &Home) -> Result<()> {
         let plan = self.ctx.plans.get(id)?.backup;
         let mut known = Known::default();
         // One that cannot be deleted does not keep the others.
@@ -1405,6 +1485,7 @@ impl Backups {
             self.move_in(id, plan, new)?;
             return Ok(());
         };
+        self.stop_looking(id);
         // What no backup uses need not go along.
         sweep(&from);
         // The folders of both places stay what they are until all is moved.
@@ -1418,6 +1499,11 @@ impl Backups {
         job.stage(Stage::Checking);
         in_background(|| parts.check(&from, &new, job))?;
         job.check()?;
+        let home = new.home.as_ref().expect("it is not in use yet");
+        if home.take_notes_of(&from).is_err() {
+            tracing::warn!("the backups that were moved are looked at again");
+        }
+        new.files.push(to.join("auto").join(NOTES));
         let _home = self.move_in(id, plan, new)?;
         // From here on the backups are in the new folder, whatever stays in the old.
         job.stage(Stage::Tidying);
@@ -1521,7 +1607,7 @@ impl Backups {
     }
 
     /// Changes something about the backups there are, once it is the server's turn.
-    async fn edit(
+    pub(super) async fn edit(
         self: &Arc<Self>,
         id: &str,
         change: impl FnOnce(&Home) -> Result<()> + Send + 'static,
@@ -2060,7 +2146,7 @@ impl Parts {
         let mut done = self.bytes();
         for piece in &self.pieces {
             job.check()?;
-            if pieces::read(&pieces_of(home.dir()), piece.id)?.is_none() {
+            if !pieces::is_on_drive(&pieces_of(home.dir()), piece.id)? {
                 return Err(Error::BackupDamaged(piece.id.to_string()));
             }
             done += piece.bytes;
@@ -2133,8 +2219,13 @@ impl Parts {
         for folder in folders {
             let _ = std::fs::remove_dir(folder);
         }
-        let parts = [pieces, lists, dir.join("auto"), manual];
+        let auto = dir.join("auto");
+        let parts = [pieces, lists, auto.clone(), manual];
         for folder in &parts {
+            if folder == &auto && from.ids().is_ok_and(|ids| ids.is_empty()) {
+                // It is of backups that are gone from here.
+                let _ = std::fs::remove_file(auto.join(NOTES));
+            }
             let _ = std::fs::remove_dir(folder);
         }
         if parts.iter().any(|folder| is_there(folder)) {
@@ -2294,7 +2385,7 @@ impl Job {
         }
     }
 
-    fn made_for(&self, cause: Cause) {
+    pub(super) fn made_for(&self, cause: Cause) {
         *locked(&self.cause) = Some(cause);
     }
 
@@ -2682,6 +2773,9 @@ pub(crate) mod tests {
         let before = LISTS_READ.get();
         let made = backups.auto_now(&job, "a", cause, true).unwrap();
         assert!(matches!(made, Auto::Made(_)));
+        assert_eq!(LISTS_READ.get() - before, 1 + 4);
+        // What goes for it goes once it was looked at.
+        backups.tidy("a", &home).unwrap();
         assert_eq!(LISTS_READ.get() - before, 1 + 4 + 5);
         // Within the days and the room of a plan as it is at first: all stay.
         assert_eq!(home.auto_listing().unwrap().backups.len(), 5);

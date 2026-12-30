@@ -42,6 +42,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         number: None,
         kept,
         clean: true,
+        looked: true,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -319,6 +320,7 @@ impl World {
             cancel: &cancel,
         };
         let made = home.back_up(&server, &worlds, cause, at, &progress);
+        assert_eq!(home.look_at_all().unwrap(), 0);
         made.unwrap().info.id
     }
 
@@ -353,14 +355,23 @@ impl World {
     }
 
     async fn make(&self, id: &str, cause: Cause) -> String {
-        match self.backups.auto(id, cause).await.unwrap() {
+        let made = self.backups.auto(id, cause).await.unwrap();
+        // What goes for it goes behind it.
+        self.looked_at().await;
+        match made {
             Auto::Made(info) => info.id,
             Auto::Nobody => panic!("nobody was there"),
         }
     }
 
+    async fn looked_at(&self) {
+        let looked = self.backups.all_looked_at();
+        tokio::time::timeout(PATIENCE, looked).await.unwrap();
+    }
+
     /// The automatic backups of a server, the newest first.
     async fn ids(&self, id: &str) -> Vec<String> {
+        self.looked_at().await;
         let listing = self.backups.overview(id).await.unwrap().auto;
         listing.backups.into_iter().map(|one| one.id).collect()
     }
@@ -529,6 +540,8 @@ async fn nothing_goes_after_a_backup_that_failed() {
     );
     world.unsettled.store(false, Ordering::Relaxed);
     assert_eq!(world.count(&["a", "b"]).await, 7);
+    let of_a = world.ids("a").await;
+    let [unsettled, good] = [0, 1].map(|at| of_a[at].clone());
 
     // There is nothing to back up.
     let dir = world.add("empty");
@@ -548,7 +561,10 @@ async fn nothing_goes_after_a_backup_that_failed() {
     world.limit(Some(1));
     world.fill("c", 1).await;
     let (a, b) = (world.ids("a").await, world.ids("b").await);
-    assert_eq!((a.len(), b.len()), (1, 2), "{a:?} {b:?}");
+    // Nor does the one whose list may not be on the disk stand for the one before it,
+    // though it can be read.
+    assert_eq!((a.len(), b.len()), (2, 2), "{a:?} {b:?}");
+    assert_eq!(a, [unsettled, good]);
     assert_eq!(b[1], before);
 }
 
@@ -729,6 +745,7 @@ async fn only_one_tidying_of_all_servers_goes_on_at_a_time() {
     );
     x.unwrap();
     y.unwrap();
+    world.looked_at().await;
     assert_eq!(most.load(Ordering::SeqCst), 1);
     assert_eq!(world.count(&["a", "b"]).await, 2);
 }
