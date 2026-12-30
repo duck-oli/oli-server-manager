@@ -7,27 +7,30 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, Window, component::WindowExt as _, div, prelude::FluentBuilder as _,
+    Subscription, Window,
+    component::{WindowExt as _, dialog::DialogId},
+    div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_link::Invite;
 use mcsm_ui::{
     BtnStyle, InputState, Surface, WindowButtons, arriving, card, dialog,
     fields::InputEvent,
-    reveal, text_input,
+    layer_open, reveal, text_input,
     title_bar::TitleActions,
     title_bar_with_actions, toast, toast_room,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
 use crate::{
-    app::{Launcher, Page},
+    app::{Launcher, Page, Tab},
     downloads::Downloads,
     line::NOT_KEPT,
     pages::{home::Home, server::Server},
     parts::said,
     paths::APP_NAME,
     rail::Rail,
-    shown::Shown,
+    shown::{Id, Shown},
     win,
 };
 
@@ -37,6 +40,10 @@ const NOT_A_LINK: &str = "초대 링크가 아닙니다";
 pub struct Shell {
     pub(crate) launcher: Entity<Launcher>,
     pub(crate) rail: Rail,
+    /// The server whose menu was opened last.
+    pub(crate) menu_of: Option<Id>,
+    /// The question whether a server goes that was opened last.
+    pub(crate) asks_to_delete: Option<(Id, DialogId)>,
     pub(crate) downloads: Downloads,
     pub(crate) home: Home,
     pub(crate) server: Server,
@@ -69,12 +76,17 @@ impl Shell {
                     }
                     launcher.desk().fronted(front);
                 });
+                if front {
+                    shell.look_for_folders(cx);
+                }
             }),
         ];
         cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
         Shell {
             launcher,
             rail: Rail::new(cx),
+            menu_of: None,
+            asks_to_delete: None,
             downloads,
             home: Home::new(window, cx),
             server: Server::new(cx),
@@ -114,6 +126,17 @@ impl Shell {
         if asks {
             self.ask_to_quit(window, cx);
         }
+        // A menu that is open says by it what cannot be used.
+        if layer_open(window, cx) {
+            window.refresh();
+        }
+        let gone = self.asks_to_delete.take_if({
+            let shown = self.launcher.read(cx).shown();
+            |(of, _)| shown.find(of).is_none()
+        });
+        if let Some((_, question)) = gone {
+            window.close_dialog_by_id(question, cx);
+        }
         let another = self
             .launcher
             .update(cx, |launcher, _| launcher.take_folder_question());
@@ -122,6 +145,18 @@ impl Shell {
         }
         self.follow_downloads(window, cx);
         self.fill_settings(window, cx);
+    }
+
+    /// What was gone or came behind the window: the folders whose [열기] can be seen.
+    fn look_for_folders(&self, cx: &App) {
+        let launcher = self.launcher.read(cx);
+        let settings = match (launcher.page(), launcher.tab()) {
+            (Page::Server(id), Tab::Settings) => Some(id),
+            _ => None,
+        };
+        for id in settings.into_iter().chain(&self.menu_of) {
+            launcher.desk().look_for_folder(id);
+        }
     }
 
     fn ask_to_quit(&self, window: &mut Window, cx: &mut Context<Self>) {

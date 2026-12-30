@@ -45,7 +45,7 @@ use crate::{
     account::{Out, Player},
     backend::{Added, Backend, Manager, Reach},
     choices::Choices,
-    desk::{Desk, Moved, Seen},
+    desk::{Desk, Moved, OnDisk, Seen},
     fit::{self, Ask, Plan},
     hands::{self, Got, Hands, Look, Page, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
@@ -1415,6 +1415,7 @@ impl Inner {
         self.came(number, |shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
+                of.there = Some(true);
                 of.hand = None;
                 if let Files::Known(known) = &mut of.files {
                     let plan = Arc::make_mut(&mut known.plan);
@@ -2290,6 +2291,23 @@ impl Inner {
         });
     }
 
+    /// Off the thread that asks: a drive that is gone can take long to say so.
+    fn look_for_folder(self: &Arc<Self>, id: &Id) {
+        let (inner, id) = (self.clone(), id.clone());
+        self.handle.spawn(async move {
+            let folder = inner.hands.folder(&inner.site(&id));
+            let is_there = inner.hands.is_there(&folder).await;
+            let is_that = |of: &Of| of.folder == folder && of.there != Some(is_there);
+            if inner.now().of.get(&id).is_some_and(is_that) {
+                inner.change(|shown| {
+                    if let Some(of) = shown.of.get_mut(&id).filter(|of| is_that(of)) {
+                        of.there = Some(is_there);
+                    }
+                });
+            }
+        });
+    }
+
     async fn change_folder(self: &Arc<Self>, id: &Id, folder: PathBuf) -> Moved {
         let _one = self.folders.lock().await;
         // It may have been begun to work for it meanwhile, or it was taken out.
@@ -2316,6 +2334,7 @@ impl Inner {
             }
         });
         self.look_at(id);
+        self.look_for_folder(id);
         match left {
             true => Moved::LeftSome,
             false => Moved::Done,
@@ -2430,14 +2449,19 @@ impl Inner {
     async fn send_to_bin(self: &Arc<Self>, id: &Id, seen: Seen) {
         let _one = self.folders.lock().await;
         let site = self.site(id);
-        let gone = match self.hands.folder(&site) == seen.folder {
-            false => Err(Error::OtherFolder),
-            true if self.is_of_another(id, seen.folder).await => Err(Error::FolderTaken),
-            true => self.hands.to_bin(&site, seen.mark).await,
+        // Its owner can hide it meanwhile, and then it is not the friend's to delete.
+        let is_listed = || self.now().find(id).is_some();
+        let is_taken = self.is_of_another(id, seen.folder.clone()).await;
+        let gone = match seen.there {
+            _ if !is_listed() || is_taken => Err(Error::FolderTaken),
+            OnDisk::Folder(mark) if self.hands.folder(&site) == seen.folder => {
+                self.hands.to_bin(&site, mark).await
+            }
+            _ => Err(Error::OtherFolder),
         };
         match gone {
             Ok(()) => {}
-            Err(Error::OtherFolder) => {
+            Err(Error::OtherFolder) if is_listed() => {
                 let number = {
                     let mut state = lock(&self.state);
                     state.number += 1;
@@ -2452,6 +2476,7 @@ impl Inner {
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = false;
+                of.there = Some(false);
                 of.files = Files::Unknown;
                 of.failed = None;
                 of.sized = None;
@@ -2819,19 +2844,34 @@ impl Desk for Work {
 
     async fn see_folder(&self, id: &Id) -> Seen {
         let (inner, id) = (self.0.clone(), id.clone());
-        let folder = inner.hands.folder(&inner.site(&id));
+        let site = inner.site(&id);
+        let (folder, chosen) = (inner.hands.folder(&site), site.own.folder.is_some());
         let looked = folder.clone();
-        let mark = self
+        let there = self
             .0
             .handle
-            .spawn(async move { inner.hands.mark(&looked).await });
-        let mark = mark.await.unwrap_or(None);
-        Seen { folder, mark }
+            .spawn(async move { inner.hands.there(&looked).await });
+        let there = there.await.unwrap_or(OnDisk::Unread);
+        Seen {
+            folder,
+            chosen,
+            there,
+        }
+    }
+
+    fn look_for_folder(&self, id: &Id) {
+        self.0.look_for_folder(id);
     }
 
     fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool {
+        // What was asked about can be gone from the list by now.
+        if self.0.now().find(id).is_none() {
+            return false;
+        }
         let Some(seen) = bin else {
-            let can = !self.0.is_busy(id);
+            // Nor while its folder is on the way to the bin, which takes it out itself.
+            let goes = lock(&self.0.state).to_bin.contains(id);
+            let can = !goes && !self.0.is_busy(id);
             if can {
                 self.0.hide(id, true);
             }

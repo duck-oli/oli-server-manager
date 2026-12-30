@@ -22,7 +22,7 @@ use mcsm_launcher::{
     account::{Out, Player, Session, Token},
     backend::{Added, Backend, Manager, Reach, Server},
     choices::Choices,
-    desk::{Desk as _, Mark, Moved, Seen},
+    desk::{Desk as _, Mark, Moved, OnDisk, Seen},
     fit::{self, Ask, Plan},
     game::Offer,
     hands::{self, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
@@ -236,6 +236,8 @@ pub struct Told {
     /// How often another folder came to a path, and the paths where there is none.
     pub others: HashMap<PathBuf, u64>,
     pub gone: HashSet<PathBuf>,
+    /// No folder can be looked at.
+    pub unseen: bool,
     /// What the clock tells, and for how long the PC was awake.
     pub clocks: (Duration, Duration),
     pub kept: Option<Pack>,
@@ -348,10 +350,11 @@ impl Fake {
 
 impl Fake {
     /// The number of a folder is how often another came to its path.
-    fn mark_of(&self, folder: &Path) -> Option<Mark> {
-        self.told(|told| {
-            let there = !told.gone.contains(folder);
-            there.then(|| (1, told.others.get(folder).copied().unwrap_or(0), 0))
+    fn there_is(&self, folder: &Path) -> OnDisk {
+        self.told(|told| match told.others.get(folder) {
+            _ if told.gone.contains(folder) => OnDisk::Nothing,
+            _ if told.unseen => OnDisk::Unread,
+            number => OnDisk::Folder((1, number.copied().unwrap_or(0), 0)),
         })
     }
 
@@ -735,16 +738,20 @@ impl Hands for Fake {
         self.told(|told| told.free)
     }
 
-    async fn to_bin(&self, site: &Site, mark: Option<Mark>) -> Result<()> {
-        let now = self.mark_of(&self.folder(site));
-        match now == mark {
+    async fn to_bin(&self, site: &Site, mark: Mark) -> Result<()> {
+        let now = self.there_is(&self.folder(site));
+        match now == OnDisk::Folder(mark) {
             true => self.pass("to_bin", &site.id.server).await,
             false => Err(Error::OtherFolder),
         }
     }
 
-    async fn mark(&self, folder: &Path) -> Option<Mark> {
-        self.mark_of(folder)
+    async fn there(&self, folder: &Path) -> OnDisk {
+        self.there_is(folder)
+    }
+
+    async fn is_there(&self, folder: &Path) -> bool {
+        !self.told(|told| told.gone.contains(folder))
     }
 
     async fn open_exactly(&self, folder: &Path) -> bool {

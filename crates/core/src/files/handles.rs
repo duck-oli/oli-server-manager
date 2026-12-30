@@ -397,6 +397,40 @@ pub(crate) fn locate_directory(path: &Path) -> std::io::Result<(Identity, PathBu
     Ok((id_of(&file)?, final_path(&file)?))
 }
 
+/// A folder that is kept open, so that it can be asked where it is whatever becomes of its
+/// path. It keeps nobody from moving it.
+pub struct HeldFolder {
+    file: File,
+    id: Identity,
+}
+
+impl HeldFolder {
+    /// `None` where there is no folder: nothing, a file, or a link to one.
+    pub fn open(path: &Path) -> std::io::Result<Option<HeldFolder>> {
+        let file = match open_attributes(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Ok(None);
+        }
+        let id = id_of(&file)?;
+        Ok(Some(HeldFolder { file, id }))
+    }
+
+    /// Its volume, its number there and when it was made.
+    pub fn id(&self) -> (u32, u64, u64) {
+        self.id
+    }
+
+    /// Where it is now.
+    pub fn place(&self) -> std::io::Result<PathBuf> {
+        final_path(&self.file)
+    }
+}
+
 /// NTFS keeps the file number stable when the directory moves. Filesystems
 /// such as FAT can report a different number after a rename.
 pub(crate) fn keeps_id_on_rename(path: &Path) -> bool {

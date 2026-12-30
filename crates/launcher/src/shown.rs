@@ -253,6 +253,8 @@ pub struct Of {
     pub hand: Option<Hand>,
     /// Where its game is.
     pub folder: PathBuf,
+    /// Whether it was there when it was looked for last. `None` where it was not yet.
+    pub there: Option<bool>,
     /// What the friend put in.
     pub mine: Arc<List>,
     /// The project of Modrinth's that is being put in.

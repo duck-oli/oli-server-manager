@@ -207,6 +207,10 @@ impl Desk for Asked {
         self.note(format!("open folder {} {}", id.server, folder.display()));
     }
 
+    fn look_for_folder(&self, id: &Id) {
+        self.note(format!("look for {}", id.server));
+    }
+
     async fn see_folder(&self, id: &Id) -> desk::Seen {
         self.demo.see_folder(id).await
     }

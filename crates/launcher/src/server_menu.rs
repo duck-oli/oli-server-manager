@@ -151,6 +151,10 @@ impl Shell {
 }
 
 fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mut App) {
+    shell.update(cx, |shell, cx| {
+        shell.launcher.read(cx).desk().look_for_folder(id);
+        shell.menu_of = Some(id.clone());
+    });
     let launcher = shell.read(cx).launcher.read(cx);
     let (shown, page) = (launcher.shown(), launcher.page());
     let Some(groups) = offers(shown, id, *page == Page::Server(id.clone())) else {
@@ -164,7 +168,8 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
         for Offer { entry, why } in group {
             let (part, word, sign) = entry.part();
             let (shell, id) = (shell.downgrade(), id.clone());
-            let is_delete = entry == Entry::Delete;
+            let (is_delete, offered) = (entry == Entry::Delete, entry.clone());
+            let (seen_by, of) = (shell.clone(), id.clone());
             let shown = menu_entry(part, word, sign, move |window, cx| {
                 let entry = entry.clone();
                 let _ = shell.update(cx, |shell, cx| shell.use_entry(&id, entry, window, cx));
@@ -173,7 +178,16 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
                 true => shown.danger(),
                 false => shown,
             };
-            menu = menu.entry(shown.reason(why));
+            let shown = match offered {
+                // Whether it is there is told once that was looked at.
+                Entry::Explorer(_) => shown.live_reason(move |cx| {
+                    let shell = seen_by.upgrade()?;
+                    let shown = shell.read(cx).shown(cx);
+                    folder_to_open(shown, &of).err().map(Into::into)
+                }),
+                _ => shown.reason(why),
+            };
+            menu = menu.entry(shown);
         }
     }
     menu.open(at.at, window, cx);

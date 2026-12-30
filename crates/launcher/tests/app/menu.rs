@@ -264,7 +264,7 @@ fn the_folder_of_a_game_is_opened_where_there_is_one(cx: &mut TestAppContext) {
     assert_eq!(run.asked(), [opens]);
     assert_eq!(run.page(cx), Page::Home);
     run.change(cx, |shown| {
-        shown.of.get_mut(&id("lab")).unwrap().fitted = false
+        shown.of.get_mut(&id("lab")).unwrap().there = Some(false)
     });
     open_at(&run, cx, "home-row", "lab");
     let why = "게임 폴더가 아직 없습니다".to_string();
@@ -272,12 +272,21 @@ fn the_folder_of_a_game_is_opened_where_there_is_one(cx: &mut TestAppContext) {
     use_it(&run, cx, "menu-explorer");
     assert!(run.asked().is_empty());
     run.press(cx, "escape");
-    // One the friend chose is there, whatever was fetched.
-    run.change(cx, |shown| {
-        shown.of.get_mut(&id("lab")).unwrap().own.folder = Some("D:/games/lab".into());
-    });
+    // The menu follows what is found on the disk while it is open.
+    run.asked();
     open_at(&run, cx, "home-row", "lab");
-    assert_eq!(entries(&run, cx)[2].1, None);
+    assert!(entries(&run, cx)[2].1.is_some());
+    assert_eq!(looked_for(&run), ["look for lab"]);
+    let is_there = |run: &Run, cx: &mut TestAppContext, there| {
+        run.change(cx, move |shown| {
+            shown.of.get_mut(&id("lab")).unwrap().there = there;
+        });
+        entries(run, cx)[2].1.is_none()
+    };
+    assert!(is_there(&run, cx, Some(true)));
+    assert!(!is_there(&run, cx, Some(false)));
+    // What was not looked for yet is looked for when it is opened.
+    assert!(is_there(&run, cx, None));
     // The one that was offered, not the one that is there once it is pressed.
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().folder = "D:/games/new".into();
@@ -291,7 +300,7 @@ fn the_settings_open_no_folder_either_that_is_not_there(cx: &mut TestAppContext)
     let run = small(cx, "set");
     assert!(!run.disabled(cx, "게임 폴더 열기"));
     run.change(cx, |shown| {
-        shown.of.get_mut(&id("lab")).unwrap().fitted = false
+        shown.of.get_mut(&id("lab")).unwrap().there = Some(false)
     });
     assert!(run.disabled(cx, "게임 폴더 열기"));
     let why = described(&run, cx, "게임 폴더 열기");
@@ -577,4 +586,161 @@ fn the_menu_and_the_question_can_be_shown_by_a_demo(cx: &mut TestAppContext) {
         run.press(cx, "escape");
         assert!(!run.shows(cx, "삭제할까요?"), "{variant}: asks once");
     }
+}
+
+/// For which folders was looked since something was asked last.
+fn looked_for(run: &Run) -> Vec<String> {
+    let mut asked = std::mem::take(&mut *run.desk.asked.lock().unwrap());
+    asked.retain(|one| one.starts_with("look for "));
+    asked
+}
+
+const BIN: &str = "삭제하고 휴지통으로 보내기";
+const BOX: &str = "게임 폴더도 휴지통으로 보내기";
+
+/// The disk is looked at when settings are shown and once the friend is back, and not
+/// between.
+#[gpui_kit::test]
+fn a_folder_is_looked_for_when_it_is_shown_and_not_by_the_clock(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    run.asked();
+    run.click(cx, "모드 실험실, 켜짐");
+    assert!(looked_for(&run).is_empty());
+    run.click(cx, "설정");
+    assert_eq!(looked_for(&run), ["look for lab"]);
+    run.change(cx, |shown| shown.offline = true);
+    cx.executor().advance_clock(Duration::from_secs(600));
+    cx.run_until_parked();
+    assert!(looked_for(&run).is_empty());
+    let window = run.window(cx);
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    run.activate(cx);
+    assert_eq!(looked_for(&run), ["look for lab"]);
+}
+
+/// The path is there whole before a press counts, however long the question itself was.
+#[gpui_kit::test]
+fn a_press_before_the_folder_could_be_read_is_no_answer(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    cx.update(|cx| cx.set_reduce_motion(false));
+    open_at(&run, cx, "server", "lab");
+    use_it(&run, cx, "menu-delete");
+    run.wait(cx, 5000);
+    let presses = |cx: &mut TestAppContext| {
+        run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+        run.asked()
+    };
+    for again in [false, true] {
+        run.click(cx, BOX);
+        if again {
+            // Off and on once more.
+            run.click(cx, BOX);
+            run.click(cx, BOX);
+        }
+        run.names(cx);
+        for _ in 0..6 {
+            // 200 ms until it is there, and 500 ms to read it.
+            assert!(presses(cx).is_empty(), "{again}");
+            run.wait(cx, 100);
+        }
+        assert!(run.shows(cx, BIN));
+        run.click(cx, BOX);
+        run.wait(cx, 400);
+    }
+    run.click(cx, BOX);
+    run.wait(cx, 100);
+    run.wait(cx, 800);
+    assert_eq!(presses(cx), ["take out lab 01010101-lab"]);
+}
+
+/// Also where the question comes anew by itself, and while the one before is still going.
+#[gpui_kit::test]
+fn the_question_that_comes_anew_has_to_be_read_anew(cx: &mut TestAppContext) {
+    let run = small(cx, "delete-bin");
+    run.wait(cx, 600);
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+    assert_eq!(run.asked(), ["take out lab 01010101-lab"]);
+    // The folder was another: the server is there still, and nothing went.
+    let run = small(cx, "delete-bin");
+    run.wait(cx, 5000);
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().own.folder = Some("D:/games/new".into());
+        shown.asks_anew = Some((3, id("lab")));
+    });
+    let names = run.names(cx);
+    let asked = names.iter().filter(|name| name.contains("삭제할까요?"));
+    assert_eq!(asked.count(), 1, "{names:?}");
+    assert!(run.shows(cx, "D:/games/new"));
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+    assert!(run.asked().is_empty(), "nobody has read that");
+    run.wait(cx, 600);
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+    assert_eq!(run.asked(), ["take out lab new"]);
+}
+
+#[gpui_kit::test]
+fn without_a_folder_the_box_cannot_be_ticked(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().there = Some(false)
+    });
+    open_at(&run, cx, "server", "lab");
+    use_it(&run, cx, "menu-delete");
+    assert!(run.disabled(cx, BOX));
+    assert!(run.shows(cx, "게임 폴더가 아직 없습니다"));
+    run.click(cx, BOX);
+    assert!(!run.shows(cx, BIN));
+    // The server alone can go.
+    run.wait(cx, 600);
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+    assert_eq!(run.asked(), ["take out lab alone"]);
+    // Gone between the question and the box.
+    let run = small(cx, "delete");
+    assert!(!run.disabled(cx, BOX));
+    run.change(cx, |shown| {
+        shown.of.get_mut(&id("lab")).unwrap().there = Some(false)
+    });
+    run.click(cx, BOX);
+    assert!(run.disabled(cx, BOX) && !run.shows(cx, BIN));
+}
+
+/// The owner hides it: nothing is left to be answered, and no path of another.
+#[gpui_kit::test]
+fn the_question_goes_with_its_server(cx: &mut TestAppContext) {
+    for variant in ["delete", "delete-bin"] {
+        let run = small(cx, variant);
+        run.change(cx, |shown| {
+            shown.of.get_mut(&id("lab")).unwrap().own.folder = Some("D:/games/own".into());
+        });
+        run.wait(cx, 600);
+        run.change(cx, |shown| {
+            let other = shown.managers[0].servers.iter().find(|one| one.id == "oak");
+            shown.managers[0].servers = vec![other.unwrap().clone()];
+            shown.of.remove(&id("lab"));
+        });
+        assert!(!run.shows(cx, "삭제할까요?"), "{variant}");
+        assert!(run.asked().is_empty(), "{variant}");
+        // And none comes for one that is not there.
+        run.change(cx, |shown| shown.asks_anew = Some((9, id("lab"))));
+        assert!(!run.shows(cx, "삭제할까요?"), "{variant}");
+    }
+}
+
+/// Another list of files is another thing to agree to.
+#[gpui_kit::test]
+fn a_changed_list_is_not_agreed_to_from_a_menu_that_was_open(cx: &mut TestAppContext) {
+    let run = small(cx, "first");
+    run.wait(cx, 1000);
+    open_at(&run, cx, "server", "lab");
+    run.change(cx, |shown| {
+        let before = shown.consent(&id("lab"));
+        let of = shown.of.get_mut(&id("lab")).unwrap();
+        let pack = Arc::make_mut(of.pack.as_mut().unwrap());
+        pack.files.pop().unwrap();
+        pack.list += 1;
+        assert_ne!(shown.consent(&id("lab")), before);
+    });
+    run.wait(cx, 1000);
+    use_it(&run, cx, "menu-main");
+    assert!(run.asked().is_empty());
 }

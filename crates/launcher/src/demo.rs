@@ -33,7 +33,7 @@ use crate::{
     account::{Out, Player},
     app::{Find, Launcher, Page, ShowsMenu, Tab},
     backend::{Manager, Reach, Server},
-    desk::{Desk, Moved, Seen},
+    desk::{Desk, Moved, OnDisk, Seen},
     fit::{Ask, Plan, Web},
     hands::lock,
     line::{Act, Big, with},
@@ -425,6 +425,7 @@ fn reach(shown: &mut Shown, reach: Reach) {
 fn not_fetched(shown: &mut Shown) {
     let of = of(shown);
     of.fitted = false;
+    of.there = Some(false);
     of.files = plan(Ask::First, lab_files());
 }
 
@@ -1121,11 +1122,18 @@ impl Desk for Demo {
         let shown = self.shown.borrow();
         let of = shown.of.get(id);
         let folder = of.map(|of| of.own.folder.clone().unwrap_or(of.folder.clone()));
+        let is_there = of.is_some_and(|of| of.there != Some(false));
         Seen {
             folder: folder.unwrap_or_default(),
-            mark: None,
+            chosen: of.is_some_and(|of| of.own.folder.is_some()),
+            there: match is_there {
+                true => OnDisk::Folder((1, 1, 1)),
+                false => OnDisk::Nothing,
+            },
         }
     }
+
+    fn look_for_folder(&self, _: &Id) {}
 
     fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool {
         self.change(|shown| {

@@ -60,8 +60,12 @@ enum Press {
 
 /// Notes in `press` how a press on `button` began, if it did so on the button
 /// and the dialog, which `came` then, had been there long enough to be seen.
-fn watch_press(button: Btn, press: Rc<Cell<Option<Press>>>, came: Instant) -> impl IntoElement {
-    let seen = move |cx: &App| cx.background_executor().now() - came >= motion::ARM;
+fn watch_press(
+    button: Btn,
+    press: Rc<Cell<Option<Press>>>,
+    seen: impl Fn(&App) -> bool + Clone + 'static,
+) -> impl IntoElement {
+    let seen_key = seen.clone();
     let (key, up, mouse, away) = (press.clone(), press.clone(), press.clone(), press);
     div()
         .flex()
@@ -76,7 +80,7 @@ fn watch_press(button: Btn, press: Rc<Cell<Option<Press>>>, came: Instant) -> im
                 None => key.set(None),
                 // A repeat is of a press that began before, wherever that was.
                 Some(_) if event.is_held => {}
-                Some(with) => key.set(seen(cx).then_some(Press::Key(with))),
+                Some(with) => key.set(seen_key(cx).then_some(Press::Key(with))),
             }
         })
         // After the button has answered to it.
@@ -225,6 +229,23 @@ struct Action {
     consent: bool,
     /// For an answer of [`Dialog::live_action`], whose `label` is not shown.
     state: Option<ActionState>,
+    /// Since when all it agrees to is seen, where that comes after the dialog does.
+    since: Option<Since>,
+}
+
+type Since = Rc<dyn Fn(&App) -> Option<Instant>>;
+
+impl Action {
+    /// Whether what it agrees to has been there long enough to be read, in a dialog that
+    /// `came` then.
+    fn is_read(&self, came: Instant, cx: &App) -> bool {
+        let since = match &self.since {
+            Some(since) => since(cx),
+            None => Some(came),
+        };
+        let now = cx.background_executor().now();
+        since.is_some_and(|since| now.saturating_duration_since(since.max(came)) >= motion::ARM)
+    }
 }
 
 #[must_use = "call `open` to show the dialog"]
@@ -312,6 +333,7 @@ impl Dialog {
             handler: Rc::new(handler),
             consent: false,
             state: None,
+            since: None,
         });
         self
     }
@@ -342,6 +364,7 @@ impl Dialog {
             handler: Rc::new(handler),
             consent: false,
             state: None,
+            since: None,
         });
         self
     }
@@ -362,6 +385,7 @@ impl Dialog {
             handler: Rc::new(handler),
             consent: false,
             state: Some(Rc::new(state)),
+            since: None,
         });
         self
     }
@@ -390,6 +414,7 @@ impl Dialog {
             handler: Rc::new(handler),
             consent: true,
             state: None,
+            since: None,
         });
         self
     }
@@ -409,7 +434,18 @@ impl Dialog {
             handler: Rc::new(handler),
             consent: true,
             state: Some(Rc::new(state)),
+            since: None,
         });
+        self
+    }
+
+    /// For the last answer, where what it agrees to comes or changes while the dialog is
+    /// there: a press gives it only if it begins once that has been seen for as long as a
+    /// new dialog has to be. `since` tells from when it was all there, `None` if it is not.
+    pub fn read_since(mut self, since: impl Fn(&App) -> Option<Instant> + 'static) -> Self {
+        if let Some(action) = self.actions.last_mut() {
+            action.since = Some(Rc::new(since));
+        }
         self
     }
 
@@ -521,6 +557,9 @@ impl Dialog {
                     let press = presses[ix].clone();
                     let began = press.clone();
                     let consent = action.consent;
+                    let read = action.clone();
+                    let is_read = move |cx: &App| read.is_read(came, cx);
+                    let tapped = is_read.clone();
                     let (label, usable) = match &action.state {
                         Some(state) => state(cx),
                         None => (action.label, true),
@@ -537,7 +576,7 @@ impl Dialog {
                                     pressed == Some(Press::Mouse) && event.click_count() == 1
                                 }
                                 // A tap begins where it ends.
-                                _ => cx.background_executor().now() - came >= motion::ARM,
+                                _ => tapped(cx),
                             };
                             // What is dimmed by now is not given, also not by
                             // a press that began before it was.
@@ -550,7 +589,7 @@ impl Dialog {
                             }
                         });
                     if consent {
-                        watch_press(answer, press, came).into_any_element()
+                        watch_press(answer, press, is_read).into_any_element()
                     } else {
                         answer.into_any_element()
                     }
@@ -633,8 +672,11 @@ pub struct MenuEntry {
     icon: IconName,
     danger: bool,
     reason: Option<SharedString>,
+    live: Option<Reason>,
     on_use: PlainHandler,
 }
+
+type Reason = Rc<dyn Fn(&App) -> Option<SharedString>>;
 
 pub fn menu_entry(
     id: &'static str,
@@ -648,6 +690,7 @@ pub fn menu_entry(
         icon,
         danger: false,
         reason: None,
+        live: None,
         on_use: Rc::new(on_use),
     }
 }
@@ -664,6 +707,20 @@ impl MenuEntry {
     pub fn reason(mut self, reason: Option<impl Into<SharedString>>) -> Self {
         self.reason = reason.map(Into::into);
         self
+    }
+
+    /// A [`MenuEntry::reason`] that is asked for whenever the menu is drawn: whatever it
+    /// reads has to draw the window anew when it changes.
+    pub fn live_reason(mut self, reason: impl Fn(&App) -> Option<SharedString> + 'static) -> Self {
+        self.live = Some(Rc::new(reason));
+        self
+    }
+
+    fn reason_now(&self, cx: &App) -> Option<SharedString> {
+        match &self.live {
+            Some(live) => live(cx),
+            None => self.reason.clone(),
+        }
     }
 }
 
@@ -712,7 +769,7 @@ impl ContextMenu {
             .lines
             .iter()
             .flatten()
-            .position(|entry| entry.reason.is_none())
+            .position(|entry| entry.reason_now(cx).is_none())
             .unwrap_or(0);
         if let Some(focus) = items.get(first) {
             focus.focus(window, cx);
@@ -993,7 +1050,8 @@ fn menu_item(
     marked: bool,
     cx: &mut Context<LayerHost>,
 ) -> Button {
-    let unusable = entry.reason.is_some();
+    let reason = entry.reason_now(cx);
+    let unusable = reason.is_some();
     let (front, mark) = if entry.danger {
         (color::FAIL, color::FAIL)
     } else {
@@ -1022,7 +1080,7 @@ fn menu_item(
                 this.cursor_pointer().hover(|style| style.bg(color::OVER))
             }
         })
-        .when_some(entry.reason, |this, reason| {
+        .when_some(reason, |this, reason| {
             let shown = reason.clone();
             this.aria_description(reason)
                 .tooltip(move |window, cx| tip(shown.clone(), window, cx))

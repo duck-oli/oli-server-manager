@@ -32,8 +32,20 @@ pub enum Moved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
     pub folder: PathBuf,
-    /// Which folder that is, whatever comes to its path later. `None` where there is none.
-    pub mark: Option<Mark>,
+    /// The friend chose it, so it is told as it is.
+    pub chosen: bool,
+    pub there: OnDisk,
+}
+
+/// What is at the path of a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDisk {
+    /// A folder, and which one, whatever comes to its path later.
+    Folder(Mark),
+    /// No folder: nothing, a file or a link.
+    Nothing,
+    /// It cannot be told.
+    Unread,
 }
 
 /// The volume of a folder, its number there and when it was made.
@@ -101,6 +113,8 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     fn open_folder(&self, id: &Id, folder: &Path);
     /// Opens the one folder of the launcher, where the game files are.
     fn open_place(&self) {}
+    /// Looks whether the folder of its game is there, for [`crate::shown::Of::there`].
+    fn look_for_folder(&self, id: &Id);
     /// The folder of its game as it is now, for the question whether it goes.
     async fn see_folder(&self, id: &Id) -> Seen;
     /// Takes the server out of the list. `bin` is the folder of its game that the friend
