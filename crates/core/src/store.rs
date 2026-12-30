@@ -1980,8 +1980,14 @@ pub(crate) mod at_save {
 #[cfg(test)]
 use at_save::At;
 
+/// Has another program write `newer` into `file`, once a save on this thread has read
+/// it and cannot replace it. That program has it open from now until then. What this
+/// gives is as for `at_save::once`.
 #[cfg(test)]
-pub(crate) fn write_while_save_waits(file: &Path, newer: Vec<u8>) -> std::thread::JoinHandle<()> {
+pub(crate) fn write_while_save_waits(
+    file: &Path,
+    newer: Vec<u8>,
+) -> (at_save::Doing, std::rc::Rc<std::cell::Cell<bool>>) {
     use std::os::windows::fs::OpenOptionsExt;
 
     assert!(newer.len() as u64 >= std::fs::metadata(file).unwrap().len());
@@ -1991,21 +1997,7 @@ pub(crate) fn write_while_save_waits(file: &Path, newer: Vec<u8>) -> std::thread
         .share_mode(3)
         .open(file)
         .unwrap();
-    let dir = file.parent().unwrap().to_path_buf();
-    std::thread::spawn(move || {
-        // The save has read the original bytes once its temporary file appears.
-        let start = Instant::now();
-        while std::fs::read_dir(&dir).unwrap().count() == 1 {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "save was never staged"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        held.write_all(&newer).unwrap();
-        // Keep replacement blocked long enough for the next snapshot check.
-        std::thread::sleep(Duration::from_millis(100));
-    })
+    at_save::once(At::Blocked, file, move || held.write_all(&newer).unwrap())
 }
 
 #[cfg(test)]
@@ -2270,17 +2262,17 @@ mod tests {
     fn a_server_that_takes_the_place_during_a_save_is_not_written_to() {
         let (tmp, paths) = sandbox();
         let store = Store::open(&paths).unwrap();
-        let dir = tmp.path().join("a");
+        let dir = resolved(&tmp).join("a");
         store.add(&dir, &config("a")).unwrap();
         let file = dir.join(SERVER_FILE);
         let mut other = config("b");
         other.name = "a longer name than the one before".to_string();
         let other = serde_json::to_vec_pretty(&other).unwrap();
 
-        let writing = write_while_save_waits(&file, other.clone());
+        let (_doing, done) = write_while_save_waits(&file, other.clone());
         let saved = store.change("a", |config| config.memory_mb = 4096);
-        writing.join().unwrap();
 
+        assert!(done.get());
         assert!(matches!(saved, Err(Error::OtherServer(_))), "{saved:?}");
         assert_eq!(std::fs::read(&file).unwrap(), other);
     }
@@ -2665,10 +2657,10 @@ mod tests {
         let file = dir.join(SERVER_FILE);
         let mut newer: Value = read_json(&file).unwrap().unwrap();
         newer["later"] = serde_json::json!({ "port": 24454 });
-        let writer = write_while_save_waits(&file, to_json(&file, &newer).unwrap());
+        let (_doing, done) = write_while_save_waits(&file, to_json(&file, &newer).unwrap());
 
         change(&store);
-        writer.join().unwrap();
+        assert!(done.get());
 
         let saved: Value = read_json(&file).unwrap().unwrap();
         newer[key] = value;

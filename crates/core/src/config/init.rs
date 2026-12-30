@@ -716,10 +716,10 @@ mod tests {
         let file = dir.path().join(SERVER_PROPERTIES);
         std::fs::write(&file, b"# old\n").unwrap();
         let newer = b"# newer comment\n";
-        let writer = crate::store::write_while_save_waits(&file, newer.to_vec());
+        let (_doing, done) = crate::store::write_while_save_waits(&file, newer.to_vec());
 
         let saved = write_list(dir.path(), &basic_entries(None)).unwrap();
-        writer.join().unwrap();
+        assert!(done.get());
 
         assert!(!saved, "the newer comment was overwritten");
         assert_eq!(std::fs::read(&file).unwrap(), newer);
@@ -929,12 +929,12 @@ mod tests {
         };
         // Written while the copy waits to take the place of the old one.
         let newer = b"# newer comment\n";
-        let writer = crate::store::write_while_save_waits(&file, newer.to_vec());
+        let (_doing, done) = crate::store::write_while_save_waits(&file, newer.to_vec());
 
         let source = lister
             .copy_vanilla(&dir, &a_config(ServerKind::Paper))
             .await;
-        writer.join().unwrap();
+        assert!(done.get());
 
         // `find` writes the basic entries after no source, and not after this.
         assert_eq!(source.unwrap(), Some(SettingsSource::NotYet));
