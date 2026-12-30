@@ -1569,10 +1569,14 @@ impl Starts {
     }
 
     fn switch_off(&self) {
-        let mut settings = self.store.settings();
-        settings.look_at_address = false;
-        self.store.save_settings(&settings).unwrap();
+        switch_off(&self.store);
     }
+}
+
+fn switch_off(store: &Store) {
+    let mut settings = store.settings();
+    settings.look_at_address = false;
+    store.save_settings(&settings).unwrap();
 }
 
 /// News of the address `NEW` that was told for no server yet.
@@ -1818,28 +1822,42 @@ async fn a_domain_that_followed_later_is_not_marked_any_more() {
 
 #[tokio::test]
 async fn a_late_answer_is_dropped_when_something_changed_meanwhile() {
-    let late = Duration::from_millis(300);
     // What is kept, the run, the switch and the server itself.
-    for what in ["domain", "run", "switch", "server"] {
-        let starts = Starts::after(late).await;
+    for what in ["nothing", "domain", "run", "switch", "server"] {
+        let starts = Starts::silent().await;
         starts.checked("a", OLD);
         let on = Arc::new(AtomicBool::new(true));
         let goes_on = {
             let on = on.clone();
             move || on.load(Ordering::SeqCst)
         };
-        let meanwhile = async {
-            tokio::time::sleep(late / 3).await;
+        // It changes when the question has come and has no answer yet.
+        let (reach, store) = (starts.reach.clone(), starts.store.clone());
+        let meanwhile = move |_: &Request| {
             match what {
-                "domain" => starts.change("a", |kept| {
-                    kept.set_domain(Some(("there.example.com".into(), None)));
-                }),
+                "nothing" => {}
+                "domain" => reach
+                    .change(&store, "a", |kept| {
+                        kept.set_domain(Some(("there.example.com".into(), None)));
+                    })
+                    .map(|_| ())
+                    .unwrap(),
                 "run" => on.store(false, Ordering::SeqCst),
-                "switch" => starts.switch_off(),
-                _ => starts.store.forget("a").unwrap(),
+                "switch" => switch_off(&store),
+                _ => store.forget("a").unwrap(),
             }
+            ResponseTemplate::new(200).set_body_string(NEW.to_string())
         };
-        let (told, ()) = tokio::join!(starts.look_while("a", 25565, LAN, goes_on), meanwhile);
+        Mock::given(path("/"))
+            .respond_with(meanwhile)
+            .mount(&starts.server)
+            .await;
+        let told = starts.look_while("a", 25565, LAN, goes_on).await;
+        assert_eq!(starts.asked().await, ["/"], "{what}");
+        if what == "nothing" {
+            assert_eq!(told.len(), 1, "the answer counts");
+            continue;
+        }
         assert_eq!(told, [], "{what}");
         let kept = starts.reach.get("a");
         assert_eq!(kept.moved, None, "{what}");
