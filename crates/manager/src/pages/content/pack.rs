@@ -12,6 +12,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, uniform_list,
 };
 use mcsm_core::{
+    backup::MayStop,
     content::{Item, ItemId, Kind, modrinth::Version},
     core_change::Concern,
     model::ServerKind,
@@ -34,6 +35,7 @@ use crate::{
         toward,
     },
     shell::line,
+    stops::of_run,
 };
 
 /// The part of the page that the modpack of the server has.
@@ -201,7 +203,7 @@ impl ContentPage {
                     (PackDemo::Kept, _) => page.show_kept(true, window, cx),
                     (PackDemo::Settings, Some(to)) => {
                         page.model.update(cx, |model, cx| {
-                            model.change_pack(&server, PackChange::Update(to), false, cx);
+                            model.change_pack(&server, PackChange::Update(to), MayStop::No, cx);
                         });
                     }
                     _ => {}
@@ -688,7 +690,8 @@ impl ContentPage {
     }
 
     /// Asks what waits to be asked: for the update, now that what waited for
-    /// the next start was given up, and about the kept files, now that they
+    /// the next start was given up, for either change if the server was started
+    /// again meanwhile, and about the kept files, now that they
     /// are others than were asked about.
     pub(super) fn ask_wanted_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.server.clone().filter(|_| self.shown) else {
@@ -710,6 +713,13 @@ impl ContentPage {
         {
             self.open_update(to, window, cx);
         }
+        if self.model.read(cx).has_undo_wanted(&server)
+            && let Some(undo) = self
+                .model
+                .update(cx, |model, _| model.take_undo_wanted(&server))
+        {
+            self.ask_undo(undo, window, cx);
+        }
     }
 
     /// Asks before the pack is exchanged for `to`, says what is to be known
@@ -728,10 +738,21 @@ impl ContentPage {
         };
         let title = format!("{name} {}{} 업데이트할까요?", to.number, toward(&to.number));
         let (model, of, told) = (self.model.clone(), server.clone(), to.id.clone());
+        let anew = {
+            let (page, of, to) = (cx.entity().downgrade(), server.clone(), to.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| {
+                    if page.server.as_ref() == Some(&of) {
+                        page.open_update(to.clone(), window, cx);
+                    }
+                });
+            }
+        };
+        let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
         let label = move |cx: &App| {
-            let label = match model.read(cx).is_on(&of) {
-                true => "끄고 업데이트",
-                false => "업데이트",
+            let label = match shown.leave() {
+                MayStop::No => "업데이트",
+                _ => "끄고 업데이트",
             };
             // Not before it is known what is to be said of it.
             let pack = model.read(cx).server_pack(&of);
@@ -740,7 +761,7 @@ impl ContentPage {
                 .is_some_and(|(asked, can)| *asked == told && matches!(can, CanPack::Yes { .. }));
             (
                 label.into(),
-                is_told && unheld(model.read(cx), &of).is_none(),
+                is_told && shown.waits().is_none() && unheld(model.read(cx), &of).is_none(),
             )
         };
         let model = self.model.clone();
@@ -761,7 +782,7 @@ impl ContentPage {
             true => "다른 모드 로더용입니다.",
             false => "다른 모드 로더용입니다. 내 모드는 꺼집니다.",
         };
-        let asked = dialog(title)
+        let asked = question
             .body(move |_, cx| {
                 let pack = said.read(cx).server_pack(&of);
                 let can = pack.and_then(|pack| pack.can.as_ref());
@@ -799,6 +820,7 @@ impl ContentPage {
                             .child(line("pack-backup", "서버 전체를 먼저 백업합니다.")),
                     )
                     .children(warnings)
+                    .children(shown.waits().map(|why| warning("pack-waits", why)))
             })
             .on_cancel(move |_, cx| {
                 // Nobody waits for the look any more.
@@ -806,9 +828,8 @@ impl ContentPage {
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
-                    let may_stop = model.is_on(&server);
                     let change = PackChange::Update(to.clone());
-                    model.change_pack(&server, change, may_stop, cx);
+                    model.change_pack(&server, change, shown.leave(), cx);
                 });
                 true
             });
@@ -830,15 +851,27 @@ impl ContentPage {
         let of = undo.number.clone().unwrap_or_else(|| undo.name.clone());
         let title = format!("{of}{} 되돌릴까요?", toward(&of));
         let (model, of) = (self.model.clone(), server.clone());
+        let anew = {
+            let (page, of, undo) = (cx.entity().downgrade(), server.clone(), undo.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| {
+                    if page.server.as_ref() == Some(&of) {
+                        page.ask_undo(undo.clone(), window, cx);
+                    }
+                });
+            }
+        };
+        let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
         let label = move |cx: &App| {
-            let label = match model.read(cx).is_on(&of) {
-                true => "끄고 되돌리기",
-                false => "되돌리기",
+            let label = match shown.leave() {
+                MayStop::No => "되돌리기",
+                _ => "끄고 되돌리기",
             };
-            (label.into(), unheld(model.read(cx), &of).is_none())
+            let held = shown.waits().or(unheld(model.read(cx), &of));
+            (label.into(), held.is_none())
         };
         let model = self.model.clone();
-        dialog(title)
+        question
             .body(move |_, _| {
                 div()
                     .flex()
@@ -853,12 +886,12 @@ impl ContentPage {
                             .text_color(color::DIM)
                             .child(line("pack-first", "지금 상태는 먼저 백업합니다.")),
                     )
+                    .children(shown.waits().map(|why| warning("pack-waits", why)))
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
-                    let may_stop = model.is_on(&server);
                     let change = PackChange::Undo(undo.clone());
-                    model.change_pack(&server, change, may_stop, cx);
+                    model.change_pack(&server, change, shown.leave(), cx);
                 });
                 true
             })

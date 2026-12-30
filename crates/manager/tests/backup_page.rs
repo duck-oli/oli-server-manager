@@ -20,8 +20,8 @@ use gpui_kit::{
 use mcsm_core::{
     Error,
     backup::{
-        BackupInfo, BackupJob, Cause, Listing, Overview as BackupOverview, Stage, Tab, What, Work,
-        keep::Doomed, place::BadPlace,
+        BackupInfo, BackupJob, Cause, Listing, MayStop, Overview as BackupOverview, Stage, Tab,
+        What, Work, keep::Doomed, place::BadPlace,
     },
     jobs::JobState,
     model::ServerKind,
@@ -648,22 +648,12 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
         0
     );
 
-    // If the server starts before clicking [되살리기], state is re-checked and
-    // the dialog updates to [끄고 되살리기] instead of stopping silently.
+    // If the server starts before clicking [되살리기], a dialog with
+    // [끄고 되살리기] takes its place, with the same choice.
     run.backend
         .set_state(OAK, RunState::Running { since: started });
     cx.run_until_parked();
-    run.answer(cx, "되살리기");
-    assert_eq!(
-        run.count(&Call::RestoreBackup(
-            OAK.into(),
-            Tab::Manual,
-            "m1".into(),
-            What::Whole,
-            false
-        )),
-        0
-    );
+    assert!(!run.has(cx, "되살리기"));
     assert!(run.has(cx, "끄고 되살리기"));
     run.answer(cx, "끄고 되살리기");
     assert_eq!(
@@ -1656,6 +1646,9 @@ fn a_server_that_is_on_by_then_is_asked_about_again(cx: &mut TestAppContext) {
     assert_eq!(restores(&run), [("a1".to_string(), false)]);
     assert!(run.shows(cx, "오늘 18:00 백업으로 되살릴까요?"));
     assert!(run.has(cx, "끄고 되살리기"));
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    cx.run_until_parked();
     run.answer(cx, "끄고 되살리기");
     assert_eq!(restores(&run).last(), Some(&("a1".to_string(), true)));
     assert!(!run.shows(cx, "백업으로 되살릴까요?"));
@@ -1672,6 +1665,50 @@ fn a_server_that_is_on_by_then_is_asked_about_again(cx: &mut TestAppContext) {
     }]);
     cx.run_until_parked();
     assert!(!run.shows(cx, "되살리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_restore_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
+    let running = || RunState::Running {
+        since: SystemTime::now(),
+    };
+    let backend = backend_with_backups();
+    backend.set_state(OAK, running());
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    let starts_again = |cx: &mut TestAppContext| {
+        run.backend.set_state(OAK, RunState::Stopped);
+        cx.run_until_parked();
+        run.backend.set_state(OAK, running());
+        cx.run_until_parked();
+    };
+    let question = "오늘 18:00 백업으로 되살릴까요?";
+
+    // It is started again while the question is there: another takes its
+    // place, which a press on the one before does not answer.
+    run.click(cx, "오늘 18:00, 되살리기");
+    seen(cx);
+    starts_again(cx);
+    assert!(run.shows(cx, question));
+    run.answer_at_once(cx, "끄고 되살리기");
+    assert!(restores(&run).is_empty());
+
+    // And before its turn comes.
+    run.backend.hold_backup_answers();
+    run.answer(cx, "끄고 되살리기");
+    assert!(!run.shows(cx, question));
+    starts_again(cx);
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert!(run.shows(cx, question), "{:?}", run.names(cx));
+    assert_eq!(restores(&run).len(), 1);
+    run.answer(cx, "끄고 되살리기");
+    assert!(!run.shows(cx, question));
+    let leaves = run.backend.leaves_to_stop();
+    assert!(
+        matches!(leaves[..], [MayStop::Run(first), MayStop::Run(then)] if then == first + 1),
+        "{leaves:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -1803,13 +1840,12 @@ fn a_press_on_its_way_does_not_restore_or_delete(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "오늘 18:00 백업을 지울까요?"));
     run.press(cx, "escape");
 
-    // The question that comes in the place of another: the second of a double
-    // click is not its answer.
+    // The question that comes in the place of another: a press meant for that
+    // one is not its answer.
     run.click(cx, "오늘 18:00, 되살리기");
     run.backend
         .set_state(OAK, RunState::Running { since: started });
     cx.run_until_parked();
-    run.answer(cx, "되살리기");
     assert!(run.has(cx, "끄고 되살리기"));
     run.answer_at_once(cx, "끄고 되살리기");
     assert!(restores(&run).is_empty());
@@ -1947,7 +1983,7 @@ fn a_restore_is_not_asked_about_for_another_server(cx: &mut TestAppContext) {
     run.step(cx, |window, cx| {
         model.update(cx, |model, cx| model.select("lab", cx));
         let found = window
-            .find_all_by_label("되살리기")
+            .find_all_by_label("끄고 되살리기")
             .into_iter()
             .find(|found| format!("{:?}", found.path()).contains("dialog-"))
             .expect("the question is open");

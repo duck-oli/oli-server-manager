@@ -18,7 +18,8 @@ use mcsm_core::Error;
 use mcsm_core::backup::place::Home;
 use mcsm_core::backup::service::{Options, Step};
 use mcsm_core::backup::{
-    Auto, BackupInfo, Backups, Cause, EntryKind, Progress, Stage, Tab, What, Work, is_newer, world,
+    Auto, BackupInfo, Backups, Cause, EntryKind, MayStop, Progress, Stage, Tab, What, Work,
+    is_newer, world,
 };
 use mcsm_core::jobs::JobState;
 use mcsm_core::model::{LaunchSpec, Server, ServerConfig, ServerKind};
@@ -1101,6 +1102,34 @@ async fn a_server_that_is_on_is_stopped_only_if_that_was_said() {
     assert!(!dir.join(SCRATCH).exists());
     assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
     world.place.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_run_that_was_shown_is_stopped_for_a_restore() {
+    let world = World::new();
+    world.add_fake("a", "--world");
+    world.run("a").await;
+    let backup = world.auto("a").await;
+    let shown = world.last_run("a");
+    world.place.supervisor.stop("a").await.unwrap();
+    world.run("a").await;
+    let now = world.last_run("a");
+
+    let restore = |run| {
+        let leave = MayStop::Run(run);
+        let backups = world.backups();
+        backups.restore("a", Tab::Auto, &backup.id, What::World, leave)
+    };
+    let refused = restore(shown).await;
+    assert!(
+        matches!(&refused, Err(Error::RunSince(id)) if id == "a"),
+        "{refused:?}"
+    );
+    assert!(matches!(world.state("a"), RunState::Running { .. }));
+    assert_eq!(world.last_run("a"), now);
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+    restore(now).await.unwrap();
+    assert!(world.state("a").is_off());
 }
 
 #[tokio::test]

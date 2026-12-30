@@ -15,7 +15,7 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Cause, Overview, Stage, Tab, What, Work},
+    backup::{BackupJob, Cause, MayStop, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
 };
@@ -257,7 +257,8 @@ impl AppModel {
                 continue;
             }
             // Told by [`AppModel::restore_backup`], which may ask anew instead.
-            if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
+            let is_on = matches!(**error, Error::AlreadyRunning(_) | Error::RunSince(_));
+            if job.work == Work::Restore && is_on {
                 continue;
             }
             // A backup that is owed, or never can be made as things are: the
@@ -744,8 +745,8 @@ impl AppModel {
 
     /// Puts a backup back into the folder of its server, which is stopped for it
     /// if `may_stop` says that the user agreed to that. The task gives `true`
-    /// if the server turned out to be on without it and the page of its backups
-    /// is in front: that is to ask anew. A server that is on is told of in the
+    /// if the server turned out to be on without it, or with another run, and the
+    /// page of its backups is in front: that is to ask anew. A server that is on is told of in the
     /// task otherwise, so it is to be waited for or detached; how it fails
     /// else is told with the other backups.
     pub fn restore_backup(
@@ -754,7 +755,7 @@ impl AppModel {
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         if self.quitting() {
@@ -765,14 +766,14 @@ impl AppModel {
         cx.notify();
         let of = id.to_string();
         cx.spawn(async move |this, cx| {
-            if !matches!(done.await, Err(Error::AlreadyRunning(_))) {
+            let Err(error @ (Error::RunSince(_) | Error::AlreadyRunning(_))) = done.await else {
                 return false;
-            }
+            };
             let asks_anew = this.update(cx, |model, cx| {
                 let in_front = model.window.is_some()
                     && model.page() == Page::Backup
                     && model.selected().is_some_and(|item| item.id == of);
-                let asks_anew = !may_stop && in_front;
+                let asks_anew = in_front && model.is_of_another_run(&of, &error, may_stop);
                 if !asks_anew {
                     model.tell_restore_refused(&of, cx);
                 }

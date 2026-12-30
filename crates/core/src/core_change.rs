@@ -301,7 +301,7 @@ impl Backups {
     /// The server can be started while the core is made ready. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
     /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
-    /// stop one run, another one is left on too: that is [`Error::Changing`].
+    /// stop one run, another one is left on too: that is [`Error::RunSince`].
     pub async fn change_core(
         self: &Arc<Self>,
         id: &str,
@@ -310,6 +310,7 @@ impl Backups {
         may_stop: impl Into<MayStop>,
     ) -> Result<()> {
         let may_stop = may_stop.into();
+        self.note_core_stop(id, false);
         let (this, server, wanted) = (self.clone(), id.to_string(), wish.clone());
         // Before anything is asked of the publisher.
         let looked = blocking(move || this.look_at_change(&server, &wanted));
@@ -759,6 +760,9 @@ fn changed(
     })?;
     job.check()?;
     let _kept = stopped(this, job, id, may_stop)?;
+    if job.has_stopped() {
+        this.note_core_stop(id, true);
+    }
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user, as when a backup is put back.

@@ -118,16 +118,14 @@ impl AppModel {
                 };
                 tracing::warn!(server = %id, kind = kind_of(&error), "cannot change the core");
                 let in_front = model.window.is_some() && model.page_in_front() == asked_at;
-                // It was on when the button was pressed, which said that it
-                // is stopped, and is off now: whatever ended the change came
-                // after the stop, and that is told with it.
-                let stopped =
-                    may_stop != MayStop::No && model.status_of(&id).is_some_and(|now| now.is_off());
+                // Whatever ended the change came after the stop then, and that
+                // is told with it.
+                let stopped = model.backend.was_stopped_for_core(&id);
+                let another = model.is_of_another_run(&id, &error, may_stop);
+                let is_stale = another || (matches!(error, Error::Changing(_)) && !stopped);
                 match error {
                     Error::Cancelled => {}
-                    Error::Changing(_) if in_front && !stopped => {
-                        return (CoreDone::Stale, read);
-                    }
+                    _ if is_stale && in_front => return (CoreDone::Stale, read),
                     error => model.tell_not_changed(&id, &error, stopped, cx),
                 }
                 (CoreDone::Failed, read)
@@ -165,6 +163,12 @@ impl AppModel {
         self.tell(Notification::BackupFailed, &title, notices, cx);
     }
 
+    pub(crate) fn tell_not_undone(&mut self, id: &str, error: &Error, cx: &mut Context<Self>) {
+        tracing::warn!(server = %id, kind = kind_of(error), "cannot undo a change of the core");
+        let title = format!("'{}'의 코어를 되돌리지 못했습니다", self.name_of(id));
+        self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
+    }
+
     /// Changes the core of a server back, as the user agreed to with `undo`.
     /// It `may_stop` the server if the button that was pressed said so.
     pub(crate) fn undo_core(
@@ -178,6 +182,7 @@ impl AppModel {
             return Task::ready(CoreDone::Failed);
         }
         tracing::info!(server = %id, "the core is to be changed back");
+        let asked_at = self.page_in_front();
         // Those that failed before are told of already.
         let jobs = self.backend.backup_jobs();
         let before: Vec<u64> = jobs.borrow().iter().map(|job| job.id).collect();
@@ -200,14 +205,16 @@ impl AppModel {
                     job.server_id == id
                         && job.work == Work::Restore
                         && matches!(&job.state, JobState::Failed(error)
-                            if !matches!(**error, Error::AlreadyRunning(_)))
+                            if !matches!(**error, Error::AlreadyRunning(_) | Error::RunSince(_)))
                         && !before.contains(&job.id)
                 };
                 let told = model.backend.backup_jobs().borrow().iter().any(is_told);
+                let in_front = model.window.is_some() && model.page_in_front() == asked_at;
+                if model.is_of_another_run(&id, &error, may_stop) && in_front {
+                    return CoreDone::Stale;
+                }
                 if !told && !matches!(error, Error::Cancelled) {
-                    tracing::warn!(server = %id, kind = kind_of(&error), "cannot undo a change of the core");
-                    let title = format!("'{}'의 코어를 되돌리지 못했습니다", model.name_of(&id));
-                    model.tell(Notification::BackupFailed, &title, vec![explain(&error)], cx);
+                    model.tell_not_undone(&id, &error, cx);
                 }
                 CoreDone::Failed
             });

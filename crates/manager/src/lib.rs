@@ -23,6 +23,7 @@ mod rail;
 mod server_menu;
 pub mod session;
 mod shell;
+mod stops;
 pub mod tray;
 pub mod update;
 pub mod win;

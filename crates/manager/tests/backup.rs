@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Stage, Tab, What, Work},
+    backup::{BackupJob, MayStop, Stage, Tab, What, Work},
     jobs::JobState,
     run::RunState,
 };
@@ -539,7 +539,7 @@ fn the_backups_of_a_server_are_read_and_changed(cx: &mut TestAppContext) {
     assert_eq!(listed(cx, Tab::Manual)[0].note, "원정 뒤");
     run.model(cx, |model, cx| {
         model
-            .restore_backup(OAK, Tab::Manual, &id, What::World, false, cx)
+            .restore_backup(OAK, Tab::Manual, &id, What::World, MayStop::No, cx)
             .detach();
     });
     let restored = Call::RestoreBackup(OAK.into(), Tab::Manual, id.clone(), What::World, false);

@@ -238,6 +238,8 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
 
 type PlainHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type Body = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+/// Whether a question still is of what there is, and what is asked in its place.
+type Stands = (Rc<dyn Fn(&App) -> bool>, PlainHandler);
 type ActionHandler = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 /// What an answer is called now, and whether it can be given.
 type ActionState = Rc<dyn Fn(&App) -> (SharedString, bool)>;
@@ -281,6 +283,7 @@ pub struct Dialog {
     on_cancel: Option<PlainHandler>,
     wide: bool,
     starts_on_cancel: bool,
+    stands: Option<Stands>,
 }
 
 /// A question in front of the darkened window. Escape and the cancel button
@@ -296,6 +299,7 @@ pub fn dialog(title: impl Into<SharedString>) -> Dialog {
         on_cancel: None,
         wide: false,
         starts_on_cancel: false,
+        stands: None,
     }
 }
 
@@ -494,6 +498,19 @@ impl Dialog {
         self
     }
 
+    /// For a question about something that can be another by the time it is
+    /// answered. Once `stands` is not so any more it closes, no answer to it
+    /// counts, and `anew` asks in its place. What `stands` reads has to draw the
+    /// dialog anew when it changes.
+    pub fn stands_while(
+        mut self,
+        stands: impl Fn(&App) -> bool + 'static,
+        anew: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.stands = Some((Rc::new(stands), Rc::new(anew)));
+        self
+    }
+
     /// Adds the answer that agrees to something for the user, which only they
     /// can give: by a press that begins on its own button once the dialog has
     /// been there for [`motion::ARM`]. A click that began and ends on it, or
@@ -524,20 +541,44 @@ impl Dialog {
             on_cancel,
             wide,
             starts_on_cancel,
+            stands: is_of,
         } = self;
         // An answer may open the next dialog, so each one closes itself and
         // not whichever is on top.
         let own_id = Rc::new(Cell::new(None));
         // It has come, or it goes.
         let stands = Rc::new(Cell::new(false));
+        let closed = Rc::new(Cell::new(false));
         let close = {
             let (own_id, stands) = (own_id.clone(), stands.clone());
+            let closed = closed.clone();
             move |window: &mut Window, cx: &mut App| {
                 stands.set(true);
+                closed.set(true);
                 if let Some(id) = own_id.get() {
                     window.close_dialog_by_id(id, cx);
                 }
             }
+        };
+        // Whether it is not of what there is any more: then it goes, and the
+        // next one comes, once.
+        let is_over: ActionHandler = {
+            let (close, closed) = (close.clone(), closed.clone());
+            Rc::new(move |window, cx| {
+                let Some((stands, anew)) = &is_of else {
+                    return false;
+                };
+                if closed.get() || stands(cx) {
+                    return closed.get();
+                }
+                closed.set(true);
+                let (close, anew) = (close.clone(), anew.clone());
+                window.defer(cx, move |window, cx| {
+                    close(window, cx);
+                    anew(window, cx);
+                });
+                true
+            })
         };
         let came = cx.background_executor().now();
         // Of each answer, the press on it that has not been let go yet.
@@ -549,6 +590,7 @@ impl Dialog {
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             // Kept for as long as the dialog is.
             let _opened = &opened;
+            is_over(window, cx);
             let part = if stands.get() {
                 1.
             } else {
@@ -598,7 +640,7 @@ impl Dialog {
                         }),
                 )
                 .children(actions.iter().cloned().enumerate().map(|(ix, action)| {
-                    let close = close.clone();
+                    let (close, is_over) = (close.clone(), is_over.clone());
                     let press = presses[ix].clone();
                     let action_guarded = action.guard.is_some();
                     let began = press.clone();
@@ -642,7 +684,7 @@ impl Dialog {
                             // What is dimmed by now is not given, also not by
                             // a press that began before it was.
                             let usable = action.state.as_ref().is_none_or(|state| state(cx).1);
-                            if !own || !usable {
+                            if !own || !usable || is_over(window, cx) {
                                 return;
                             }
                             if (action.handler)(window, cx) {

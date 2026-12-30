@@ -12,9 +12,12 @@ use gpui_kit::{
     AnyElement, App, Bounds, Context, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    base::ElementExt as _, div, point, prelude::FluentBuilder as _, px, uniform_list,
+    base::ElementExt as _, component::WindowExt as _, div, point, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use mcsm_core::{
+    Error,
+    backup::MayStop,
     content::worlds::World,
     files::RelPath,
     schedule::{Clock as _, Local, WindowsClock},
@@ -32,11 +35,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::ContentPage;
 use crate::{
-    app::{WAITS, Wanted},
+    app::{WAITS, Wanted, WorldUse},
     messages::{Notice, explain, explain_open_entry, kind_of},
     open::Place,
     pages::nothing_yet,
     shell::line,
+    stops::{RunShown, of_run},
 };
 
 const BACKED_UP: &str = "지금 월드는 먼저 백업합니다.";
@@ -211,14 +215,21 @@ impl ContentPage {
                     return;
                 }
                 page.worlds.asking = false;
-                // It can be gone, or be the one in use, by now.
-                let world = page.worlds.world(&name);
-                if world.is_some_and(|world| !world.in_use) && page.on_worlds(cx) {
+                if page.can_use_world(&server, &name, cx) {
                     page.open_use_world(server, name, newer, window, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Whether it can still be asked about: the world can be gone by now, or
+    /// be the one in use, and another server or tab be in front.
+    fn can_use_world(&self, server: &str, name: &str, cx: &Context<Self>) -> bool {
+        let world = self.worlds.world(name);
+        self.server.as_deref() == Some(server)
+            && world.is_some_and(|world| !world.in_use)
+            && self.on_worlds(cx)
     }
 
     fn open_use_world(
@@ -232,16 +243,19 @@ impl ContentPage {
         // Without a world in use there is nothing to back up.
         let used = self.worlds.list.iter().flatten().any(|world| world.in_use);
         let title = format!("'{name}' 월드로 바꿀까요?");
-        let (model, page) = (self.model.clone(), cx.entity().downgrade());
-        let running = {
-            let (model, server) = (model.clone(), server.clone());
-            move |cx: &App| {
-                let status = model.read(cx).status_of(&server);
-                status.is_some_and(|state| !state.is_off())
+        let page = cx.entity().downgrade();
+        let anew = {
+            let (page, server, name) = (page.clone(), server.clone(), name.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| {
+                    if page.can_use_world(&server, &name, cx) {
+                        page.open_use_world(server.clone(), name.clone(), newer, window, cx);
+                    }
+                });
             }
         };
-        let stops = running.clone();
-        dialog(title)
+        let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
+        question
             .body(move |_, _| {
                 div()
                     .flex()
@@ -261,21 +275,25 @@ impl ContentPage {
                                 .child(line("world-newer", MAY_NOT_OPEN)),
                         )
                     })
+                    .children(shown.waits().map(|why| {
+                        div()
+                            .text_color(color::WAIT)
+                            .child(line("world-waits", why))
+                    }))
             })
             .live_action(
-                move |cx| {
-                    let label = match running(cx) {
-                        true => "끄고 바꾸기",
-                        false => "바꾸기",
+                move |_| {
+                    let label = match shown {
+                        RunShown::Off => "바꾸기",
+                        _ => "끄고 바꾸기",
                     };
-                    (label.into(), true)
+                    (label.into(), shown.waits().is_none())
                 },
                 BtnStyle::Primary,
                 move |window, cx| {
-                    let may_stop = stops(cx);
                     let _ = page.update(cx, |page, cx| {
                         if page.server.as_ref() == Some(&server) {
-                            page.use_world(name.clone(), may_stop, window, cx);
+                            page.use_world(name.clone(), newer, shown.leave(), window, cx);
                         }
                     });
                     true
@@ -287,7 +305,8 @@ impl ContentPage {
     fn use_world(
         &mut self,
         name: String,
-        may_stop: bool,
+        newer: bool,
+        may_stop: MayStop,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -300,8 +319,24 @@ impl ContentPage {
         cx.spawn_in(window, async move |page, cx| {
             let used = used.await;
             let _ = page.update_in(cx, |page, window, cx| {
-                if used && page.server.as_ref() == Some(&server) && page.shown {
-                    toast(format!("'{name}' 월드로 바꿨습니다")).show(window, cx);
+                let in_front = page.server.as_ref() == Some(&server) && page.shown;
+                match used {
+                    WorldUse::Used if in_front => {
+                        toast(format!("'{name}' 월드로 바꿨습니다")).show(window, cx);
+                    }
+                    WorldUse::Used | WorldUse::Not => {}
+                    // The yes was for the run before: asked anew, or else told.
+                    WorldUse::AnotherRun => {
+                        let free = !window.has_active_dialog(cx);
+                        if free && page.shown && page.can_use_world(&server, &name, cx) {
+                            page.open_use_world(server, name, newer, window, cx);
+                            return;
+                        }
+                        page.model.update(cx, |model, cx| {
+                            let error = Error::RunSince(server.clone());
+                            model.tell_world_not_used(&server, &error, cx);
+                        });
+                    }
                 }
             });
         })

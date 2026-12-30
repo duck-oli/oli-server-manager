@@ -21,7 +21,7 @@ use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
-use super::restore::{self, Asked, TakenBack, What};
+use super::restore::{self, Asked, MayStop, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, BackupInfo, Cause, Listing, Progress};
 use crate::config::{level_name, load};
@@ -211,6 +211,8 @@ pub struct Backups {
     marks: Marks,
     board: Arc<Board>,
     own_stops: Arc<OwnStops>,
+    /// The servers that the last change of their core stopped.
+    core_stopped: Mutex<HashSet<String>>,
     /// The servers that are read for a copy of them, which is no job of the board.
     read: Arc<watch::Sender<HashSet<String>>>,
     changed: watch::Sender<u64>,
@@ -235,6 +237,7 @@ impl Backups {
             options,
             desks: Mutex::default(),
             copying: Arc::default(),
+            core_stopped: Mutex::default(),
             placing: Mutex::default(),
             tidying: Mutex::default(),
             board: Arc::default(),
@@ -247,6 +250,21 @@ impl Backups {
 
     pub fn jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
         self.board.views.subscribe()
+    }
+
+    /// Whether the last [`Self::change_core`] of the server stopped it, however
+    /// that change ended.
+    pub fn was_stopped_for_core(&self, id: &str) -> bool {
+        locked(&self.core_stopped).contains(id)
+    }
+
+    pub(crate) fn note_core_stop(&self, id: &str, stopped: bool) {
+        let mut servers = locked(&self.core_stopped);
+        if stopped {
+            servers.insert(id.to_string());
+        } else {
+            servers.remove(id);
+        }
     }
 
     /// The jobs that failed since this was asked last, each of them once: also those
@@ -664,15 +682,17 @@ impl Backups {
     /// While the server is stopped for this, [`Self::jobs`] shows it as
     /// [`Stage::Stopping`], and that stop is an [`OwnStop`]. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
-    /// that is [`Error::AlreadyRunning`], and nothing is changed.
+    /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
+    /// stop one run, another one is left on too: that is [`Error::RunSince`].
     pub async fn restore(
         self: &Arc<Self>,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: bool,
+        may_stop: impl Into<MayStop>,
     ) -> Result<()> {
+        let may_stop = may_stop.into();
         // The backup from before the last update of the modpack is the way
         // back of that: what is noted of the contents goes back with it.
         if (tab, what) == (Tab::Manual, What::Whole) {
@@ -695,7 +715,7 @@ impl Backups {
                     what,
                     of_core: None,
                 },
-                may_stop.into(),
+                may_stop,
             )?;
             this.supervisor.has_other_world(&server, is_bad);
             // What the backup said of the contents is noted before the turn
@@ -2301,6 +2321,11 @@ impl Job {
     /// The run of the server that it stops for itself.
     pub(super) fn stops(&self, stop: OwnStop) {
         *locked(&self.own_stop) = Some(stop);
+    }
+
+    /// Whether it has stopped the server, or was about to.
+    pub(crate) fn has_stopped(&self) -> bool {
+        locked(&self.own_stop).is_some()
     }
 
     fn has_backup(&self) {

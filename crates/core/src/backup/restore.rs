@@ -103,7 +103,7 @@ pub enum MayStop {
     /// Whichever run it has when its turn comes.
     Any,
     /// Only this run, which the user was shown: with another one the job is
-    /// [`Error::Changing`], and nothing is stopped.
+    /// [`Error::RunSince`], and nothing is stopped.
     Run(u64),
 }
 
@@ -373,7 +373,7 @@ pub(crate) fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
 }
 
 /// Stops the server if it runs and `may_stop` says that it may be, and keeps it
-/// from being started. With leave for one run only, another is [`Error::Changing`].
+/// from being started. With leave for one run only, another is [`Error::RunSince`].
 pub(crate) fn stopped<'a>(
     this: &'a Backups,
     job: &Job,
@@ -399,7 +399,7 @@ pub(crate) fn stopped<'a>(
             break;
         }
         // Another run than the user was shown is not stopped.
-        let another = || Error::Changing(id.to_string());
+        let another = || Error::RunSince(id.to_string());
         if let MayStop::Run(may) = may_stop
             && now.run.is_some_and(|run| run != may)
         {

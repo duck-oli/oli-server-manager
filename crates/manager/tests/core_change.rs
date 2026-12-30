@@ -23,7 +23,9 @@ use mcsm_core::{
     core_change::{CanChange, Concern, CoreWish, Undo, Why},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
+    plans::{Power, Step},
     run::RunState,
+    schedule::Running,
 };
 use mcsm_manager::{
     AppModel, CoreSeen, Desktop, Notification, Page, Part, Question,
@@ -310,6 +312,37 @@ impl Run {
             .filter(|call| matches!(call, Call::CanChangeCore(..)))
             .count()
     }
+}
+
+/// The middle of the answer of the dialog in front that is called `label`.
+fn in_dialog(window: &Window, label: &str) -> Point<Pixels> {
+    let found = window
+        .find_all_by_label(label)
+        .into_iter()
+        .find(|found| format!("{:?}", found.path()).contains("dialog-"))
+        .unwrap_or_else(|| panic!("no answer is called {label}"));
+    found.bounds().center()
+}
+
+/// The left button goes down or comes up.
+fn mouse(window: &mut Window, position: Point<Pixels>, down: bool, cx: &mut App) {
+    let event = if down {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    } else {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    };
+    window.dispatch_event(event, cx);
 }
 
 fn click_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
@@ -963,14 +996,15 @@ fn a_change_can_be_cancelled_elsewhere_only_while_the_core_is_got(cx: &mut TestA
 #[gpui_kit::test]
 fn an_undo_that_cannot_stop_the_server_is_told_once(cx: &mut TestAppContext) {
     for (error, title) in [
-        (Error::AlreadyRunning(OAK.to_string()), NOT_UNDONE),
+        // Started since the question, which is asked anew.
+        (Error::AlreadyRunning(OAK.to_string()), None),
         // Told with the other backups, and not a second time.
         (
             Error::NoRoom {
                 need: 2 << 30,
                 free: 1 << 20,
             },
-            "'참나무 마을'을 되살리지 못했습니다",
+            Some("'참나무 마을'을 되살리지 못했습니다"),
         ),
     ] {
         let demo = DemoBackend::changed_core_mockup();
@@ -996,7 +1030,9 @@ fn an_undo_that_cannot_stop_the_server_is_told_once(cx: &mut TestAppContext) {
         cx.run_until_parked();
         run.backend.release_core_change();
         cx.run_until_parked();
-        assert_eq!(run.told(cx), [title]);
+        assert_eq!(run.told(cx), Vec::from_iter(title));
+        let asked = run.has(cx, "Vanilla 26.3으로 되돌릴까요?");
+        assert_eq!(asked, title.is_none());
     }
 }
 
@@ -1577,6 +1613,176 @@ fn a_run_that_was_not_shown_is_not_stopped_but_asked_about(cx: &mut TestAppConte
         runs[..],
         [MayStop::Run(first), MayStop::Run(then)] if first != then
     ));
+}
+
+/// The server ends and is started again, as a schedule does it or anyone else.
+fn start_again(run: &Run, cx: &mut TestAppContext, by_schedule: bool) {
+    let restarts = Running {
+        server_id: OAK.to_string(),
+        schedule_id: "daily-restart".to_string(),
+        step: 0,
+        doing: Step::Power {
+            action: Power::Restart,
+        },
+        until: None,
+    };
+    if by_schedule {
+        run.backend.set_running_schedules(vec![restarts]);
+    }
+    let since = SystemTime::now();
+    let stopping = RunState::Stopping {
+        since,
+        overdue: false,
+    };
+    let states = [
+        stopping,
+        RunState::Stopped,
+        RunState::Starting { since },
+        RunState::Running { since },
+    ];
+    for state in states {
+        run.backend.set_state(OAK, state);
+        cx.run_until_parked();
+    }
+    run.backend.set_running_schedules(Vec::new());
+    cx.run_until_parked();
+}
+
+/// The runs that might be stopped, in the order in which that was asked.
+fn runs(run: &Run) -> Vec<MayStop> {
+    let calls = run.backend.calls().into_iter();
+    calls
+        .filter_map(|call| match call {
+            Call::CoreMayStop(_, may_stop) => Some(may_stop),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_question_goes_with_the_run_it_was_shown_for(cx: &mut TestAppContext) {
+    // Who is on it is not known, so that the question reads the same before
+    // and after.
+    for by_schedule in [false, true] {
+        let run = settings_of(cx, DemoBackend::core_mockup());
+        run.click(cx, CHANGE);
+        run.answer(cx, "끄고 바꾸기");
+        assert!(run.has(cx, "서버를 끄고 바꿀까요?"));
+        cx.executor().advance_clock(motion::ARM * 2);
+
+        // The button of the mouse is down as the server is started again.
+        let at = run.step(cx, |window, cx| {
+            let at = in_dialog(window, "끄고 바꾸기");
+            mouse(window, at, true, cx);
+            at
+        });
+        start_again(&run, cx, by_schedule);
+        run.step(cx, |window, cx| mouse(window, at, false, cx));
+        assert!(runs(&run).is_empty(), "{by_schedule}");
+
+        // It is asked about the server as it is now, and one press is enough.
+        let window = "코어 바꾸기";
+        assert!(run.has(cx, window) || run.has(cx, "서버를 끄고 바꿀까요?"));
+        if run.has(cx, window) {
+            run.answer(cx, "끄고 바꾸기");
+        }
+        run.answer(cx, "끄고 바꾸기");
+        let runs = runs(&run);
+        assert!(
+            matches!(runs[..], [MayStop::Run(run)] if run > 1),
+            "{runs:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn the_window_goes_on_with_its_choice_for_the_next_run(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_overview(OAK, Default::default());
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.click(cx, "Purpur");
+    start_again(&run, cx, false);
+    run.backend.set_overview(OAK, Default::default());
+    cx.run_until_parked();
+    assert!(run.selected(cx, "Purpur"));
+    run.answer(cx, "끄고 바꾸기");
+    let runs = runs(&run);
+    assert!(
+        matches!(runs[..], [MayStop::Run(run)] if run > 1),
+        "{runs:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_refusal_is_asked_about_anew_also_if_the_server_is_off_by_then(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_overview(OAK, Default::default());
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.backend.hold_core_change();
+    // The core found another run, which has ended as well by now.
+    run.backend
+        .fail_next_backup(Error::RunSince(OAK.to_string()));
+    run.answer(cx, "끄고 바꾸기");
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    assert!(run.has(cx, "코어 바꾸기"), "{:?}", run.names(cx));
+    assert!(run.told(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn nothing_is_agreed_to_while_the_server_has_no_run_yet(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    demo.hold_starts();
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.click(cx, "Purpur");
+    assert!(!run.answer_off(cx, "바꾸기"));
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.start(OAK, false, cx));
+    });
+    cx.run_until_parked();
+    assert!(run.answer_off(cx, "끄고 바꾸기"));
+    assert!(run.shows(cx, "서버를 켜는 중입니다"));
+
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Starting { since });
+    cx.run_until_parked();
+    assert!(!run.answer_off(cx, "끄고 바꾸기"), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, "서버를 켜는 중입니다"));
+}
+
+#[gpui_kit::test]
+fn an_undo_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
+    let run = settings_of(cx, DemoBackend::changed_core_mockup());
+    run.click(cx, UNDO);
+    // It was started again, which nobody has told of yet.
+    run.backend.begin_run(OAK);
+    run.answer(cx, "끄고 되돌리기");
+    let question = "Vanilla 26.3으로 되돌릴까요?";
+    assert!(run.has(cx, question), "{:?}", run.names(cx));
+    assert!(run.told(cx).is_empty());
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    cx.run_until_parked();
+    run.answer(cx, "끄고 되돌리기");
+    assert!(run.shows(cx, "Vanilla 26.3으로 되돌렸습니다"));
+
+    // Another dialog is in the way: then it is told.
+    let run = settings_of(cx, DemoBackend::changed_core_mockup());
+    run.click(cx, UNDO);
+    run.backend.hold_core_change();
+    run.backend
+        .fail_next_backup(Error::RunSince(OAK.to_string()));
+    run.answer(cx, "끄고 되돌리기");
+    run.step(cx, |window, cx| mcsm_ui::dialog("다른 것").open(window, cx));
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    assert_eq!(run.told(cx), [NOT_UNDONE]);
 }
 
 #[gpui_kit::test]

@@ -2277,11 +2277,12 @@ async fn only_the_run_that_was_shown_is_stopped_for_another_core() {
     *world.offer.0.lock().unwrap() = Mode::Answers;
     let refused = changing.await.unwrap();
     assert!(
-        matches!(&refused, Err(Error::Changing(id)) if id == "a"),
+        matches!(&refused, Err(Error::RunSince(id)) if id == "a"),
         "{refused:?}"
     );
     assert!(matches!(world.state("a"), RunState::Running { .. }));
     assert_eq!(run_now(), later, "it goes on as it was");
+    assert!(!backups.was_stopped_for_core("a"));
     assert_eq!(world.config("a").kind, ServerKind::Paper);
 
     // Asked about that one it is stopped.
@@ -2289,6 +2290,7 @@ async fn only_the_run_that_was_shown_is_stopped_for_another_core() {
     let shown = MayStop::Run(later.unwrap());
     let purpur = wish(ServerKind::Purpur);
     backups.change_core("a", purpur, seen, shown).await.unwrap();
+    assert!(backups.was_stopped_for_core("a"));
     assert_eq!(world.state("a"), RunState::Stopped);
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
 
@@ -2296,7 +2298,7 @@ async fn only_the_run_that_was_shown_is_stopped_for_another_core() {
     let undo = backups.undo_of_core("a").unwrap();
     world.run("a").await;
     let refused = backups.undo_core("a", &undo, shown).await;
-    assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
+    assert!(matches!(&refused, Err(Error::RunSince(_))), "{refused:?}");
     assert!(matches!(world.state("a"), RunState::Running { .. }));
     let shown = MayStop::Run(run_now().unwrap());
     backups.undo_core("a", &undo, shown).await.unwrap();

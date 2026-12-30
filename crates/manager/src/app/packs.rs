@@ -11,7 +11,7 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Work},
+    backup::{BackupJob, MayStop, Work},
     content::{
         ChangeId,
         modrinth::{Query, Sort, Version, What},
@@ -19,7 +19,6 @@ use mcsm_core::{
     core_change::Concern,
     jobs::JobState,
     packs::{CanUpdate, PackAbout, PackChanged, PackUndo, Source},
-    run::RunState,
 };
 use tokio::sync::oneshot;
 
@@ -129,6 +128,8 @@ pub(super) struct PackState {
     /// The server and the version of its pack that an update is to be asked
     /// about.
     update_wanted: Option<(String, Version)>,
+    /// The server whose last update is to be asked about being taken back.
+    undo_wanted: Option<(String, PackUndo)>,
     /// The server whose kept files are to be asked about anew.
     forget_wanted: Option<String>,
     asked: u64,
@@ -465,7 +466,7 @@ impl AppModel {
         to: Version,
         cx: &mut Context<Self>,
     ) {
-        let may_stop = self.is_on(id);
+        let may_stop = self.run_shown(id).leave();
         self.ask_waits(id.to_string(), waits, PackChange::Update(to), may_stop, cx);
     }
 
@@ -490,6 +491,17 @@ impl AppModel {
         Some(wanted.1)
     }
 
+    pub(crate) fn has_undo_wanted(&self, id: &str) -> bool {
+        let wanted = self.packs.undo_wanted.as_ref();
+        wanted.is_some_and(|(of, _)| of == id)
+    }
+
+    /// The way back the question is to be asked for anew.
+    pub(crate) fn take_undo_wanted(&mut self, id: &str) -> Option<PackUndo> {
+        let wanted = self.packs.undo_wanted.take_if(|(of, _)| of == id)?;
+        Some(wanted.1)
+    }
+
     /// Exchanges the pack of a server, or takes the last update back. What
     /// waits to be done with its contents is asked about first; the answer
     /// counts wherever the user is by then.
@@ -497,7 +509,7 @@ impl AppModel {
         &mut self,
         id: &str,
         change: PackChange,
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
     ) {
         self.do_change(id, change, may_stop, None, cx);
@@ -511,7 +523,7 @@ impl AppModel {
         id: &str,
         asked: Option<ChangeId>,
         change: PackChange,
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
     ) {
         let pack = self.server_pack(id);
@@ -559,7 +571,7 @@ impl AppModel {
         &mut self,
         id: &str,
         change: PackChange,
-        may_stop: bool,
+        may_stop: MayStop,
         drop_first: Option<Option<ChangeId>>,
         cx: &mut Context<Self>,
     ) {
@@ -664,6 +676,31 @@ impl AppModel {
                 });
                 return;
             }
+            // The yes was for the run before: asked anew, or else told below.
+            if let Err(error) = &done {
+                let asks = this.update(cx, |model, cx| {
+                    let in_front = model.is_of_another_run(&id, error, may_stop)
+                        && model.window.is_some()
+                        && model.page == Page::Content
+                        && model.selected.as_deref() == Some(id.as_str());
+                    if in_front {
+                        model.set_pack_busy(&id, false, cx);
+                        match change.clone() {
+                            PackChange::Update(to) => {
+                                model.packs.update_wanted = Some((id.clone(), to));
+                            }
+                            PackChange::Undo(undo) => {
+                                model.packs.undo_wanted = Some((id.clone(), undo));
+                            }
+                        }
+                        cx.notify();
+                    }
+                    in_front
+                });
+                if asks.unwrap_or(true) {
+                    return;
+                }
+            }
             // With what it set aside, so that each file of the report can be
             // opened as soon as the report is there.
             let kept = backend.kept_files(&id).await;
@@ -682,7 +719,7 @@ impl AppModel {
         id: String,
         (count, asked): (usize, Option<ChangeId>),
         change: PackChange,
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
     ) {
         self.set_pack_busy(&id, false, cx);
@@ -763,7 +800,7 @@ impl AppModel {
                 job.server_id == id
                     && job.work == Work::Restore
                     && matches!(&job.state, JobState::Failed(error)
-                        if !matches!(**error, Error::AlreadyRunning(_)))
+                        if !matches!(**error, Error::AlreadyRunning(_) | Error::RunSince(_)))
                     && !before.contains(&job.id)
             })
             .map(|job| job.id)
@@ -875,13 +912,5 @@ impl AppModel {
 
     pub(crate) fn kept_at(&self) -> Option<&KeptAt> {
         self.packs.kept_at.as_ref()
-    }
-
-    /// Whether a server of ours is on, so that changing its pack has to stop it.
-    pub(crate) fn is_on(&self, id: &str) -> bool {
-        matches!(
-            self.status_of(id),
-            Some(RunState::Starting { .. } | RunState::Running { .. } | RunState::Stopping { .. })
-        )
     }
 }

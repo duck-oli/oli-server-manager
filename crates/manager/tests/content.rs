@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::MayStop,
     content::{
         Edit, From, Item, ItemId, Kind, Left, Looked, Told, Why,
         facts::Facts,
@@ -2038,6 +2039,31 @@ fn a_world_is_changed_with_the_button_that_says_that_it_stops(cx: &mut TestAppCo
     assert!(run.shows(cx, "'하늘섬' 월드로 바꿨습니다"));
     assert!(!run.has(cx, "되돌리기"));
     assert!(run.has(cx, "world 월드로 바꾸기"));
+}
+
+#[gpui_kit::test]
+fn a_change_of_the_world_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.worlds_tab(cx);
+    run.click(cx, "하늘섬 월드로 바꾸기");
+    run.backend.hold_world_uses();
+    run.answer(cx, "끄고 바꾸기");
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    cx.run_until_parked();
+    run.backend.release_world_uses();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "'하늘섬' 월드로 바꿀까요?"));
+    assert!(!run.shows(cx, "'하늘섬' 월드로 바꿨습니다"));
+    run.answer(cx, "끄고 바꾸기");
+    assert!(run.shows(cx, "'하늘섬' 월드로 바꿨습니다"));
+    let leaves = run.backend.leaves_to_stop();
+    assert!(
+        matches!(leaves[..], [MayStop::Run(first), MayStop::Run(then)] if first != then),
+        "{leaves:?}"
+    );
 }
 
 #[gpui_kit::test]

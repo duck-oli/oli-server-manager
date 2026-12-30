@@ -11,7 +11,7 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
-    backup::{BackupJob, Stage, Work},
+    backup::{BackupJob, MayStop, Stage, Work},
     catalog::Cached,
     content::{
         Item, Kind, Sha512,
@@ -29,7 +29,7 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{Call, DemoBackend, Inner, config, content::later, set_state_in};
+use super::{Call, DemoBackend, Inner, config, content::later, refuse_another_run, set_state_in};
 use crate::backend::Fut;
 
 /// The server of the demo that was made of a pack.
@@ -715,8 +715,9 @@ impl DemoBackend {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: bool,
+        leave: MayStop,
     ) -> Fut<Result<PackChanged>> {
+        let may_stop = self.stops(leave);
         self.call(Call::UpdatePack(id.to_string(), may_stop));
         let number = number_of(&to);
         let waits = self.waiting_of(id) > 0;
@@ -739,6 +740,7 @@ impl DemoBackend {
         let shared = self.inner.clone();
         let id = id.to_string();
         later(gate, move || {
+            refuse_another_run(&shared, &id, leave)?;
             if let Ok(changed) = &changed {
                 apply_update(&shared, &id, &to, changed, may_stop);
             }
@@ -750,7 +752,8 @@ impl DemoBackend {
         self.lock().packs.undo.get(id).cloned()
     }
 
-    pub(super) fn undone(&self, id: &str, undo: PackUndo, may_stop: bool) -> Result<()> {
+    pub(super) fn undone(&self, id: &str, undo: PackUndo, leave: MayStop) -> Result<()> {
+        let may_stop = self.stops(leave);
         self.call(Call::UndoPack(id.to_string(), may_stop));
         let mut inner = self.lock();
         let packs = &mut inner.packs;
@@ -759,6 +762,12 @@ impl DemoBackend {
             drop(inner);
             return Err(self.failed_restore(id, error));
         }
+        drop(inner);
+        if let Err(error) = refuse_another_run(&self.inner, id, leave) {
+            return Err(self.failed_restore(id, error));
+        }
+        let mut inner = self.lock();
+        let packs = &mut inner.packs;
         packs.undo.remove(id);
         let number = undo.number.clone().unwrap_or_default();
         if let Some(about) = packs.about.get_mut(id)
@@ -828,6 +837,7 @@ impl DemoBackend {
         let mut jobs = self.backup_jobs_now();
         let answer = match &error {
             Error::ContentWaits(of) => Error::ContentWaits(of.clone()),
+            Error::RunSince(of) => Error::RunSince(of.clone()),
             _ => Error::Busy(id.to_string()),
         };
         jobs.push(BackupJob {

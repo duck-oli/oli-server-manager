@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::backup::restore::{refuse_running, stopped};
 use crate::backup::service::{Job, Stage, blocking};
 use crate::backup::world::{loads_programs, path_of, resolved};
-use crate::backup::{Backups, Cause, Work};
+use crate::backup::{Backups, Cause, MayStop, Work};
 use crate::config::{level_name, load, save_changes, world_path};
 use crate::core_change::{DATA_FILES, Lands, Move, Verdict, Why, world_moves};
 use crate::files::handles::{
@@ -263,8 +263,15 @@ impl Backups {
     ///
     /// A server that runs is stopped for it, and is not started afterwards.
     /// Unless it `may_stop` the server, one that is on is left on: that is
-    /// [`Error::AlreadyRunning`].
-    pub async fn use_world(self: &Arc<Self>, id: &str, name: &str, may_stop: bool) -> Result<()> {
+    /// [`Error::AlreadyRunning`], or [`Error::RunSince`] with leave to stop
+    /// another run than it has.
+    pub async fn use_world(
+        self: &Arc<Self>,
+        id: &str,
+        name: &str,
+        may_stop: impl Into<MayStop>,
+    ) -> Result<()> {
+        let may_stop = may_stop.into();
         let (server, name) = (id.to_string(), name.to_string());
         let backed_up = self
             .run(id, Work::World, move |this, job| {
@@ -404,7 +411,13 @@ fn is_own(name: &str) -> bool {
 
 /// See [`Backups::use_world`]. The caller has the turn of the server and that of
 /// copying. Tells whether a backup was made.
-fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool) -> Result<bool> {
+fn change_world(
+    this: &Backups,
+    job: &Job,
+    id: &str,
+    name: &str,
+    may_stop: MayStop,
+) -> Result<bool> {
     // Before the server is stopped for it: for one in use already none is.
     let other = this.ctx.store.with_server(id, |server| {
         let world = listed(server, name)?;
@@ -438,7 +451,7 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
     if to_lose {
         this.ask_for_backup_folder(id)?;
     }
-    let _stopped = stopped(this, job, id, may_stop.into())?;
+    let _stopped = stopped(this, job, id, may_stop)?;
     let _kept = this.ctx.store.reserve_change(id)?;
     job.stage(Stage::Waiting);
     // The backup is to hold the world that ran, or else the one the settings

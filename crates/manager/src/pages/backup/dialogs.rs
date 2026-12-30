@@ -4,7 +4,7 @@
 use std::time::SystemTime;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div,
+    App, AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::backup::{BackupInfo, Tab, What};
@@ -13,7 +13,7 @@ use mcsm_ui::{
     tokens::{color, size},
 };
 
-use crate::shell::line;
+use crate::{shell::line, stops::of_run};
 
 use super::{BackupPage, text::format_note};
 
@@ -246,9 +246,8 @@ impl BackupPage {
     /// Restoring replaces the world, so:
     /// - Initial focus starts on [취소] and Enter outside the button does nothing.
     /// - Clicking outside the dialog does nothing.
-    /// - When the restore button is pressed, the server's live run state is
-    ///   checked again: if it started after the dialog opened, the dialog
-    ///   reopens with [끄고 되살리기] instead of stopping silently.
+    /// - It is about the server as it is: if that is started or stopped, or has
+    ///   another run, a new dialog takes its place.
     ///
     /// `false` if there is nothing to ask about any more.
     fn open_restore_dialog(
@@ -297,7 +296,30 @@ impl BackupPage {
         let backup_id = backup.id.clone();
 
         let (of, of_backup) = (server.clone(), backup_id.clone());
-        let asked = dialog(title)
+        // Asked anew with what was chosen in it.
+        let anew = {
+            let (page, chosen) = (page.clone(), choice.clone());
+            let (server, backup) = (server.clone(), backup.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let what = match *chosen.read(cx) {
+                    1 => What::Whole,
+                    _ => What::World,
+                };
+                let again = Restore {
+                    server: server.clone(),
+                    tab,
+                    backup: backup.clone(),
+                    what,
+                    is_on: false,
+                };
+                let _ = page.update(cx, |page, cx| {
+                    page.open_restore_dialog(again, newer, window, cx);
+                });
+            }
+        };
+        let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
+        let state = move |_: &App| (action_label.into(), shown.waits().is_none());
+        let asked = question
             .body(move |_, cx| {
                 let selected = *body_choice.read(cx);
                 let choice = body_choice.clone();
@@ -313,6 +335,11 @@ impl BackupPage {
                             .text_color(color::DIM)
                             .child(line("restore-note", "지금 상태는 먼저 백업합니다.")),
                     )
+                    .children(shown.waits().map(|why| {
+                        div()
+                            .text_color(color::WAIT)
+                            .child(line("restore-waits", why))
+                    }))
                     .when(newer, |this| {
                         this.child(
                             div()
@@ -354,20 +381,16 @@ impl BackupPage {
                         .gap(size::DIALOG_GAP),
                     )
             })
-            .careful_action(action_label, BtnStyle::Primary, move |window, cx| {
+            .live_action(state, BtnStyle::Primary, move |window, cx| {
                 let what = if is_manual && *choice.read(cx) == 1 {
                     What::Whole
                 } else {
                     What::World
                 };
-                let (gone, now_running) = {
+                let gone = {
                     let model = model.read(cx);
-                    let gone = model.removing(&server)
-                        || !model.servers().iter().any(|item| item.id == server);
-                    let running = model
-                        .status_of(&server)
-                        .is_some_and(|state| !state.is_off());
-                    (gone, running)
+                    // Another one can be chosen, of which the page has not heard.
+                    model.removing(&server) || model.selected().is_none_or(|item| item.id != server)
                 };
                 let listed = page
                     .upgrade()
@@ -375,29 +398,8 @@ impl BackupPage {
                 if gone || !listed {
                     return true;
                 }
-                // Server started after the dialog opened: re-ask so the user
-                // confirms stopping it.
-                if !was_running && now_running {
-                    let page = page.clone();
-                    let backup = backup_for_reopen.clone();
-                    let server = server.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = page.update(cx, |page, cx| {
-                            let again = Restore {
-                                server,
-                                tab,
-                                backup,
-                                what,
-                                is_on: true,
-                            };
-                            page.ask_restore(again, window, cx);
-                        });
-                    });
-                    return true;
-                }
-                // The button that was pressed says whether it may be stopped.
                 let done = model.update(cx, |model, cx| {
-                    model.restore_backup(&server, tab, &backup_id, what, was_running, cx)
+                    model.restore_backup(&server, tab, &backup_id, what, shown.leave(), cx)
                 });
                 let again = Restore {
                     server: server.clone(),

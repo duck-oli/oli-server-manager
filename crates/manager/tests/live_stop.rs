@@ -1360,7 +1360,7 @@ async fn the_app_that_ends() {
                 end();
             }
         });
-        let restored = app.restore_backup(id, Tab::Auto, backup, What::World, false);
+        let restored = app.restore_backup(id, Tab::Auto, backup, What::World, false.into());
         panic!("the restore came to its end: {:?}", restored.await);
     }
     room().await;

@@ -3183,7 +3183,7 @@ mod updating {
 
     use mcsm_core::backup::moment::{self, Moment};
     use mcsm_core::backup::service::{Options, Step};
-    use mcsm_core::backup::{Backups, Cause, Stage, Tab, What, Work};
+    use mcsm_core::backup::{Backups, Cause, MayStop, Stage, Tab, What, Work};
     use mcsm_core::catalog::Catalog;
     use mcsm_core::config;
     use mcsm_core::content::modrinth::{Channel, Modrinth, Version, VersionFile};
@@ -4391,6 +4391,14 @@ mod updating {
         as_it_was();
         assert_eq!(before_pack(&world, &id).await, 0);
 
+        // Nor another run than the user was shown.
+        let run_now = || world.supervisor.state(&id).borrow().run.unwrap();
+        let other = MayStop::Run(run_now() + 1);
+        let refused = world.backups.update_pack(&id, to.clone(), &[], other).await;
+        assert!(matches!(refused, Err(Error::RunSince(_))), "{refused:?}");
+        assert!(is_on());
+        as_it_was();
+
         // While it is fetched the server runs on. Then it is stopped.
         std::fs::remove_dir_all(world.paths.cache.join("content")).unwrap();
         let (backups, server) = (world.backups.clone(), id.clone());
@@ -4412,6 +4420,20 @@ mod updating {
         assert!(world.state(&id).is_off());
         assert_eq!(places(&files_in(&dir, &["mods"])), ["mods/a-2.jar"]);
         assert_eq!(world.noted(&id)["number"], "2.0.0");
+
+        // The same of the way back.
+        world.run(&id).await;
+        let undo = world.backups.undo_of_pack(&id).unwrap();
+        let now = run_now();
+        let other = MayStop::Run(now + 1);
+        let refused = world.backups.undo_pack(&id, &undo, other).await;
+        assert!(matches!(refused, Err(Error::RunSince(_))), "{refused:?}");
+        assert!(is_on());
+        assert_eq!(world.noted(&id)["number"], "2.0.0");
+        let own = MayStop::Run(now);
+        world.backups.undo_pack(&id, &undo, own).await.unwrap();
+        assert!(world.state(&id).is_off());
+        as_it_was();
     }
 
     /// Without a folder for its backups yet, and with none that could be made.

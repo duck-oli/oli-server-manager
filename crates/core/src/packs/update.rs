@@ -43,7 +43,7 @@ use crate::backup::restore::{
 };
 use crate::backup::service::{Job, Shows, blocking, whole_bytes};
 use crate::backup::world::{path_of, resolved};
-use crate::backup::{Backups, Cause, Stage, Work};
+use crate::backup::{Backups, Cause, MayStop, Stage, Work};
 use crate::config::{self, Properties, level_name, world_path};
 use crate::content::facts::facts_of;
 use crate::content::modrinth::{Channel, Version};
@@ -262,7 +262,8 @@ impl Backups {
     /// [`Error::ContentWaits`] if something waits to be done with the contents
     /// at the next start: that is given up first, or done. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
-    /// that is [`Error::AlreadyRunning`], and nothing is changed.
+    /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
+    /// stop one run, another one is left on too: that is [`Error::RunSince`].
     /// [`Error::Changing`] if the server has another pack or core by the time
     /// its turn comes.
     ///
@@ -280,8 +281,9 @@ impl Backups {
         id: &str,
         to: Source,
         agreed: &[Concern],
-        may_stop: bool,
+        may_stop: impl Into<MayStop>,
     ) -> Result<PackChanged> {
+        let may_stop = may_stop.into();
         let agreed = agreed.to_vec();
         let (this, server) = (self.clone(), id.to_string());
         // Before anything is asked of anyone.
@@ -326,8 +328,9 @@ impl Backups {
         self: &Arc<Self>,
         id: &str,
         undo: &PackUndo,
-        may_stop: bool,
+        may_stop: impl Into<MayStop>,
     ) -> Result<()> {
+        let may_stop = may_stop.into();
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
@@ -336,7 +339,7 @@ impl Backups {
         blocking(move || this.ctx.contents.refuse_waiting(&server).map(drop)).await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
-            pack_undone(this, job, &server, (&backup, at), may_stop.into())
+            pack_undone(this, job, &server, (&backup, at), may_stop)
         })
         .await
     }
@@ -1001,7 +1004,7 @@ fn updated(
     job: &Job,
     id: &str,
     had: Fetched,
-    may_stop: bool,
+    may_stop: MayStop,
 ) -> Result<PackChanged> {
     let state = &this.ctx.paths.state;
     let contents = &this.ctx.contents;
@@ -1037,7 +1040,7 @@ fn updated(
     })?;
     drop(contents.refuse_waiting(id)?);
     job.check()?;
-    let _kept = stopped(this, job, id, may_stop.into())?;
+    let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user, and nothing is asked of its contents.

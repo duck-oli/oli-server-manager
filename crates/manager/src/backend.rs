@@ -773,12 +773,12 @@ pub trait Backend: 'static {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<PackChanged>>;
     /// The modpack the server had before its last update, if that can be
     /// taken back.
     fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>>;
-    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>>;
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: MayStop) -> Fut<Result<()>>;
     /// The files of the user's own that updates of the modpack took the place
     /// of, by their places.
     fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
@@ -826,7 +826,7 @@ pub trait Backend: 'static {
         cancel: CancellationToken,
     ) -> Fut<Result<PutWorld>>;
     /// `may_stop`: the server is stopped for it if it runs.
-    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>>;
+    fn use_world(&self, id: &str, name: &str, may_stop: MayStop) -> Fut<Result<()>>;
     /// To the Recycle Bin, if the folders of `world` are those still.
     fn trash_world(&self, id: &str, world: World) -> Fut<Result<()>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
@@ -850,7 +850,7 @@ pub trait Backend: 'static {
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<()>>;
     /// Which automatic backups would go with this plan, the oldest first.
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<Vec<Doomed>>>;
@@ -894,7 +894,7 @@ pub trait Backend: 'static {
     /// The server can be started while the new core is got. Without
     /// `may_stop`, one that is on when the change comes to it is not stopped,
     /// and [`Error::AlreadyRunning`] comes instead. With leave to stop one run,
-    /// another one is `Error::Changing`. Once the core is there, a
+    /// another one is `Error::RunSince`. Once the core is there, a
     /// start that is owed for a crash waits, and is given up if the core is
     /// changed: a changed server is not started by itself.
     fn change_core(
@@ -904,6 +904,9 @@ pub trait Backend: 'static {
         seen: CoreSeen,
         may_stop: MayStop,
     ) -> Fut<Result<()>>;
+    /// Whether the last change of the core stopped the server, however that
+    /// change ended.
+    fn was_stopped_for_core(&self, id: &str) -> bool;
     /// The core the server had before its last change, while that can be
     /// taken back.
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>>;
@@ -3105,7 +3108,7 @@ impl Backend for CoreBackend {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<PackChanged>> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
         task(&self.runtime, async move {
@@ -3118,7 +3121,7 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || None, move || backups.undo_of_pack(&id))
     }
 
-    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: MayStop) -> Fut<Result<()>> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
         task(&self.runtime, async move {
             backups.undo_pack(&id, &undo, may_stop).await
@@ -3318,7 +3321,7 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+    fn use_world(&self, id: &str, name: &str, may_stop: MayStop) -> Fut<Result<()>> {
         let (id, name) = (id.to_string(), name.to_string());
         let joined = self.joined.clone();
         self.with_backups(move |backups| async move {
@@ -3383,7 +3386,7 @@ impl Backend for CoreBackend {
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
         let joined = self.joined.clone();
@@ -3524,6 +3527,10 @@ impl Backend for CoreBackend {
             let changing = backups.change_core(&id, wish, seen, may_stop);
             joined.calling_off_start(&id, held, changing).await
         })
+    }
+
+    fn was_stopped_for_core(&self, id: &str) -> bool {
+        self.joined.backups.was_stopped_for_core(id)
     }
 
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
@@ -6822,7 +6829,8 @@ mod tests {
         // Whoever sees to the ends of its runs has seen to all of them.
         let seen = backend.joined.followed_by("a").unwrap();
         seen.send_replace(Some(9));
-        let restore = |id: &str| backend.restore_backup("a", Tab::Auto, id, What::World, true);
+        let restore =
+            |id: &str| backend.restore_backup("a", Tab::Auto, id, What::World, true.into());
         let start = |run| {
             let joined = backend.joined.clone();
             runtime.spawn(async move { joined.start_after_crash("a", run, 0).await })
@@ -7176,7 +7184,7 @@ mod tests {
         // The copying is held by another server.
         let other = backend.back_up("a", String::new());
         is_reached.recv_timeout(PATIENCE).unwrap();
-        let restoring = backend.restore_backup("b", Tab::Auto, &made.id, What::World, true);
+        let restoring = backend.restore_backup("b", Tab::Auto, &made.id, What::World, true.into());
         let restore = || {
             let jobs = backend.backup_jobs().borrow().clone();
             let of = |job: &&BackupJob| job.server_id == "b" && job.work == Work::Restore;

@@ -223,6 +223,7 @@ struct DemoServer {
 struct Inner {
     servers: Vec<DemoServer>,
     calls: Vec<Call>,
+    leaves: Vec<MayStop>,
     orphans: Vec<Orphan>,
     /// What the next starts answer instead of starting.
     start_errors: VecDeque<StartError>,
@@ -352,6 +353,7 @@ struct DemoBackups {
     held_core_answers: Option<VecDeque<watch::Sender<bool>>>,
     /// Holds back the end of a change and of an undo.
     held_core_change: Option<watch::Sender<bool>>,
+    core_stopped: HashSet<String>,
     /// The readings of an undo that are held back, oldest first, once they are.
     held_core_undos: Option<VecDeque<watch::Sender<bool>>>,
     /// The kinds a world cannot be taken to.
@@ -651,6 +653,16 @@ fn ready<T: Send + 'static>(value: T) -> Fut<T> {
 /// Whether a server is on with another run than the one that may be stopped.
 fn is_another_run(server: &DemoServer, may_stop: MayStop) -> bool {
     matches!((may_stop, server.run), (MayStop::Run(may), Some(run)) if may != run)
+}
+
+/// As the core, once its turn comes.
+fn refuse_another_run(inner: &Mutex<Inner>, id: &str, may_stop: MayStop) -> Result<()> {
+    let inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut servers = inner.servers.iter().filter(|one| one.config.id == id);
+    match servers.any(|server| is_another_run(server, may_stop)) {
+        true => Err(Error::RunSince(id.to_string())),
+        false => Ok(()),
+    }
 }
 
 fn past<T: Send + 'static>(gate: Option<watch::Receiver<bool>>, value: T) -> Fut<T> {
@@ -1828,6 +1840,18 @@ impl DemoBackend {
         if let Some(gate) = self.lock().backups.held_answers.take() {
             gate.send_replace(false);
         }
+    }
+
+    /// Whether a server that is on may be stopped by what is asked.
+    fn stops(&self, may_stop: MayStop) -> bool {
+        self.lock().leaves.push(may_stop);
+        may_stop != MayStop::No
+    }
+
+    /// What was said of stopping the server by each restore, change of the
+    /// world, update of a modpack and undo of one, in turn.
+    pub fn leaves_to_stop(&self) -> Vec<MayStop> {
+        self.lock().leaves.clone()
     }
 
     fn held<T: Send + 'static>(&self, answer: Fut<T>) -> Fut<T> {
@@ -3490,8 +3514,21 @@ impl Backend for DemoBackend {
         let mut inner = self.lock();
         let held = inner.backups.held_core_change.as_ref();
         let gate = held.map(watch::Sender::subscribe);
+        inner.backups.core_stopped.remove(id);
         if let Some(error) = inner.backups.error.take() {
-            return past(gate, Err(error));
+            drop(inner);
+            let (inner, id) = (self.inner.clone(), id.to_string());
+            // One that is off by then was stopped for it, unless it is refused.
+            return content::later(gate, move || {
+                let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let server = inner.servers.iter().find(|one| one.config.id == id);
+                let is_off = server.is_some_and(|one| one.state.borrow().state.is_off());
+                let refused = matches!(error, Error::RunSince(_) | Error::AlreadyRunning(_));
+                if is_off && !refused && may_stop != MayStop::No {
+                    inner.backups.core_stopped.insert(id);
+                }
+                Err(error)
+            });
         }
         // Only the server that the user was told of.
         if seen != CoreSeen::stand_in(inner.backups.core_changes) {
@@ -3506,7 +3543,7 @@ impl Backend for DemoBackend {
                 return Err(Error::UnknownServer(id));
             };
             if is_another_run(server, may_stop) {
-                return Err(Error::Changing(id));
+                return Err(Error::RunSince(id));
             }
             let undo = CoreUndo {
                 kind: server.config.kind,
@@ -3532,6 +3569,10 @@ impl Backend for DemoBackend {
         }
     }
 
+    fn was_stopped_for_core(&self, id: &str) -> bool {
+        self.lock().backups.core_stopped.contains(id)
+    }
+
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
         let mut inner = self.lock();
         let undo = inner.backups.undos.get(id).cloned();
@@ -3553,7 +3594,7 @@ impl Backend for DemoBackend {
         }
         let another = inner.servers.iter().find(|one| one.config.id == id);
         if another.is_some_and(|server| is_another_run(server, may_stop)) {
-            return ready(Err(Error::Changing(id.to_string())));
+            return ready(Err(Error::RunSince(id.to_string())));
         }
         // Only what the user was told of.
         if inner.backups.undos.get(id) != Some(&agreed) {
@@ -3689,7 +3730,7 @@ impl Backend for DemoBackend {
         id: &str,
         to: Source,
         agreed: Vec<Concern>,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<PackChanged>> {
         if let Some(refused) = self.refused_for_rights() {
             return ready(Err(refused));
@@ -3701,7 +3742,7 @@ impl Backend for DemoBackend {
         ready(self.undo_of(id))
     }
 
-    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: MayStop) -> Fut<Result<()>> {
         ready(self.undone(id, undo, may_stop))
     }
 
@@ -3827,7 +3868,7 @@ impl Backend for DemoBackend {
         self.world_put(id, &source, &at, on, cancel)
     }
 
-    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+    fn use_world(&self, id: &str, name: &str, may_stop: MayStop) -> Fut<Result<()>> {
         if let Some(refused) = self.refused_for_rights() {
             return ready(Err(refused));
         }
@@ -3928,19 +3969,26 @@ impl Backend for DemoBackend {
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<()>> {
-        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what, may_stop);
+        let stops = self.stops(may_stop);
+        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what, stops);
         self.call(call);
         let on = self
             .lock()
             .servers
             .iter()
             .any(|server| server.config.id == id && !server.state.borrow().state.is_off());
-        if on && !may_stop {
+        if on && !stops {
             return self.held(ready(Err(Error::AlreadyRunning(id.to_string()))));
         }
-        self.held(self.backed(id, |_, _| ()))
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        let done = self.held(self.backed(&id, |_, _| ()));
+        Box::pin(async move {
+            let done = done.await;
+            refuse_another_run(&inner, &id, may_stop)?;
+            done
+        })
     }
 
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<Vec<Doomed>>> {

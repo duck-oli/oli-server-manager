@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    backup::{BackupJob, MayStop, Work},
+    backup::{BackupJob, Work},
     core_change::{CanChange, Concern, CoreWish, Undo},
     jobs::JobState,
     model::{ArclightLoader, ServerConfig, ServerKind},
@@ -53,6 +53,7 @@ use crate::{
     put_off::players_line,
     server_menu::{CHECKING, LEFT, ask_about},
     shell::{kind_name, line},
+    stops::{RunShown, of_run},
 };
 
 const TITLE: &str = "코어 바꾸기";
@@ -122,6 +123,8 @@ struct Agreed {
     wish: CoreWish,
     seen: CoreSeen,
     may_exceed: bool,
+    /// What the server did as the question was shown that was answered last.
+    run: RunShown,
 }
 
 /// Which core a server has, as far as choosing another one goes by it.
@@ -158,13 +161,6 @@ fn is_running(model: &AppModel, id: &str) -> bool {
     on && unheld(model, id).is_none()
 }
 
-/// Which run may be stopped, as the button that is pressed now says: the one
-/// that is on.
-fn may_stop(model: &AppModel, id: &str) -> MayStop {
-    let run = model.run_of(id).filter(|_| is_running(model, id));
-    run.map_or(MayStop::No, MayStop::Run)
-}
-
 /// "3명이 접속해 있습니다", if someone is known to be on the server.
 fn players_on(model: &AppModel, id: &str) -> Option<String> {
     if !is_running(model, id) {
@@ -184,6 +180,7 @@ fn nobody_on(model: &AppModel, id: &str) -> bool {
 fn stops(
     model: &Entity<AppModel>,
     id: &str,
+    shown: RunShown,
     stopping: &'static str,
     else_: &'static str,
 ) -> impl Fn(&App) -> (SharedString, bool) + use<> {
@@ -195,7 +192,8 @@ fn stops(
         } else {
             else_
         };
-        (label.into(), unheld(model, &id).is_none())
+        let held = shown.waits().or(unheld(model, &id));
+        (label.into(), held.is_none())
     }
 }
 
@@ -303,6 +301,7 @@ impl SettingsPage {
             },
             seen: CoreSeen::stand_in(0),
             may_exceed: false,
+            run: self.model.read(cx).run_shown(self.server.as_ref()?),
         })
     }
 
@@ -337,6 +336,21 @@ impl SettingsPage {
         self.ask_to_leave(then, window, cx);
     }
 
+    /// The yes was for a run that is over: asked anew for the one there is, or
+    /// else told.
+    fn ask_undo_anew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.server.clone() else {
+            return;
+        };
+        if window.has_active_dialog(cx) {
+            let error = Error::RunSince(id.clone());
+            self.model
+                .update(cx, |model, cx| model.tell_not_undone(&id, &error, cx));
+            return;
+        }
+        self.ask_core(true, window, cx);
+    }
+
     fn open_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
@@ -350,17 +364,29 @@ impl SettingsPage {
         let said = format!("{core}{} 되돌렸습니다", toward(&undo.game));
         let when = format_backup_time(undo.at, SystemTime::now());
         let back = format!("서버 전체가 {when}, 코어를 바꾸기 전으로 돌아갑니다.");
-        let button_ = stops(&self.model, &server, "끄고 되돌리기", "되돌리기");
+        let page = cx.entity().downgrade();
+        let anew = {
+            let (page, of) = (page.clone(), server.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| {
+                    if page.server.as_ref() == Some(&of) {
+                        page.open_undo(window, cx);
+                    }
+                });
+            }
+        };
+        let (question, shown) = of_run(dialog(title), &self.model, &server, anew, cx);
+        let button_ = stops(&self.model, &server, shown, "끄고 되돌리기", "되돌리기");
         let (model, of) = (self.model.clone(), server.clone());
         let done_model = self.model.clone();
-        dialog(title)
+        question
             .body(move |_, cx| {
                 let mut rest = vec![("core-undo-first", BACKUP_NOW.to_string())];
                 let model = model.read(cx);
                 let players = players_on(model, &of);
                 // Among other sentences it ends as they do.
                 rest.extend(players.map(|players| ("core-undo-players", format!("{players}."))));
-                let why = unheld(model, &of);
+                let why = shown.waits().or(unheld(model, &of));
                 rest.extend(why.map(|why| ("core-unheld", why.to_string())));
                 // What is lost stands apart from what is only so.
                 div()
@@ -376,15 +402,20 @@ impl SettingsPage {
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
                 let done = done_model.update(cx, |model, cx| {
-                    let may_stop = may_stop(model, &server);
-                    model.undo_core(&server, undo.clone(), may_stop, cx)
+                    model.undo_core(&server, undo.clone(), shown.leave(), cx)
                 });
-                let said = said.clone();
+                let (said, page) = (said.clone(), page.clone());
                 window
-                    .spawn(cx, async move |cx| {
-                        if done.await == CoreDone::Changed {
+                    .spawn(cx, async move |cx| match done.await {
+                        CoreDone::Changed => {
                             let _ = cx.update(|window, cx| toast(said).show(window, cx));
                         }
+                        CoreDone::Stale => {
+                            let _ = page.update_in(cx, |page, window, cx| {
+                                page.ask_undo_anew(window, cx);
+                            });
+                        }
+                        CoreDone::Failed => {}
                     })
                     .detach();
                 true
@@ -575,12 +606,31 @@ fn open_window(
     }
     let read = model.read(cx);
     let config = facts(read, &of.server).config?;
-    let title = of.title(read, |name| format!("'{name}'의 {TITLE}"), TITLE);
     let to = model.clone();
     let view = cx.new(|cx| CoreWindow::new(to, of, config, kind, game, cx));
+    show_window(model, view.clone(), window, cx);
+    Some(view)
+}
+
+/// Shows the window with what is chosen in it.
+fn show_window(
+    model: &Entity<AppModel>,
+    view: Entity<CoreWindow>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let of = view.read(cx).of.clone();
+    let named = |name: &str| format!("'{name}'의 {TITLE}");
+    let title = of.title(model.read(cx), named, TITLE);
+    let anew = {
+        let (model, view) = (model.clone(), view.clone());
+        move |window: &mut Window, cx: &mut App| show_window(&model, view.clone(), window, cx)
+    };
+    let (question, shown) = of_run(dialog(title), model, &of.server, anew, cx);
+    view.update(cx, |view, _| view.run = shown);
     let (state, chosen) = (view.clone(), view.clone());
-    let (opened, model) = (view.clone(), model.clone());
-    dialog(title)
+    let model = model.clone();
+    question
         .wide()
         .body(move |_, _| view.clone())
         .live_action(
@@ -605,19 +655,24 @@ fn open_window(
             },
         )
         .open(window, cx);
-    Some(opened)
 }
 
 /// As a backup of one's own is asked about that goes over the limit.
-fn ask_exceeds(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, cx: &mut App) {
-    let button_ = stops(model, &agreed.of.server, "끄고 바꾸기", "바꾸기");
+fn ask_exceeds(model: &Entity<AppModel>, mut agreed: Agreed, window: &mut Window, cx: &mut App) {
     let (read, of) = (model.clone(), agreed.of.server.clone());
     let named = |name: &str| format!("'{name}'의 코어를 {EXCEEDS_TITLE}");
     let title = agreed.of.title(model.read(cx), named, EXCEEDS_TITLE);
+    let anew = {
+        let (model, agreed) = (model.clone(), agreed.clone());
+        move |window: &mut Window, cx: &mut App| ask_exceeds(&model, agreed.clone(), window, cx)
+    };
+    let (question, shown) = of_run(dialog(title), model, &of, anew, cx);
+    agreed.run = shown;
+    let button_ = stops(model, &of, shown, "끄고 바꾸기", "바꾸기");
     let model = model.clone();
-    dialog(title)
+    question
         .body(move |_, cx| {
-            let why = unheld(read.read(cx), &of);
+            let why = shown.waits().or(unheld(read.read(cx), &of));
             let mut said = vec![("core-exceeds", WOULD_EXCEED.to_string())];
             said.extend(why.map(|why| ("core-unheld", why.to_string())));
             lines(said)
@@ -633,20 +688,33 @@ fn ask_exceeds(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, cx
 }
 
 /// Asks before those who are on the server are put off it.
-fn ask_players(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, cx: &mut App) {
+fn ask_players(model: &Entity<AppModel>, mut agreed: Agreed, window: &mut Window, cx: &mut App) {
     if nobody_on(model.read(cx), &agreed.of.server) {
         start_change(model, agreed, window, cx);
         return;
     }
-    let button_ = stops(model, &agreed.of.server, "끄고 바꾸기", "바꾸기");
     let (read, of) = (model.clone(), agreed.of.server.clone());
     let named = |name: &str| format!("'{name}'{} 끄고 바꿀까요?", object(name));
     let title = agreed.of.title(model.read(cx), named, PLAYERS_TITLE);
+    // With nobody on it any more the window asks, in which it was chosen.
+    let anew = {
+        let (model, agreed) = (model.clone(), agreed.clone());
+        move |window: &mut Window, cx: &mut App| {
+            if nobody_on(model.read(cx), &agreed.of.server) {
+                open_again(&model, agreed.of.clone(), agreed.wish.clone(), window, cx);
+            } else {
+                ask_players(&model, agreed.clone(), window, cx);
+            }
+        }
+    };
+    let (question, shown) = of_run(dialog(title), model, &of, anew, cx);
+    agreed.run = shown;
+    let button_ = stops(model, &of, shown, "끄고 바꾸기", "바꾸기");
     let model = model.clone();
-    dialog(title)
+    question
         .body(move |_, cx| {
             let model = read.read(cx);
-            let why = unheld(model, &of).map(str::to_string);
+            let why = shown.waits().or(unheld(model, &of)).map(str::to_string);
             let said = why.or_else(|| players_on(model, &of));
             lines(
                 said.map(|said| ("core-players", said))
@@ -683,14 +751,25 @@ fn ask_anew(
     let (to, ask_first, server) = (model.clone(), of.ask_first.clone(), of.server.clone());
     ask_about(model, &server, &ask_first, window, cx, move |window, cx| {
         let server = of.server.clone();
-        let opened = stays(to.read(cx))
-            .then(|| open_window(&to, of, None, None, window, cx))
-            .flatten();
-        match opened {
-            Some(opened) => opened.update(cx, |window, cx| window.choose(wish, cx)),
-            None => to.update(cx, |model, cx| tell_stale(model, &server, cx)),
+        if !stays(to.read(cx)) || !open_again(&to, of, wish, window, cx) {
+            to.update(cx, |model, cx| tell_stale(model, &server, cx));
         }
     });
+}
+
+/// The window anew, with `wish` chosen in it. `false` if there is none to open.
+fn open_again(
+    model: &Entity<AppModel>,
+    of: Of,
+    wish: CoreWish,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let opened = open_window(model, of, None, None, window, cx);
+    if let Some(opened) = &opened {
+        opened.update(cx, |window, cx| window.choose(wish, cx));
+    }
+    opened.is_some()
 }
 
 fn tell_stale(model: &mut AppModel, server: &str, cx: &mut Context<AppModel>) {
@@ -698,7 +777,13 @@ fn tell_stale(model: &mut AppModel, server: &str, cx: &mut Context<AppModel>) {
 }
 
 fn start_change(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, cx: &mut App) {
-    let Agreed { of, wish, seen, .. } = agreed;
+    let Agreed {
+        of,
+        wish,
+        seen,
+        run,
+        ..
+    } = agreed;
     let server = of.server.clone();
     let game = &wish.game;
     let said = format!("{} {game}{} 바꿨습니다", kind_name(wish.kind), toward(game));
@@ -707,11 +792,8 @@ fn start_change(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, c
     let (model, asked) = (model.clone(), wish.clone());
     // Where the user is asked anew, if need be, but not over another page.
     let at = model.read(cx).page_in_front();
-    // What the button said when it was pressed: it reads at each draw
-    // whether the server is on.
     let done = model.update(cx, |model, cx| {
-        let may_stop = may_stop(model, &server);
-        model.change_core(&server, (asked, seen), may_stop, cx)
+        model.change_core(&server, (asked, seen), run.leave(), cx)
     });
     window
         .spawn(cx, async move |cx| match done.await {
@@ -767,6 +849,8 @@ fn facts(model: &AppModel, id: &str) -> Facts {
 struct CoreWindow {
     model: Entity<AppModel>,
     of: Of,
+    /// What the server did as the window was shown.
+    run: RunShown,
     /// The server as it is, as far as it was heard.
     now: ServerConfig,
     facts: Facts,
@@ -823,6 +907,7 @@ impl CoreWindow {
         })
         .detach();
         let mut window = CoreWindow {
+            run: model.read(cx).run_shown(&of.server),
             model,
             of,
             now,
@@ -988,7 +1073,7 @@ impl CoreWindow {
         else {
             return None;
         };
-        let held = unheld(self.model.read(cx), &self.of.server).is_some();
+        let held = self.waits(cx).is_some();
         if self.answered != self.asked || self.of_pack.is_none() || held {
             return None;
         }
@@ -1004,7 +1089,14 @@ impl CoreWindow {
             wish,
             seen: seen.clone(),
             may_exceed,
+            run: self.run,
         })
+    }
+
+    /// Why nothing can be done with the core now.
+    fn waits(&self, cx: &App) -> Option<&'static str> {
+        let held = unheld(self.model.read(cx), &self.of.server);
+        self.run.waits().or(held)
     }
 
     fn label(&self, cx: &App) -> &'static str {
@@ -1165,7 +1257,7 @@ impl CoreWindow {
     /// What is to be looked at before the change, each with the place it has.
     fn warnings(&self, cx: &App) -> Vec<(&'static str, SharedString)> {
         // Nothing else is of any use while the app cannot stop the server.
-        if let Some(why) = unheld(self.model.read(cx), &self.of.server) {
+        if let Some(why) = self.waits(cx) {
             return vec![("core-unheld", why.into())];
         }
         let pack = (self.of_pack == Some(true)).then(|| ("core-pack", PACK_MAY_NOT_FIT.into()));

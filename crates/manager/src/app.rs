@@ -24,6 +24,7 @@ mod update;
 
 pub use backup::BackupDemo;
 pub(crate) use content::WorldPut;
+pub(crate) use content::WorldUse;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use friends::FriendsDemo;
@@ -57,7 +58,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     APP_NAME, Error,
-    backup::Cause,
+    backup::{Cause, MayStop},
     content::ChangeId,
     jobs::{JobState, JobView},
     metrics::Overview,
@@ -544,7 +545,7 @@ pub enum Question {
         /// The last of them, by which they are known again.
         asked: Option<ChangeId>,
         change: PackChange,
-        may_stop: bool,
+        may_stop: MayStop,
     },
 }
 

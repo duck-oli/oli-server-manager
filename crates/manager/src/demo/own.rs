@@ -13,6 +13,7 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
+    backup::MayStop,
     content::{
         Kind, Looked, OnBytes, Own, Tab,
         facts::Facts,
@@ -27,7 +28,7 @@ use mcsm_core::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{Call, DemoBackend, Inner, set_state_in};
+use super::{Call, DemoBackend, Inner, refuse_another_run, set_state_in};
 use crate::backend::Fut;
 
 const GIB: f64 = 1024. * 1024. * 1024.;
@@ -520,8 +521,9 @@ impl DemoBackend {
         })
     }
 
-    pub(super) fn world_used(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
-        self.call(Call::UseWorld(id.to_string(), name.to_string(), may_stop));
+    pub(super) fn world_used(&self, id: &str, name: &str, may_stop: MayStop) -> Fut<Result<()>> {
+        let stops = self.stops(may_stop);
+        self.call(Call::UseWorld(id.to_string(), name.to_string(), stops));
         let (error, gate) = {
             let own = &mut self.lock().own;
             (own.use_error.take(), gate(&own.held_uses))
@@ -535,8 +537,9 @@ impl DemoBackend {
             if let Some(error) = error {
                 return Err(error);
             }
+            refuse_another_run(&inner, &id, may_stop)?;
             if !off {
-                if !may_stop {
+                if !stops {
                     return Err(Error::AlreadyRunning(id));
                 }
                 set_state_in(&inner, &id, RunState::Stopped);

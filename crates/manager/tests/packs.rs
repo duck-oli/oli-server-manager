@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::MayStop,
     content::{Edit, ItemId, Kind, Looked, Sha512, modrinth::What},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
@@ -725,6 +726,49 @@ fn a_server_that_is_off_is_not_stopped_for_an_update(cx: &mut TestAppContext) {
         run.backend.pack_updates(),
         [(COBBLE.to_string(), "1.8.5".to_string(), false)]
     );
+}
+
+#[gpui_kit::test]
+fn a_change_of_the_pack_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    let starts_again = |cx: &mut TestAppContext| {
+        run.backend.set_state(COBBLE, RunState::Stopped);
+        cx.run_until_parked();
+        run.backend.set_state(COBBLE, running());
+        cx.run_until_parked();
+    };
+    run.backend.hold_pack_updates();
+    run.click(cx, "Cobblemon 업데이트");
+    run.answer(cx, "끄고 업데이트");
+    starts_again(cx);
+    run.backend.release_pack_updates();
+    cx.run_until_parked();
+    let question = "Cobblemon 1.8.5로 업데이트할까요?";
+    assert!(run.shows(cx, question), "{:?}", run.names(cx));
+    run.answer(cx, "끄고 업데이트");
+    assert!(!run.shows(cx, question));
+
+    // The way back, of a server whose new run nobody has told of yet.
+    run.backend.set_state(COBBLE, running());
+    cx.run_until_parked();
+    run.click(cx, "모드팩 메뉴");
+    run.click(cx, "1.8.4로 되돌리기");
+    run.backend.begin_run(COBBLE);
+    run.answer(cx, "끄고 되돌리기");
+    assert!(run.shows(cx, "1.8.4로 되돌릴까요?"), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, "되돌리지 못했습니다"));
+    run.backend.set_state(COBBLE, running());
+    cx.run_until_parked();
+    run.answer(cx, "끄고 되돌리기");
+    assert!(!run.shows(cx, "1.8.4로 되돌릴까요?"));
+    let leaves = run.backend.leaves_to_stop();
+    let runs = leaves.iter().map(|leave| match leave {
+        MayStop::Run(run) => *run,
+        other => panic!("{other:?}"),
+    });
+    let runs: Vec<u64> = runs.collect();
+    assert_eq!(runs.len(), 4);
+    assert!(runs.windows(2).all(|two| two[0] < two[1]), "{runs:?}");
 }
 
 #[gpui_kit::test]

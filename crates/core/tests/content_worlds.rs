@@ -19,7 +19,7 @@ use flate2::write::GzEncoder;
 use mcsm_core::Error;
 use mcsm_core::backup::place::Home;
 use mcsm_core::backup::service::Options;
-use mcsm_core::backup::{BackupInfo, Cause};
+use mcsm_core::backup::{BackupInfo, Cause, MayStop};
 use mcsm_core::content::OnBytes;
 use mcsm_core::content::worlds::{FoundWorld, World, world_size, worlds, worlds_in};
 use mcsm_core::core_change::Why;
@@ -716,10 +716,19 @@ async fn a_server_that_is_on_is_stopped_only_if_that_was_said() {
     assert!(!settings(&dir).contains("level-name"));
     assert!(sandbox.auto_backups("a").await.is_empty());
 
+    // It was another run that the user was shown.
+    let now = sandbox.place.supervisor.state("a").borrow().run.unwrap();
+    let leave = MayStop::Run(now + 1);
+    let used = sandbox.place.backups.use_world("a", "other", leave).await;
+    assert!(matches!(used, Err(Error::RunSince(_))), "{used:?}");
+    let state = sandbox.state("a");
+    assert!(matches!(state, RunState::Running { .. }), "{state:?}");
+    assert!(!settings(&dir).contains("level-name"));
+
     sandbox
         .place
         .backups
-        .use_world("a", "other", true)
+        .use_world("a", "other", MayStop::Run(now))
         .await
         .unwrap();
     // It is not started again.

@@ -15,6 +15,7 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error, Result,
+    backup::MayStop,
     content::{
         ChangeId, Left, Why,
         worlds::{PutWorld, World},
@@ -109,6 +110,17 @@ pub(super) struct ContentState {
     changing: usize,
     /// The servers that are being given another world.
     switching: HashSet<String>,
+}
+
+/// What became of a change to another world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorldUse {
+    Used,
+    /// It did not work, and the user was told or had stopped it.
+    Not,
+    /// The server has another run than the one that might be stopped: it is as
+    /// it was, and to be asked about anew.
+    AnotherRun,
 }
 
 impl AppModel {
@@ -392,16 +404,17 @@ impl AppModel {
         }
     }
 
-    /// Has the server open the world `name` from now on. Whether it does.
+    /// Has the server open the world `name` from now on, and gives what became
+    /// of it. Only [`WorldUse::AnotherRun`] is not told of yet.
     pub(crate) fn use_world(
         &mut self,
         server: &str,
         name: &str,
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
-    ) -> Task<bool> {
+    ) -> Task<WorldUse> {
         if self.quitting() || !self.content.switching.insert(server.to_string()) {
-            return Task::ready(false);
+            return Task::ready(WorldUse::Not);
         }
         tracing::info!(server = %server, "another world is asked");
         let backend = self.backend.clone();
@@ -418,19 +431,27 @@ impl AppModel {
                 // Also the folders of data packs follow the world.
                 model.worlds_changed(cx);
                 match used {
-                    Ok(()) => true,
-                    Err(Error::Cancelled) => false,
+                    Ok(()) => WorldUse::Used,
+                    Err(Error::Cancelled) => WorldUse::Not,
+                    Err(Error::RunSince(_)) => WorldUse::AnotherRun,
                     Err(error) => {
-                        let kind = kind_of(&error);
-                        tracing::warn!(server = %server, kind, "cannot change the world");
-                        let title = "월드를 바꾸지 못했습니다";
-                        model.tell_world(&server, title, explain(&error), cx);
-                        false
+                        model.tell_world_not_used(&server, &error, cx);
+                        WorldUse::Not
                     }
                 }
             })
-            .unwrap_or(false)
+            .unwrap_or(WorldUse::Not)
         })
+    }
+
+    pub(crate) fn tell_world_not_used(
+        &mut self,
+        server: &str,
+        error: &Error,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::warn!(server = %server, kind = kind_of(error), "cannot change the world");
+        self.tell_world(server, "월드를 바꾸지 못했습니다", explain(error), cx);
     }
 
     /// Moves a world of a server to the Recycle Bin. Whether it is gone.
