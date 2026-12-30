@@ -1,10 +1,14 @@
-//! What can be done with one server: the menu of the right button, by the menu key and by
+//! What can be done with one server or folder: the menu of the right button, by the menu key and by
 //! Shift+F10, in the rail and on home, made as that of the manager.
 
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{App, Context, Entity, Window};
-use mcsm_ui::{IconName, MenuAt, Open, context_menu, menu_entry};
+use mcsm_core::layout::{Layout, LayoutChange, Spot};
+use mcsm_ui::{
+    IconName, MenuAt, NameOf, Open, ServerRow as _, context_menu, folder, folder_of, menu_entry,
+    name_beside,
+};
 
 use crate::{
     app::{Page, ShowsMenu, Tab},
@@ -24,7 +28,18 @@ enum Entry {
     Settings,
     /// The folder that is opened, and no other.
     Explorer(PathBuf),
+    LeaveFolder,
+    NewFolder,
     Delete,
+}
+
+/// Where the name of a folder is changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rename {
+    /// In its heading on home.
+    InRow,
+    /// In a small field beside its tile.
+    Beside,
 }
 
 /// An entry, and why it cannot be used now.
@@ -35,7 +50,7 @@ struct Offer {
 
 /// The entries of the menu of a server as it is now, in their groups, while its page is
 /// `in_front` or not. `None` if it is not listed.
-fn offers(shown: &Shown, id: &Id, in_front: bool) -> Option<[Vec<Offer>; 3]> {
+fn offers(shown: &Shown, layout: &Layout, id: &Id, in_front: bool) -> Option<[Vec<Offer>; 3]> {
     shown.find(id)?;
     let offer = |entry, why: Option<String>| Offer { entry, why };
     let now = line(shown, id);
@@ -52,11 +67,16 @@ fn offers(shown: &Shown, id: &Id, in_front: bool) -> Option<[Vec<Offer>; 3]> {
     let folder = shown.of.get(id).map(|of| of.folder.clone());
     let folder = folder.unwrap_or_default();
     let no_folder = folder_to_open(shown, id).err().map(str::to_string);
+    let place = match folder_of(layout, &id.key()) {
+        Some(_) => Entry::LeaveFolder,
+        None => Entry::NewFolder,
+    };
     Some([
         vec![offer(Entry::Main(now.big), main)],
         vec![
             offer(Entry::Settings, None),
             offer(Entry::Explorer(folder), no_folder),
+            offer(place, None),
         ],
         vec![offer(Entry::Delete, busy(shown, id).map(str::to_string))],
     ])
@@ -72,6 +92,8 @@ impl Entry {
             Entry::Main(big) => ("menu-main", big.word(), IconName::Play),
             Entry::Settings => ("menu-settings", "설정", IconName::Settings),
             Entry::Explorer(_) => ("menu-explorer", "탐색기로 열기", IconName::FolderOpen),
+            Entry::LeaveFolder => ("menu-leave-folder", "폴더에서 빼기", IconName::Folder),
+            Entry::NewFolder => ("menu-new-folder", "새 폴더에 넣기", IconName::FolderPlus),
             Entry::Delete => ("menu-delete", DELETE, IconName::Trash),
         }
     }
@@ -117,7 +139,7 @@ impl Shell {
         let desk = self.launcher.read(cx).desk().clone();
         let in_front = *self.launcher.read(cx).page() == Page::Server(id.clone());
         let fits = |shown: &Shown| {
-            let offers = offers(shown, id, in_front);
+            let offers = offers(shown, &shown.layout(), id, in_front);
             let mut offers = offers.iter().flatten().flatten();
             offers.any(|offer| offer.entry == entry && offer.why.is_none())
         };
@@ -145,8 +167,55 @@ impl Shell {
                 }
             }
             Entry::Explorer(folder) => desk.open_folder(id, &folder),
+            Entry::LeaveFolder => {
+                let key = id.key();
+                let Some(group) = folder_of(self.layout(cx), &key) else {
+                    return;
+                };
+                let to = Spot::After(group.id.clone());
+                self.change_if_it_moves(LayoutChange::Move { id: key, to }, cx);
+            }
+            Entry::NewFolder => {
+                self.change_if_it_moves(LayoutChange::new_group(id.key()), cx);
+            }
             Entry::Delete => self.ask_to_delete(id, false, window, cx),
         }
+    }
+
+    /// What opens the menu of a folder.
+    pub(crate) fn folder_menu(
+        &self,
+        id: &str,
+        rename: Rename,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(MenuAt, &mut Window, &mut App) + use<> {
+        let (shell, id) = (cx.entity(), id.to_string());
+        move |at, window, cx| open_folder_menu(&shell, &id, rename, at, window, cx)
+    }
+
+    /// The name of a folder, for the field it is changed in. `None` if there is no such
+    /// folder.
+    pub(crate) fn name_of_folder(&self, id: &str, cx: &Context<Self>) -> Option<NameOf> {
+        let was = folder(self.layout(cx), id)?.name.clone();
+        let page = self.launcher.read(cx).page().clone();
+        let (standing, written) = (self.launcher.downgrade(), self.launcher.clone());
+        let (stands_of, write_of) = (id.to_string(), id.to_string());
+        Some(NameOf {
+            label: "폴더 이름",
+            was,
+            stands: Rc::new(move |cx| {
+                let launcher = standing.upgrade();
+                launcher.is_some_and(|launcher| {
+                    let launcher = launcher.read(cx);
+                    *launcher.page() == page && folder(launcher.layout(), &stands_of).is_some()
+                })
+            }),
+            write: Rc::new(move |name, cx| {
+                let group = write_of.clone();
+                let change = LayoutChange::Rename { group, name };
+                written.update(cx, |launcher, cx| launcher.change_layout(change, cx));
+            }),
+        })
     }
 }
 
@@ -155,9 +224,11 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
         shell.launcher.read(cx).desk().look_for_folder(id);
         shell.menu_of = Some(id.clone());
     });
-    let launcher = shell.read(cx).launcher.read(cx);
+    let shell_now = shell.read(cx);
+    let launcher = shell_now.launcher.read(cx);
     let (shown, page) = (launcher.shown(), launcher.page());
-    let Some(groups) = offers(shown, id, *page == Page::Server(id.clone())) else {
+    let in_front = *page == Page::Server(id.clone());
+    let Some(groups) = offers(shown, shell_now.layout(cx), id, in_front) else {
         return;
     };
     let mut menu = context_menu(format!("{} 메뉴", shown.name(id)));
@@ -194,4 +265,50 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
         }
     }
     menu.open(at.at, window, cx);
+}
+
+fn open_folder_menu(
+    shell: &Entity<Shell>,
+    id: &str,
+    rename: Rename,
+    at: MenuAt,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(name) = folder(shell.read(cx).layout(cx), id).map(|group| group.name.clone()) else {
+        return;
+    };
+    let (renames, of) = (shell.downgrade(), id.to_string());
+    let change_name = menu_entry(
+        "menu-rename",
+        "이름 바꾸기",
+        IconName::Pencil,
+        move |window, cx| {
+            let _ = renames.update(cx, |shell, cx| match rename {
+                Rename::InRow => shell.rename_heading(&of, window, cx),
+                Rename::Beside => {
+                    if let Some(name) = shell.name_of_folder(&of, cx) {
+                        name_beside(name, &shell.launcher.clone(), at, window, cx);
+                    }
+                }
+            });
+        },
+    );
+    let (deletes, of) = (shell.downgrade(), id.to_string());
+    // The servers stay in the list, so it is not in the red of what takes something away.
+    let delete = menu_entry(
+        "menu-ungroup",
+        "폴더 삭제",
+        IconName::Folder,
+        move |_, cx| {
+            let _ = deletes.update(cx, |shell, cx| {
+                let change = LayoutChange::Ungroup { group: of.clone() };
+                shell.change_if_it_moves(change, cx)
+            });
+        },
+    );
+    context_menu(format!("{name} 메뉴"))
+        .entry(change_name)
+        .entry(delete)
+        .open(at.at, window, cx);
 }

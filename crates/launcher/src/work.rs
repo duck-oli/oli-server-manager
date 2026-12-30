@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     content::modrinth::{Found, Page as Results, Query},
     install::{Progress, Step as Stage},
+    layout::{LayoutChange, LayoutStore},
     web_files::{self, Watching, WebFile, gone_of},
 };
 use mcsm_link::{Invite, NetError, Pack, Place, ServerCard, State as Runs};
@@ -50,6 +51,7 @@ use crate::{
     hands::{self, Got, Hands, Look, Page, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
     logs::{Ran, Why},
+    order::Order,
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
@@ -136,6 +138,9 @@ struct Inner {
     updates: Option<Arc<dyn Updates>>,
     shown: watch::Sender<Shown>,
     choices: Mutex<Choices>,
+    order: Mutex<Order>,
+    /// Held while the order is written. Never taken by who holds `order`.
+    ordering: Mutex<LayoutStore>,
     /// Held while they are written, so that the newest go last.
     saving: Mutex<()>,
     /// The same for the lists of the servers.
@@ -305,6 +310,7 @@ impl Work {
         hands: Arc<dyn Hands>,
         updates: Option<Arc<dyn Updates>>,
         choices: Choices,
+        order: LayoutStore,
         memory_mb: u32,
     ) -> Work {
         let player = hands.player();
@@ -317,6 +323,7 @@ impl Work {
             },
             player,
             last: choices.last().cloned(),
+            order: order.all(),
             told_tray: choices.told_tray(),
             memory_mb,
             place: hands.place(),
@@ -329,6 +336,8 @@ impl Work {
             updates,
             shown: watch::Sender::new(shown),
             choices: Mutex::new(choices),
+            order: Mutex::new(Order::of(&order)),
+            ordering: Mutex::new(order),
             saving: Mutex::default(),
             keeping: Mutex::default(),
             members: tokio::sync::Mutex::default(),
@@ -400,7 +409,11 @@ impl Work {
         let mut shown = self.0.shown.subscribe();
         let _ = timeout(WRITTEN, shown.wait_for(|shown| shown.writes == 0)).await;
         let inner = self.0.clone();
-        let _ = tokio::task::spawn_blocking(move || inner.save_now()).await;
+        let written = move || {
+            inner.save_now();
+            inner.write_order();
+        };
+        let _ = tokio::task::spawn_blocking(written).await;
     }
 }
 
@@ -541,6 +554,70 @@ impl Inner {
             }
         });
         self.save();
+    }
+
+    // The order of the servers.
+
+    /// All servers that have a place, by their keys: those that are shown, and those of a
+    /// manager the friend has still that are not.
+    fn placed(&self) -> Vec<String> {
+        let managers = self.backend.managers().borrow().clone();
+        let shown: Vec<Id> = {
+            let choices = lock(&self.choices);
+            let all = managers.iter().flat_map(ids);
+            all.filter(|id| !choices.of(id).hidden).collect()
+        };
+        let hosts: HashSet<[u8; 32]> = managers.iter().map(|one| one.host).collect();
+        let known = |key: &str| Id::from_key(key).is_some_and(|id| hosts.contains(&id.host));
+        let shown = shown.iter().map(Id::key).collect();
+        lock(&self.order).listed(shown, known)
+    }
+
+    fn show_order(&self) {
+        let listed = self.placed();
+        // Asked for only while it is shown, so that the newest is shown last.
+        self.change(|shown| shown.order = lock(&self.order).now(&listed));
+    }
+
+    /// Writes what was changed, one after the other. Waits for the disk.
+    fn write_order(&self) {
+        let store = lock(&self.ordering);
+        loop {
+            let placed = self.placed();
+            let Some((change, placed)) = lock(&self.order).next(placed) else {
+                return;
+            };
+            let wrote = store.change(&placed, &change);
+            if let Err(error) = &wrote {
+                tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
+                self.tell("순서를 저장하지 못했습니다");
+            }
+            lock(&self.order).wrote(wrote.ok());
+            self.show_order();
+        }
+    }
+
+    /// What the friend took out, and what is of a manager they have no more, has no place.
+    /// Waits for the disk.
+    fn forget_places(&self) {
+        let store = lock(&self.ordering);
+        let hosts: HashSet<[u8; 32]> = {
+            let managers = self.backend.managers();
+            let managers = managers.borrow();
+            managers.iter().map(|one| one.host).collect()
+        };
+        let choices = lock(&self.choices).clone();
+        let gone = |key: &str| {
+            let id = Id::from_key(key);
+            id.is_none_or(|id| !hosts.contains(&id.host) || choices.of(&id).hidden)
+        };
+        match store.forget(gone) {
+            Ok(left) => lock(&self.order).forgot(left),
+            Err(error) => {
+                tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
+            }
+        }
+        self.show_order();
     }
 
     // The managers.
@@ -2439,7 +2516,8 @@ impl Inner {
         true
     }
 
-    /// Forgets the managers of which every server was taken out.
+    /// Forgets the managers of which every server was taken out, and the places of all
+    /// that were.
     async fn forget_the_taken_out(self: &Arc<Self>) {
         let managers = self.backend.managers().borrow().clone();
         for host in managers.iter().map(|one| one.host) {
@@ -2467,6 +2545,8 @@ impl Inner {
                 });
             }
         }
+        let inner = self.clone();
+        let _ = tokio::task::spawn_blocking(move || inner.forget_places()).await;
     }
 
     /// Once at the start: what no server of the friend's has any more goes from the
@@ -3007,6 +3087,14 @@ impl Desk for Work {
             .spawn(async move { inner.add(invite, true).await })
             .await;
         done.map_err(|_| Error::NotWritten)?
+    }
+
+    fn change_order(&self, change: LayoutChange) {
+        let placed = self.0.placed();
+        lock(&self.0.order).ask(change, placed);
+        self.0.show_order();
+        let inner = self.0.clone();
+        self.0.handle.spawn_blocking(move || inner.write_order());
     }
 
     async fn add(&self, invite: Invite) -> Result<()> {

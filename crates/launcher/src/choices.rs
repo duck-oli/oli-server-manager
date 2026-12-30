@@ -14,7 +14,7 @@ use crate::{
     Error, Result,
     paths::Paths,
     servers::put_aside,
-    shown::{Id, Own},
+    shown::{Id, Own, host_of_word, host_word},
 };
 
 pub(crate) const FILE: &str = "choices.json";
@@ -58,7 +58,7 @@ struct StoredServer {
 impl From<&Id> for StoredId {
     fn from(id: &Id) -> StoredId {
         StoredId {
-            manager: id.host.iter().map(|byte| format!("{byte:02x}")).collect(),
+            manager: host_word(&id.host),
             server: id.server.clone(),
         }
     }
@@ -66,16 +66,8 @@ impl From<&Id> for StoredId {
 
 impl StoredId {
     fn id(self) -> Option<Id> {
-        let digits = self.manager.as_bytes();
-        if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        let mut host = [0; 32];
-        for (at, byte) in host.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&self.manager[at * 2..at * 2 + 2], 16).ok()?;
-        }
         Some(Id {
-            host,
+            host: host_of_word(&self.manager)?,
             server: self.server,
         })
     }

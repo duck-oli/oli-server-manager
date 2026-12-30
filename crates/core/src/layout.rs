@@ -479,6 +479,27 @@ impl LayoutStore {
         layout
     }
 
+    /// As it is kept, also with what is not listed now.
+    pub fn all(&self) -> Layout {
+        let layout = self.layout.lock();
+        layout.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Takes out the servers that are `gone`, and tells what is left. Nothing is written
+    /// if there are none.
+    pub fn forget(&self, gone: impl Fn(&str) -> bool) -> Result<Layout> {
+        let mut guard = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = guard.clone();
+        let all = next.servers().into_iter();
+        let left: Vec<String> = all.filter(|id| !gone(id)).map(str::to_string).collect();
+        if left.len() < next.servers().len() {
+            next.fit(&left);
+            write_json(&self.file, &next)?;
+            *guard = next.clone();
+        }
+        Ok(next)
+    }
+
     pub fn change(&self, listed: &[String], change: &LayoutChange) -> Result<Layout> {
         check_change(change)?;
         let mut guard = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
@@ -553,6 +574,30 @@ mod tests {
             color: 0,
             settings_ready: false,
         }
+    }
+
+    #[test]
+    fn what_is_forgotten_is_written_and_nothing_else_is() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let file = paths.state.join(LAYOUT_FILE);
+        std::fs::write(&file, "{").unwrap();
+        // One that cannot be read stays as it is until something is changed.
+        let store = LayoutStore::open(&paths);
+        assert_eq!(store.forget(|_| true).unwrap(), Layout::default());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+
+        let listed = ids(&["a", "b", "c"]);
+        let change = LayoutChange::new_group("a");
+        store.change(&listed, &change).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        store.forget(|id| id == "gone").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        // The folder goes with the last one in it.
+        let left = store.forget(|id| id == "a").unwrap();
+        assert_eq!(left.items, [server("b"), server("c")]);
+        assert_eq!(store.all(), left);
+        assert_eq!(LayoutStore::open(&paths).all(), left);
     }
 
     #[test]

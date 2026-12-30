@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use mcsm_core::content::modrinth::Found;
+use mcsm_core::{content::modrinth::Found, layout::LayoutChange};
 use mcsm_link::{Invite, Place};
 use mcsm_ui::{find::Finds, web::Downloads};
 use tokio::sync::watch;
@@ -123,6 +123,9 @@ pub trait Desk: Finds + Downloads + Send + Sync + 'static {
     /// something goes on for it.
     fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool;
     fn put_back(&self, id: &Id);
+
+    /// Puts the servers and folders of the rail in another order.
+    fn change_order(&self, change: LayoutChange);
 
     async fn add(&self, invite: Invite) -> Result<()>;
     /// The same for a link that the friend has not agreed to: only if its manager is in the

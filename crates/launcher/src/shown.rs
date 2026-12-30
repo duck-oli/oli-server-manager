@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
-use mcsm_core::content::There;
+use mcsm_core::{content::There, layout::Layout};
 use mcsm_link::{Loader, Pack, Place, Source, State};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,38 @@ use crate::{
 pub struct Id {
     pub host: [u8; 32],
     pub server: String,
+}
+
+impl Id {
+    /// What tells a server from all others, as one word: in the id of a part of the
+    /// window, and in the order that is kept.
+    pub fn key(&self) -> String {
+        format!("{}-{}", host_word(&self.host), self.server)
+    }
+
+    pub fn from_key(key: &str) -> Option<Id> {
+        let (host, server) = key.split_once('-')?;
+        Some(Id {
+            host: host_of_word(host)?,
+            server: server.to_string(),
+        })
+    }
+}
+
+pub(crate) fn host_word(host: &[u8; 32]) -> String {
+    host.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn host_of_word(word: &str) -> Option<[u8; 32]> {
+    let digits = word.as_bytes();
+    if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut host = [0; 32];
+    for (at, byte) in host.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&word[at * 2..at * 2 + 2], 16).ok()?;
+    }
+    Some(host)
 }
 
 /// What the friend set for a server in place of what its manager recommends.
@@ -290,6 +322,9 @@ pub enum Goto {
 pub struct Shown {
     /// Without the servers the friend took out.
     pub managers: Vec<Manager>,
+    /// The order of the servers and their folders, by [`Id::key`], as it is kept: also
+    /// with those that are not shown now, and without those that are new.
+    pub order: Layout,
     /// A number for the link of each manager that was put in since the start.
     pub links: HashMap<[u8; 32], u64>,
     /// The list that was kept could not be read.
@@ -332,6 +367,7 @@ impl Default for Shown {
     fn default() -> Shown {
         Shown {
             managers: Vec::new(),
+            order: Layout::default(),
             links: HashMap::new(),
             set_aside: false,
             covered: false,
@@ -370,6 +406,14 @@ impl Shown {
                 (id, manager, server)
             })
         })
+    }
+
+    /// The order as it is shown, with all servers of the list and no other.
+    pub fn layout(&self) -> Layout {
+        let listed: Vec<String> = self.servers().map(|(id, ..)| id.key()).collect();
+        let mut layout = self.order.clone();
+        layout.fit(&listed);
+        layout
     }
 
     pub fn find(&self, id: &Id) -> Option<(&Manager, &Server)> {

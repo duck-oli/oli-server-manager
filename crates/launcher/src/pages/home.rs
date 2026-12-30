@@ -1,20 +1,25 @@
 //! Home: every server in a line, which opens it. Its button plays where nothing stands in
 //! the way.
 
+use std::collections::HashMap;
+
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Pixels, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     base::Button, div, prelude::FluentBuilder as _,
 };
-use mcsm_core::update::LAUNCHER_SETUP;
+use mcsm_core::{
+    layout::{Item, Layout},
+    update::LAUNCHER_SETUP,
+};
 use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, MenuAt, Rise as _, Side, Surface, arriving, button, card,
-    clearing,
+    BtnStyle, Dot, Ended, IconName, InputState, MenuAt, NameField, Rise as _, ServerRow as _, Side,
+    Surface, arriving, button, card, clearing,
     fields::InputEvent,
-    focus_mark, icon, icon_button, keyed_focus, menu_area, newcomers, nothing_found, progress_bar,
-    reveal_drawn, segmented, status_dot, text_input,
+    focus_mark, folder_heading, icon, icon_button, keyed_focus, menu_area, name_field, newcomers,
+    nothing_found, progress_bar, reveal_drawn, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -25,6 +30,7 @@ use crate::{
     line::{self, Big, Mark, kind_and_version, line, of_manager, so_far},
     parts::{chip, colour_of, cut, header, nothing_here, said, state_of, tile},
     rail::key,
+    server_menu::Rename,
     shell::{Shell, go_on_at},
     shown::{Bytes, Id, Shown},
 };
@@ -36,6 +42,8 @@ pub(crate) struct Home {
     search: Entity<InputState>,
     only_on: bool,
     scroll: ScrollHandle,
+    /// The folder of which the name is changed in its heading.
+    renaming: Option<(String, Entity<NameField>, Subscription)>,
     _typed: Subscription,
 }
 
@@ -52,6 +60,7 @@ impl Home {
             search,
             only_on: false,
             scroll: ScrollHandle::new(),
+            renaming: None,
             _typed: typed,
         }
     }
@@ -69,6 +78,47 @@ struct Row {
     act: Act,
     /// The server that was played on last.
     is_last: bool,
+}
+
+/// A card of the list: servers that are in no folder, or those of one.
+struct Section {
+    /// The id and the name of the folder.
+    folder: Option<(String, String)>,
+    rows: Vec<Row>,
+}
+
+/// The rows as the rail has them. A folder without any is left out, but for `kept`, of
+/// which the name is being changed.
+fn sections(layout: &Layout, rows: Vec<Row>, kept: Option<&str>) -> Vec<Section> {
+    let mut rows: HashMap<String, Row> = rows.into_iter().map(|row| (key(&row.id), row)).collect();
+    let mut sections: Vec<Section> = Vec::new();
+    for item in &layout.items {
+        match item {
+            Item::Server(id) => {
+                let Some(row) = rows.remove(id) else {
+                    continue;
+                };
+                match sections.last_mut() {
+                    Some(last) if last.folder.is_none() => last.rows.push(row),
+                    _ => sections.push(Section {
+                        folder: None,
+                        rows: vec![row],
+                    }),
+                }
+            }
+            Item::Group(group) => {
+                let inside = group.servers.iter().filter_map(|id| rows.remove(id));
+                let inside: Vec<Row> = inside.collect();
+                if !inside.is_empty() || kept == Some(&*group.id) {
+                    sections.push(Section {
+                        folder: Some((group.id.clone(), group.name.clone())),
+                        rows: inside,
+                    });
+                }
+            }
+        }
+    }
+    sections
 }
 
 enum Act {
@@ -211,14 +261,13 @@ impl Shell {
         let of = format!("{only_on}-{wanted}");
         let ids = rows.iter().map(|row| row.id.clone());
         let came = newcomers("home-came", of, ids, window, cx);
-        let lines: Vec<AnyElement> = rows
+        let kept = self.home.renaming.as_ref().map(|(id, ..)| id.as_str());
+        let sections = sections(self.layout(cx), rows, kept);
+        let cards: Vec<AnyElement> = sections
             .into_iter()
-            .map(|row| {
-                let part = came.get(&row.id).copied().unwrap_or(1.);
-                self.home_row(row, part, window, cx)
-            })
+            .map(|section| self.home_section(section, &came, window, cx))
             .collect();
-        let list = if lines.is_empty() {
+        let list = if cards.is_empty() {
             let clear = clearing(&self.home.search, cx);
             nothing_found("home-none", "찾는 서버가 없습니다", clear).into_any_element()
         } else {
@@ -227,13 +276,10 @@ impl Shell {
                 .test_support()
                 .overflow_y_scroll()
                 .track_scroll(&self.home.scroll)
-                .child(
-                    card()
-                        .flex()
-                        .flex_col()
-                        .p(size::HOME_LIST_PAD)
-                        .children(lines),
-                );
+                .flex()
+                .flex_col()
+                .gap(size::CARD_GAP)
+                .children(cards);
             with_margin_scrollbar(list, "home-scroll", &self.home.scroll).into_any_element()
         };
         div()
@@ -370,6 +416,72 @@ impl Shell {
                     });
                 }),
             )
+    }
+
+    fn home_section(
+        &mut self,
+        section: Section,
+        came: &HashMap<Id, f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lines: Vec<AnyElement> = section
+            .rows
+            .into_iter()
+            .map(|row| {
+                let part = came.get(&row.id).copied().unwrap_or(1.);
+                self.home_row(row, part, window, cx)
+            })
+            .collect();
+        let card = card()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .p(size::HOME_LIST_PAD)
+            .children(lines);
+        let Some((id, name)) = section.folder else {
+            return card.into_any_element();
+        };
+        let renaming = self.home.renaming.as_ref();
+        let field = renaming.filter(|(of, ..)| *of == id);
+        let field = field.map(|(_, field, _)| field.clone());
+        let is_named = field.is_none();
+        let head = folder_heading(format!("home-group-{id}"), name, field, window, cx);
+        let menu = self.folder_menu(&id, Rename::InRow, cx);
+        let head = match is_named {
+            true => menu_area(format!("home-group-area-{id}"), Side::Below, head, menu)
+                .scrolls(&self.home.scroll)
+                .into_any_element(),
+            false => head.into_any_element(),
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(card)
+            .into_any_element()
+    }
+
+    /// Changes the name of a folder where it stands over its servers.
+    pub(crate) fn rename_heading(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu that asked can outlive the page.
+        if *self.launcher.read(cx).page() != Page::Home {
+            return;
+        }
+        let Some(name) = self.name_of_folder(id, cx) else {
+            return;
+        };
+        let field = name_field(name, &self.launcher.clone(), false, window, cx);
+        let ended = cx.subscribe(&field, |shell: &mut Shell, field, _: &Ended, cx| {
+            let renaming = shell.home.renaming.as_ref();
+            if renaming.is_some_and(|(_, of, _)| *of == field) {
+                shell.home.renaming = None;
+                cx.notify();
+            }
+        });
+        self.home.renaming = Some((id.to_string(), field, ended));
+        cx.notify();
     }
 
     fn home_row(

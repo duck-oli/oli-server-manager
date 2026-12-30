@@ -13,10 +13,11 @@ use std::{
 };
 
 use fake::*;
+use mcsm_core::layout::{Item, Layout, LayoutChange, LayoutStore, Spot};
 use mcsm_launcher::{
     Error,
     account::Out,
-    backend::{Added, Backend as _, Reach, Real, Server},
+    backend::{Added, Backend as _, Manager, Reach, Real, Server},
     choices::Choices,
     desk::{Desk as _, Moved, OnDisk},
     fit::{self, Ask, Web},
@@ -1703,6 +1704,219 @@ async fn a_server_that_is_taken_out_can_be_put_back() {
     assert_eq!(order, [id("lab"), id("oak")]);
 }
 
+// The order of the servers.
+
+fn key(server: &str) -> String {
+    id(server).key()
+}
+
+fn before(server: &str, other: &str) -> LayoutChange {
+    LayoutChange::Move {
+        id: key(server),
+        to: Spot::Before(key(other)),
+    }
+}
+
+/// The order as it is shown: a folder is its name with what is in it.
+fn order(world: &World) -> String {
+    shape(&world.now().layout())
+}
+
+fn shape(layout: &Layout) -> String {
+    let name = |key: &String| Id::from_key(key).map_or("?".into(), |id| id.server);
+    let items = layout.items.iter().map(|item| match item {
+        Item::Server(id) => name(id),
+        Item::Group(group) => {
+            let servers: Vec<_> = group.servers.iter().map(name).collect();
+            format!("{}[{}]", group.name, servers.join(" "))
+        }
+    });
+    items.collect::<Vec<_>>().join(" ")
+}
+
+/// As the next start reads it.
+fn written(world: &World) -> String {
+    shape(&LayoutStore::open(&world.paths.core()).all())
+}
+
+/// Waits for what is written on a thread of its own.
+async fn once_written(world: &World, order: &str) {
+    for _ in 0..500 {
+        if written(world) == order {
+            return;
+        }
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+            .await
+            .unwrap();
+    }
+    panic!("{} is written, not {order}", written(world));
+}
+
+fn three() -> Vec<Manager> {
+    let mut list = two();
+    list[0].servers.push(server("elm", "느릅나무", State::On));
+    list
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_order_shows_at_once_and_is_there_the_next_time() {
+    let world = world_with(three(), |_| {}).await;
+    assert_eq!(order(&world), "lab oak elm");
+    let list = std::fs::read(world.paths.state.join("servers.json")).ok();
+    world.work.change_order(before("elm", "lab"));
+    assert_eq!(order(&world), "elm lab oak");
+    world.work.change_order(LayoutChange::new_group(key("oak")));
+    let folder = match &world.now().layout().items[2] {
+        Item::Group(group) => group.id.clone(),
+        other => panic!("{other:?}"),
+    };
+    world.work.change_order(LayoutChange::Rename {
+        group: folder.clone(),
+        name: "겨울".into(),
+    });
+    world
+        .work
+        .change_order(LayoutChange::move_into(key("elm"), folder));
+    assert_eq!(order(&world), "lab 겨울[oak elm]");
+    once_written(&world, "lab 겨울[oak elm]").await;
+    // The list of 1.0 is as it was, so that one can go back to it.
+    let after = std::fs::read(world.paths.state.join("servers.json")).ok();
+    assert_eq!(after, list);
+}
+
+/// The end of the launcher does not wait for a second look.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_was_just_changed_is_written_at_the_end() {
+    let world = world_with(three(), |_| {}).await;
+    for _ in 0..20 {
+        world.work.change_order(before("elm", "lab"));
+        world.work.change_order(before("lab", "elm"));
+    }
+    world.work.change_order(before("oak", "lab"));
+    world.work.close().await;
+    assert_eq!(written(&world), "oak lab elm");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_that_cannot_be_written_goes_back_and_is_told() {
+    let world = world_with(three(), |_| {}).await;
+    world.work.change_order(before("oak", "lab"));
+    once_written(&world, "oak lab elm").await;
+    // A folder in the place of the file.
+    let file = world.paths.core().state.join("layout.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    world.work.change_order(before("elm", "oak"));
+    let told = "순서를 저장하지 못했습니다";
+    world
+        .until(|shown| shown.notices.iter().any(|one| one.text == told))
+        .await;
+    world.rest().await;
+    assert_eq!(order(&world), "oak lab elm");
+    std::fs::remove_dir_all(&file).unwrap();
+    world.work.change_order(before("elm", "lab"));
+    once_written(&world, "oak elm lab").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_hidden_by_its_owner_has_its_place_again() {
+    let world = world_with(three(), |_| {}).await;
+    world.work.change_order(LayoutChange::new_group(key("lab")));
+    assert_eq!(order(&world), "새 폴더[lab] oak elm");
+    let list = world.managers.list.borrow().clone();
+    unlist(&world, "lab");
+    world.rest().await;
+    assert_eq!(order(&world), "oak elm");
+    // Also over what is changed meanwhile, and over a start.
+    world.work.change_order(before("elm", "oak"));
+    assert_eq!(order(&world), "elm oak");
+    once_written(&world, "새 폴더[lab] elm oak").await;
+    sleep(Duration::from_secs(60)).await;
+    world.managers.list.send_replace(list);
+    world.rest().await;
+    assert_eq!(order(&world), "새 폴더[lab] elm oak");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_order_stays_while_a_manager_is_away_and_a_new_server_comes_last() {
+    let world = world_with(three(), |_| {}).await;
+    world.work.change_order(before("elm", "lab"));
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::Away);
+    world.rest().await;
+    assert_eq!(order(&world), "elm lab oak");
+    let there = Reach::There { relayed: false };
+    world.managers.list.send_modify(|list| {
+        list[0].reach = there;
+        list[0].servers.insert(0, server("new", "새것", State::On));
+    });
+    world.rest().await;
+    assert_eq!(order(&world), "elm lab oak new");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deleted_server_loses_its_place_once_it_cannot_be_taken_back() {
+    let world = world_with(three(), |_| {}).await;
+    world.work.change_order(before("elm", "lab"));
+    once_written(&world, "elm lab oak").await;
+    world.work.take_out(&id("elm"), None);
+    assert_eq!(order(&world), "lab oak");
+    // Something else is moved, and it is taken back after all.
+    world.work.change_order(before("oak", "lab"));
+    world.work.put_back(&id("elm"));
+    world.rest().await;
+    assert_eq!(order(&world), "elm oak lab");
+    world.work.take_out(&id("elm"), None);
+    sleep(Duration::from_secs(60)).await;
+    once_written(&world, "oak lab").await;
+    // Its link brings it back as a new one.
+    world.work.put_back(&id("elm"));
+    world.rest().await;
+    assert_eq!(order(&world), "oak lab elm");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_that_cannot_be_read_shows_all_servers_as_they_are_listed() {
+    let world = world_with(three(), |_| {}).await;
+    let file = world.paths.core().state.join("layout.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let store = LayoutStore::open(&world.paths.core());
+    let choices = Choices::open(&world.paths).unwrap();
+    let work = Work::open(
+        world.managers.clone(),
+        world.fake.clone(),
+        None,
+        choices,
+        store,
+        16 * 1024,
+    );
+    assert_eq!(shape(&work.shown().borrow().layout()), "lab oak elm");
+    work.change_order(before("oak", "lab"));
+    work.close().await;
+    assert_eq!(written(&world), "oak lab elm");
+}
+
+/// Two managers can use the same id.
+#[tokio::test(start_paused = true)]
+async fn servers_are_told_apart_by_their_manager_as_well() {
+    let mut list = two();
+    list.push(manager(2, vec![server("lab", "다른 실험실", State::On)]));
+    let world = world_with(list, |_| {}).await;
+    let other = Id {
+        host: [2; 32],
+        server: "lab".into(),
+    };
+    world.work.change_order(LayoutChange::Move {
+        id: other.key(),
+        to: Spot::Before(key("lab")),
+    });
+    let now = world.now().layout();
+    assert_eq!(now.servers(), [other.key(), key("lab"), key("oak")]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_last_server_that_is_taken_out_takes_its_manager_along() {
     let world = world().await;
@@ -2778,7 +2992,8 @@ async fn the_line_follows_the_whitelist_of_a_manager_that_is_told_who_plays() {
         },
     );
     let choices = Choices::open(&paths).unwrap();
-    let work = Work::open(real.clone(), hands, None, choices, 16 * 1024);
+    let order = LayoutStore::open(&paths.core());
+    let work = Work::open(real.clone(), hands, None, choices, order, 16 * 1024);
     let lab = Id {
         host: key.id(),
         server: "lab".into(),

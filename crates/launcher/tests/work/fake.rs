@@ -16,6 +16,7 @@ use mcsm_core::{
         modrinth::{Page, Query},
     },
     install::{Progress, Step as Stage},
+    layout::LayoutStore,
 };
 use mcsm_launcher::{
     Error, Result,
@@ -907,8 +908,16 @@ pub async fn world_after(
         hurried: Mutex::default(),
     });
     let mut choices = Choices::open(&paths).unwrap();
+    let order = LayoutStore::open(&paths.core());
     choose(&mut choices);
-    let work = Work::open(managers.clone(), fake.clone(), None, choices, 16 * 1024);
+    let work = Work::open(
+        managers.clone(),
+        fake.clone(),
+        None,
+        choices,
+        order,
+        16 * 1024,
+    );
     let world = World {
         work: Arc::new(work),
         fake,
