@@ -20,7 +20,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
 
 use windows_sys::Win32::{
     Foundation::{
@@ -132,7 +132,7 @@ pub(crate) struct Ours {
     pub taken: Stamp,
     /// When the answer was there. What came before may be of a socket that was
     /// there before the one the answer is about.
-    pub there: Instant,
+    pub there: Stamp,
     /// When the last of the sockets was opened.
     pub opened: SystemTime,
     /// Set by Windows, on a thread of its own, when a process that has one of the
@@ -277,7 +277,10 @@ struct State<H> {
     /// Whether a flow waits for an answer.
     wanted: bool,
     /// Flows that have ended and hold something of Windows, until the thread has
-    /// taken that down. Each has its place still, so they are no more than places.
+    /// taken that down. One that was let in has its place still, so those are no
+    /// more than places. One that was answered after its time, or when no place
+    /// was left, has none: of those there are no more than one look answered, as
+    /// the thread that asks takes them down before it asks again.
     gone: Vec<Entry<H>>,
     /// Which thread is the one that asks: the others end when they see it.
     runs: Option<u64>,
@@ -559,7 +562,7 @@ impl<S: Sight> Shared<S> {
                 drop(found);
                 return;
             }
-            let there = Instant::now();
+            let there = Stamp::now();
             let mut spare = Vec::new();
             for (id, found) in found {
                 let Some(entry) = state.flows.get_mut(&id) else {

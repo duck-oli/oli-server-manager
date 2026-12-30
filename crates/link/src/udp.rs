@@ -21,7 +21,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use iroh::endpoint::Connection;
 use tokio::{
     sync::mpsc,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep},
 };
 
 const HEAD: usize = 6;
@@ -146,6 +146,7 @@ pub(crate) fn queue(all: &Count) -> (Inlet, Outlet) {
 pub(crate) struct Inlet(mpsc::Sender<Waiting>, Arc<Held>);
 
 impl Inlet {
+    #[cfg(test)]
     pub fn put(&self, since: Instant, datagram: Bytes) {
         let day = day();
         self.put_at(Stamp { at: since, day }, datagram);
@@ -230,10 +231,15 @@ impl Outlet {
                     None => pending().await,
                 },
             };
-            let until = oldest.came.at + MAX_AGE;
+            // By both clocks, each time it is looked at: after a sleep of the PC
+            // what is too old goes at once, and not when the clock that did not
+            // count the sleep says so.
+            let Some(left) = MAX_AGE.checked_sub(oldest.came.age()) else {
+                continue;
+            };
             // Still there for `next` if this is given up meanwhile.
             self.oldest = Some(oldest);
-            sleep_until(until).await;
+            sleep(left).await;
             self.oldest = None;
         }
     }
@@ -543,6 +549,25 @@ impl Partial {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn what_became_too_old_in_a_sleep_of_the_pc_is_let_go_at_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let waiting = Count::default();
+        let (inlet, mut outlet) = queue(&waiting);
+        for _ in 0..3 {
+            inlet.put(Instant::now(), Bytes::from_static(&[0; 100]));
+        }
+        let moment = Duration::from_millis(1);
+        // Windows is being asked, and nothing is taken.
+        assert!(tokio::time::timeout(moment, outlet.shed()).await.is_err());
+        assert_eq!(waiting.load(SeqCst), 300);
+        // The clock that only goes on did not count the sleep.
+        AHEAD.set(MAX_AGE + moment);
+        assert!(tokio::time::timeout(moment, outlet.shed()).await.is_err());
+        assert_eq!(waiting.load(SeqCst), 0);
+        AHEAD.set(Duration::ZERO);
+    }
+
     #[tokio::test]
     async fn what_waited_through_a_sleep_of_the_pc_is_too_old() {
         let (inlet, mut outlet) = queue(&Count::default());
