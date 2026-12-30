@@ -639,6 +639,21 @@ impl Record {
         Record::with(clock, Box::new(|file, bytes| file.write_all(bytes)))
     }
 
+    /// One for which no time goes by.
+    #[cfg(test)]
+    pub(super) fn at_one_moment() -> Record {
+        struct Stands(SystemTime);
+        impl Clock for Stands {
+            fn now(&self) -> SystemTime {
+                self.0
+            }
+            fn local(&self, at: SystemTime) -> Local {
+                WindowsClock.local(at)
+            }
+        }
+        Record::with_clock(Arc::new(Stands(SystemTime::now())))
+    }
+
     fn with(clock: Arc<dyn Clock>, put: Box<Put>) -> Record {
         Record {
             minutes: Minutes::default(),
