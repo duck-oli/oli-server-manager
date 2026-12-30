@@ -95,6 +95,10 @@ pub(crate) type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
 /// How long an opening waits to be told who has a port.
 const ANSWER: Duration = Duration::from_secs(5);
 
+/// How long the link waits at most for whether servers were left on. That is one small file
+/// and is known long before, unless it cannot be read just now.
+const KNOWN: Duration = Duration::from_secs(2);
+
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -184,6 +188,27 @@ impl Core {
             drop(slow.as_ref().map(|slow| slow.lock()));
         }
         Holders::read()
+    }
+
+    /// Waits until it is known of all servers that friends see whether they were left on, or
+    /// for [`KNOWN`]. There is no word for not knowing it: a friend would be told that the
+    /// server is off.
+    async fn until_known(&self) {
+        let ids = self.blocking(|core| {
+            let friends = core.friends();
+            let ids = core.ctx.store.ids().into_iter();
+            Ok(ids.filter(|id| friends.shown(id)).collect::<Vec<_>>())
+        });
+        let Ok(ids) = ids.await else {
+            return;
+        };
+        let all = async {
+            for id in ids {
+                let mut states = (self.states)(&id);
+                let _ = states.wait_for(|now| now.state != RunState::Unknown).await;
+            }
+        };
+        let _ = tokio::time::timeout(KNOWN, all).await;
     }
 
     /// Whether friends see the server, which is there. Reads the disk.
@@ -550,6 +575,7 @@ impl Link {
             fetches: Fetches::default(),
         });
         // So that what a friend is told first is right.
+        core.until_known().await;
         let looking = door.clone();
         core.blocking(move |_| {
             looking.look();

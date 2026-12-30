@@ -50,7 +50,9 @@ pub use motion::{
 pub use names::{
     Ended, NAME_MAX, NameField, NameOf, name_beside, name_field, wrong_folder_name, wrong_name,
 };
-pub use order::{Held, RowState, ServerRow, folder, folder_of, one_step, row_spill, tile_of};
+pub use order::{
+    Held, RowState, ServerRow, folder, folder_of, heirs, one_step, row_spill, stops, tile_of,
+};
 pub use overlay::{
     ContextMenu, Dialog, Guard, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
     dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_offers, toast_room,

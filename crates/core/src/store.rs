@@ -1750,6 +1750,29 @@ fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
     })
 }
 
+/// `None` when the file does not exist. One that is longer than `limit` is not read.
+pub(crate) fn read_json_up_to<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<Option<T>> {
+    found(path, read_up_to(path, limit))?
+        .map(|bytes| parse_json(path, &bytes))
+        .transpose()
+}
+
+/// Without its spaces if it would be longer than `limit` with them, and not at all if it
+/// is so still: it could not be read again.
+pub(crate) fn write_json_up_to<T: Serialize>(path: &Path, value: &T, limit: u64) -> Result<()> {
+    let mut bytes = to_json(path, value)?;
+    if bytes.len() as u64 > limit {
+        bytes = serde_json::to_vec(value).map_err(|source| Error::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    if bytes.len() as u64 > limit {
+        return Err(io_error(path)(ErrorKind::FileTooLarge.into()));
+    }
+    write_atomic(path, &bytes)
+}
+
 /// `None` when the file does not exist.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     found(path, std::fs::read(path))?

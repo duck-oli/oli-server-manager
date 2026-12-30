@@ -15,7 +15,7 @@ use mcsm_core::layout::{Group, Item, Layout, LayoutChange};
 use mcsm_ui::{
     Dot, Glide, Held, IconName, Mini, Rise as _, RowState, ServerRow, Side, coming_or_going,
     folder, folder_face, folder_tile, glide, icon_button, menu_area, newcomers, rail_mark,
-    row_spill, server_face, server_tile, tile_of,
+    row_spill, server_face, server_tile, stops, tile_of,
     tokens::{radius, size},
 };
 
@@ -82,22 +82,6 @@ fn tiles(shown: &Shown) -> HashMap<String, Tile> {
         (tile.id.key(), tile)
     });
     tiles.collect()
-}
-
-/// The tiles that are drawn, in their order.
-fn stops(layout: &Layout) -> Vec<&str> {
-    let mut all = Vec::new();
-    for item in &layout.items {
-        match item {
-            Item::Server(id) => all.push(id.as_str()),
-            Item::Group(group) => {
-                all.push(&group.id);
-                let inside = group.servers.iter().filter(|_| group.open);
-                all.extend(inside.map(String::as_str));
-            }
-        }
-    }
-    all
 }
 
 /// What all tiles of one frame have in common.
@@ -181,6 +165,7 @@ impl Shell {
         };
         let tiles = tiles(shown);
         let layout = self.layout(cx).clone();
+        self.rail.row.hand_focus_on(&layout, window, cx);
         self.rail.row.forget(&layout, &[]);
         self.follow_the_page(&layout, &page, window);
         let ids = layout.servers().into_iter().map(str::to_string);

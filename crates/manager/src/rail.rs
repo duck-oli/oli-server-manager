@@ -14,7 +14,7 @@ use mcsm_core::layout::{Group, Item, Layout, LayoutChange};
 use mcsm_ui::{
     Dot, Glide, Held, IconName, MenuAt, Mini, Open, Rise as _, RowState, ServerRow, Side,
     coming_or_going, folder, folder_face, folder_tile, glide, icon_button, menu_area, newcomers,
-    rail_mark, row_spill, server_face, server_tile, tile_of,
+    rail_mark, row_spill, server_face, server_tile, stops, tile_of,
     tokens::{color, radius, size},
 };
 
@@ -87,6 +87,7 @@ impl Shell {
         let layout = self.model.read(cx).layout().clone();
         let jobs = self.model.read(cx).making();
         let jobs: Vec<_> = jobs.map(|job| format!("job-{}", job.id)).collect();
+        self.rail.row.hand_focus_on(&layout, window, cx);
         self.rail.row.forget(&layout, &jobs);
         let mark = rail_mark(self.marked(&layout, cx));
         let servers = layout.servers().into_iter().map(str::to_string);
@@ -354,11 +355,12 @@ impl Shell {
         let menu = || {
             let (model, id) = (self.model.clone(), id.to_string());
             let shell = cx.entity().downgrade();
-            let undone: Undone = Rc::new(move |gone, window, cx| {
-                let _ = shell.update(cx, |shell, cx| shell.hand_focus_on(gone, window, cx));
-            });
             move |at: MenuAt, window: &mut Window, cx: &mut App| {
-                let undone = undone.clone();
+                let seen = stops(model.read(cx).layout()).into_iter();
+                let (seen, shell) = (seen.map(Into::into).collect::<Vec<_>>(), shell.clone());
+                let undone: Undone = Rc::new(move |gone, _, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.folder_went(gone, &seen, cx));
+                });
                 group_menu(&model, &id, at, Rename::Beside, undone, window, cx);
             }
         };

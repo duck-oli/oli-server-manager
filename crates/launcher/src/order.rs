@@ -3,14 +3,44 @@
 //! that could not be written goes back, and none that came after it.
 //!
 //! A server has its place from the moment it is seen first, and keeps it while its owner
-//! hides it or its manager is away, until [`Order::forgot`].
+//! hides it or its manager is away, until [`Order::forgot`]. All that are shown have one.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use mcsm_core::{
     Result,
-    layout::{Layout, LayoutChange, LayoutStore, MAX_PLACES},
+    layout::{Layout, LayoutChange, LayoutStore},
 };
+
+/// From so many places on those of servers that are nowhere now go: a manager can list ever
+/// new ones.
+const MANY: usize = 10_000;
+
+/// The servers that lose their places so that no more than `most` are left. Only of those
+/// that are not `held`, from the end, and first of the manager that has the most of them.
+fn over(kept: &Layout, most: usize, held: impl Fn(&str) -> bool) -> HashSet<String> {
+    let all = kept.servers();
+    let mut left = all.len().saturating_sub(most);
+    let mut free: HashMap<&str, Vec<&str>> = HashMap::new();
+    if left > 0 {
+        for key in all.into_iter().filter(|key| !held(key)) {
+            let host = key.split_once('-').map_or("", |(host, _)| host);
+            free.entry(host).or_default().push(key);
+        }
+    }
+    let mut over = HashSet::new();
+    while left > 0 {
+        let most = free
+            .iter_mut()
+            .max_by_key(|(host, keys)| (keys.len(), **host));
+        let Some(key) = most.and_then(|(_, keys)| keys.pop()) else {
+            break;
+        };
+        over.insert(key.to_string());
+        left -= 1;
+    }
+    over
+}
 
 /// What is to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +68,8 @@ pub(crate) struct Order {
     kept: Layout,
     /// What is not written yet, the oldest first.
     pending: VecDeque<Step>,
+    /// It was said that some places went.
+    told: bool,
 }
 
 impl Order {
@@ -48,12 +80,12 @@ impl Order {
         Order {
             kept,
             pending: VecDeque::new(),
+            told: false,
         }
     }
 
     /// Takes in the servers that are listed now. Those without a place get the last ones,
-    /// in this order. `false` if all have one. A manager can list what it likes: no more
-    /// get one than are read again.
+    /// in this order. `false` if all have one.
     pub(crate) fn came(&mut self, listed: Vec<String>) -> bool {
         let new: Vec<String> = {
             let mut placed: HashSet<&str> = self.kept.servers().into_iter().collect();
@@ -63,9 +95,7 @@ impl Order {
                 }
             }
             let new = listed.iter().filter(|id| !placed.contains(id.as_str()));
-            new.take(MAX_PLACES.saturating_sub(placed.len()))
-                .cloned()
-                .collect()
+            new.cloned().collect()
         };
         let any = !new.is_empty();
         if any {
@@ -103,6 +133,15 @@ impl Order {
         if let Some(kept) = kept {
             self.kept = kept;
         }
+    }
+
+    /// Which servers lose their places as there are too many, all of which are written.
+    pub(crate) fn over(&mut self, held: impl Fn(&str) -> bool) -> HashSet<String> {
+        let over = over(&self.kept, MANY, held);
+        if !over.is_empty() && !std::mem::replace(&mut self.told, true) {
+            tracing::warn!(most = MANY, "places of servers that are not there go");
+        }
+        over
     }
 
     pub(crate) fn forgot(&mut self, kept: Layout) {
@@ -176,19 +215,22 @@ mod tests {
     }
 
     #[test]
-    fn no_more_servers_get_a_place_than_are_read_again() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = Paths::under(temp.path());
-        paths.make().unwrap();
-        let store = LayoutStore::open(&paths.core());
-        let mut order = Order::of(&store);
-        let many: Vec<String> = (0..MAX_PLACES + 5).map(|one| format!("s{one}")).collect();
-        assert!(order.came(many.clone()));
-        assert!(!order.came(many.clone()));
-        write_all(&mut order, &store);
-        assert!(!order.came(many.clone()));
-        // As it is written: what is read again is cut.
-        assert_eq!(store.all().servers(), many[..MAX_PLACES]);
+    fn places_of_servers_that_are_nowhere_go_first_where_there_are_most() {
+        let keys = ["a-1", "b-1", "a-2", "b-2", "a-3", "a-4", "b-3", "a-5"];
+        let mut kept = Layout::default();
+        kept.add(&ids(&keys));
+        let gone = |most: usize, held: &[&str]| {
+            let over = over(&kept, most, |key| held.contains(&key));
+            let mut over: Vec<String> = over.into_iter().collect();
+            over.sort();
+            over
+        };
+        assert!(gone(8, &[]).is_empty());
+        assert_eq!(gone(6, &[]), ["a-4", "a-5"]);
+        assert_eq!(gone(4, &[]), ["a-3", "a-4", "a-5", "b-3"]);
+        // What is held stays, also if there are too many then.
+        assert_eq!(gone(6, &["a-5", "a-4", "a-3"]), ["b-2", "b-3"]);
+        assert_eq!(gone(1, &["a-1", "a-5", "b-1", "b-2"]).len(), 4);
     }
 
     /// Servers of a manager that is away for now, say.

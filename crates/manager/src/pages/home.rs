@@ -14,8 +14,8 @@ use gpui_kit::{
 use mcsm_core::{layout::Item, metrics::Overview, run::RunState};
 use mcsm_ui::{
     BtnStyle, Dot, Ended, IconName, InputState, MenuAt, NameField, Open, Rise as _, Side, Surface,
-    arriving, button, card, focus_mark, folder_heading, icon, icon_button, keyed_focus, menu_area,
-    newcomers, segmented, status_dot, text_input,
+    arriving, button, card, focus_mark, folder_heading, heirs, icon, icon_button, keyed_focus,
+    menu_area, newcomers, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -44,8 +44,10 @@ pub struct HomePage {
     demo_applied: bool,
     /// The name that is being changed in its row or heading.
     renaming: Option<(Named, Entity<NameField>, Subscription)>,
-    /// The servers of a folder that is no more, of which the first gets the focus.
+    /// Of which servers the first that is shown gets the focus.
     to_focus: Option<Vec<String>>,
+    /// The servers that were shown last, in their order.
+    rows: Vec<String>,
     _search_sub: Subscription,
     _tick: Task<()>,
 }
@@ -345,6 +347,7 @@ impl HomePage {
             demo_applied: false,
             renaming: None,
             to_focus: None,
+            rows: Vec::new(),
             _search_sub: search_sub,
             _tick: tick,
         }
@@ -794,21 +797,24 @@ impl HomePage {
         let heading = SharedString::from(format!("home-group-{id}"));
         let heading = keyed_focus(&heading.into(), window, cx);
         let page = cx.entity().downgrade();
-        let undone: Undone = Rc::new(move |gone, window, cx| {
-            if heading.is_focused(window) {
-                let servers = gone.servers.clone();
-                let _ = page.update(cx, |page, cx| {
-                    page.to_focus = Some(servers);
-                    cx.notify();
-                });
-            }
-        });
         menu_area(
             format!("home-group-area-{id}"),
             Side::Below,
             head,
             move |at, window, cx| {
-                let (rename, undone) = (rename.clone(), undone.clone());
+                // As it is now: what is in the folder can go from the page while the menu
+                // is open.
+                let seen = page.read_with(cx, |page, _| page.rows.clone());
+                let seen = seen.unwrap_or_default();
+                let (rename, heading, page) = (rename.clone(), heading.clone(), page.clone());
+                let undone: Undone = Rc::new(move |gone, window, cx| {
+                    if heading.is_focused(window) {
+                        let _ = page.update(cx, |page, cx| {
+                            page.to_focus = Some(heirs(&seen, gone));
+                            cx.notify();
+                        });
+                    }
+                });
                 group_menu(&model, &group, at, rename, undone, window, cx);
             },
         )
@@ -893,12 +899,12 @@ impl Render for HomePage {
             Section::Loose(rows) | Section::Group { rows, .. } => rows.iter(),
         });
         let ids: Vec<String> = ids.map(|row| row.id.clone()).collect();
-        if let Some(of) = self.to_focus.take() {
-            // One can have gone, or not be what is looked for.
-            if let Some(id) = ids.iter().find(|id| of.contains(id)).or(ids.first()) {
-                let row = SharedString::from(format!("home-row-{id}"));
-                keyed_focus(&row.into(), window, cx).focus(window, cx);
-            }
+        self.rows.clone_from(&ids);
+        if let Some(of) = self.to_focus.take()
+            && let Some(id) = of.iter().find(|id| ids.contains(id))
+        {
+            let row = SharedString::from(format!("home-row-{id}"));
+            keyed_focus(&row.into(), window, cx).focus(window, cx);
         }
         let query = normalize(&self.search.read(cx).value());
         let of = format!("{}-{query}", self.only_running);

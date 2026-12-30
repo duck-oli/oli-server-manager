@@ -44,8 +44,10 @@ pub(crate) struct Home {
     scroll: ScrollHandle,
     /// The folder of which the name is changed in its heading.
     renaming: Option<(String, Entity<NameField>, Subscription)>,
-    /// The servers of a folder that is no more, of which the first gets the focus.
+    /// Of which servers the first that is shown gets the focus.
     to_focus: Option<Vec<String>>,
+    /// The servers that were shown last, in their order.
+    rows: Vec<String>,
     _typed: Subscription,
 }
 
@@ -64,6 +66,7 @@ impl Home {
             scroll: ScrollHandle::new(),
             renaming: None,
             to_focus: None,
+            rows: Vec::new(),
             _typed: typed,
         }
     }
@@ -261,14 +264,13 @@ impl Shell {
         let came = newcomers("home-came", of, ids, window, cx);
         let kept = self.home.renaming.as_ref().map(|(id, ..)| id.as_str());
         let sections = sections(self.layout(cx), rows, kept);
-        if let Some(of) = self.home.to_focus.take() {
-            let shown = || sections.iter().flat_map(|section| &section.rows);
-            let first = shown().find(|row| of.contains(&key(&row.id)));
-            // One can have gone, or not be what is looked for.
-            if let Some(row) = first.or(shown().next()) {
-                let open = SharedString::from(format!("home-open-{}", key(&row.id)));
-                keyed_focus(&open.into(), window, cx).focus(window, cx);
-            }
+        let rows = sections.iter().flat_map(|section| &section.rows);
+        self.home.rows = rows.map(|row| key(&row.id)).collect();
+        if let Some(of) = self.home.to_focus.take()
+            && let Some(id) = of.iter().find(|id| self.home.rows.contains(id))
+        {
+            let open = SharedString::from(format!("home-open-{id}"));
+            keyed_focus(&open.into(), window, cx).focus(window, cx);
         }
         let cards: Vec<AnyElement> = sections
             .into_iter()
@@ -470,6 +472,10 @@ impl Shell {
             .child(head)
             .child(card)
             .into_any_element()
+    }
+
+    pub(crate) fn rows_of_home(&self) -> &[String] {
+        &self.home.rows
     }
 
     /// Has the first of these servers that is shown get the focus, once it is drawn.

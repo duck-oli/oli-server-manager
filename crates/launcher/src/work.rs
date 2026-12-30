@@ -238,6 +238,8 @@ struct State {
     /// The servers that were taken out and can be put back still, each with the number of
     /// that time.
     leaving: HashMap<Id, u64>,
+    /// The manager that is being removed, with all its servers.
+    going: Option<[u8; 32]>,
     /// The number of the newest look for the folder of each server.
     folder_looks: HashMap<Id, u64>,
     /// The servers whose folder is on its way to the Recycle Bin.
@@ -576,48 +578,80 @@ impl Inner {
 
     // The order of the servers.
 
-    /// Gives the servers a place that are listed for the first time, also while nothing
-    /// else is changed: another can come later that stands before them in the list.
-    fn place_new(self: &Arc<Self>) {
-        let managers = self.backend.managers().borrow().clone();
-        let listed: Vec<String> = {
-            let choices = lock(&self.choices);
-            let all = managers.iter().flat_map(ids);
-            let shown = all.filter(|id| !choices.of(id).hidden);
-            shown.map(|id| id.key()).collect()
-        };
-        if lock(&self.order).came(listed) {
-            self.show_order();
-            let inner = self.clone();
-            self.handle.spawn_blocking(move || inner.write_order());
-        }
+    /// Has the order as it is shown go with the servers that are: each has its place in the
+    /// step that shows it, so what is asked for with it then finds it. `true` if some got
+    /// their first, which is to be written.
+    fn place(&self, shown: &mut Shown) -> bool {
+        let listed = shown.servers().map(|(id, ..)| id.key()).collect();
+        let mut order = lock(&self.order);
+        let came = order.came(listed);
+        shown.order = order.now();
+        came
     }
 
-    fn show_order(&self) {
-        // Asked for only while it is shown, so that the newest is shown last.
-        self.change(|shown| shown.order = lock(&self.order).now());
+    fn write_order_soon(self: &Arc<Self>) {
+        let inner = self.clone();
+        self.handle.spawn_blocking(move || inner.write_order());
     }
 
     /// Writes what was changed, one after the other. Waits for the disk.
     fn write_order(&self) {
-        let store = lock(&self.ordering);
+        self.write_pending(&lock(&self.ordering));
+    }
+
+    fn write_pending(&self, store: &LayoutStore) {
         loop {
-            let Some(step) = lock(&self.order).next() else {
-                return;
-            };
-            let wrote = step.write(&store);
-            if let Err(error) = &wrote {
-                tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
-                self.tell("순서를 저장하지 못했습니다");
+            loop {
+                let Some(step) = lock(&self.order).next() else {
+                    break;
+                };
+                let wrote = step.write(store);
+                if let Err(error) = &wrote {
+                    tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
+                    self.tell("순서를 저장하지 못했습니다");
+                }
+                self.change(|shown| {
+                    let mut order = lock(&self.order);
+                    order.wrote(wrote.ok());
+                    shown.order = order.now();
+                });
             }
-            lock(&self.order).wrote(wrote.ok());
-            self.show_order();
+            let over = self.places_over();
+            if over.is_empty() || !self.forget(store, |key| over.contains(key)) {
+                return;
+            }
         }
+    }
+
+    /// The places that go because there are too many: none of a server that is shown, that
+    /// a manager lists or that can be put back.
+    fn places_over(&self) -> HashSet<String> {
+        let shown: Vec<Id> = self.shown.borrow().servers().map(|(id, ..)| id).collect();
+        let leaving: Vec<Id> = lock(&self.state).leaving.keys().cloned().collect();
+        let managers = self.backend.managers().borrow().clone();
+        let held = managers.iter().flat_map(ids).chain(shown).chain(leaving);
+        let held: HashSet<String> = held.map(|id| id.key()).collect();
+        lock(&self.order).over(|key| held.contains(key))
+    }
+
+    /// `true` if one that is shown lost its place and got another, which is to be written.
+    fn forget(&self, store: &LayoutStore, gone: impl Fn(&str) -> bool) -> bool {
+        let left = store.forget(gone).inspect_err(|error| {
+            tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
+        });
+        let mut came = false;
+        self.change(|shown| {
+            if let Ok(left) = left {
+                lock(&self.order).forgot(left);
+            }
+            came = self.place(shown);
+        });
+        came
     }
 
     /// What the friend took out and cannot put back, and what is of a manager they have no
     /// more, has no place. Waits for the disk.
-    fn forget_places(self: &Arc<Self>) {
+    fn forget_places(&self) {
         let store = lock(&self.ordering);
         let hosts: HashSet<[u8; 32]> = {
             let managers = self.backend.managers();
@@ -630,20 +664,11 @@ impl Inner {
             (state.leaving.clone(), lock(&self.choices).clone())
         };
         let is_out = |id: &Id| choices.of(id).hidden && !leaving.contains_key(id);
-        let gone = |key: &str| {
+        self.forget(&store, |key| {
             let id = Id::from_key(key);
             id.is_none_or(|id| !hosts.contains(&id.host) || is_out(&id))
-        };
-        match store.forget(gone) {
-            Ok(left) => lock(&self.order).forgot(left),
-            Err(error) => {
-                tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
-            }
-        }
-        drop(store);
-        self.show_order();
-        // One can have been put back meanwhile.
-        self.place_new();
+        });
+        self.write_pending(&store);
     }
 
     // The managers.
@@ -665,7 +690,7 @@ impl Inner {
     /// Which servers are hidden is read in the step that shows the others, as that can
     /// change meanwhile. So nothing may hold the choices and wait for what is shown.
     fn take_in(self: &Arc<Self>, managers: &[Manager]) {
-        let mut new = Vec::new();
+        let (mut new, mut came) = (Vec::new(), false);
         let failed: HashMap<Id, Failed> = {
             let state = lock(&self.state);
             let games = state.last_games.iter();
@@ -749,8 +774,11 @@ impl Inner {
                     new.push(id);
                 }
             }
+            came = self.place(shown);
         });
-        self.place_new();
+        if came {
+            self.write_order_soon();
+        }
         for id in new {
             lock(&self.gone).remove(&id);
             self.goes_on(|inner| async move { inner.remember(&id).await });
@@ -2628,14 +2656,20 @@ impl Inner {
             // Looked at only now: one of them may be shown again, or the link be put in
             // anew.
             let all_hidden = {
-                let state = lock(&self.state);
+                let mut state = lock(&self.state);
                 let managers = self.backend.managers().borrow().clone();
                 let choices = lock(&self.choices);
                 let is_out = |id: Id| choices.of(&id).hidden && !state.leaving.contains_key(&id);
                 let mut ids = managers.iter().filter(|one| one.host == host).flat_map(ids);
-                ids.next().is_some_and(is_out) && ids.all(is_out)
+                // One that can be put back may be hidden by its owner just now.
+                let waits = state.leaving.keys().any(|id| id.host == host);
+                let all_hidden = !waits && ids.next().is_some_and(is_out) && ids.all(is_out);
+                state.going = all_hidden.then_some(host);
+                all_hidden
             };
-            if all_hidden && self.backend.remove(host).await.is_ok() {
+            let removed = all_hidden && self.backend.remove(host).await.is_ok();
+            lock(&self.state).going = None;
+            if removed {
                 // The next link of theirs shows them all.
                 lock(&self.choices).show_all(&host);
                 self.save();
@@ -3179,18 +3213,13 @@ impl Desk for Work {
     }
 
     fn put_back(&self, id: &Id) {
-        {
-            // In time, also where it waits below: its end is off.
-            let mut state = lock(&self.0.state);
-            state.number += 1;
-            let number = state.number;
-            if let Some(leaving) = state.leaving.get_mut(id) {
-                *leaving = number;
-            }
+        if lock(&self.0.state).going != Some(id.host) {
+            // At once: whoever forgets or saves something from here on sees it.
+            return self.0.hide(id, false);
         }
+        // Too late, unless its manager stays after all.
         let id = id.clone();
         self.0.goes_on(|inner| async move {
-            // Not while its manager is being forgotten, or a link of theirs taken in.
             let _one = inner.members.lock().await;
             inner.hide(&id, false);
         });
@@ -3207,10 +3236,12 @@ impl Desk for Work {
     }
 
     fn change_order(&self, change: LayoutChange) {
-        lock(&self.0.order).ask(change);
-        self.0.show_order();
-        let inner = self.0.clone();
-        self.0.handle.spawn_blocking(move || inner.write_order());
+        self.0.change(|shown| {
+            let mut order = lock(&self.0.order);
+            order.ask(change);
+            shown.order = order.now();
+        });
+        self.0.write_order_soon();
     }
 
     async fn add(&self, invite: Invite) -> Result<()> {

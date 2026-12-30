@@ -2559,6 +2559,34 @@ fn the_focus_goes_from_an_undone_folder_to_its_first_server(cx: &mut TestAppCont
     assert_eq!(row, Some(true));
 }
 
+/// All in the folder go from the page while its menu is open.
+#[gpui_kit::test]
+fn the_focus_goes_to_the_neighbour_of_a_folder_with_nothing_shown(cx: &mut TestAppContext) {
+    let of_folder: &[&str] = &["g1", "g2"];
+    let folders = [
+        alone("a"),
+        alone("b"),
+        ("g", "폴더", true, of_folder),
+        alone("c"),
+    ];
+    let run = launch(cx, rowed(&folders));
+    for id in ["a", "b", "g1", "g2", "c"] {
+        run.set_state(cx, id, running_for(3));
+    }
+    run.click(cx, "홈");
+    run.click(cx, "켜짐");
+    run.tab_to_id(cx, "home-group-g");
+    run.press(cx, "shift-f10");
+    run.press(cx, "end");
+    run.set_state(cx, "g1", RunState::Stopped);
+    run.set_state(cx, "g2", RunState::Stopped);
+    assert!(!run.has_id(cx, "home-group-g"));
+    run.press(cx, "enter");
+    assert_eq!(run.shape(cx), "a b g1 g2 c");
+    let row = run.step(cx, |window, _| window.find("home-row-c").focused());
+    assert_eq!(row, Some(true));
+}
+
 /// The mouse can be let go where it was not heard of before.
 #[gpui_kit::test]
 fn a_drop_is_where_the_button_is_let_go(cx: &mut TestAppContext) {

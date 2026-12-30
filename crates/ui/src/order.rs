@@ -50,6 +50,8 @@ pub struct RowState {
     /// The tile the keyboard was on when the row was last drawn.
     reached: Option<String>,
     scrolling: Option<Task<()>>,
+    /// The folder that is gone, and who gets its focus.
+    handed_on: Option<(String, Vec<String>)>,
 }
 
 /// Where things were drawn last.
@@ -124,6 +126,37 @@ pub fn folder_of<'a>(layout: &'a Layout, id: &str) -> Option<&'a Group> {
     })
 }
 
+/// The tiles that are drawn, in their order.
+pub fn stops(layout: &Layout) -> Vec<&str> {
+    let mut all = Vec::new();
+    for item in &layout.items {
+        match item {
+            Item::Server(id) => all.push(id.as_str()),
+            Item::Group(group) => {
+                all.push(&group.id);
+                let inside = group.servers.iter().filter(|_| group.open);
+                all.extend(inside.map(String::as_str));
+            }
+        }
+    }
+    all
+}
+
+/// Who gets the focus of a folder that is `gone`, the first that is still there: the
+/// servers that were in it, then those that were `seen` next to it, below and above.
+pub fn heirs(seen: &[String], gone: &Group) -> Vec<String> {
+    let of_it = |id: &String| *id == gone.id || gone.servers.contains(id);
+    let first = seen.iter().position(of_it).unwrap_or(seen.len());
+    let after = seen.iter().rposition(of_it).map_or(first, |last| last + 1);
+    let (above, below) = (&seen[..first], &seen[after..]);
+    let mut heirs = gone.servers.clone();
+    for step in 0..above.len().max(below.len()) {
+        heirs.extend(below.get(step).cloned());
+        heirs.extend(above.iter().rev().nth(step).cloned());
+    }
+    heirs
+}
+
 /// The tile a server is seen at: its own, or that of the closed folder it is in.
 pub fn tile_of<'a>(layout: &'a Layout, id: &'a str) -> &'a str {
     match folder_of(layout, id) {
@@ -149,6 +182,21 @@ impl RowState {
             (self.press, self.dragged, self.scrolling) = (None, false, None);
         }
         unheard
+    }
+
+    /// Gives the focus of a folder that is gone to the first of those that are to get it,
+    /// before what is kept of the folder goes.
+    pub fn hand_focus_on(&mut self, layout: &Layout, window: &mut Window, cx: &mut App) {
+        let Some((gone, heirs)) = self.handed_on.take() else {
+            return;
+        };
+        if self.focused(window) != Some(gone.as_str()) {
+            return;
+        }
+        let drawn = stops(layout);
+        if let Some(heir) = heirs.iter().find(|id| drawn.contains(&id.as_str())) {
+            self.focus_of(heir, cx).focus(window, cx);
+        }
     }
 
     /// What is kept by id goes with what it is of: a server or folder that is
@@ -330,17 +378,11 @@ pub trait ServerRow: Sized + 'static {
         self.change_if_it_moves(change, cx);
     }
 
-    /// The folder is no more. Where its tile had the focus, the first server that was in it
-    /// gets that.
-    fn hand_focus_on(&mut self, gone: &Group, window: &mut Window, cx: &mut Context<Self>) {
-        let row = self.row_mut();
-        if row.focused(window) != Some(gone.id.as_str()) {
-            return;
-        }
-        if let Some(first) = gone.servers.first() {
-            row.focus_of(first, cx).focus(window, cx);
-            cx.notify();
-        }
+    /// The folder is no more. Where its tile has the focus, that goes on in the next frame,
+    /// see [`heirs`].
+    fn folder_went(&mut self, gone: &Group, seen: &[String], cx: &mut Context<Self>) {
+        self.row_mut().handed_on = Some((gone.id.clone(), heirs(seen, gone)));
+        cx.notify();
     }
 
     /// A row that the left button takes hold of, and Alt with an arrow moves.
@@ -823,5 +865,23 @@ mod tests {
         let drawn = rail.drawn.borrow();
         assert_eq!(sorted(drawn.rows.keys().collect()), "a b closed job-1 open");
         assert_eq!(sorted(drawn.folders.keys().collect()), "open");
+    }
+
+    #[test]
+    fn the_focus_of_a_folder_goes_to_what_was_in_it_and_then_to_what_is_next_to_it() {
+        let ids = |all: &str| -> Vec<String> { all.split(' ').map(Into::into).collect() };
+        let gone = Group {
+            id: "g".into(),
+            name: "폴더".into(),
+            open: true,
+            servers: ids("x y"),
+        };
+        // In the rail, open and closed, and on home, which shows some of the servers only.
+        for seen in ["a b g x y c d e", "a b g c d e", "a b y c d e"] {
+            assert_eq!(heirs(&ids(seen), &gone), ids("x y c b d a e"), "{seen}");
+        }
+        assert_eq!(heirs(&ids("a b g"), &gone), ids("x y b a"));
+        assert_eq!(heirs(&ids("g a"), &gone), ids("x y a"));
+        assert_eq!(heirs(&[], &gone), ids("x y"));
     }
 }

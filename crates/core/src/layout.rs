@@ -2,8 +2,9 @@
 //! `state/layout.json` apart from `servers.json`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufRead as _, BufReader, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -11,16 +12,18 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::paths::Paths;
-use crate::store::{read_json, write_json};
+use crate::store::{read_json_up_to, write_json_up_to};
 use crate::{Error, Result};
 
 const LAYOUT_FILE: &str = "layout.json";
 const NEW_GROUP_NAME: &str = "새 폴더";
 const MAX_GROUP_NAME: usize = 64;
 
-/// The most servers, and the most places, that are read from the file. Nobody has as many:
-/// a file with more was not written by us.
-pub const MAX_PLACES: usize = 10_000;
+/// The longest file that is read. One of a hundred thousand servers is shorter.
+const MAX_FILE: u64 = 16 << 20;
+
+/// What files that could not be read are kept as, beside the one written in their place.
+const SET_ASIDE: [&str; 3] = ["unread", "unread-2", "unread-3"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -152,6 +155,8 @@ impl Layout {
         let known: HashSet<&str> = listed.iter().map(String::as_str).collect();
         let mut seen: HashSet<String> = HashSet::with_capacity(listed.len());
         let mut folders: HashSet<String> = HashSet::new();
+        // The number the last of the folders with the same id got.
+        let mut numbers: HashMap<String, usize> = HashMap::new();
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
             match item {
@@ -165,10 +170,11 @@ impl Layout {
                         .servers
                         .retain(|id| known.contains(id.as_str()) && seen.insert(id.clone()));
                     if !group.servers.is_empty() {
-                        let (id, mut nth) = (group.id.clone(), 1);
+                        let id = group.id.clone();
                         while known.contains(group.id.as_str()) || !folders.insert(group.id.clone())
                         {
-                            nth += 1;
+                            let nth = numbers.entry(id.clone()).or_insert(1);
+                            *nth += 1;
                             group.id = format!("{id}-{nth}");
                         }
                         items.push(Item::Group(group));
@@ -189,31 +195,6 @@ impl Layout {
         let all = self.servers().into_iter().map(str::to_string);
         let all: Vec<String> = all.chain(new.iter().cloned()).collect();
         self.fit(&all);
-    }
-
-    /// Keeps the first [`MAX_PLACES`] servers and places. `true` if there were more.
-    fn cut(&mut self) -> bool {
-        let mut cut = self.items.len() > MAX_PLACES;
-        self.items.truncate(MAX_PLACES);
-        let mut left = MAX_PLACES;
-        self.items.retain_mut(|item| {
-            let of = match item {
-                Item::Server(_) => 1,
-                Item::Group(group) => group.servers.len(),
-            };
-            if of <= left {
-                left -= of;
-                return true;
-            }
-            cut = true;
-            let Item::Group(group) = item else {
-                return false;
-            };
-            group.servers.truncate(left);
-            left = 0;
-            !group.servers.is_empty()
-        });
-        cut
     }
 
     /// Applies `change` and reports whether anything changed. Unknown ids or
@@ -533,6 +514,26 @@ impl Unknown {
     }
 }
 
+fn is_same(one: &Path, other: &Path) -> std::io::Result<bool> {
+    let (one, other) = (File::open(one)?, File::open(other)?);
+    if one.metadata()?.len() != other.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut one, mut other) = (BufReader::new(one), BufReader::new(other));
+    loop {
+        let (left, right) = (one.fill_buf()?, other.fill_buf()?);
+        let length = left.len().min(right.len());
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        if length == 0 {
+            return Ok(left.len() == right.len());
+        }
+        one.consume(length);
+        other.consume(length);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Kept {
     layout: Layout,
@@ -548,11 +549,12 @@ pub struct LayoutStore {
 }
 
 impl LayoutStore {
-    /// Opens `state/layout.json`. If the file cannot be read or understood,
+    /// Opens `state/layout.json`. All of it is read, or nothing: if the file is too long, or
+    /// cannot be read or understood,
     /// starts empty and logs a warning without touching the file on disk.
     pub fn open(paths: &Paths) -> LayoutStore {
         let file = paths.state.join(LAYOUT_FILE);
-        let read = read_json::<Value>(&file).and_then(|value| {
+        let read = read_json_up_to::<Value>(&file, MAX_FILE).and_then(|value| {
             let Some(value) = value else {
                 return Ok(Kept::default());
             };
@@ -567,19 +569,13 @@ impl LayoutStore {
                 unread: false,
             })
         });
-        let mut kept = read.unwrap_or_else(|error| {
+        let kept = read.unwrap_or_else(|error| {
             tracing::warn!(kind = error.kind(), "cannot read the layout");
             Kept {
                 unread: true,
                 ..Kept::default()
             }
         });
-        if kept.layout.cut() {
-            tracing::warn!(
-                most = MAX_PLACES,
-                "the layout has too much in it and is cut"
-            );
-        }
         LayoutStore {
             file,
             kept: Mutex::new(kept),
@@ -601,24 +597,39 @@ impl LayoutStore {
             })?;
         }
         if kept.unread {
-            let beside = self.file.with_extension("unread");
-            match std::fs::copy(&self.file, &beside) {
-                Err(source) if source.kind() != ErrorKind::NotFound => {
-                    return Err(Error::Io {
-                        path: beside,
-                        source,
-                    });
-                }
-                _ => {}
-            }
+            self.set_aside().map_err(|source| Error::Io {
+                path: self.file.clone(),
+                source,
+            })?;
         }
         match kept.unknown.with(next) {
-            Some(whole) => write_json(&self.file, &whole)?,
-            None => write_json(&self.file, next)?,
+            Some(whole) => write_json_up_to(&self.file, &whole, MAX_FILE)?,
+            None => write_json_up_to(&self.file, next, MAX_FILE)?,
         }
         kept.unread = false;
         kept.layout = next.clone();
         Ok(())
+    }
+
+    /// Keeps the file beside the one that takes its place, unless it is kept already. If
+    /// all places are taken, only the last of them is given to another.
+    fn set_aside(&self) -> std::io::Result<()> {
+        match File::open(&self.file) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            opened => drop(opened?),
+        }
+        let places = SET_ASIDE.map(|name| self.file.with_extension(name));
+        for place in places.iter().filter(|place| place.exists()) {
+            if is_same(&self.file, place)? {
+                return Ok(());
+            }
+        }
+        let free = places.iter().find(|place| !place.exists());
+        let to = free.unwrap_or(&places[SET_ASIDE.len() - 1]);
+        // Whole or not at all under its name.
+        let part = self.file.with_extension("unread-part");
+        std::fs::copy(&self.file, &part)?;
+        std::fs::rename(&part, to)
     }
 
     pub fn get(&self, listed: &[String]) -> Layout {
@@ -688,7 +699,7 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
-    use crate::store::Store;
+    use crate::store::{Store, write_json};
 
     fn sandbox() -> (TempDir, Paths) {
         let tmp = tempfile::tempdir().unwrap();
@@ -821,35 +832,135 @@ mod tests {
         assert_eq!(now, whole);
     }
 
+    /// All of it, however many servers it has.
     #[test]
-    fn a_file_is_read_up_to_ten_thousand_servers() {
+    fn a_long_file_of_a_later_version_loses_nothing() {
         let (_tmp, paths) = sandbox();
         std::fs::create_dir_all(&paths.state).unwrap();
-        let many = |from: usize, to: usize| -> Vec<String> {
-            (from..to).map(|number| format!("s{number}")).collect()
+        let file = paths.state.join(LAYOUT_FILE);
+        let all: Vec<String> = (0..12_000).map(|number| format!("s{number}")).collect();
+        let last = serde_json::json!({"group": {
+            "id": "g", "name": "끝", "open": true, "servers": ["end"], "color": 3,
+        }});
+        let mut items: Vec<Value> = all
+            .iter()
+            .map(|id| serde_json::json!({"server": id}))
+            .collect();
+        items.push(last);
+        let later = serde_json::json!({"items": items, "schema": 2});
+        std::fs::write(&file, later.to_string()).unwrap();
+        let store = LayoutStore::open(&paths);
+        let change = LayoutChange::Rename {
+            group: "g".into(),
+            name: "새 끝".into(),
         };
-        let read = |servers: usize| {
-            let group = Item::Group(Group {
-                id: "g".into(),
-                name: "폴더".into(),
-                open: true,
-                servers: many(1, servers),
-            });
-            let whole = Layout {
-                items: vec![server("s0"), group],
-            };
-            write_json(&paths.state.join(LAYOUT_FILE), &whole).unwrap();
-            (LayoutStore::open(&paths).all(), whole)
+        let listed: Vec<String> = store.all().servers().into_iter().map(Into::into).collect();
+        assert_eq!(listed.len(), 12_001);
+        store.change(&listed, &change).unwrap();
+        let mut whole = later;
+        whole["items"][12_000]["group"]["name"] = "새 끝".into();
+        let now: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(now == whole, "something is lost");
+        assert!(!file.with_extension("unread").exists());
+    }
+
+    /// It is looked at before anything of it is understood.
+    #[test]
+    fn a_file_that_is_too_long_is_one_that_cannot_be_read() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let file = paths.state.join(LAYOUT_FILE);
+        let long = |length: u64| {
+            let mut text = r#"{"items":[{"server":"b"}]}"#.to_string();
+            text += &" ".repeat(length as usize - text.len());
+            std::fs::write(&file, text).unwrap();
+            LayoutStore::open(&paths)
         };
-        let (all, whole) = read(MAX_PLACES);
-        assert_eq!(all, whole);
-        let (all, _) = read(MAX_PLACES + 5);
-        assert_eq!(all.servers(), many(0, MAX_PLACES));
-        // Folders with nothing in them are places as well.
-        let empty = group("g", "빈 것", true, &[]);
-        let items = vec![empty; MAX_PLACES + 5];
-        write_json(&paths.state.join(LAYOUT_FILE), &Layout { items }).unwrap();
-        assert_eq!(LayoutStore::open(&paths).all().items.len(), MAX_PLACES);
+        assert_eq!(long(MAX_FILE).all().servers(), ["b"]);
+        let store = long(MAX_FILE + 1);
+        assert_eq!(store.all(), Layout::default());
+        let change = LayoutChange::Move {
+            id: "b".into(),
+            to: Spot::First,
+        };
+        store.change(&ids(&["a", "b"]), &change).unwrap();
+        assert_eq!(LayoutStore::open(&paths).all().servers(), ["b", "a"]);
+        let beside = std::fs::metadata(file.with_extension("unread")).unwrap();
+        assert_eq!(beside.len(), MAX_FILE + 1);
+    }
+
+    /// Else the next start could not read what this one wrote.
+    #[test]
+    fn nothing_is_written_that_would_not_be_read_again() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let file = paths.state.join(LAYOUT_FILE);
+        let change = LayoutChange::Move {
+            id: "b".into(),
+            to: Spot::First,
+        };
+        // Written with its spaces it is longer than it may be, without them it is not.
+        let wide = "[1],".repeat(MAX_FILE as usize / 8);
+        let text = format!(r#"{{"items":[{{"server":"a"}},{{"server":"b"}}],"more":[{wide}1]}}"#);
+        std::fs::write(&file, text).unwrap();
+        let store = LayoutStore::open(&paths);
+        store.change(&ids(&["a", "b"]), &change).unwrap();
+        assert!(std::fs::metadata(&file).unwrap().len() <= MAX_FILE);
+        assert_eq!(LayoutStore::open(&paths).all().servers(), ["b", "a"]);
+        // What cannot be written short enough is refused, and the file stays.
+        let before = std::fs::read(&file).unwrap();
+        let long = "x".repeat(MAX_FILE as usize);
+        let refused = store.change(&ids(&["a", "b", &long]), &LayoutChange::new_group("a"));
+        assert!(refused.is_err());
+        assert!(std::fs::read(&file).unwrap() == before);
+    }
+
+    #[test]
+    fn three_files_that_could_not_be_read_are_kept_and_none_twice() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let file = paths.state.join(LAYOUT_FILE);
+        let fails = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let store = LayoutStore::open(&paths);
+            let change = LayoutChange::new_group("a");
+            store.change(&ids(&["a"]), &change).unwrap();
+        };
+        let kept = || {
+            let names = SET_ASIDE.map(|name| file.with_extension(name));
+            names.map(|name| std::fs::read_to_string(name).unwrap_or_default())
+        };
+        fails("{1");
+        assert_eq!(kept(), ["{1", "", ""]);
+        fails("{1");
+        assert_eq!(kept(), ["{1", "", ""]);
+        // As long as the first.
+        fails("{2");
+        fails("{1");
+        assert_eq!(kept(), ["{1", "{2", ""]);
+        fails("{3");
+        fails("{4");
+        assert_eq!(kept(), ["{1", "{2", "{4"]);
+        assert_eq!(std::fs::read_dir(&paths.state).unwrap().count(), 4);
+    }
+
+    /// Each of ten thousand folders with one id gets its own, and soon.
+    #[test]
+    fn many_folders_with_one_id_are_told_apart() {
+        let all: Vec<String> = (0..20_000).map(|number| format!("s{number}")).collect();
+        let items = all.iter().map(|id| group("g", "폴더", true, &[id]));
+        let mut layout = Layout {
+            items: items.collect(),
+        };
+        let began = std::time::Instant::now();
+        layout.fit(&all);
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        let id = |at: usize| match &layout.items[at] {
+            Item::Group(group) => group.id.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!([id(0), id(1), id(19_999)], ["g", "g-2", "g-20000"]);
     }
 
     #[test]

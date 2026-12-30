@@ -6,8 +6,8 @@ use std::{path::PathBuf, rc::Rc};
 use gpui_kit::{App, Context, Entity, FocusHandle, Window};
 use mcsm_core::layout::{Layout, LayoutChange, Spot};
 use mcsm_ui::{
-    IconName, MenuAt, NameOf, Open, ServerRow as _, context_menu, folder, folder_of, menu_entry,
-    name_beside, wrong_folder_name,
+    IconName, MenuAt, NameOf, Open, ServerRow as _, context_menu, folder, folder_of, heirs,
+    menu_entry, name_beside, stops, wrong_folder_name,
 };
 
 use crate::{
@@ -279,6 +279,14 @@ fn open_folder_menu(
     let Some(name) = folder(shell.read(cx).layout(cx), id).map(|group| group.name.clone()) else {
         return;
     };
+    // As it is now: what is in the folder can go from the page while the menu is open.
+    let seen: Vec<String> = match &rename {
+        Rename::Beside => {
+            let tiles = stops(shell.read(cx).layout(cx)).into_iter();
+            tiles.map(Into::into).collect()
+        }
+        Rename::InRow(_) => shell.read(cx).rows_of_home().to_vec(),
+    };
     let (renames, of) = (shell.downgrade(), id.to_string());
     let shown_at = rename.clone();
     let change_name = menu_entry(
@@ -312,9 +320,9 @@ fn open_folder_menu(
                     return;
                 }
                 match &rename {
-                    Rename::Beside => shell.hand_focus_on(&gone, window, cx),
+                    Rename::Beside => shell.folder_went(&gone, &seen, cx),
                     Rename::InRow(heading) if heading.is_focused(window) => {
-                        shell.focus_one_of(gone.servers, cx);
+                        shell.focus_one_of(heirs(&seen, &gone), cx);
                     }
                     Rename::InRow(_) => {}
                 }

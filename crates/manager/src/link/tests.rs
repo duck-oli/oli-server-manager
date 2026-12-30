@@ -552,6 +552,56 @@ fn a_friend_with_the_link_is_told_of_the_servers_but_not_of_hidden_ones() {
     world.block(friend.close());
 }
 
+fn as_state(state: RunState) -> RunSnapshot {
+    RunSnapshot {
+        state,
+        ..RunSnapshot::STOPPED
+    }
+}
+
+/// At the start it is not known at once whether a server was left on.
+#[test]
+fn a_friend_is_not_told_that_a_server_is_off_before_that_is_known() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let states = watch::Sender::new(as_state(RunState::Unknown));
+    world.backend.stand_in("a", states.subscribe());
+    let is_known = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        states.send_replace(left());
+        states
+    });
+    let friend = world.join(2, &world.invite());
+    let seen = Mutex::new(Vec::new());
+    world.told(&friend, |told| {
+        let state = card(told, "a").map(|a| a.state);
+        seen.lock().unwrap().extend(state);
+        state == Some(State::On)
+    });
+    assert!(!seen.lock().unwrap().contains(&State::Off));
+    is_known.join().unwrap();
+    world.block(friend.close());
+}
+
+/// The link does not wait for it without end.
+#[test]
+fn the_link_opens_soon_also_where_it_is_not_known_what_runs() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let states = watch::Sender::new(as_state(RunState::Unknown));
+    world.backend.stand_in("a", states.subscribe());
+    let began = std::time::Instant::now();
+    let friend = world.join(2, &world.invite());
+    world.told(&friend, |told| card(told, "a").is_some());
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    states.send_replace(left());
+    world.told(&friend, |told| {
+        card(told, "a").is_some_and(|a| a.state == State::On)
+    });
+    world.block(friend.close());
+}
+
 #[test]
 fn a_new_link_puts_out_who_came_by_the_old_one() {
     let world = World::new();
