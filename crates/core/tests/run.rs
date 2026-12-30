@@ -2978,13 +2978,18 @@ async fn players_come_and_go() {
     assert_eq!(joined, expected);
 }
 
+/// How long ten questions took that came one after the other, at the quickest.
+fn quickest_ten(came: &[Instant]) -> Option<Duration> {
+    came.windows(10).map(|ten| ten[9] - ten[0]).min()
+}
+
 /// Answers whoever asks at a port that four of 20 players are there, until it is
 /// dropped.
 struct Answering {
     port: u16,
     over: Arc<AtomicBool>,
-    /// Someone has asked.
-    asked: mpsc::Receiver<()>,
+    /// When someone has asked.
+    asked: mpsc::Receiver<Instant>,
     /// Answers are held back while this is there.
     hold: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -3013,7 +3018,7 @@ impl Answering {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
-                let _ = tell.send(());
+                let _ = tell.send(Instant::now());
                 // Nothing is ever sent: this ends when the other end is gone.
                 let _ = held.recv();
                 let json = br#"{"players":{"max":20,"online":4,"sample":[{"name":"z"}]}}"#;
@@ -4101,7 +4106,7 @@ async fn settings_that_are_slow_to_write_hold_up_no_question() {
     let answering = Answering::at(port);
 
     // The best of three: a busy PC may be late with the write of one.
-    let mut most = 0;
+    let mut all = Vec::new();
     for n in 0..3 {
         *shut.0.lock().unwrap() = true;
         let (id, slow) = (format!("s{n}"), free_port());
@@ -4124,26 +4129,42 @@ async fn settings_that_are_slow_to_write_hold_up_no_question() {
         let starts = || matches!(world.now(&id), RunState::Starting { .. });
         assert!(starts(), "{:?}", world.now(&id));
 
-        // From here on it is written, which the other program holds up.
+        // From here on it is written, which the other program holds up: what is to take
+        // its place lies beside it meanwhile.
         *shut.0.lock().unwrap() = false;
         shut.1.notify_all();
-        while answering.asked.try_recv().is_ok() {}
-        let mut asked = 0;
-        while starts() && asked < 5 {
-            let again = answering.asked.recv_timeout(Duration::from_millis(5));
-            asked += usize::from(again.is_ok() && starts());
+        let is_written = || {
+            let mut files = std::fs::read_dir(&dir).unwrap().flatten();
+            files.any(|file| file.file_name().to_string_lossy().starts_with(".tmp"))
+        };
+        let start = Instant::now();
+        while !is_written() {
+            assert!(start.elapsed() < PATIENCE, "it is not written");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let began = Instant::now();
+        let mut ended = began;
+        while is_written() {
+            ended = Instant::now();
+            assert!(began.elapsed() < PATIENCE, "it is written for ever");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(held);
+        let came: Vec<Instant> = answering.asked.try_iter().collect();
+        let came: Vec<Instant> = came
+            .into_iter()
+            .filter(|came| (began..=ended).contains(came))
+            .collect();
         world
             .until(&id, |state| matches!(state, RunState::Running { .. }))
             .await;
         while reached.try_recv().is_ok() {}
-        most = most.max(asked);
-        if most >= 5 {
+        if quickest_ten(&came).is_some_and(|ten| ten < Duration::from_secs(1)) {
             return;
         }
+        all.push((ended - began, came.len()));
     }
-    panic!("asked {most} times while it is written");
+    panic!("how long it was written, and how often another was asked: {all:?}");
 }
 
 /// Takes the question who is there and says nothing. The question stands until it is
@@ -4251,22 +4272,17 @@ async fn servers_that_do_not_answer_do_not_slow_down_how_often_another_is_asked(
     world.run("a").await;
     let answering = Answering::at(port);
 
-    // Any second will do: a busy PC may be late in some.
-    let start = Instant::now();
+    // Any second will do: a busy PC may be late in some. Told by when they came, not by
+    // when they are counted.
+    let until = Instant::now() + PATIENCE / 2;
     let mut came = Vec::new();
-    let mut best = PATIENCE;
-    while start.elapsed() < PATIENCE / 2 {
-        if answering.asked.recv_timeout(PATIENCE).is_ok() {
-            came.push(Instant::now());
-        }
-        if let [.., first, _, _, _, _, _, _, _, _, last] = came[..] {
-            best = best.min(last - first);
-        }
-        if best < Duration::from_secs(1) {
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        came.extend(answering.asked.recv_timeout(left));
+        if quickest_ten(&came).is_some_and(|ten| ten < Duration::from_secs(1)) {
             return;
         }
     }
-    panic!("ten questions took {best:?} at the least");
+    panic!("ten questions took {:?} at the least", quickest_ten(&came));
 }
 
 #[tokio::test]
