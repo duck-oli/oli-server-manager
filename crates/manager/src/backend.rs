@@ -927,6 +927,8 @@ pub trait Backend: 'static {
     /// servers that it stops, and on one that goes on, as an earlier run left it, those
     /// whose game goes through this app. Each once.
     fn cut_off_by_end(&self) -> HashSet<Who>;
+    /// Whom a new link cuts off now: those whose game goes through this app.
+    fn cut_off_by_new_link(&self) -> HashSet<Who>;
     /// Whether a friend may begin a game through this app from now on. For the end of
     /// the app: from when it is looked whom it cuts off. [`Self::take_starts`] does it
     /// too.
@@ -1782,6 +1784,12 @@ impl CoreBackend {
     fn looks_ahead(&self) -> impl FnOnce() + Send + 'static {
         let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
         move || look_ahead_now(&schedules, &outlook)
+    }
+
+    /// By the name that the friend has said, if they have.
+    fn who_is(&self, friend: [u8; 32]) -> Who {
+        let name = self.link.name_of(&friend);
+        name.map_or(Who::Friend(friend), |name| Who::named(&name))
     }
 
     /// Whether friends get into a game now: not while the app or Windows ends, nor
@@ -3506,13 +3514,26 @@ impl Backend for CoreBackend {
                     all.extend(players.names.iter().map(|name| Who::named(name)));
                 }
                 // Nobody else tells who is there.
-                None => all.extend(self.link.games().of(&id).into_iter().map(|friend| {
-                    let name = self.link.name_of(&friend);
-                    name.map_or(Who::Friend(friend), |name| Who::named(&name))
-                })),
+                None => {
+                    let friends = self.link.games().of(&id).into_iter();
+                    all.extend(friends.map(|one| self.who_is(one)));
+                }
             }
         }
         all
+    }
+
+    fn cut_off_by_new_link(&self) -> HashSet<Who> {
+        let mut friends = HashSet::new();
+        for id in self.ctx.store.ids() {
+            let of = self.link.games().of(&id);
+            // A connection alone is no player: never more than are there.
+            let state = self.joined.state_of(&id).borrow().state.clone();
+            let told = self.joined.players_told(&id).filter(|_| state.is_ours());
+            let there = told.map_or(of.len(), |players| players.online as usize);
+            friends.extend(of.into_iter().take(there));
+        }
+        friends.into_iter().map(|one| self.who_is(one)).collect()
     }
 
     fn let_games_in(&self, may: bool) {

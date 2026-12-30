@@ -651,11 +651,11 @@ fn the_link_is_copied_with_how_many_servers_it_shows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
+fn a_new_link_asks_first_with_how_many_are_in_a_game(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
     run.click(cx, "초대 링크 복사");
     let old = run.copied(cx);
-    run.backend.set_friends(3);
+    run.backend.set_playing(3);
     cx.run_until_parked();
 
     run.click(cx, "초대 링크 메뉴");
@@ -664,7 +664,7 @@ fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
     assert!(run.has(cx, "초대 링크를 새로 만들까요?"));
     assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
     assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
-    run.backend.set_friends(5);
+    run.backend.set_playing(5);
     cx.executor().advance_clock(Duration::from_millis(300));
     cx.run_until_parked();
     assert!(run.has(cx, "친구 5명의 접속이 끊깁니다."));
@@ -678,12 +678,17 @@ fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_new_link_that_cuts_nobody_off_says_nothing_of_it(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
+    // Their launchers are open, and nobody plays.
+    run.backend.set_friends(2);
+    cx.run_until_parked();
 
     run.click(cx, "초대 링크 메뉴");
     run.click(cx, "링크 새로 만들기");
 
     assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
-    assert!(!run.has(cx, "친구 0명의 접속이 끊깁니다."));
+    for friends in [0, 2] {
+        assert!(!run.has(cx, &format!("친구 {friends}명의 접속이 끊깁니다.")));
+    }
     run.click(cx, "취소");
     assert!(!run.has(cx, "새로 만들기"));
 }

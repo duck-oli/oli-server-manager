@@ -415,11 +415,13 @@ fn who_plays_on_a_server_of_this_run_is_told_by_the_server() {
     let says = |id: &str, players| world.backend.stand_in_players(id, players);
     says("a", on(&[], 0));
     let _asks = playing.connect().unwrap();
-    assert_eq!(world.cut_off(), 0, "it only asks");
+    let by_new_link = || world.backend.cut_off_by_new_link().len();
+    assert_eq!((world.cut_off(), by_new_link()), (0, 0), "it only asks");
     says("a", on(&["Steve"], 1));
     assert_eq!(world.cut_off(), 1, "one who came through the app");
     says("a", on(&["Steve", "Alex"], 2));
     assert_eq!(world.cut_off(), 2, "and one by the address");
+    assert_eq!(by_new_link(), 1, "who came by the address stays");
     says("a", on(&["Steve"], 4));
     assert_eq!(world.cut_off(), 4, "it names not all");
 
