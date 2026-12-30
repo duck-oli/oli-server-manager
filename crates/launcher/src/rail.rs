@@ -4,17 +4,18 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, base::Selectable as _, div,
+    App, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, base::Selectable as _, div,
 };
 use mcsm_ui::{
-    Dot, IconName, Rise as _, glide, icon_button, newcomers, rail_mark, server_tile,
+    Dot, IconName, Rise as _, Side, glide, icon_button, menu_area, newcomers, rail_mark,
+    server_tile,
     tokens::{radius, size},
 };
 
 use crate::{
-    app::Page,
+    app::{Page, ShowsMenu},
     pages::settings::TITLE,
     parts::{colour_of, first_letter, state_of},
     shell::Shell,
@@ -26,14 +27,27 @@ fn spill() -> Pixels {
     size::SERVER_DOT_PAST + size::SERVER_DOT_RING
 }
 
-#[derive(Default)]
 pub(crate) struct Rail {
+    /// Of the button of home, which is there whatever else goes.
+    pub(crate) home: FocusHandle,
     scroll: ScrollHandle,
     /// Kept by the server, so that the focus stays on a tile that moves.
     focus: HashMap<Id, FocusHandle>,
     /// The tile that was brought into view last, and whether it had the focus.
     seen: Option<Id>,
     had_focus: bool,
+}
+
+impl Rail {
+    pub(crate) fn new(cx: &mut App) -> Rail {
+        Rail {
+            home: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            focus: HashMap::new(),
+            seen: None,
+            had_focus: false,
+        }
+    }
 }
 
 /// What a tile of the rail shows.
@@ -118,6 +132,12 @@ impl Shell {
                 .on_click(cx.listener(move |shell, _, _, cx| {
                     shell.open(Page::Server(to.clone()), cx);
                 }));
+                let area = SharedString::from(format!("rail-area-{}", key(&tile.id)));
+                let menu = self.server_menu(&tile.id, cx);
+                let demo = self.menu_demo(ShowsMenu::Rail, &tile.id, cx);
+                let shown = menu_area(area, Side::Beside, shown, menu)
+                    .scrolls(&self.rail.scroll)
+                    .demo(demo);
                 div().flex_none().risen(part, Pixels::ZERO).child(shown)
             })
             .collect();
@@ -138,6 +158,7 @@ impl Shell {
                         .large()
                         .selected(page == Page::Home)
                         .mark(&ground)
+                        .track_focus(&self.rail.home)
                         .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Home, cx))),
                 ),
             )

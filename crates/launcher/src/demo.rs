@@ -4,7 +4,7 @@
 
 use std::{
     future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -31,9 +31,9 @@ use tokio::sync::watch;
 use crate::{
     Result,
     account::{Out, Player},
-    app::{Find, Launcher, Page, Tab},
+    app::{Find, Launcher, Page, ShowsMenu, Tab},
     backend::{Manager, Reach, Server},
-    desk::{Desk, Moved},
+    desk::{Desk, Moved, OnDisk, Seen},
     fit::{Ask, Lacks, Plan, Web},
     hands::lock,
     line::{Act, Big, with},
@@ -428,6 +428,7 @@ fn reach(shown: &mut Shown, reach: Reach) {
 fn not_fetched(shown: &mut Shown) {
     let of = of(shown);
     of.fitted = false;
+    of.there = Some(false);
     of.files = plan(Ask::First, lab_files());
 }
 
@@ -647,6 +648,12 @@ pub const VARIANTS: &[&str] = &[
     "find-waiting",
     "find-came",
     "find-missing",
+    "menu",
+    "menu-home",
+    "menu-play",
+    "menu-new",
+    "delete",
+    "delete-bin",
 ];
 
 fn of_variant(variant: &str) -> Shown {
@@ -681,7 +688,7 @@ fn of_variant(variant: &str) -> Shown {
         "noxbox" => out(it, Login::Out(Some(Out::NoXbox))),
         "child" => out(it, Login::Out(Some(Out::Child))),
         "age" => out(it, Login::Out(Some(Out::Age))),
-        "first" => not_fetched(it),
+        "first" | "menu-new" => not_fetched(it),
         "size" => {
             not_fetched(it);
             if let Files::Known(known) = &mut of(it).files {
@@ -743,7 +750,7 @@ fn of_variant(variant: &str) -> Shown {
             doing(it, "lab", Step::Starting);
             it.doing.as_mut().expect("it is there").slow = true;
         }
-        "play" | "quit" => _ = playing(it, "lab"),
+        "play" | "quit" | "menu-play" => _ = playing(it, "lab"),
         "relayed" => {
             reach(it, Reach::There { relayed: true });
             playing(it, "lab");
@@ -898,7 +905,16 @@ impl Demo {
 
     /// Opens the page that the variant is about.
     pub fn stage(&self, launcher: &mut Launcher, cx: &mut Context<Launcher>) {
+        let shows = match self.variant.as_str() {
+            "menu" | "menu-play" | "menu-new" => Some(ShowsMenu::Rail),
+            "menu-home" => Some(ShowsMenu::Home),
+            "delete" => Some(ShowsMenu::Delete { bin: false }),
+            "delete-bin" => Some(ShowsMenu::Delete { bin: true }),
+            _ => None,
+        };
+        launcher.shows_menu = shows.map(|shows| (id("lab"), shows));
         match self.variant.as_str() {
+            _ if shows.is_some() => launcher.open(Page::Home, cx),
             "home" | "0" | "1" | "40" | "long-home" | "set-aside" => {
                 launcher.open(Page::Home, cx);
             }
@@ -1136,9 +1152,26 @@ impl Desk for Demo {
         Moved::LeftSome
     }
 
-    fn open_folder(&self, _: &Id) {}
+    fn open_folder(&self, _: &Id, _: &Path) {}
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
+    async fn see_folder(&self, id: &Id) -> Seen {
+        let shown = self.shown.borrow();
+        let of = shown.of.get(id);
+        let folder = of.map(|of| of.own.folder.clone().unwrap_or(of.folder.clone()));
+        let is_there = of.is_some_and(|of| of.there != Some(false));
+        Seen {
+            folder: folder.unwrap_or_default(),
+            chosen: of.is_some_and(|of| of.own.folder.is_some()),
+            there: match is_there {
+                true => OnDisk::Folder((1, 1, 1)),
+                false => OnDisk::Nothing,
+            },
+        }
+    }
+
+    fn look_for_folder(&self, _: &Id) {}
+
+    fn take_out(&self, id: &Id, bin: Option<Seen>) -> bool {
         self.change(|shown| {
             let servers = &mut shown.managers[0].servers;
             servers.retain(|server| server.id != id.server);
@@ -1280,7 +1313,7 @@ mod tests {
                 "listing",
                 "unlisted",
             ];
-            let begins = ["find", "app-", "none-"];
+            let begins = ["find", "app-", "none-", "menu", "delete"];
             !elsewhere.contains(variant) && !begins.iter().any(|one| variant.starts_with(one))
         };
         let mut seen: Vec<(crate::line::Line, &str)> = Vec::new();

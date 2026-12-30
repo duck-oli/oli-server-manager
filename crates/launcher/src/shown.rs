@@ -256,12 +256,16 @@ pub struct Of {
     pub hand: Option<Hand>,
     /// Where its game is.
     pub folder: PathBuf,
+    /// Whether it was there when it was looked for last. `None` where it was not yet.
+    pub there: Option<bool>,
     /// What the friend put in.
     pub mine: Arc<List>,
     /// The project of Modrinth's that is being put in.
     pub adding: Option<String>,
     /// What a game takes beside the files of the server, and which one that is.
     pub sized: Option<(Base, u64)>,
+    /// How many times another folder is being looked at for its game just now.
+    pub moves: usize,
 }
 
 /// What the game goes without, as Modrinth has it no more. Told until the next press, and
@@ -326,6 +330,9 @@ pub struct Shown {
     pub fetched: Vec<Id>,
     /// The last few.
     pub notices: Vec<Notice>,
+    /// The folders of these servers were others than the friend was asked about: they are
+    /// asked anew. Each number is larger than all before.
+    pub asks_anew: Vec<(u64, Id)>,
     /// The memory of this PC.
     pub memory_mb: u32,
     /// The notice that the launcher stays was given once.
@@ -354,6 +361,7 @@ impl Default for Shown {
             last: None,
             fetched: Vec::new(),
             notices: Vec::new(),
+            asks_anew: Vec::new(),
             memory_mb: 0,
             told_tray: false,
             place: PathBuf::new(),

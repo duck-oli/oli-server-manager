@@ -11,27 +11,30 @@ use std::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window, component::WindowExt as _, div, prelude::FluentBuilder as _,
+    Subscription, Task, WeakEntity, Window,
+    component::{WindowExt as _, dialog::DialogId},
+    div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_link::Invite;
 use mcsm_ui::{
     BtnStyle, Guard, InputState, Surface, WindowButtons, arriving, card, dialog,
     fields::InputEvent,
-    reveal, text_input,
+    layer_open, reveal, text_input,
     title_bar::TitleActions,
-    title_bar_with_actions, toast, toast_room,
+    title_bar_with_actions, toast, toast_offers, toast_room,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
 use crate::{
-    app::{Launcher, Page},
+    app::{Launcher, Page, Tab},
     downloads::Downloads,
     line::NOT_KEPT,
-    pages::{home::Home, server::Server},
+    pages::{home::Home, own::Bin, server::Server},
     parts::said,
     paths::APP_NAME,
     rail::Rail,
-    shown::Shown,
+    shown::{Id, Shown},
     win,
 };
 
@@ -39,11 +42,21 @@ const SET_ASIDE: &str = "서버 목록이 망가졌습니다. 초대 링크를 �
 const NOT_A_LINK: &str = "초대 링크가 아닙니다";
 /// How often it is seen whether the question is over that a link from outside waits
 /// behind.
-const BEHIND: Duration = Duration::from_millis(100);
+pub(crate) const BEHIND: Duration = Duration::from_millis(100);
+
+/// Whether there is something in the window that nothing from outside may take away: a menu,
+/// or a notice by which something can be taken back.
+pub(crate) fn holds_back(window: &Window, cx: &App) -> bool {
+    layer_open(window, cx) || toast_offers(window, cx)
+}
 
 pub struct Shell {
     pub(crate) launcher: Entity<Launcher>,
     pub(crate) rail: Rail,
+    /// The server whose menu was opened last.
+    pub(crate) menu_of: Option<Id>,
+    /// The question whether a server goes that was opened last.
+    pub(crate) asks_to_delete: Option<(Id, DialogId, WeakEntity<Bin>)>,
     pub(crate) downloads: Downloads,
     pub(crate) home: Home,
     pub(crate) server: Server,
@@ -80,12 +93,17 @@ impl Shell {
                     }
                     launcher.desk().fronted(front);
                 });
+                if front {
+                    shell.look_for_folders(cx);
+                }
             }),
         ];
         cx.defer_in(window, |shell, window, cx| shell.follow(window, cx));
         Shell {
             launcher,
-            rail: Rail::default(),
+            rail: Rail::new(cx),
+            menu_of: None,
+            asks_to_delete: None,
             downloads,
             home: Home::new(window, cx),
             server: Server::new(cx),
@@ -127,9 +145,53 @@ impl Shell {
         if asks {
             self.ask_to_quit(window, cx);
         }
+        // A menu that is open says by it what cannot be used.
+        if layer_open(window, cx) {
+            window.refresh();
+        }
+        let gone = self.asks_to_delete.take_if({
+            let shown = self.launcher.read(cx).shown();
+            |(of, _, _)| shown.find(of).is_none()
+        });
+        if let Some((_, question, _)) = gone {
+            window.close_dialog_by_id(question, cx);
+        }
+        self.ask_anew(window, cx);
         self.follow_link(window, cx);
         self.follow_downloads(window, cx);
         self.fill_settings(window, cx);
+    }
+
+    /// The question whose folder was another by then comes once no other is open, which it
+    /// would close or cover.
+    fn ask_anew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let another = self.launcher.update(cx, |launcher, _| {
+            launcher.has_folder_question();
+            launcher.take_folder_question()
+        });
+        if let Some(id) = another {
+            self.ask_to_delete(&id, true, window, cx);
+        }
+    }
+
+    /// What was gone or came behind the window: the folders whose [열기] can be seen, and
+    /// the one the friend is asked about.
+    fn look_for_folders(&self, cx: &mut Context<Self>) {
+        if let Some((of, _, bin)) = &self.asks_to_delete {
+            let desk = self.launcher.read(cx).desk().clone();
+            let _ = bin.update(cx, |bin, cx| bin.look_again(desk, of.clone(), cx));
+        }
+        let launcher = self.launcher.read(cx);
+        let settings = match (launcher.page(), launcher.tab()) {
+            (Page::Server(id), Tab::Settings) => Some(id),
+            _ => None,
+        };
+        for id in settings.into_iter().chain(&self.menu_of) {
+            launcher.desk().look_for_folder(id);
+        }
     }
 
     fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,7 +242,8 @@ impl Shell {
     /// Opens the window of [+] for a link from outside, or puts it into the one that is
     /// open for another such link. Nothing else is done with it before the friend presses
     /// [추가]: any web page can send one. It waits behind every other question, also
-    /// behind the window of [+] that the friend has opened.
+    /// behind the window of [+] that the friend has opened, behind a menu and behind a
+    /// notice by which something can be taken back.
     fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.behind = None;
         if self.launcher.read(cx).link().is_none() {
@@ -188,7 +251,7 @@ impl Shell {
         }
         self.launcher
             .update(cx, |launcher, _| launcher.link_is_seen());
-        if self.adding.is_none() && window.has_active_dialog(cx) {
+        if self.adding.is_none() && (window.has_active_dialog(cx) || holds_back(window, cx)) {
             self.launcher
                 .update(cx, |launcher, _| launcher.link_waits());
             self.behind = Some(cx.spawn_in(window, async move |shell, cx| {
@@ -367,6 +430,13 @@ impl Render for Shell {
             }),
             restore: Some(Rc::new(|_, _| win::restore_window())),
         };
+        // The question before it may just have gone.
+        let asks = self
+            .launcher
+            .update(cx, |launcher, _| launcher.has_folder_question());
+        if asks && !window.has_active_dialog(cx) {
+            cx.defer_in(window, |shell, window, cx| shell.ask_anew(window, cx));
+        }
         let bar = title_bar_with_actions(APP_NAME.into(), WindowButtons::All, window, actions);
         let rail = self.rail(window, cx).into_any_element();
         let page = self.page(window, cx);

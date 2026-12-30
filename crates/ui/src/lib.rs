@@ -13,6 +13,7 @@ pub mod find;
 pub mod fonts;
 pub mod icons;
 mod lines;
+pub mod menu;
 pub mod motion;
 pub mod numbers;
 pub mod overlay;
@@ -39,13 +40,14 @@ pub use curve::{BLEND, FULL_AT, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use lines::{Clear, clearing, line, nothing_found, pointer_is_back};
+pub use menu::{MenuArea, MenuAt, Open, Side, asks_for_menu, menu_area};
 pub use motion::{
     Glide, Reveal, Rise, arriving, arriving_in, coming_or_going, glide, mix, newcomers, reveal,
     reveal_drawn, turn, usable,
 };
 pub use overlay::{
     ContextMenu, Dialog, Guard, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
-    dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_room,
+    dialog_is_open, layer_open, menu_entry, open_panel, popover, toast, toast_offers, toast_room,
 };
 pub use rail::{Mini, folder_face, folder_tile, rail_mark, server_face, server_tile};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc, spinner, turning};
