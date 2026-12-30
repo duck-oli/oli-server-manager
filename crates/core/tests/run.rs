@@ -2226,6 +2226,63 @@ async fn a_left_server_has_a_state_of_its_own_until_it_ends() {
     world.run("a").await;
 }
 
+/// Who waits for a server that was left goes with the supervisor, at once, whether or
+/// not the server goes on.
+#[tokio::test]
+async fn nothing_of_a_supervisor_that_is_gone_waits_for_what_was_left() {
+    let mut world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    let (over, is_over) = mpsc::channel();
+    let options = Options {
+        on_thread: Arc::new(move |work| {
+            let over = over.clone();
+            std::thread::spawn(move || {
+                work();
+                over.send(()).unwrap();
+            });
+            Ok(())
+        }),
+        ..options()
+    };
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options);
+    assert!(matches!(world.now("a"), RunState::Left { .. }));
+    is_over
+        .recv_timeout(Duration::from_millis(300))
+        .expect_err("nobody waits for it");
+    world.start_app_anew();
+    is_over.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(is_running(&world));
+}
+
+/// Windows can have no thread left. Then it is tried again when the state is asked for.
+#[tokio::test]
+async fn a_left_server_without_a_thread_to_wait_for_it_is_followed_later() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    let has_threads = Arc::new(AtomicBool::new(false));
+    let has = has_threads.clone();
+    let options = Options {
+        on_thread: Arc::new(move |work| {
+            if !has.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            std::thread::spawn(work);
+            Ok(())
+        }),
+        ..options()
+    };
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options);
+    for _ in 0..3 {
+        assert!(matches!(world.now("a"), RunState::Left { .. }));
+    }
+    has_threads.store(true, Ordering::SeqCst);
+    let mut state = world.supervisor.state("a");
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    until(&mut state, |state| *state == RunState::Stopped).await;
+}
+
 #[tokio::test]
 async fn a_left_server_that_is_ended_is_off_at_once() {
     let mut world = World::new().await;

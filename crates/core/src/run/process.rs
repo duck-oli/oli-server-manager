@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE, NO_ERROR,
-    WAIT_OBJECT_0,
+    WAIT_EVENT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -28,9 +28,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetExitCodeProcess, GetProcessTimes, INFINITE,
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    ALL_PROCESSOR_GROUPS, CreateEventW, GetActiveProcessorCount, GetExitCodeProcess,
+    GetProcessTimes, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
@@ -44,6 +45,39 @@ const EPOCH: u64 = 116_444_736_000_000_000;
 const TICKS: u64 = 10_000_000;
 /// How long a process that may not be ended is given to turn out to be ending.
 const ENDING_WAIT: Duration = Duration::from_millis(500);
+/// How often it is looked whether a process still runs, where Windows does not let it be
+/// waited for.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// Tells those who wait for a process that nobody wants to know any more.
+pub(super) struct GiveUp(OwnedHandle);
+
+impl GiveUp {
+    pub(super) fn new() -> io::Result<GiveUp> {
+        // SAFETY: it takes no pointers but those that may be null.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle is new and belongs to no one else.
+        Ok(GiveUp(unsafe { OwnedHandle::from_raw_handle(event) }))
+    }
+
+    /// From here on nobody waits.
+    pub(super) fn tell(&self) {
+        // SAFETY: the handle is open.
+        unsafe { SetEvent(self.0.as_raw_handle()) };
+    }
+}
+
+/// How a wait for a process has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Ended,
+    GivenUp,
+    /// Windows does not let it be waited for: nothing is known of the process.
+    Failed,
+}
 
 /// An open process. Its number cannot go to another one meanwhile. Dropping this
 /// leaves the process alone.
@@ -132,6 +166,19 @@ impl Process {
         let limit = limit.map_or(INFINITE, |limit| limit.as_millis() as u32);
         // SAFETY: the handle is open.
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), limit) == WAIT_OBJECT_0 }
+    }
+
+    /// Waits until it has ended or it is given up, however long that takes.
+    fn wait_or(&self, give_up: &GiveUp) -> Waited {
+        const ENDED: WAIT_EVENT = WAIT_OBJECT_0;
+        const GIVEN_UP: WAIT_EVENT = WAIT_OBJECT_0 + 1;
+        let handles = [self.handle.as_raw_handle(), give_up.0.as_raw_handle()];
+        // SAFETY: both handles are open, and there are as many as is said.
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+            ENDED => Waited::Ended,
+            GIVEN_UP => Waited::GivenUp,
+            _ => Waited::Failed,
+        }
     }
 
     pub(crate) fn has_ended(&self) -> bool {
@@ -549,7 +596,7 @@ impl Record {
         (self.pid, self.started) == (pid, started)
     }
 
-    fn is_alive(&self) -> bool {
+    pub(super) fn is_alive(&self) -> bool {
         self.open().is_some_and(|process| !process.has_ended())
     }
 
@@ -562,18 +609,26 @@ impl Record {
         (started == self.started).then_some(process)
     }
 
-    /// Waits until the process has ended, or until no one is `waiting` any more, which
-    /// is asked each time `poll` is over. `true` if the process goes on.
-    pub(super) fn outlasts(&self, poll: Duration, waiting: impl Fn() -> bool) -> bool {
-        let Some(process) = self.open() else {
-            return false;
-        };
-        while !process.wait(Some(poll)) {
-            if !waiting() {
+    /// Waits until the process has ended, which gives `true`, or until it is given up.
+    /// Where Windows does not let it be waited for, or there is no `give_up`, it is looked
+    /// at now and then, as long as someone is `waiting`.
+    pub(super) fn ends(&self, give_up: Option<&GiveUp>, waiting: impl Fn() -> bool) -> bool {
+        while let Some(process) = self.open() {
+            if process.has_ended() {
                 return true;
             }
+            match give_up.map_or(Waited::Failed, |give_up| process.wait_or(give_up)) {
+                Waited::Ended => return true,
+                Waited::GivenUp => return false,
+                Waited::Failed => {}
+            }
+            drop(process);
+            std::thread::sleep(LOOK);
+            if !waiting() {
+                return false;
+            }
         }
-        false
+        true
     }
 }
 
@@ -736,6 +791,59 @@ mod tests {
         }
         let memory = process.memory().unwrap();
         assert!((1 << 20..1 << 40).contains(&memory), "{memory}");
+    }
+
+    /// One that runs until it is ended.
+    fn sleeper() -> Child {
+        let mut ping = Command::new("ping");
+        ping.args(["-n", "600", "127.0.0.1"]).stdout(Stdio::null());
+        ping.spawn().unwrap()
+    }
+
+    #[test]
+    fn a_wait_ends_with_the_process_or_when_it_is_given_up_and_can_fail() {
+        let mut child = sleeper();
+        let process = Process::open(child.id(), false).unwrap().unwrap();
+        let record = Record::of("a", Path::new("a"), "world", &process).unwrap();
+        // Told before and during the wait.
+        let give_up = GiveUp::new().unwrap();
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| record.ends(Some(&give_up), || panic!("it looks")));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waits.is_finished());
+            give_up.tell();
+            assert!(!waits.join().unwrap());
+        });
+        assert_eq!(process.wait_or(&give_up), Waited::GivenUp);
+
+        // Without the right to wait for it that fails, which says nothing of the process.
+        // SAFETY: takes no pointers.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, child.id()) };
+        let blind = Process {
+            // SAFETY: the handle is new and belongs to no one else.
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            pid: child.id(),
+        };
+        let nobody = GiveUp::new().unwrap();
+        assert_eq!(blind.wait_or(&nobody), Waited::Failed);
+
+        // It is then looked at, while someone wants to know.
+        let looks = std::cell::Cell::new(0);
+        let waiting = || {
+            looks.set(looks.get() + 1);
+            looks.get() < 3
+        };
+        assert!(!record.ends(None, waiting));
+        std::thread::scope(|scope| {
+            let looks = scope.spawn(|| record.ends(None, || true));
+            let waits = scope.spawn(|| record.ends(Some(&nobody), || panic!("it looks")));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!looks.is_finished() && !waits.is_finished());
+            child.kill().unwrap();
+            assert!(waits.join().unwrap());
+            assert!(looks.join().unwrap());
+        });
+        child.wait().unwrap();
     }
 
     #[test]
