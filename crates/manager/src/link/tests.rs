@@ -1884,19 +1884,25 @@ fn files_are_had_ahead_one_at_a_time_and_what_a_friend_waits_for_goes_first() {
 fn a_file_that_no_server_wants_any_more_is_given_up() {
     for removed in [false, true] {
         let (world, modrinth) = with_old_packs(&["one", "two"], LONG);
-        // The other is wanted only once the friend waits for the first: however long the
-        // friend takes to come, nothing is had by then.
-        Friends::open(&world.paths).show("two", false).unwrap();
+        // However long the friend takes to come, nothing is had by then, and the other
+        // is wanted only once the friend waits for the first.
+        let show = |id: &str, shown| {
+            let shown = world.backend.show_to_friends(id, shown);
+            world.block(shown).unwrap();
+        };
+        for id in ["one", "two"] {
+            show(id, false);
+        }
         let invite = world.invite();
         let friend = world.join(2, &invite);
+        let since = Instant::now();
+        show("one", true);
         world.block(friend.pack("one")).unwrap_err();
         // On a busy PC the request can end before the file is asked for.
         until("the file is asked for", || {
             !files_asked(&world, &modrinth).is_empty()
         });
-        let since = Instant::now();
-        let shown = world.backend.show_to_friends("two", true);
-        world.block(shown).unwrap();
+        show("two", true);
         world.block(friend.pack("one")).unwrap_err();
         assert_eq!(
             files_asked(&world, &modrinth),
@@ -1904,11 +1910,10 @@ fn a_file_that_no_server_wants_any_more_is_given_up() {
             "one task for it, also between the requests"
         );
 
-        let gone = match removed {
-            true => world.backend.forget("one"),
-            false => world.backend.show_to_friends("one", false),
-        };
-        world.block(gone).unwrap();
+        match removed {
+            true => world.block(world.backend.forget("one")).unwrap(),
+            false => show("one", false),
+        }
         until("the other is had ahead", || {
             files_asked(&world, &modrinth).len() > 1
         });
