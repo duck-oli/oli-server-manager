@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, Window,
+    Subscription, WeakEntity, Window,
     component::{WindowExt as _, dialog::DialogId},
     div,
     prelude::FluentBuilder as _,
@@ -26,7 +26,7 @@ use crate::{
     app::{Launcher, Page, Tab},
     downloads::Downloads,
     line::NOT_KEPT,
-    pages::{home::Home, server::Server},
+    pages::{home::Home, own::Bin, server::Server},
     parts::said,
     paths::APP_NAME,
     rail::Rail,
@@ -43,7 +43,7 @@ pub struct Shell {
     /// The server whose menu was opened last.
     pub(crate) menu_of: Option<Id>,
     /// The question whether a server goes that was opened last.
-    pub(crate) asks_to_delete: Option<(Id, DialogId)>,
+    pub(crate) asks_to_delete: Option<(Id, DialogId, WeakEntity<Bin>)>,
     pub(crate) downloads: Downloads,
     pub(crate) home: Home,
     pub(crate) server: Server,
@@ -132,23 +132,38 @@ impl Shell {
         }
         let gone = self.asks_to_delete.take_if({
             let shown = self.launcher.read(cx).shown();
-            |(of, _)| shown.find(of).is_none()
+            |(of, _, _)| shown.find(of).is_none()
         });
-        if let Some((_, question)) = gone {
+        if let Some((_, question, _)) = gone {
             window.close_dialog_by_id(question, cx);
         }
-        let another = self
-            .launcher
-            .update(cx, |launcher, _| launcher.take_folder_question());
-        if let Some(id) = another {
-            self.ask_to_delete(&id, true, window, cx);
-        }
+        self.ask_anew(window, cx);
         self.follow_downloads(window, cx);
         self.fill_settings(window, cx);
     }
 
-    /// What was gone or came behind the window: the folders whose [열기] can be seen.
-    fn look_for_folders(&self, cx: &App) {
+    /// The question whose folder was another by then comes once no other is open, which it
+    /// would close or cover.
+    fn ask_anew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let another = self.launcher.update(cx, |launcher, _| {
+            launcher.has_folder_question();
+            launcher.take_folder_question()
+        });
+        if let Some(id) = another {
+            self.ask_to_delete(&id, true, window, cx);
+        }
+    }
+
+    /// What was gone or came behind the window: the folders whose [열기] can be seen, and
+    /// the one the friend is asked about.
+    fn look_for_folders(&self, cx: &mut Context<Self>) {
+        if let Some((of, _, bin)) = &self.asks_to_delete {
+            let desk = self.launcher.read(cx).desk().clone();
+            let _ = bin.update(cx, |bin, cx| bin.look_again(desk, of.clone(), cx));
+        }
         let launcher = self.launcher.read(cx);
         let settings = match (launcher.page(), launcher.tab()) {
             (Page::Server(id), Tab::Settings) => Some(id),
@@ -314,6 +329,13 @@ impl Render for Shell {
             }),
             restore: Some(Rc::new(|_, _| win::restore_window())),
         };
+        // The question before it may just have gone.
+        let asks = self
+            .launcher
+            .update(cx, |launcher, _| launcher.has_folder_question());
+        if asks && !window.has_active_dialog(cx) {
+            cx.defer_in(window, |shell, window, cx| shell.ask_anew(window, cx));
+        }
         let bar = title_bar_with_actions(APP_NAME.into(), WindowButtons::All, window, actions);
         let rail = self.rail(window, cx).into_any_element();
         let page = self.page(window, cx);

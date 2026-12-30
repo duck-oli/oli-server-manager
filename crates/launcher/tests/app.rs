@@ -74,6 +74,8 @@ struct Asked {
     busy: Mutex<bool>,
     /// The folder of a game is there and cannot be read.
     unread: Mutex<bool>,
+    /// Whether the disk answers.
+    disk: watch::Sender<bool>,
 }
 
 impl Asked {
@@ -214,6 +216,7 @@ impl Desk for Asked {
     }
 
     async fn see_folder(&self, id: &Id) -> desk::Seen {
+        let _ = self.disk.subscribe().wait_for(|answers| *answers).await;
         let mut seen = self.demo.see_folder(id).await;
         if *self.unread.lock().unwrap() {
             seen.there = desk::OnDisk::Unread;
@@ -369,6 +372,7 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         added: Mutex::default(),
         asked: Mutex::default(),
         unread: Mutex::default(),
+        disk: watch::channel(true).0,
         searched: Mutex::default(),
         stays: Mutex::default(),
         answer,

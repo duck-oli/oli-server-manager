@@ -134,7 +134,7 @@ pub(crate) fn folder_to_open(shown: &Shown, id: &Id) -> Result<PathBuf, &'static
 }
 
 /// Whether the folder goes to the bin with its server, and which one that is.
-struct Bin {
+pub(crate) struct Bin {
     on: bool,
     /// What was at its path when it was looked at last.
     there: Option<OnDisk>,
@@ -172,6 +172,14 @@ impl Bin {
         });
     }
 
+    /// Without a folder the box stays dim until it is looked at again, as once the friend is
+    /// back. It is not ticked by that.
+    pub(crate) fn look_again(&mut self, desk: Arc<dyn Desk>, id: Id, cx: &mut Context<Self>) {
+        if self.why().is_some() {
+            self.tick(false, desk, id, cx);
+        }
+    }
+
     fn is_ready(&self) -> bool {
         !self.on || self.seen.is_some()
     }
@@ -180,7 +188,7 @@ impl Bin {
     fn why(&self) -> Option<&'static str> {
         match self.there {
             Some(OnDisk::Nothing) => Some(NO_FOLDER),
-            Some(OnDisk::Unread) => Some("게임 폴더를 읽을 수 없습니다"),
+            Some(OnDisk::Unread) => Some("게임 폴더를 확인할 수 없습니다"),
             Some(OnDisk::Folder(_)) | None => None,
         }
     }
@@ -548,7 +556,7 @@ impl Shell {
         if self.shown(cx).find(id).is_none() {
             return;
         }
-        if let Some((_, before)) = self.asks_to_delete.take() {
+        if let Some((_, before, _)) = self.asks_to_delete.take() {
             window.close_dialog_by_id(before, cx);
         }
         let name = self.shown(cx).name(id).to_string();
@@ -556,7 +564,8 @@ impl Shell {
         let desk = self.launcher.read(cx).desk().clone();
         let bin = cx.new(|cx| Bin::new(bin, desk, id.clone(), cx));
         let (ticked, word, read) = (bin.clone(), bin.clone(), bin.clone());
-        let (answer, came) = (bin, cx.background_executor().now());
+        let (looks, answer) = (bin.downgrade(), bin);
+        let came = cx.background_executor().now();
         let of = id.clone();
         let (launcher, id) = (self.launcher.clone(), id.clone());
         let (seen_by, of_seen) = (self.launcher.clone(), id.clone());
@@ -574,10 +583,11 @@ impl Shell {
                     let now = cx.background_executor().now();
                     ticked.update(cx, |bin, _| bin.drawn = Some(now));
                 }
-                let no_folder = ticked.read(cx).why();
+                let (no_folder, there) = (ticked.read(cx).why(), ticked.read(cx).there);
                 let (desk, id) = (seen_by.read(cx).desk().clone(), of_seen.clone());
                 let check = checkbox("folder-to-bin", "게임 폴더도 휴지통으로 보내기", goes)
-                    .disabled(no_folder.is_some())
+                    // Nor before it is known.
+                    .disabled(no_folder.is_some() || there.is_none())
                     .on_change(move |on, window, cx| {
                         ticked.update(cx, |bin, cx| bin.tick(on, desk.clone(), id.clone(), cx));
                         window.refresh();
@@ -649,7 +659,7 @@ impl Shell {
             )
             .read_since(move |cx| read.read(cx).read_since(came, cx))
             .open(window, cx);
-        self.asks_to_delete = Some((of, question));
+        self.asks_to_delete = Some((of, question, looks));
     }
 }
 

@@ -2871,7 +2871,7 @@ async fn only_the_folder_that_was_shown_goes_to_the_bin() {
         assert_eq!(count(&world, "to_bin lab"), 0, "{another}");
         assert!(world.now().find(&lab).is_some(), "{another}");
         // They are asked anew, and nothing says that it failed.
-        let (number, of) = world.now().asks_anew.expect(another);
+        let (number, of) = world.now().asks_anew.pop().expect(another);
         assert!(number > asked && of == lab, "{another}");
         asked = number;
         assert!(world.notices().is_empty(), "{another}");
@@ -2882,7 +2882,7 @@ async fn only_the_folder_that_was_shown_goes_to_the_bin() {
     world.work.take_out(&lab, Some(seen));
     world.rest().await;
     assert_eq!(count(&world, "to_bin lab"), 1);
-    assert_eq!(world.now().asks_anew.unwrap().0, asked);
+    assert_eq!(world.now().asks_anew, [(asked, lab)]);
 }
 
 /// Its owner hides it while the friend is asked, or after they said yes.
@@ -2906,10 +2906,60 @@ async fn a_server_that_left_the_list_is_not_deleted_and_not_asked_about() {
     let _ = tokio::join!(moves, meanwhile);
     world.rest().await;
     assert_eq!(count(&world, "to_bin lab"), 0);
-    assert_eq!(world.now().asks_anew, None);
+    assert!(world.now().asks_anew.is_empty());
     // Nor is one that was gone before.
     assert!(!world.work.take_out(&lab, seen));
     assert!(!world.work.take_out(&lab, None));
+}
+
+/// Its owner hides it at the last: the folder stays, and all that was chosen.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_hidden_on_the_way_to_the_bin_keeps_all() {
+    let lab = id("lab");
+    for point in ["whose", "turn", "before the bin", "to_bin"] {
+        let world = world().await;
+        world.work.set_memory(&lab, Some(3072));
+        let seen = world.folder("lab").await;
+        world.fake.hold(point);
+        assert!(world.work.take_out(&lab, seen));
+        world.rest().await;
+        unlist(&world, "lab");
+        world.rest().await;
+        world.fake.let_on();
+        world.rest().await;
+        // Windows had it already when the last of them began.
+        let went = point == "to_bin";
+        assert_eq!(count(&world, "to_bin lab"), usize::from(went), "{point}");
+        let said = match went {
+            true => "게임 폴더를 휴지통으로 보냈습니다",
+            false => "게임 폴더를 휴지통으로 보내지 못했습니다",
+        };
+        assert_eq!(world.notices(), [said], "{point}");
+        assert!(world.now().asks_anew.is_empty(), "{point}");
+        relist(&world.managers, "lab");
+        world.rest().await;
+        assert!(world.now().find(&lab).is_some(), "{point}");
+        assert_eq!(world.now().of[&lab].own.memory_mb, Some(3072), "{point}");
+    }
+}
+
+/// A drive that wakes up answers the first question after the second.
+#[tokio::test(start_paused = true)]
+async fn of_several_looks_for_a_folder_the_last_one_counts() {
+    let world = world().await;
+    let lab = id("lab");
+    let folder = world.now().of[&lab].folder.clone();
+    world.fake.told(|told| _ = told.gone.insert(folder));
+    world.fake.hold("not there");
+    world.work.look_for_folder(&lab);
+    world.rest().await;
+    world.fake.told(|told| told.gone.clear());
+    world.work.look_for_folder(&lab);
+    world.rest().await;
+    assert_eq!(world.now().of[&lab].there, Some(true));
+    world.fake.let_on();
+    world.rest().await;
+    assert_eq!(world.now().of[&lab].there, Some(true));
 }
 
 #[tokio::test(start_paused = true)]

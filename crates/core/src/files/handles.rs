@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileIdType,
     GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW,
-    GetVolumeInformationByHandleW, MoveFileExW, OpenFileById, VOLUME_NAME_DOS,
+    GetVolumeInformationByHandleW, GetVolumePathNameW, MoveFileExW, OpenFileById, VOLUME_NAME_DOS,
 };
 
 use super::text::MAX_TEXT_BYTES;
@@ -429,6 +429,21 @@ impl HeldFolder {
     pub fn place(&self) -> std::io::Result<PathBuf> {
         final_path(&self.file)
     }
+}
+
+/// The Recycle Bin of this user on the volume of `place`, whether it is there or not.
+pub fn own_bin(place: &Path) -> std::io::Result<PathBuf> {
+    let wide: Vec<u16> = place.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = vec![0u16; wide.len().max(264)];
+    // SAFETY: `wide` ends in a zero, and `root` has the length that is given.
+    let found = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+    if found == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = root.iter().position(|&unit| unit == 0);
+    let root = PathBuf::from(OsString::from_wide(&root[..end.unwrap_or(root.len())]));
+    let user = crate::install::private::User::current()?.text()?;
+    Ok(root.join("$Recycle.Bin").join(user))
 }
 
 /// NTFS keeps the file number stable when the directory moves. Filesystems

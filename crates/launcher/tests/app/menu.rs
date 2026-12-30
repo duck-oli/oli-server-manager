@@ -287,6 +287,17 @@ fn the_folder_of_a_game_is_opened_where_there_is_one(cx: &mut TestAppContext) {
     assert!(!is_there(&run, cx, Some(false)));
     // What was not looked for yet is looked for when it is opened.
     assert!(is_there(&run, cx, None));
+    // It came back while the menu was open.
+    assert!(!is_there(&run, cx, Some(false)));
+    run.press(cx, "escape");
+    open_at(&run, cx, "home-row", "lab");
+    assert!(is_there(&run, cx, Some(true)));
+    run.asked();
+    use_it(&run, cx, "menu-explorer");
+    let opens = format!("open folder lab {}", folder.display());
+    assert_eq!(run.asked(), [opens]);
+    open_at(&run, cx, "home-row", "lab");
+    run.asked();
     // The one that was offered, not the one that is there once it is pressed.
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().folder = "D:/games/new".into();
@@ -525,7 +536,7 @@ fn a_folder_that_is_another_by_then_is_asked_about_anew(cx: &mut TestAppContext)
     let run = small(cx, "home");
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().own.folder = Some("D:/games/new".into());
-        shown.asks_anew = Some((7, id("lab")));
+        shown.asks_anew = vec![(7, id("lab"))];
     });
     assert!(run.shows(cx, "'모드 실험실'을 삭제할까요?"));
     assert!(run.shows(cx, "D:/games/new"));
@@ -663,9 +674,10 @@ fn the_question_that_comes_anew_has_to_be_read_anew(cx: &mut TestAppContext) {
     // The folder was another: the server is there still, and nothing went.
     let run = small(cx, "delete-bin");
     run.wait(cx, 5000);
+    run.press(cx, "escape");
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().own.folder = Some("D:/games/new".into());
-        shown.asks_anew = Some((3, id("lab")));
+        shown.asks_anew = vec![(3, id("lab"))];
     });
     let names = run.names(cx);
     let asked = names.iter().filter(|name| name.contains("삭제할까요?"));
@@ -676,6 +688,82 @@ fn the_question_that_comes_anew_has_to_be_read_anew(cx: &mut TestAppContext) {
     run.wait(cx, 600);
     run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
     assert_eq!(run.asked(), ["take out lab new"]);
+}
+
+/// It neither closes nor covers the question that is open, and is asked only of what is
+/// still so then.
+#[gpui_kit::test]
+fn a_question_that_comes_anew_waits_for_the_one_that_is_open(cx: &mut TestAppContext) {
+    let (lab, oak) = ("'모드 실험실'을 삭제할까요?", "'참나무 마을'을 삭제할까요?");
+    for then in ["free", "hidden", "busy"] {
+        let run = small(cx, "home");
+        open_at(&run, cx, "server", "oak");
+        use_it(&run, cx, "menu-delete");
+        run.click(cx, BOX);
+        run.asked();
+        run.change(cx, |shown| shown.asks_anew = vec![(4, id("lab"))]);
+        assert!(run.shows(cx, oak) && !run.shows(cx, lab), "{then}");
+        assert!(run.shows(cx, BIN), "{then}");
+        run.change(cx, |shown| match then {
+            "hidden" => shown.managers[0].servers.retain(|one| one.id != "lab"),
+            "busy" => shown.of.get_mut(&id("lab")).unwrap().moves = 1,
+            _ => {}
+        });
+        run.press(cx, "escape");
+        run.wait(cx, 1000);
+        assert!(!run.shows(cx, oak), "{then}");
+        assert_eq!(run.shows(cx, lab), then == "free", "{then}");
+        if then == "busy" {
+            run.change(cx, |shown| {
+                let of = shown.of.get_mut(&id("lab")).unwrap();
+                (of.moves, of.own.folder) = (0, Some("D:/games/new".into()));
+            });
+            assert!(run.shows(cx, lab) && run.shows(cx, "D:/games/new"));
+        }
+        assert!(run.asked().is_empty(), "{then}");
+    }
+    // Two at once come one after the other.
+    let run = small(cx, "home");
+    run.change(cx, |shown| {
+        shown.asks_anew = vec![(4, id("lab")), (5, id("oak"))]
+    });
+    assert!(run.shows(cx, lab) && !run.shows(cx, oak));
+    run.press(cx, "escape");
+    run.wait(cx, 1000);
+    assert!(run.shows(cx, oak) && !run.shows(cx, lab));
+}
+
+/// Nothing is ticked that is not known, and what is known is looked at once the friend is
+/// back, who ticks it themselves.
+#[gpui_kit::test]
+fn the_box_is_dim_until_the_disk_has_answered(cx: &mut TestAppContext) {
+    let run = small(cx, "home");
+    run.desk.disk.send_replace(false);
+    open_at(&run, cx, "server", "lab");
+    use_it(&run, cx, "menu-delete");
+    assert!(run.disabled(cx, BOX));
+    run.click(cx, BOX);
+    assert!(!run.shows(cx, BIN));
+    let there = |cx: &mut TestAppContext, there| {
+        run.change(cx, move |shown| {
+            shown.of.get_mut(&id("lab")).unwrap().there = Some(there);
+        });
+    };
+    there(cx, false);
+    run.desk.disk.send_replace(true);
+    cx.run_until_parked();
+    assert!(run.disabled(cx, BOX) && run.shows(cx, "게임 폴더가 아직 없습니다"));
+    // It is put back in Explorer.
+    there(cx, true);
+    assert!(run.disabled(cx, BOX));
+    let window = run.window(cx);
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    run.activate(cx);
+    assert!(!run.disabled(cx, BOX));
+    assert!(!run.shows(cx, "게임 폴더가 아직 없습니다"));
+    assert!(!run.shows(cx, BIN), "nobody has ticked it");
+    run.click(cx, BOX);
+    assert!(run.shows(cx, BIN));
 }
 
 #[gpui_kit::test]
@@ -712,7 +800,7 @@ fn a_folder_that_cannot_be_read_is_not_offered_to_the_bin(cx: &mut TestAppContex
     open_at(&run, cx, "server", "lab");
     use_it(&run, cx, "menu-delete");
     assert!(run.disabled(cx, BOX));
-    assert!(run.shows(cx, "게임 폴더를 읽을 수 없습니다"));
+    assert!(run.shows(cx, "게임 폴더를 확인할 수 없습니다"));
     assert!(!run.shows(cx, "게임 폴더가 아직 없습니다"));
     run.click(cx, BOX);
     assert!(!run.shows(cx, BIN));
@@ -739,7 +827,7 @@ fn the_question_goes_with_its_server(cx: &mut TestAppContext) {
         assert!(!run.shows(cx, "삭제할까요?"), "{variant}");
         assert!(run.asked().is_empty(), "{variant}");
         // And none comes for one that is not there.
-        run.change(cx, |shown| shown.asks_anew = Some((9, id("lab"))));
+        run.change(cx, |shown| shown.asks_anew = vec![(9, id("lab"))]);
         assert!(!run.shows(cx, "삭제할까요?"), "{variant}");
     }
 }

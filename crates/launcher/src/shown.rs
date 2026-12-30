@@ -317,9 +317,9 @@ pub struct Shown {
     pub fetched: Vec<Id>,
     /// The last few.
     pub notices: Vec<Notice>,
-    /// The folder of this server was another than the friend was asked about: they are
-    /// asked anew. The number is larger than that of the time before.
-    pub asks_anew: Option<(u64, Id)>,
+    /// The folders of these servers were others than the friend was asked about: they are
+    /// asked anew. Each number is larger than all before.
+    pub asks_anew: Vec<(u64, Id)>,
     /// The memory of this PC.
     pub memory_mb: u32,
     /// The notice that the launcher stays was given once.
@@ -348,7 +348,7 @@ impl Default for Shown {
             last: None,
             fetched: Vec::new(),
             notices: Vec::new(),
-            asks_anew: None,
+            asks_anew: Vec::new(),
             memory_mb: 0,
             told_tray: false,
             place: PathBuf::new(),

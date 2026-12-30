@@ -48,10 +48,10 @@ fn offers(shown: &Shown, id: &Id, in_front: bool) -> Option<[Vec<Offer>; 3]> {
         Big::Busy(word) if matches!(now.mark, Mark::Players | Mark::Bar(_)) => Some(word.into()),
         Big::Busy(_) | Big::Dead => Some(now.text),
     };
-    let (folder, no_folder) = match folder_to_open(shown, id) {
-        Ok(folder) => (folder, None),
-        Err(why) => (PathBuf::new(), Some(why.to_string())),
-    };
+    // Also where it is not there now: it can come while the menu is open.
+    let folder = shown.of.get(id).map(|of| of.folder.clone());
+    let folder = folder.unwrap_or_default();
+    let no_folder = folder_to_open(shown, id).err().map(str::to_string);
     Some([
         vec![offer(Entry::Main(now.big), main)],
         vec![
@@ -180,10 +180,13 @@ fn open(shell: &Entity<Shell>, id: &Id, at: MenuAt, window: &mut Window, cx: &mu
             };
             let shown = match offered {
                 // Whether it is there is told once that was looked at.
-                Entry::Explorer(_) => shown.live_reason(move |cx| {
+                Entry::Explorer(folder) => shown.live_reason(move |cx| {
                     let shell = seen_by.upgrade()?;
                     let shown = shell.read(cx).shown(cx);
-                    folder_to_open(shown, &of).err().map(Into::into)
+                    // What is known of another is no reason for this one.
+                    let is_that = shown.of.get(&of).is_none_or(|of| of.folder == folder);
+                    let why = folder_to_open(shown, &of).err();
+                    why.filter(|_| is_that).map(Into::into)
                 }),
                 _ => shown.reason(why),
             };

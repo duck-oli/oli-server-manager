@@ -20,7 +20,7 @@ use crate::{
     desk::Desk,
     line::{Big, NOT_KEPT, line},
     one::Taken,
-    pages::own::as_typed,
+    pages::own::{as_typed, busy},
     paths::APP_NAME,
     shell::Shell,
     shown::{Consent, Goto, Id, Login, Shown, Step},
@@ -151,6 +151,8 @@ pub struct Launcher {
     asks_to_quit: bool,
     /// The last time the friend was asked anew about a folder.
     asked_anew: u64,
+    /// The servers of which they are still to be asked anew.
+    folder_questions: Vec<Id>,
     /// The window is to begin to look for something, as `--demo` shows it.
     asks_to_find: Option<Find>,
     /// What `--demo` shows of the menu of a server, and of which.
@@ -197,6 +199,7 @@ impl Launcher {
             since: cx.background_executor().now(),
             asks_to_quit: false,
             asked_anew: 0,
+            folder_questions: Vec::new(),
             asks_to_find: None,
             shows_menu: None,
             quits: false,
@@ -670,10 +673,27 @@ impl Launcher {
         std::mem::take(&mut self.asks_to_quit)
     }
 
-    /// The server whose folder was another than the friend was asked about, once.
+    /// Notes the servers whose folder was another than the friend was asked about, each
+    /// once. `false` if there is none.
+    pub(crate) fn has_folder_question(&mut self) -> bool {
+        for (number, id) in &self.shown.asks_anew {
+            if *number > self.asked_anew && !self.folder_questions.contains(id) {
+                self.folder_questions.push(id.clone());
+            }
+        }
+        let numbers = self.shown.asks_anew.iter().map(|(number, _)| *number);
+        self.asked_anew = numbers.max().unwrap_or(0).max(self.asked_anew);
+        let shown = &self.shown;
+        self.folder_questions.retain(|id| shown.find(id).is_some());
+        !self.folder_questions.is_empty()
+    }
+
+    /// The first of them that can be deleted now.
     pub(crate) fn take_folder_question(&mut self) -> Option<Id> {
-        let (number, id) = self.shown.asks_anew.clone()?;
-        (std::mem::replace(&mut self.asked_anew, number) < number).then_some(id)
+        let shown = &self.shown;
+        let mut waits = self.folder_questions.iter();
+        let free = waits.position(|id| busy(shown, id).is_none())?;
+        Some(self.folder_questions.remove(free))
     }
 
     pub(crate) fn ask_to_find(&mut self, find: Find) {

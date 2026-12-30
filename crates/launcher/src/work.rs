@@ -197,6 +197,8 @@ struct State {
     last_link: u64,
     /// The number of the last time a server of each manager was taken out or put back.
     hidden: HashMap<[u8; 32], u64>,
+    /// The number of the newest look for the folder of each server.
+    folder_looks: HashMap<Id, u64>,
     /// The servers whose folder is on its way to the Recycle Bin.
     to_bin: HashSet<Id>,
     /// How the last change of the friend's own files is taken back, by its number.
@@ -1412,6 +1414,7 @@ impl Inner {
             false => self.fit(site, pack, plan, number, cancel, &meter).await?,
         };
         meter.over(FILES);
+        lock(&self.state).folder_looks.remove(id);
         self.came(number, |shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
@@ -2294,9 +2297,21 @@ impl Inner {
     /// Off the thread that asks: a drive that is gone can take long to say so.
     fn look_for_folder(self: &Arc<Self>, id: &Id) {
         let (inner, id) = (self.clone(), id.clone());
+        let number = {
+            let mut state = lock(&self.state);
+            state.number += 1;
+            let number = state.number;
+            state.folder_looks.insert(id.clone(), number);
+            number
+        };
         self.handle.spawn(async move {
             let folder = inner.hands.folder(&inner.site(&id));
             let is_there = inner.hands.is_there(&folder).await;
+            // A slow one says no more what is there once another has begun.
+            let state = lock(&inner.state);
+            if state.folder_looks.get(&id) != Some(&number) {
+                return;
+            }
             let is_that = |of: &Of| of.folder == folder && of.there != Some(is_there);
             if inner.now().of.get(&id).is_some_and(is_that) {
                 inner.change(|shown| {
@@ -2455,7 +2470,9 @@ impl Inner {
         let gone = match seen.there {
             _ if !is_listed() || is_taken => Err(Error::FolderTaken),
             OnDisk::Folder(mark) if self.hands.folder(&site) == seen.folder => {
-                self.hands.to_bin(&site, mark).await
+                let (inner, id) = (self.clone(), id.clone());
+                let listed = Box::new(move || inner.shown.borrow().find(&id).is_some());
+                self.hands.to_bin(&site, mark, listed).await
             }
             _ => Err(Error::OtherFolder),
         };
@@ -2467,12 +2484,14 @@ impl Inner {
                     state.number += 1;
                     state.number
                 };
-                return self.change(|shown| shown.asks_anew = Some((number, id.clone())));
+                return self.change(|shown| {
+                    shown.asks_anew.retain(|(_, one)| one != id);
+                    shown.asks_anew.push((number, id.clone()));
+                });
             }
             Err(_) => return self.tell("게임 폴더를 휴지통으로 보내지 못했습니다"),
         }
-        // The next time it is a folder of the launcher's own again.
-        self.set(id, |own| *own = Own::default());
+        lock(&self.state).folder_looks.remove(id);
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = false;
@@ -2482,7 +2501,12 @@ impl Inner {
                 of.sized = None;
             }
         });
-        self.hide(id, true);
+        // Of one that its owner has hidden by now, what was chosen stays for when it is back.
+        if is_listed() {
+            // The next time it is a folder of the launcher's own again.
+            self.set(id, |own| *own = Own::default());
+            self.hide(id, true);
+        }
         self.tell("게임 폴더를 휴지통으로 보냈습니다");
     }
 

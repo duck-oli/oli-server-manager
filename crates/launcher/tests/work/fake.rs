@@ -25,7 +25,7 @@ use mcsm_launcher::{
     desk::{Desk as _, Mark, Moved, OnDisk, Seen},
     fit::{self, Ask, Plan},
     game::Offer,
-    hands::{self, Got, Hands, Look, Runs, Set, Site, Wanted, Way},
+    hands::{self, Got, Hands, InList, Look, Runs, Set, Site, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::{Ran, Why as Reason},
@@ -738,11 +738,18 @@ impl Hands for Fake {
         self.told(|told| told.free)
     }
 
-    async fn to_bin(&self, site: &Site, mark: Mark) -> Result<()> {
+    async fn to_bin(&self, site: &Site, mark: Mark, listed: InList) -> Result<()> {
+        // Whose it is is looked at, it waits for its turn, and there is work before it goes.
+        for point in ["whose", "turn", "before the bin"] {
+            self.wait(point).await;
+        }
         let now = self.there_is(&self.folder(site));
-        match now == OnDisk::Folder(mark) {
+        if now != OnDisk::Folder(mark) {
+            return Err(Error::OtherFolder);
+        }
+        match listed() {
             true => self.pass("to_bin", &site.id.server).await,
-            false => Err(Error::OtherFolder),
+            false => Err(Error::FolderTaken),
         }
     }
 
@@ -751,7 +758,11 @@ impl Hands for Fake {
     }
 
     async fn is_there(&self, folder: &Path) -> bool {
-        !self.told(|told| told.gone.contains(folder))
+        let is_there = !self.told(|told| told.gone.contains(folder));
+        if !is_there {
+            self.wait("not there").await;
+        }
+        is_there
     }
 
     async fn open_exactly(&self, folder: &Path) -> bool {
