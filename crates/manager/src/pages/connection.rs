@@ -133,8 +133,8 @@ impl ConnectionPage {
         if other {
             self.server = server;
             self.read = None;
+            // One that goes on is waited for, and what it finds is of no use any more.
             self.asked += 1;
-            self.reading = false;
             self.again = false;
             self.copied = None;
             self.scroll = ScrollHandle::new();
@@ -193,10 +193,13 @@ impl ConnectionPage {
         cx.spawn_in(window, async move |page, cx| {
             let connection = connection.await;
             let _ = page.update_in(cx, |page, window, cx| {
+                page.reading = false;
                 if page.asked != asked {
+                    if std::mem::take(&mut page.again) {
+                        page.load(window, cx);
+                    }
                     return;
                 }
-                page.reading = false;
                 let before = page.connection().map(header_by);
                 page.read = Some(connection.map_err(|error| {
                     tracing::warn!(kind = kind_of(&error), "cannot read the connection");
