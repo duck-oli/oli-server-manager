@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -47,6 +48,8 @@ struct World {
     hook: Arc<Mutex<Option<Hook>>>,
     /// What the drive of the backups has left.
     free: Arc<Mutex<Option<u64>>>,
+    /// Whether what gets its name in the backups cannot be put on the disk.
+    unsettled: Arc<AtomicBool>,
     servers: Mutex<Vec<PathBuf>>,
     dir: TempDir,
 }
@@ -57,11 +60,17 @@ impl World {
         let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
         let free = Arc::new(Mutex::new(Some(1 << 40)));
         let (hooked, told) = (hook.clone(), free.clone());
+        let unsettled = Arc::new(AtomicBool::new(false));
+        let fails = unsettled.clone();
         let backups = dir.path().join("home/MinecraftServers/_backups");
         let place = Place::open(dir.path(), |options: &mut Options| {
             options.free_disk = Arc::new(move |dir| match dir.starts_with(&backups) {
                 true => *told.lock().unwrap(),
                 false => Some(1 << 40),
+            });
+            options.settle_auto = Arc::new(move |file| match fails.load(Ordering::SeqCst) {
+                true => Err(std::io::Error::other("it is not on the disk")),
+                false => file.sync_all(),
             });
             options.on_step = Arc::new(move |step| {
                 // Not kept locked: it can wait, or panic.
@@ -76,6 +85,7 @@ impl World {
             place,
             hook,
             free,
+            unsettled,
             servers: Mutex::default(),
             dir,
         }
@@ -830,6 +840,22 @@ async fn a_region_written_late_survives() {
         assert_same(&now, &before);
         assert!(!world.place.record("a").exists());
     }
+}
+
+#[tokio::test]
+async fn nothing_goes_for_a_restore_if_the_zip_before_it_may_not_be_on_the_disk() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.backups().manual("a", "").await.unwrap().info.id;
+    write(&dir, "world/level.dat", b"played on");
+    let before = all_in(&dir);
+    world.unsettled.store(true, Ordering::SeqCst);
+    let backups = world.backups();
+    let done = backups.restore("a", Tab::Manual, &backup, What::Whole, true);
+    let done = done.await;
+    assert!(matches!(done, Err(Error::BackupUnsettled(_))), "{done:?}");
+    assert_same(&all_in(&dir), &before);
 }
 
 /// The world that is there goes by a restore, so what is told of its backup is not

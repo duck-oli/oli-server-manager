@@ -30,7 +30,7 @@ pub(crate) fn quietly<T>(work: impl FnOnce() -> T) -> T {
 
 /// Does `work` for each of `items`, `at_once` of them side by side, and gives what
 /// came of them in their order. After the first failure none is begun any more, and
-/// when this returns none goes on. All of it lets a game go first.
+/// when this returns none goes on.
 pub(crate) fn each<T: Sync, R: Send>(
     items: &[T],
     at_once: usize,
@@ -43,7 +43,6 @@ pub(crate) fn each<T: Sync, R: Send>(
     let next = AtomicUsize::new(0);
     let failure = Mutex::new(None);
     let work = || {
-        give_way();
         let mut done = Vec::new();
         loop {
             let at = next.fetch_add(1, Ordering::Relaxed);

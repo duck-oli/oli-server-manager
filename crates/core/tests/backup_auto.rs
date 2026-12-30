@@ -1756,8 +1756,7 @@ fn one_that_was_not_read_back_neither_goes_nor_lets_another_go() {
             assert_eq!(weigh().len(), 1);
             continue;
         }
-        // A list that cannot be read is none that can be looked at.
-        assert_eq!(home.look_at_all().unwrap(), usize::from(what != "list"));
+        assert_eq!(home.look_at_all().unwrap(), 1);
         fs::write(&list, &whole).unwrap();
         assert_eq!(weigh(), std::slice::from_ref(&first), "{what}");
         fs::write(&new, &piece).unwrap();

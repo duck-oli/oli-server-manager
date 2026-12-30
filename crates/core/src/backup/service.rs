@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,11 +19,12 @@ use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked}
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::look::{Found as Looked, Looks, NOTES, Way};
+use super::look::{Found as Looked, Looks, NOTES, Unlooked, Way};
+use super::past;
 use super::pieces::{self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
-use super::world::{self, Worlds, path_of, resolved, walk};
+use super::world::{self, Worlds, resolved, walk};
 use super::{Auto, BackupInfo, Cause, Listing, Progress};
 use crate::config::{level_name, load};
 use crate::files::handles::{Identity, id_of, identity};
@@ -129,7 +130,7 @@ impl Overview {
     }
 }
 
-/// Puts the list of an automatic backup on the disk.
+/// Puts the list of an automatic backup on the disk, or a zip once it has its name.
 type SettleAuto = dyn Fn(&File) -> io::Result<()> + Send + Sync;
 
 /// What tests replace.
@@ -141,6 +142,11 @@ pub struct Options {
     pub gigabyte: u64,
     pub free_disk: Arc<FreeDisk>,
     pub settle_auto: Arc<SettleAuto>,
+    /// After how long backups that could not be read are looked at again, one time after
+    /// the other.
+    pub look_after: Vec<Duration>,
+    /// After how long a drive that said that it cannot read something is asked again.
+    pub once_more: Duration,
     /// How long a backup that is put back waits for what something else holds.
     pub held_limit: Duration,
     /// How long a copy of a server waits for its turn.
@@ -179,6 +185,10 @@ impl Default for Options {
             gigabyte: GIGABYTE,
             free_disk: Arc::new(metrics::drive_free),
             settle_auto: Arc::new(File::sync_all),
+            look_after: [1, 5, 30]
+                .map(|after| Duration::from_secs(after * 60))
+                .to_vec(),
+            once_more: Duration::from_secs(60),
             held_limit: HELD_LIMIT,
             turn_limit: TURN_LIMIT,
             bin: None,
@@ -385,7 +395,7 @@ impl Backups {
                 Ok(made)
             })
             .await?;
-        if tidies && matches!(made, Auto::Made(_)) {
+        if tidies && (matches!(made, Auto::Made(_)) || self.is_to_look_again(id)) {
             self.look_behind(id);
         }
         Ok(made)
@@ -850,6 +860,7 @@ impl Backups {
             let _ = crate::core_change::settle(&this, &id);
             let copying = Copying {
                 reads_back: false,
+                into: None,
                 ran: None,
                 take: &|server, worlds, running, _, p| take(server, worlds, running, p),
                 discard: &|_| Ok(()),
@@ -940,14 +951,24 @@ impl Backups {
                 Some(newest) => newest,
                 None => home.newest()?,
             };
-            self.check_room(home.dir(), changed_bytes(newest.as_ref(), server, &worlds)?)
+            let changed = changed_bytes(newest.as_ref(), &home, server, &worlds)?;
+            self.check_room(home.dir(), changed)
         })?;
+        // What is on the server is about to go then, so this may be all that is left
+        // of it.
+        let is_relied_on = matches!(
+            cause,
+            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld | Cause::BeforePack
+        );
+        // It is waited for, so what is looked at behind rests.
+        let _first = is_relied_on.then(|| self.looks.first());
         let make = |bad: &HashSet<PieceId>| {
             self.copy(
                 job,
                 id,
                 &Copying {
                     reads_back: false,
+                    into: Some(home.dir()),
                     ran,
                     take: &|server, worlds, running, at, p| {
                         let is_bad = self.supervisor.ended_badly(id);
@@ -966,20 +987,14 @@ impl Backups {
             )
         };
         let mut made = make(&again.unwrap_or_default())?;
-        // What is on the server is about to go then, so this may be all that is left
-        // of it.
-        let is_relied_on = matches!(
-            cause,
-            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld | Cause::BeforePack
-        );
         if is_relied_on && let Some(bad) = self.bad_in(job, &home, &made.info.id)? {
             let first = made.info.id;
             made = make(&bad)?;
-            // Its list may have been bad.
-            let _ = home.delete_auto(&first);
             if self.bad_in(job, &home, &made.info.id)?.is_some() {
                 return Err(Error::BackupDamaged(made.info.id));
             }
+            // Only now is there one in its place. Its list may have been bad.
+            let _ = home.delete_auto(&first);
         }
         self.supervisor.mark_backup(id, false);
         // Whatever it stopped the server for: it is backed up by this.
@@ -997,21 +1012,22 @@ impl Backups {
         Ok(Auto::Made(made.info))
     }
 
-    /// Reads what is new in this backup back from the drive. Gives the pieces of it
-    /// that are bad, or none if only its list is, and `None` if all is well.
+    /// Reads all of this backup back from the drive. Gives the pieces of it that are
+    /// bad, or none if only its list is, and `None` if all is well.
     fn bad_in(&self, job: &Job, home: &Home, id: &str) -> Result<Option<HashSet<PieceId>>> {
         job.stage(Stage::Checking);
-        let mut looking = home.looking()?;
-        let one = looking.left.iter().position(|one| one.id == id);
-        // Its list cannot be read even now.
-        let Some(one) = one.map(|at| looking.left.swap_remove(at)) else {
-            return Ok(Some(HashSet::new()));
-        };
         let on = |done, total| {
             job.show(done, total, false);
         };
-        let way = Way::new(THREADS, &job.cancel, &on);
-        Ok(match looking.look_at(home, &one, &way)? {
+        let way = Way {
+            threads: THREADS,
+            cancel: &job.cancel,
+            on: &on,
+            once_more: self.options.once_more,
+            behind: None,
+        };
+        let one = Unlooked::just_made(id);
+        Ok(match home.look_at(&one, &mut HashSet::new(), &way)? {
             Looked::Whole => None,
             Looked::Bad(bad) => Some(bad),
             Looked::Gone | Looked::BadList => Some(HashSet::new()),
@@ -1033,16 +1049,30 @@ impl Backups {
         // back with the backup. Not while something of the folder is still
         // to be noted: then nobody knows that it is of these files.
         let pends = crate::core_change::pends(&self.ctx, id);
+        // Somebody waits for it, so what is looked at behind rests.
+        let _first = self.looks.first();
         let carried = (!pends).then(|| self.ctx.contents.carried(id)).flatten();
         let made = self.copy(
             job,
             id,
             &Copying {
                 reads_back: true,
+                into: Some(home.dir()),
                 ran: None,
                 take: &|server, worlds, running, at, p| {
                     let carried = carried.as_deref();
-                    home.back_up_whole(server, worlds, running, cause.clone(), note, at, carried, p)
+                    let settle = &*self.options.settle_auto;
+                    home.back_up_whole_with(
+                        server,
+                        worlds,
+                        running,
+                        cause.clone(),
+                        note,
+                        at,
+                        carried,
+                        p,
+                        settle,
+                    )
                 },
                 discard: &|made: &FullMade| home.delete_full(&made.info.id),
             },
@@ -1115,14 +1145,19 @@ impl Backups {
             job.stage(Stage::Copying);
             (self.options.on_step)(Step::Copying);
             let reads_back = copying.reads_back;
+            let stop = job.cancel.child_token();
+            let reserve = Reserve::of(self, copying.into, &stop);
             let on = |done, total| {
-                job.show(done, total, reads_back);
+                if job.show(done, total, reads_back) {
+                    reserve.look();
+                }
             };
             let progress = Progress {
                 on: &on,
-                cancel: &job.cancel,
+                cancel: &stop,
             };
-            let taken = (copying.take)(server, &worlds, false, SystemTime::now(), &progress)?;
+            let taken = (copying.take)(server, &worlds, false, SystemTime::now(), &progress);
+            let taken = reserve.told(taken)?;
             // Another program may have started it meanwhile, which nothing here
             // prevents, and written to what was still to be read.
             if runs_elsewhere(&server.dir) {
@@ -1210,9 +1245,14 @@ impl Backups {
             let stop = job.cancel.child_token();
             let follow = Mutex::new(follow);
             let reads_back = copying.reads_back;
+            let reserve = Reserve::of(self, copying.into, &stop);
             let on = |done, total| {
+                if !job.show(done, total, reads_back) {
+                    return;
+                }
+                reserve.look();
                 // What it writes when it ends is not to be waited for.
-                if job.show(done, total, reads_back) && locked(&follow).is_over() {
+                if locked(&follow).is_over() {
                     stop.cancel();
                 }
             };
@@ -1220,7 +1260,8 @@ impl Backups {
                 on: &on,
                 cancel: &stop,
             };
-            let taken = (copying.take)(server, &worlds, true, at, &progress)?;
+            let taken = (copying.take)(server, &worlds, true, at, &progress);
+            let taken = reserve.told(taken)?;
             (self.options.on_step)(Step::Copied);
             Ok(Some(taken))
         })
@@ -1869,6 +1910,8 @@ type Take<'a, T> = dyn Fn(&Server, &Worlds, bool, SystemTime, &Progress) -> Resu
 struct Copying<'a, T> {
     /// Whether its progress counts every byte twice.
     reads_back: bool,
+    /// The folder it is made in, if it is a backup.
+    into: Option<&'a Path>,
     /// The world a server that was stopped for this was started with.
     ran: Option<&'a str>,
     /// Makes it, being told whether the server runs and when it began.
@@ -1924,22 +1967,58 @@ fn pieces_of(dir: &Path) -> PathBuf {
 
 /// The size of the files of the worlds that are not as they were at the last
 /// backup, which is `newest`.
-fn changed_bytes(newest: Option<&Newest>, server: &Server, worlds: &Worlds) -> Result<u64> {
-    let known: HashMap<&str, (u64, SystemTime)> =
-        newest.and_then(Newest::files).unwrap_or_default();
+fn changed_bytes(
+    newest: Option<&Newest>,
+    home: &Home,
+    server: &Server,
+    worlds: &Worlds,
+) -> Result<u64> {
+    let there = pieces::look(&pieces_of(home.dir()))?.pieces.into_iter();
+    let there = there.filter(|piece| piece.bytes > 1);
+    let there: HashSet<PieceId> = there.map(|piece| piece.id).collect();
     let root = resolved(&server.dir)?;
     let files = walk(&root, &worlds.folders)?.files;
-    let sizes = files.iter().map(|(path, size)| {
-        // Asked of the file itself: its folder can have an old size and time of it.
-        let now = std::fs::metadata(path_of(&root, path))
-            .and_then(|meta| Ok((meta.len(), meta.modified()?)));
-        match now {
-            Ok(now) if known.get(path.as_str()) == Some(&now) => 0,
-            Ok((size, _)) => size,
-            Err(_) => size.size,
+    Ok(Newest::changed(newest, &root, &files, &there))
+}
+
+/// Stops what writes to the drive of `into` once that has no more left than is to stay
+/// free there, whoever took it: a running server has to save its world on it, and what
+/// was reckoned before can have been too little.
+struct Reserve<'a> {
+    free_disk: &'a FreeDisk,
+    into: Option<&'a Path>,
+    stop: &'a CancellationToken,
+    /// Whether it stopped it.
+    is_short: AtomicBool,
+}
+
+impl<'a> Reserve<'a> {
+    fn of(backups: &'a Backups, into: Option<&'a Path>, stop: &'a CancellationToken) -> Self {
+        Reserve {
+            free_disk: &*backups.options.free_disk,
+            into,
+            stop,
+            is_short: AtomicBool::new(false),
         }
-    });
-    Ok(sizes.sum())
+    }
+
+    fn look(&self) {
+        let free = self.into.and_then(|into| (self.free_disk)(into));
+        if free.is_some_and(|free| free < SPARE) {
+            self.is_short.store(true, Ordering::Release);
+            self.stop.cancel();
+        }
+    }
+
+    /// As when the drive is full, if this stopped it.
+    fn told<T>(&self, done: Result<T>) -> Result<T> {
+        match done {
+            Err(Error::Cancelled) if self.is_short.load(Ordering::Acquire) => {
+                Err(Error::DiskFull { need: None })
+            }
+            done => done,
+        }
+    }
 }
 
 /// The size of all files of a server.
@@ -2165,7 +2244,11 @@ impl Parts {
             let copied = lists_of(home.dir()).join(&list.name);
             let arrived = match list.is_mark {
                 true => is_mark(&copied),
-                false => is_same_file(&list.source, &copied)?,
+                false => {
+                    let copied = past::read_within(&copied, super::auto::MAX_LIST);
+                    let list = pieces::read_within(&list.source, super::auto::MAX_LIST);
+                    matches!((list, copied), (Ok(list), Ok(copied)) if list == copied)
+                }
             };
             if !arrived {
                 return Err(Error::BackupDamaged(list.name.clone()));

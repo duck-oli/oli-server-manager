@@ -182,6 +182,25 @@ impl Home {
         carried: Option<&[u8]>,
         p: &Progress,
     ) -> Result<FullMade> {
+        let settle = &File::sync_all;
+        self.back_up_whole_with(server, worlds, running, cause, note, at, carried, p, settle)
+    }
+
+    /// `settle` puts the zip on the disk once it has its name, so that a test can have
+    /// that fail.
+    #[expect(clippy::too_many_arguments, reason = "all of it is one backup")]
+    pub(super) fn back_up_whole_with(
+        &self,
+        server: &Server,
+        worlds: &Worlds,
+        running: bool,
+        cause: Cause,
+        note: &str,
+        at: SystemTime,
+        carried: Option<&[u8]>,
+        p: &Progress,
+        settle: &(dyn Fn(&File) -> io::Result<()> + Sync),
+    ) -> Result<FullMade> {
         if server.config.id != self.server {
             return Err(Error::BackupPlace(BadPlace::OtherServer));
         }
@@ -209,7 +228,7 @@ impl Home {
             note: shortened(note),
         };
         let left = LeftOut::new(running, &worlds.folders);
-        in_background(|| pack_server(&folder, &root, worlds, left, about, carried, p))
+        in_background(|| pack_server(&folder, &root, worlds, left, about, carried, p, settle))
     }
 
     /// The whole backups, and what they take with what is left of unfinished ones.
@@ -477,7 +496,7 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
             packing.put.insert(path, Some(size));
         }
         let put = packing.finish(Vec::new())?;
-        read_back(&part, (&put, &[]), Vec::new(), &meter, p.cancel)?;
+        let part = read_back(part, (&put, &[]), Vec::new(), &meter, p.cancel)?;
         meter.finish();
         // Asked before every try, also while another program has the old one open.
         let go_on = || {
@@ -493,6 +512,7 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
 }
 
 /// Packs the server folder `root` into a zip in `folder`.
+#[expect(clippy::too_many_arguments, reason = "all of it is one backup")]
 fn pack_server(
     folder: &Path,
     root: &Path,
@@ -501,6 +521,7 @@ fn pack_server(
     mut about: About,
     carried: Option<&[u8]>,
     p: &Progress,
+    settle: &dyn Fn(&File) -> io::Result<()>,
 ) -> Result<FullMade> {
     let part = part_in(folder, UNFINISHED)?;
     let meter = Meter::new(p.on);
@@ -576,8 +597,8 @@ fn pack_server(
         left.first.take().unwrap_or_else(too_long)
     })?;
     let put = packing.finish(comment.clone())?;
-    read_back(
-        &part,
+    let part = read_back(
+        part,
         (&put, &comment),
         about.left_out.clone(),
         &meter,
@@ -589,7 +610,14 @@ fn pack_server(
         .metadata()
         .map_err(|error| failed(part.path(), error))?
         .len();
-    let id = publish(part, folder, from_millis(about.at), p.cancel)?;
+    let id = publish(
+        part,
+        folder,
+        from_millis(about.at),
+        &comment,
+        settle,
+        p.cancel,
+    )?;
     let left_out = about.left_out.clone();
     Ok(FullMade {
         info: about.info(id, on_disk),
@@ -646,11 +674,14 @@ pub(super) fn part_in(folder: &Path, prefix: &str) -> Result<NamedTempFile> {
 }
 
 /// Gives a whole backup its name, which is the time on the clock of the PC, with
-/// a number if that is taken. Returns the name. Not once the user has stopped it.
+/// a number if that is taken. Returns the name once the drive has it, with what the zip
+/// says of itself, which is `comment`. Not once the user has stopped it.
 fn publish(
     mut part: NamedTempFile,
     folder: &Path,
     at: SystemTime,
+    comment: &[u8],
+    settle: &dyn Fn(&File) -> io::Result<()>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let t = WindowsClock.local(at);
@@ -670,9 +701,17 @@ fn publish(
         let to = folder.join(&id);
         let target = long_path(&to).map_err(|error| unwritten(&to, error))?;
         match part.persist_noclobber(target) {
-            Ok(_) => {
-                settle(&to);
-                return Ok(id);
+            Ok(file) => {
+                // The server may be about to go for this one, so its name has to be on
+                // the disk too, and the drive to have it there.
+                settle(&file).map_err(Error::BackupUnsettled)?;
+                drop(file);
+                let zip = Past::open(&to).map_err(|error| failed(&to, error))?;
+                let zip = ZipArchive::new(BufReader::new(zip));
+                return match zip.is_ok_and(|zip| zip.comment() == comment) {
+                    true => Ok(id),
+                    false => Err(Error::BackupDamaged(id)),
+                };
             }
             Err(taken) if taken.error.kind() == ErrorKind::AlreadyExists => part = taken.file,
             Err(other) => return Err(unwritten(&to, other.error)),
@@ -686,14 +725,18 @@ fn publish(
 /// taken when it is opened again, with those `left_out` beside them, and says of
 /// itself what it was given to say. All of it comes from the drive.
 fn read_back(
-    part: &NamedTempFile,
+    part: NamedTempFile,
     (put, comment): (&BTreeMap<String, Option<u64>>, &[u8]),
     left_out: Vec<String>,
     meter: &Meter,
     cancel: &CancellationToken,
-) -> Result<()> {
-    let name = name_of(part.path());
-    let file = Past::open(part.path()).map_err(|error| failed(part.path(), error))?;
+) -> Result<NamedTempFile> {
+    // While it is open here, Windows may answer from its memory.
+    let (file, path) = part.into_parts();
+    drop(file);
+    let name = name_of(&path);
+    let unread = |error| failed(&path, error);
+    let file = Past::open(&path).map_err(unread)?;
     let mut contents = ZipContents::read(file, &name, SystemTime::UNIX_EPOCH, left_out)?;
     let found = contents.entries.iter().map(|entry| {
         let size = match entry.kind {
@@ -722,7 +765,10 @@ fn read_back(
         }
         copied?;
     }
-    Ok(())
+    drop(contents);
+    let file = OpenOptions::new().read(true).write(true).open(&path);
+    let file = file.map_err(unread)?;
+    Ok(NamedTempFile::from_parts(file, path))
 }
 
 /// A zip that is being written into a file that has no name yet.
@@ -1245,7 +1291,7 @@ mod tests {
             packing.add("a", &[7; 5000], 0).unwrap();
             let put = packing.finish(b"it".to_vec()).unwrap();
             change(part.path());
-            read_back(&part, (&put, said), Vec::new(), &meter, &cancel)
+            read_back(part, (&put, said), Vec::new(), &meter, &cancel).map(drop)
         };
         read(b"it", &|_| {}).unwrap();
         assert_eq!(super::super::past::tests::asked_in(dir.path()), 1);

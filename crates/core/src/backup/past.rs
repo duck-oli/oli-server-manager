@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::Once;
 
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
@@ -13,16 +14,22 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 const SECTOR: usize = 4096;
 const CHUNK: usize = 256 * 1024;
 
+/// Only where the drive says that it knows no such way is it read as any file, after
+/// what Windows still had to write of it was written.
 fn open(path: &Path) -> io::Result<File> {
+    static TOLD: Once = Once::new();
     let mut options = OpenOptions::new();
-    let opened = options
-        .read(true)
-        .custom_flags(FILE_FLAG_NO_BUFFERING)
-        .open(path);
+    options.read(true).custom_flags(FILE_FLAG_NO_BUFFERING);
     #[cfg(test)]
-    tests::ASKED.lock().unwrap().push(path.to_path_buf());
+    let opened = tests::fails(path).map_or_else(|| options.open(path), Err);
+    #[cfg(not(test))]
+    let opened = options.open(path);
     match opened {
-        Err(error) if is_refused(&error) => File::open(path),
+        Err(error) if is_unknown_way(&error) => {
+            TOLD.call_once(|| tracing::warn!("a drive cannot be read past the memory of Windows"));
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
+            File::open(path)
+        }
         opened => opened,
     }
 }
@@ -44,10 +51,6 @@ pub(super) fn read(path: &Path, mut take: impl FnMut(&[u8]) -> io::Result<()>) -
         let length = match file.read(buffer) {
             Ok(length) => length,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) if done == 0 && is_refused(&error) => {
-                file = File::open(path)?;
-                continue;
-            }
             Err(error) => return Err(error),
         };
         take(&buffer[..length])?;
@@ -97,13 +100,7 @@ impl Past {
             at: 0,
             next: 0,
         };
-        match past.load() {
-            Err(error) if is_refused(&error) => {
-                past.file = File::open(path)?;
-                past.load()?;
-            }
-            loaded => loaded?,
-        }
+        past.load()?;
         Ok(past)
     }
 
@@ -153,10 +150,10 @@ impl Seek for Past {
     }
 }
 
-/// Whether a drive says so that it cannot be asked this way: `ERROR_INVALID_FUNCTION`,
+/// Whether a drive says that it does not know this way of opening a file:
 /// `ERROR_NOT_SUPPORTED` or `ERROR_INVALID_PARAMETER`.
-fn is_refused(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(1 | 50 | 87))
+fn is_unknown_way(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(50 | 87))
 }
 
 #[cfg(test)]
@@ -167,7 +164,24 @@ pub(super) mod tests {
     use super::*;
 
     /// The files that a drive was asked for so.
-    pub(super) static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    /// What asking for a file of this name fails with, and how often.
+    static FAILS: Mutex<Vec<(String, i32, usize)>> = Mutex::new(Vec::new());
+
+    pub(in crate::backup) fn fail(name: &str, code: i32, times: usize) {
+        FAILS.lock().unwrap().push((name.to_string(), code, times));
+    }
+
+    pub(super) fn fails(path: &Path) -> Option<io::Error> {
+        ASKED.lock().unwrap().push(path.to_path_buf());
+        let mut fails = FAILS.lock().unwrap();
+        let name = path.file_name()?.to_str()?;
+        let (_, code, left) = fails
+            .iter_mut()
+            .find(|(of, _, left)| of == name && *left > 0)?;
+        *left -= 1;
+        Some(io::Error::from_raw_os_error(*code))
+    }
 
     /// How many of them are in `folder`.
     pub(in crate::backup) fn asked_in(folder: &Path) -> usize {
@@ -213,6 +227,27 @@ pub(super) mod tests {
             }
             assert_eq!(past.seek(SeekFrom::End(-(size as i64))).unwrap(), 0);
             assert!(past.seek(SeekFrom::Current(-1)).is_err());
+        }
+    }
+
+    /// Only one that knows no such way is asked in the ordinary one.
+    #[test]
+    fn what_cannot_be_read_so_is_not_read_from_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        for (code, is_read) in [
+            (50, true),
+            (87, true),
+            (1, false),
+            (5, false),
+            (1117, false),
+        ] {
+            let name = format!("past-{code}");
+            let path = dir.path().join(&name);
+            std::fs::write(&path, b"it").unwrap();
+            fail(&name, code, 2);
+            assert_eq!(read_within(&path, 9).is_ok(), is_read, "{code}");
+            assert_eq!(Past::open(&path).is_ok(), is_read, "{code}");
+            assert_eq!(read_within(&path, 9).unwrap(), b"it");
         }
     }
 }

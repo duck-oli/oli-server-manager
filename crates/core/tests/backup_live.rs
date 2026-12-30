@@ -28,6 +28,7 @@ use mcsm_core::plans::{BackupPlan, PlanStore};
 use mcsm_core::run::{self, RunState, StartError, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error, Result};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
@@ -789,9 +790,12 @@ async fn one_that_is_bad_again_and_again_takes_the_place_of_none() {
     let listing = world.listing("a").await;
     assert_eq!(damaged.load(Ordering::SeqCst), 2);
     assert_eq!(world.backups.take_failed().len(), 2);
-    assert_eq!(world.ids(&listing)[1..], [&first]);
+    // Neither of the bad ones went for another that is no better.
+    assert_eq!(listing.backups.len(), 3);
+    assert_eq!(world.ids(&listing)[2..], [&first]);
 
-    // When the app starts again it looks once more. Now the drive has what it should.
+    // When the app starts again it makes one more. Now the drive has what it should,
+    // and those before go.
     world.on_step(|_| {});
     world.backups.look_again().await;
     let listing = world.listing("a").await;
@@ -801,6 +805,214 @@ async fn one_that_is_bad_again_and_again_takes_the_place_of_none() {
         .await;
     assert!(region == noise(83, 300_000));
     assert_ne!(listing.backups[0].id, first);
+}
+
+/// The names of the pieces that are there.
+fn pieces_there(world: &World, id: &str) -> HashSet<PathBuf> {
+    let pieces = world.plan(id).dir.unwrap().join("auto/pieces");
+    all_in(&pieces).into_iter().map(|(path, _)| path).collect()
+}
+
+#[tokio::test]
+async fn a_damaged_list_is_told_once_and_is_in_the_way_of_nothing() {
+    for is_newest in [true, false] {
+        let world = World::with(|options| options.gigabyte = 200_000);
+        let dir = world.add_off("a");
+        fs::write(dir.join("world/region"), noise(83, 300_000)).unwrap();
+        let first = world.make("a", EVERY).await.id;
+        fs::write(dir.join("world/region"), noise(84, 300_000)).unwrap();
+        let second = world.make("a", EVERY).await.id;
+        let bad = if is_newest { &second } else { &first };
+        let folder = world.plan("a").dir.unwrap().join("auto");
+        let list = folder.join("lists").join(format!("{bad}.json"));
+        let whole = fs::read(&list).unwrap();
+        fs::write(&list, &whole[..whole.len() / 2]).unwrap();
+        fs::write(dir.join("world/region"), noise(85, 300_000)).unwrap();
+        let there = pieces_there(&world, "a");
+
+        world.backups.look_again().await;
+        let listing = world.listing("a").await;
+        assert_eq!(listing.unreadable, 0);
+        assert!(!world.ids(&listing).contains(&bad.as_str()));
+        let told = world.backups.take_failed();
+        // In the place of the one made last there is another.
+        let expected = if is_newest { (1, 2) } else { (0, 1) };
+        assert_eq!((told.len(), listing.backups.len()), expected);
+        // Its pieces stay until there is a good one after it, and then go.
+        let aside = fs::read_dir(folder.join("aside")).unwrap().count();
+        assert_eq!(aside, 0);
+        assert!(!there.is_subset(&pieces_there(&world, "a")));
+
+        world.backups.look_again().await;
+        world.looked_at().await;
+        assert!(world.backups.take_failed().is_empty());
+        world.change_plan("a", |plan| plan.limit_gb = Some(1));
+        let last = world.make("a", EVERY).await.id;
+        assert_eq!(world.ids(&world.listing("a").await), [&last]);
+    }
+}
+
+#[tokio::test]
+async fn what_a_damaged_list_named_stays_while_there_is_no_good_one() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(86, 300_000)).unwrap();
+    let second = world.make("a", EVERY).await.id;
+    let folder = world.plan("a").dir.unwrap().join("auto");
+    let list = folder.join("lists").join(format!("{second}.json"));
+    fs::write(&list, "{").unwrap();
+    let there = pieces_there(&world, "a");
+    // Nothing can be made in its place now.
+    let away = world.dir.path().join("away");
+    fs::rename(dir.join("world"), &away).unwrap();
+    world.backups.look_again().await;
+    let listing = world.listing("a").await;
+    assert_eq!((listing.backups.len(), listing.unreadable), (1, 0));
+    assert!(there.is_subset(&pieces_there(&world, "a")));
+    assert!(folder.join("aside").join(format!("{second}.json")).exists());
+
+    fs::rename(&away, dir.join("world")).unwrap();
+    world.make("a", EVERY).await;
+    assert_eq!(fs::read_dir(folder.join("aside")).unwrap().count(), 0);
+}
+
+/// Of another version of the app, or changed by hand: nobody knows what it is.
+#[tokio::test]
+async fn a_list_that_is_whole_but_not_understood_stays_where_it_is() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let lists = world.plan("a").dir.unwrap().join("auto/lists");
+    let body = r#"{"schema":9}"#;
+    let hash = Sha256::digest(body);
+    let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    let list = lists.join("9000000000000-1.json");
+    fs::write(&list, format!(r#"{{"sha256":"{hash}","list":{body}}}"#)).unwrap();
+    world.backups.look_again().await;
+    assert_eq!(world.listing("a").await.unreadable, 1);
+    assert!(list.exists() && world.backups.take_failed().is_empty());
+}
+
+#[tokio::test]
+async fn one_that_cannot_be_read_now_is_tried_again_and_holds_up_no_other() {
+    let world = World::with(|options| {
+        options.look_after = vec![Duration::from_millis(500); 40];
+    });
+    let dir = world.add_off("a");
+    world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(87, 3000)).unwrap();
+    let pieces = world.plan("a").dir.unwrap().join("auto/pieces");
+    let there = pieces_there(&world, "a");
+    let held: Arc<Mutex<Option<File>>> = Arc::default();
+    let holding = held.clone();
+    world.on_step(move |step| {
+        if step == Step::Copied && holding.lock().unwrap().is_none() {
+            let mut now = all_in(&pieces).into_iter().map(|(path, _)| path);
+            let new = now.find(|path| !there.contains(path)).unwrap();
+            let mut options = OpenOptions::new();
+            let file = options.read(true).share_mode(0).open(pieces.join(new));
+            *holding.lock().unwrap() = Some(file.unwrap());
+        }
+    });
+    let first = world.make("a", EVERY).await.id;
+    fs::write(dir.join("world/region"), noise(88, 3000)).unwrap();
+    let second = world.make("a", EVERY).await.id;
+    let notes = world.plan("a").dir.unwrap().join("auto/looked.json");
+    let is_noted = |id: &str| fs::read_to_string(&notes).unwrap().contains(id);
+    assert!(is_noted(&second) && !is_noted(&first));
+    held.lock().unwrap().take();
+    let end = Instant::now() + PATIENCE;
+    while !is_noted(&first) {
+        assert!(Instant::now() < end, "it is not tried again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(world.backups.take_failed().is_empty());
+}
+
+#[tokio::test]
+async fn a_backup_stops_where_the_room_begins_that_is_to_stay_free() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    world.make("a", EVERY).await;
+    let there = pieces_there(&world, "a");
+    fs::write(dir.join("world/region"), noise(89, 3_000_000)).unwrap();
+    // The server, or whoever else, writes to the drive meanwhile.
+    let free = world.free.clone();
+    world.on_step(move |step| {
+        if step == Step::Copying {
+            *free.lock().unwrap() = Some((256 << 20) - 1);
+        }
+    });
+    for cause in [EVERY, Cause::Manual] {
+        *world.free.lock().unwrap() = Some(1 << 40);
+        let failed = match cause {
+            Cause::Manual => world.backups.manual("a", "").await.map(drop),
+            cause => world.backups.auto("a", cause).await.map(drop),
+        };
+        assert!(matches!(failed, Err(Error::DiskFull { .. })), "{failed:?}");
+        // Nothing of it is left there.
+        assert_eq!(pieces_there(&world, "a"), there);
+        let manual = world.plan("a").dir.unwrap().join("manual");
+        assert!(fs::read_dir(manual).map_or(0, Iterator::count) == 0);
+    }
+}
+
+#[tokio::test]
+async fn the_room_for_a_file_that_took_the_place_of_another_is_reckoned() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let region = dir.join("world/region");
+    fs::write(&region, noise(90, 300_000)).unwrap();
+    world.make("a", EVERY).await;
+    let time = fs::metadata(&region).unwrap().modified().unwrap();
+    // What was read a moment ago is read again, but is most likely the same.
+    *world.free.lock().unwrap() = Some((256 << 20) + 100_000);
+    world.make("a", EVERY).await;
+    fs::write(dir.join("other"), noise(91, 300_000)).unwrap();
+    fs::rename(dir.join("other"), &region).unwrap();
+    let file = OpenOptions::new().write(true).open(&region).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(matches!(failed, Err(Error::NoRoom { .. })), "{failed:?}");
+    *world.free.lock().unwrap() = Some(1 << 40);
+    let made = world.make("a", EVERY).await.id;
+    assert!(world.held("a", &made, "world/region").await == noise(91, 300_000));
+
+    // So is that for a piece that is gone.
+    let pieces = world.plan("a").dir.unwrap().join("auto/pieces");
+    for path in pieces_there(&world, "a") {
+        let path = pieces.join(path);
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    *world.free.lock().unwrap() = Some((256 << 20) + 100_000);
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(matches!(failed, Err(Error::NoRoom { .. })), "{failed:?}");
+}
+
+/// Also what it has in common with an older one, which was whole when that was made.
+#[tokio::test]
+async fn all_of_a_backup_is_read_back_before_something_goes_for_it() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    fs::write(dir.join("world/region"), noise(92, 3000)).unwrap();
+    world.make("a", EVERY).await;
+    std::thread::sleep(Duration::from_secs(5));
+    world.make("a", EVERY).await;
+    let pieces = world.plan("a").dir.unwrap().join("auto/pieces");
+    for path in pieces_there(&world, "a") {
+        let path = pieces.join(path);
+        if path.is_file() {
+            let mut bytes = fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    let made = world.make("a", Cause::BeforeWorld).await.id;
+    assert!(world.held("a", &made, "world/region").await == noise(92, 3000));
 }
 
 #[tokio::test]

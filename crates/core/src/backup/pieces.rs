@@ -16,7 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::look::is_bad;
+use super::auto::locked;
+use super::look::is_broken;
 use super::moment::{Moment, reached};
 use super::past;
 use super::place::BadPlace;
@@ -278,15 +279,33 @@ pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
     Ok(content_of(&stored, id))
 }
 
-/// Whether the drive has the piece `id` as it is to be. Fails if that cannot be told
-/// now.
-pub(super) fn is_on_drive(dir: &Path, id: PieceId) -> Result<bool> {
+/// What the drive has of a piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnDrive {
+    Whole,
+    /// Not there, or something else.
+    Bad,
+    /// The drive says that it cannot read it, which can also pass.
+    Doubtful,
+}
+
+/// What the drive has of the piece `id`. Fails if that cannot be told now.
+pub(super) fn on_drive(dir: &Path, id: PieceId) -> Result<OnDrive> {
     let path = path_of(dir, id);
     match past::read_within(&path, PIECE as u64 + 1) {
-        Ok(stored) => Ok(content_of(&stored, id).is_some()),
-        Err(error) if is_bad(&error) => Ok(false),
+        Ok(stored) if content_of(&stored, id).is_some() => Ok(OnDrive::Whole),
+        Ok(_) => Ok(OnDrive::Bad),
+        Err(error) if is_broken(&error) => Ok(OnDrive::Doubtful),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Ok(OnDrive::Bad),
+        // With the drive away nothing is there.
+        Err(error) if error.kind() == ErrorKind::NotFound && dir.is_dir() => Ok(OnDrive::Bad),
         Err(error) => Err(failed(&path, error)),
     }
+}
+
+/// Whether the drive has the piece `id` as it is to be.
+pub(super) fn is_on_drive(dir: &Path, id: PieceId) -> Result<bool> {
+    Ok(on_drive(dir, id)? == OnDrive::Whole)
 }
 
 /// What the piece `id` holds that is `stored` like this, if it is that piece.
@@ -338,8 +357,12 @@ impl Packer {
 }
 
 /// Where a new backup puts its pieces.
-pub(super) struct Writer {
+pub(super) struct Writer<'a> {
     dir: PathBuf,
+    /// Called before the first piece that a list uses is written again.
+    doubt: Box<dyn Fn() -> Result<()> + Sync + 'a>,
+    /// Those that a list uses and that were written again.
+    rewritten: Mutex<HashSet<PieceId>>,
     /// The pieces that lists use.
     used: HashSet<PieceId>,
     /// Whether what is stored is read before it is used again.
@@ -357,11 +380,13 @@ struct Stored {
     new: Vec<PieceId>,
 }
 
-impl Writer {
-    pub(super) fn new(dir: PathBuf, used: HashSet<PieceId>, verify: bool) -> Result<Writer> {
+impl<'a> Writer<'a> {
+    pub(super) fn new(dir: PathBuf, used: HashSet<PieceId>, verify: bool) -> Result<Writer<'a>> {
         let there = look(&dir)?.pieces;
         Ok(Writer {
             dir,
+            doubt: Box::new(|| Ok(())),
+            rewritten: Mutex::default(),
             used,
             verify,
             state: Mutex::new(Stored {
@@ -373,6 +398,17 @@ impl Writer {
                 new: Vec::new(),
             }),
         })
+    }
+
+    /// Has `doubt` called before the first piece that a list uses is written again.
+    pub(super) fn telling(mut self, doubt: impl Fn() -> Result<()> + Sync + 'a) -> Writer<'a> {
+        self.doubt = Box::new(doubt);
+        self
+    }
+
+    /// The pieces that a list uses and that were written again.
+    pub(super) fn rewritten(&self) -> HashSet<PieceId> {
+        std::mem::take(&mut *locked(&self.rewritten))
     }
 
     /// Has these written again wherever they are wanted, whatever is there of them.
@@ -414,6 +450,14 @@ impl Writer {
             Some(packed) => (DEFLATED, packed),
             None => (PLAIN, content),
         };
+        if self.used.contains(&id) {
+            // Held until it is noted, so that no other thread writes one before that.
+            let mut rewritten = locked(&self.rewritten);
+            if rewritten.is_empty() {
+                (self.doubt)()?;
+            }
+            rewritten.insert(id);
+        }
         self.write(id, how, bytes)?;
         let mut state = self.state();
         state.bytes.insert(id, bytes.len() as u64 + 1);
