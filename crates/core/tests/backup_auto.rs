@@ -857,17 +857,19 @@ fn a_file_in_use_is_read_unless_it_is_kept_from_all() {
 fn a_file_from_later_than_now_is_read_whatever_its_time_says() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
-    let region = world.path("world/region/r.0.0.mca");
+    // Of this one nothing but the marks is asked.
+    let path = "world/playerdata/a.dat";
+    let file = world.path(path);
     world.write("world/level.dat", b"level");
-    world.write("world/region/r.0.0.mca", b"old");
+    world.write(path, b"old");
     let time = SystemTime::now() + 24 * HOUR;
-    set_times(&region, time, time);
+    set_times(&file, time, time);
     let home = world.home();
     let id = world.back_up(&home, day(0)).info.id;
     // As if the clock had been right then and was put back since.
     forge(&list_file(&home, &id), ",\"recent\":true", "");
-    fs::write(&region, b"new").unwrap();
-    set_times(&region, time, time);
+    fs::write(&file, b"new").unwrap();
+    set_times(&file, time, time);
     let id = world.back_up(&home, day(1)).info.id;
     assert_holds(&home, &id, &world.now(&["world"]));
 }

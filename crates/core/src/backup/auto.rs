@@ -2599,6 +2599,50 @@ mod tests {
     }
 
     #[test]
+    fn each_mark_that_is_not_the_same_has_the_file_reckoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = a_server(dir.path());
+        let home = Home::create(&dir.path().join("backups"), &server).unwrap();
+        let worlds = world::find(&server.dir, "world").unwrap();
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &tokio_util::sync::CancellationToken::new(),
+        };
+        let made = home.back_up(
+            &server,
+            &worlds,
+            Cause::Manual,
+            SystemTime::now(),
+            &progress,
+        );
+        made.unwrap();
+        let root = world::resolved(&server.dir).unwrap();
+        let files = world::walk(&root, &worlds.folders).unwrap().files;
+        let there: HashSet<PieceId> = home.newest().unwrap().unwrap().list.pieces().collect();
+        let changed = |change: &dyn Fn(&mut List), there: &HashSet<PieceId>| {
+            let mut newest = home.newest().unwrap().unwrap();
+            change(&mut newest.list);
+            Newest::changed(Some(&newest), &root, &files, there)
+        };
+        let all = "level".len() as u64;
+        assert_eq!(changed(&|_| {}, &there), 0);
+        assert_eq!(changed(&|_| {}, &HashSet::new()), all);
+        assert_eq!(Newest::changed(None, &root, &files, &there), all);
+        assert_eq!(changed(&|list| list.files[0].size += 1, &there), all);
+        assert_eq!(changed(&|list| list.files[0].modified += 1, &there), all);
+        assert_eq!(changed(&|list| list.files[0].number += 1, &there), all);
+        assert_eq!(changed(&|list| list.files[0].changed += 1, &there), all);
+        // What nobody knows is no change.
+        assert_eq!(changed(&|list| list.files[0].number = 0, &there), 0);
+        assert_eq!(changed(&|list| list.files[0].changed = 0, &there), 0);
+        let elsewhere = |list: &mut List| {
+            list.drive = list.drive.map(|drive| drive ^ 1);
+            list.files[0].number += 1;
+        };
+        assert_eq!(changed(&elsewhere, &there), 0);
+    }
+
+    #[test]
     fn marks_tell_only_if_there_are_all_and_none_is_new() {
         let now = SystemTime::now();
         let ago = |seconds| to_ticks(now - Duration::from_secs(seconds));

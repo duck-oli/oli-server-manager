@@ -778,6 +778,79 @@ async fn a_backup_that_the_drive_has_otherwise_is_told_and_made_anew() {
     assert!(failed.len() == 1 && is_damaged(&failed[0]), "{failed:?}");
 }
 
+/// Also where there is room for all of them.
+#[tokio::test]
+async fn a_bad_one_goes_once_there_is_a_whole_one_in_its_place() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let first = world.make("a", EVERY).await.id;
+    fs::write(dir.join("world/region"), noise(93, 3000)).unwrap();
+    damages_next(&world, "a", 1);
+    let bad = world.make("a", EVERY).await.id;
+    let listing = world.listing("a").await;
+    assert_eq!(listing.backups.len(), 2);
+    let ids = world.ids(&listing);
+    assert!(ids[1] == first && ids[0] != bad, "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_bad_one_is_told_only_once() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    fs::write(dir.join("world/region"), noise(94, 3000)).unwrap();
+    world.make("a", EVERY).await;
+    let auto = world.plan("a").dir.unwrap().join("auto");
+    for path in pieces_there(&world, "a") {
+        let path = auto.join("pieces").join(path);
+        if path.is_file() {
+            fs::write(path, b"\0another").unwrap();
+        }
+    }
+    fs::remove_file(auto.join("looked.json")).unwrap();
+    // Nothing can be made in its place now.
+    fs::rename(dir.join("world"), world.dir.path().join("away")).unwrap();
+    for expected in [1, 0] {
+        world.backups.look_again().await;
+        world.looked_at().await;
+        let failed = world.backups.take_failed();
+        let told = failed.iter().filter(|job| {
+            matches!(&job.state, JobState::Failed(why) if matches!(**why, Error::BackupDamaged(_)))
+        });
+        assert_eq!(told.count(), expected, "{failed:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_is_looked_at_behind_rests_while_a_backup_is_waited_for() {
+    let world = World::new();
+    world.add_off("a");
+    world.add_off("b");
+    let id = world.make("b", EVERY).await.id;
+    let notes = world.plan("b").dir.unwrap().join("auto/looked.json");
+    fs::remove_file(&notes).unwrap();
+    let (reached, is_there) = tokio::sync::oneshot::channel();
+    let (go, waits) = mpsc::channel::<()>();
+    let mut held: Option<Held> = Some((reached, waits));
+    world.on_step(move |step| {
+        if step == Step::Copying
+            && let Some((reached, waits)) = held.take()
+        {
+            let _ = reached.send(());
+            let _ = waits.recv_timeout(PATIENCE);
+        }
+    });
+    let backups = world.backups.clone();
+    let made = tokio::spawn(async move { backups.auto("a", Cause::BeforeWorld).await });
+    is_there.await.unwrap();
+    world.backups.look_again().await;
+    tokio::time::sleep(WHILE).await;
+    assert!(!notes.exists());
+    go.send(()).unwrap();
+    made.await.unwrap().unwrap();
+    world.looked_at().await;
+    assert!(fs::read_to_string(&notes).unwrap().contains(&id));
+}
+
 #[tokio::test]
 async fn one_that_is_bad_again_and_again_takes_the_place_of_none() {
     let world = World::with(|options| options.gigabyte = 1);
@@ -928,6 +1001,17 @@ async fn one_that_cannot_be_read_now_is_tried_again_and_holds_up_no_other() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(world.backups.take_failed().is_empty());
+
+    // Those before one that cannot be read are looked at too.
+    fs::remove_file(&notes).unwrap();
+    let list = format!("auto/lists/{second}.json");
+    let list = world.plan("a").dir.unwrap().join(list);
+    let mut options = OpenOptions::new();
+    let held = options.read(true).share_mode(1).open(list).unwrap();
+    world.backups.look_again().await;
+    world.looked_at().await;
+    assert!(is_noted(&first) && !is_noted(&second));
+    drop(held);
 }
 
 #[tokio::test]
