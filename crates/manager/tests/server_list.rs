@@ -2386,11 +2386,16 @@ fn a_menu_by_the_keyboard_brings_its_server_into_view(cx: &mut TestAppContext) {
         run.press(cx, key);
         assert!(run.has_id(cx, entry), "{id} by {key}");
         assert!(seen(cx), "{id} by {key}");
-        // Beside its tile or under its row, as far as the window has room.
-        let (menu, at) = (run.bounds(cx, entry), run.bounds(cx, id));
-        let room = if entry == "menu-delete" { 300. } else { 40. };
-        let beside = menu.top() <= at.bottom() + px(room) && menu.bottom() >= at.top();
-        assert!(beside, "{id} by {key}: {menu:?} {at:?}");
+        // Beside its tile or under its row, as far as the window has room: by
+        // one of the first entries, below two at most, and by the last.
+        let (first, room) = match entry {
+            "menu-delete" => ("menu-address", 130.),
+            _ => (entry, 40.),
+        };
+        let (first, last) = (run.bounds(cx, first), run.bounds(cx, entry));
+        let at = run.bounds(cx, id);
+        let beside = first.top() <= at.bottom() + px(room) && last.bottom() >= at.top();
+        assert!(beside, "{id} by {key}: {first:?} {last:?} {at:?}");
         run.press(cx, "escape");
         let is_there = run.step(cx, |window, _| window.find(id).focused() == Some(true));
         assert!(is_there, "{id}: the focus is where it was");
