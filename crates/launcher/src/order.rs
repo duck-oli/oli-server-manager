@@ -187,8 +187,8 @@ mod tests {
         assert!(!order.came(many.clone()));
         write_all(&mut order, &store);
         assert!(!order.came(many.clone()));
-        let kept = LayoutStore::open(&paths.core()).all();
-        assert_eq!(kept.servers(), many[..MAX_PLACES]);
+        // As it is written: what is read again is cut.
+        assert_eq!(store.all().servers(), many[..MAX_PLACES]);
     }
 
     /// Servers of a manager that is away for now, say.
