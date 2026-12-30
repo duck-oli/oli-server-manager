@@ -15,7 +15,7 @@ bytes = "1.12.2"
 encoding_rs = "0.8.44"
 # The same code that `zip` packs with.
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
 gpui-kit = "=1.1.0"
 # Both ends of the connection between two PCs have the same one: no promise was
 # found that two versions speak with each other. Without `portmapper`, which would

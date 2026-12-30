@@ -319,8 +319,9 @@ impl Shell {
         };
         // Whom the end of the app cuts off, as long as that is asked.
         let ends = matches!(question, Question::CancelDownloads | Question::Friends(_));
-        let friends = self.model.read(cx).backend().playing();
-        let friends = ends.then(|| follow_friends(friends, window, cx));
+        let backend = self.model.read(cx).backend().clone();
+        let cut_off = Rc::new(move || backend.cut_off_by_end());
+        let friends = ends.then(|| follow_friends(cut_off, window, cx));
         let model = self.model.read(cx);
         let names = |ids: &mut dyn Iterator<Item = &str>| {
             let names: Vec<_> = ids.map(|id| format!("'{}'", model.name_of(id))).collect();
@@ -491,6 +492,7 @@ impl Shell {
             // With a dialog of its own, whose number follows who comes and goes.
             Question::NewLink => {
                 let friends = model.backend().friends();
+                let friends = Rc::new(move || *friends.borrow());
                 return new_link_dialog(friends, answer, window, cx);
             }
             // With the dialog of its own, whose yes only a press gives.
@@ -509,7 +511,9 @@ impl Shell {
         let mut asking = dialog(title)
             .body(move |_, _| {
                 let cut = on.as_ref().map(|on| {
-                    reveal("question-cut-row", on.cut_off(), |cut, _, _| {
+                    let cut = on.cut_off();
+                    let cut = cut.map(|on| format!("{on}명의 접속이 끊깁니다."));
+                    reveal("question-cut-row", cut, |cut, _, _| {
                         line("question-cut", cut)
                     })
                     .gap(size::DIALOG_GAP)
@@ -536,8 +540,13 @@ impl Shell {
             let (model, shell) = (self.model.clone(), cx.entity().downgrade());
             let given = move |_: &mut Window, cx: &mut gpui_kit::App| {
                 let now = cx.background_executor().now();
-                // Nobody is cut off who was not told of.
+                // Nobody is cut off who was not told of, and nobody comes from here on.
+                let ends = friends.is_some();
+                if ends {
+                    model.read(cx).backend().let_games_in(false);
+                }
                 if friends.as_ref().is_some_and(|on| on.have_just_come(now)) {
+                    model.read(cx).backend().let_games_in(true);
                     let _ = shell.update(cx, |shell, _| {
                         shell.asked = None;
                         shell.asks_anew = true;
@@ -546,6 +555,9 @@ impl Shell {
                     return true;
                 }
                 answer(true, cx);
+                if ends && !model.read(cx).quitting() {
+                    model.read(cx).backend().let_games_in(true);
+                }
                 true
             };
             // What was pressed for the one before is no answer to this one.

@@ -574,6 +574,12 @@ impl Supervisor {
         self.slot(id).meter.players()
     }
 
+    /// The same as far as the server itself has told, by its log or an answer: `None`
+    /// of one that has not, and of one that was not started by this run of the app.
+    pub fn players_told(&self, id: &str) -> Option<Players> {
+        self.slot(id).meter.players_told()
+    }
+
     /// Those a running server has said in its log to be there.
     pub(crate) fn heard_there(&self, id: &str) -> Vec<String> {
         self.slot(id).meter.heard_there()

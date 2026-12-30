@@ -1,7 +1,7 @@
 //! The end of the app while friends are on: they are cut off by it, so it is
 //! asked about once.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, AppContext as _, Entity, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
@@ -22,6 +22,8 @@ use mcsm_manager::{
 };
 
 const OAK: &str = "oak";
+/// By when an open question has looked again who plays.
+const LOOKS: Duration = Duration::from_millis(300);
 const TITLE: &str = "구동기를 끝낼까요?";
 
 #[derive(Default)]
@@ -159,6 +161,13 @@ impl Run {
         cx.run_until_parked();
     }
 
+    /// So many play now, as an open question has seen by then.
+    fn plays(&self, cx: &mut TestAppContext, friends: usize) {
+        self.backend.set_playing(friends);
+        cx.executor().advance_clock(LOOKS);
+        cx.run_until_parked();
+    }
+
     fn stops(&self) -> usize {
         let calls = self.backend.calls();
         let stop = Call::Stop(OAK.into());
@@ -190,7 +199,7 @@ fn closing_the_window_asks_first_and_no_leaves_the_app(cx: &mut TestAppContext) 
 
     assert_eq!(run.question(cx), Some(Question::Friends(3)));
     assert!(run.has(cx, TITLE));
-    assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "3명의 접속이 끊깁니다."));
     assert_eq!(run.quits(), 0);
     run.click(cx, "취소");
     assert_eq!(run.question(cx), None);
@@ -213,7 +222,7 @@ fn ending_from_the_tray_asks_before_the_servers_are_stopped(cx: &mut TestAppCont
     run.quit_from_tray(cx);
 
     assert_eq!(run.question(cx), Some(Question::Friends(1)));
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
     assert_eq!(run.stops(), 0, "not before the answer");
     run.click(cx, "끝내기");
     assert_eq!(run.stops(), 1);
@@ -268,7 +277,7 @@ fn the_question_of_the_downloads_is_the_only_one(cx: &mut TestAppContext) {
 
     run.quit_from_tray(cx);
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
-    assert!(run.has(cx, "친구 2명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "2명의 접속이 끊깁니다."));
     run.click(cx, "취소하고 끝내기");
 
     assert_eq!(run.question(cx), None, "not one after another");
@@ -282,7 +291,7 @@ fn the_question_of_the_downloads_says_nothing_of_friends_where_none_is_on(cx: &m
     run.quit_from_tray(cx);
 
     assert!(run.has(cx, "새로 만들던 서버는 지웁니다."));
-    assert!(!run.has(cx, "친구 0명의 접속이 끊깁니다."));
+    assert!(!run.has(cx, "0명의 접속이 끊깁니다."));
 }
 
 #[gpui_kit::test]
@@ -291,12 +300,10 @@ fn who_comes_while_the_end_is_asked_about_is_told_of(cx: &mut TestAppContext) {
     run.set_jobs(cx, JobState::Active);
     run.quit_from_tray(cx);
 
-    run.backend.set_playing(1);
-    cx.run_until_parked();
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
-    run.backend.set_playing(2);
-    cx.run_until_parked();
-    assert!(run.has(cx, "친구 2명의 접속이 끊깁니다."));
+    run.plays(cx, 1);
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
+    run.plays(cx, 2);
+    assert!(run.has(cx, "2명의 접속이 끊깁니다."));
 
     // Long enough there to be read: it is not asked again.
     cx.executor()
@@ -315,7 +322,7 @@ fn the_end_is_asked_about_once_more_if_a_friend_has_just_come(cx: &mut TestAppCo
     run.click(cx, "취소하고 끝내기");
 
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
     // What was pressed for the one before is no answer to this one.
     run.click_second(cx, "취소하고 끝내기");
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
@@ -399,7 +406,7 @@ fn the_question_of_the_downloads_says_nothing_of_a_launcher_that_is_only_open(
     run.quit_from_tray(cx);
 
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
-    assert!(!run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(!run.has(cx, "1명의 접속이 끊깁니다."));
     // One that is opened now is not news, too.
     run.backend.set_friends(2);
     run.click(cx, "취소하고 끝내기");
@@ -412,16 +419,71 @@ fn the_line_goes_with_the_last_who_plays(cx: &mut TestAppContext) {
     run.set_jobs(cx, JobState::Active);
     run.backend.set_playing(1);
     run.quit_from_tray(cx);
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
 
     // Their launcher stays open.
-    run.backend.set_playing(0);
-    cx.run_until_parked();
-    assert!(!run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    run.plays(cx, 0);
+    assert!(!run.has(cx, "1명의 접속이 끊깁니다."));
 
     // And who comes while it stands is told of before the end.
     run.backend.set_playing(1);
     run.click(cx, "취소하고 끝내기");
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
+}
+
+/// From the decision on nobody gets into a game that the end would cut off, also while
+/// it is waited for what is written. As long as it is not decided they do.
+#[gpui_kit::test]
+fn nobody_gets_into_a_game_once_the_end_is_decided(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.backend.set_playing(1);
+    run.close(cx);
+    assert_eq!(run.question(cx), Some(Question::Friends(1)));
+    assert!(run.backend.lets_games_in(), "it is only asked");
+    run.click(cx, "취소");
+    assert!(run.backend.lets_games_in());
+
+    run.backend.set_playing(0);
+    run.backend.hold_saves();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.toggle_fold(cx)));
+    run.quit_from_tray(cx);
+    assert_eq!(run.quits(), 0, "it is still written");
+    assert!(!run.backend.lets_games_in());
+}
+
+/// Someone gets in while the question stands, and it is asked once more: until that is
+/// answered they get in.
+#[gpui_kit::test]
+fn a_question_that_comes_again_lets_games_in(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.quit_from_tray(cx);
+    run.backend.set_playing(1);
+
+    run.click(cx, "취소하고 끝내기");
+
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    assert!(run.backend.lets_games_in());
+}
+
+#[gpui_kit::test]
+fn a_shutdown_of_windows_that_is_called_off_lets_games_in_again(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.start(cx);
+    // What is written holds the end up.
+    run.backend.hold_saves();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.toggle_fold(cx)));
+    cx.update(|cx| run.model.update(cx, |model, cx| model.session_ending(cx)));
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 0);
+    assert!(!run.backend.lets_games_in());
+
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.session_cancelled(cx))
+    });
+    cx.run_until_parked();
+    assert!(run.backend.lets_games_in());
 }

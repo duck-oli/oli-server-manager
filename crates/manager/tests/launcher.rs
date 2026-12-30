@@ -665,6 +665,7 @@ fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
     assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
     assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
     run.backend.set_friends(5);
+    cx.executor().advance_clock(Duration::from_millis(300));
     cx.run_until_parked();
     assert!(run.has(cx, "친구 5명의 접속이 끊깁니다."));
     // Nothing is made before the answer.
@@ -1100,8 +1101,8 @@ fn the_end_asks_with_the_friends_there_are_when_it_asks(cx: &mut TestAppContext)
     run.let_writes_through(cx);
 
     assert!(run.has(cx, "구동기를 끝낼까요?"));
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
-    assert!(!run.has(cx, "친구 3명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
+    assert!(!run.has(cx, "3명의 접속이 끊깁니다."));
 }
 
 #[gpui_kit::test]

@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
     config::Properties,
+    content::Archive,
     friends::{Asked, Friends, Keys, Noted, Waited},
     model::{Server, ServerKind},
     people::{Account, Gate, Standing},
@@ -24,14 +25,14 @@ use mcsm_core::{
     store::{Listed, read_up_to},
 };
 use mcsm_link::{
-    Door, Host, Invite, Key, Kind, MAX_PORTS, MAX_SERVERS, Net, Pack, Player, Port, Reachable,
-    Secret, ServerCard, State, Told, VERSION, shown_text,
+    Door, Games, Host, Invite, Key, Kind, MAX_PORTS, MAX_SERVERS, Net, Pack, Player, Port,
+    Reachable, Secret, ServerCard, State, Told, VERSION, shown_text,
 };
 use tokio::{
     runtime::Handle,
-    sync::{Notify, watch},
+    sync::{Notify, mpsc, watch},
     task::JoinSet,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -52,13 +53,13 @@ const BETWEEN: Duration = Duration::from_millis(200);
 const LISTS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The same while nobody is on.
 const IDLE_LISTS: Duration = Duration::from_secs(60);
-/// For how long after it was begun friends wait for the file of an old modpack whose
-/// list may lack something that their game needs. A launcher shows by itself that it
-/// looks for files, and asks ten times: together that is a little longer than this,
-/// so that it is given a list before it gives up.
+/// How long the file of an old modpack may take to come. Friends wait for one whose
+/// server may need it. A launcher shows by itself that it looks for files, and asks
+/// ten times: together that is a little longer than this, so that it is given a list
+/// before it gives up.
 const PACK_COMES: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 * 60 });
-/// How long one request for a list waits for that. A launcher gives an answer half a
-/// minute.
+/// How long one request for a list takes at most, all that is done for it together. A
+/// launcher gives an answer half a minute.
 const HOLD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 25 });
 /// Above so many, those whom nothing is told any more are forgotten.
 const GUESTS: usize = 128;
@@ -138,6 +139,8 @@ struct Core {
     closing: Arc<Mutex<Option<Hook>>>,
     /// What waits to be written down of friends.
     notes: Arc<Notes>,
+    /// Changes when friends may see other servers than before.
+    shows: Arc<watch::Sender<u64>>,
     /// What a test has done once the next list that a friend asked for is made.
     #[cfg(test)]
     listed: Arc<Mutex<Option<Hook>>>,
@@ -234,8 +237,8 @@ pub(crate) struct Link {
     core: Core,
     /// How many are on.
     count: Arc<watch::Sender<usize>>,
-    /// How many of them are in a game.
-    playing: Arc<watch::Sender<usize>>,
+    /// Who has the game of a server open through this, and whether more may.
+    games: Arc<Games>,
     open: tokio::sync::Mutex<Option<Open>>,
     /// Whether the start of the app is through with it.
     started: watch::Sender<bool>,
@@ -278,13 +281,14 @@ impl Link {
                 #[cfg(test)]
                 closing: Default::default(),
                 notes: Default::default(),
+                shows: Default::default(),
                 #[cfg(test)]
                 listed: Default::default(),
                 #[cfg(test)]
                 writes: Default::default(),
             },
             count: Arc::new(watch::Sender::new(0)),
-            playing: Arc::new(watch::Sender::new(0)),
+            games: Arc::default(),
             open: Default::default(),
             started: watch::Sender::new(false),
             trouble: Mutex::default(),
@@ -369,9 +373,15 @@ impl Link {
         self.count.subscribe()
     }
 
-    /// How many of them are in a game.
-    pub(crate) fn playing(&self) -> watch::Receiver<usize> {
-        self.playing.subscribe()
+    /// Who has the game of a server open through this, and whether more may.
+    pub(crate) fn games(&self) -> &Games {
+        &self.games
+    }
+
+    /// Has it seen at once which servers friends may see now: who waits for a list of
+    /// one that they may not is refused.
+    pub(crate) fn shows_others(&self) {
+        self.core.shows.send_modify(|times| *times += 1);
     }
 
     /// Those who came to the server and still are not on its whitelist. Reads the
@@ -401,6 +411,7 @@ impl Link {
     /// Drops what waits to be written of a server that is removed. In one order
     /// with the writer: a batch that it cannot write is back by then.
     pub(crate) fn forget_server(&self, id: &str) {
+        self.shows_others();
         let _one = locked(&self.core.notes.writing);
         locked(&self.core.notes.waiting).forget(id);
     }
@@ -441,7 +452,6 @@ impl Link {
         };
         let _ = timeout(LEAVE, leave).await;
         self.count.send_replace(0);
-        self.playing.send_replace(0);
     }
 
     /// The port the door listens on, 0 while it is shut.
@@ -503,6 +513,7 @@ impl Link {
         }
         let core = self.core.clone();
         let addresses = core.blocking(|core| core.friends().addresses()).await?;
+        let (ask, asked) = mpsc::unbounded_channel();
         let door = Arc::new(ServerDoor {
             core: core.clone(),
             secret: Mutex::new(keys.secret),
@@ -510,6 +521,7 @@ impl Link {
             seen: Mutex::default(),
             changed: Notify::new(),
             stale: Notify::new(),
+            fetches: ask,
         });
         // So that what a friend is told first is right.
         let looking = door.clone();
@@ -519,23 +531,15 @@ impl Link {
         })
         .await?;
         // Without the text of what went wrong, which can hold an address.
-        let host = Host::open(Key::new(keys.key), door.clone(), net()).await;
+        let (key, games) = (Key::new(keys.key), self.games.clone());
+        let host = Host::open_with(key, door.clone(), net(), games).await;
         let host = host.map_err(|_| Error::Offline)?;
         let mut tasks = JoinSet::new();
         tasks.spawn_on(tell(door.clone(), self.count()), &core.runtime);
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         let (on, count) = (host.friends(), self.count.clone());
         tasks.spawn_on(counted(on, count, door.clone()), &core.runtime);
-        let (mut on, playing) = (host.playing(), self.playing.clone());
-        let plays = async move {
-            loop {
-                playing.send_replace(*on.borrow_and_update());
-                if on.changed().await.is_err() {
-                    return;
-                }
-            }
-        };
-        tasks.spawn_on(plays, &core.runtime);
+        tasks.spawn_on(fetches(door.clone(), asked), &core.runtime);
         tasks.spawn_on(writer(core.clone()), &core.runtime);
         *open = Some(Open {
             host,
@@ -609,19 +613,12 @@ async fn tell(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
 }
 
 /// Keeps the numbers of the lists of what friends need. A list that cannot be
-/// made now, as while a backup is put back, is made later. The file of an old modpack
-/// is had with it, so that it is there before a friend asks.
+/// made now, as while a backup is put back, is made later.
 async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
     let mut content = door.core.ctx.contents.changed();
     loop {
-        let ids: Vec<String> = {
-            let seen = locked(&door.seen);
-            let ids = seen.servers.iter().map(|served| served.card.id.clone());
-            ids.collect()
-        };
-        for id in ids {
-            let fetches = !(door.core.busy)();
-            door.list(&id, fetches).await;
+        for id in door.listed() {
+            door.list(&id).await;
         }
         let wait = if *count.borrow() > 0 {
             LISTS
@@ -636,6 +633,52 @@ async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
                     sleep(LISTS).await;
                 }
             }
+        }
+        sleep(BETWEEN).await;
+    }
+}
+
+/// Has the files of old modpacks: those that friends wait for at once, and the others
+/// ahead of them while nobody waits for one. What a friend asked for is held here
+/// between their requests. All of it ends with this, but for what somebody else holds.
+async fn fetches(door: Arc<ServerDoor>, mut asked: mpsc::UnboundedReceiver<Archive>) {
+    let contents = door.core.ctx.contents.clone();
+    let mut comes = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(archive) = asked.recv() => {
+                comes.spawn(contents.fetch_archive(&archive, PACK_COMES));
+            }
+            Some(_) = comes.join_next() => {}
+            () = fetches_ahead(&door), if comes.is_empty() => {}
+        }
+    }
+}
+
+/// Has the files that no friend has asked for, one after another. None is begun while
+/// a server starts or is backed up.
+async fn fetches_ahead(door: &ServerDoor) {
+    let contents = &door.core.ctx.contents;
+    let (mut content, mut shows) = (contents.changed(), door.core.shows.subscribe());
+    loop {
+        content.borrow_and_update();
+        shows.borrow_and_update();
+        let mut lacks = false;
+        for id in door.listed() {
+            let Ok(Some(archive)) = contents.archive_of(&id).await else {
+                continue;
+            };
+            lacks = true;
+            if !(door.core.busy)() {
+                contents.fetch_archive(&archive, PACK_COMES).await;
+            }
+        }
+        let wait = if lacks { LISTS } else { IDLE_LISTS };
+        tokio::select! {
+            () = sleep(wait) => {}
+            _ = content.changed() => {}
+            _ = shows.changed() => {}
         }
         sleep(BETWEEN).await;
     }
@@ -754,9 +797,18 @@ struct ServerDoor {
     changed: Notify,
     /// The same of the lists of what they need.
     stale: Notify,
+    /// The files of modpacks that friends wait for, see [`fetches`].
+    fetches: mpsc::UnboundedSender<Archive>,
 }
 
 impl ServerDoor {
+    /// The servers that friends were told of last.
+    fn listed(&self) -> Vec<String> {
+        let seen = locked(&self.seen);
+        let ids = seen.servers.iter().map(|served| served.card.id.clone());
+        ids.collect()
+    }
+
     /// Reads how the servers are now and tells each friend. Reads the disk.
     fn look(&self) {
         let friends = self.core.friends();
@@ -948,14 +1000,10 @@ impl ServerDoor {
     }
 
     /// Makes the list of what a friend needs of a server, and notes its number. With
-    /// it, for how long something has been on its way that it may lack.
-    async fn list(&self, id: &str, fetches: bool) -> Option<(Pack, Option<Duration>)> {
-        let contents = &self.core.ctx.contents;
-        let made = match fetches {
-            true => contents.for_a_friend(id).await,
-            false => contents.for_friends(id).await.map(|pack| (pack, None)),
-        };
-        let (pack, comes) = made
+    /// it, whether something is still to come that it may lack.
+    async fn list(&self, id: &str) -> Option<(Pack, bool)> {
+        let made = self.core.ctx.contents.for_a_friend(id).await;
+        let (pack, awaits) = made
             .inspect_err(|error| {
                 tracing::debug!(kind = error.kind(), "a list cannot be made now");
             })
@@ -970,7 +1018,7 @@ impl ServerDoor {
                 guest.told.send_modify(|_| {});
             }
         }
-        Some((pack, comes.filter(|since| *since < PACK_COMES)))
+        Some((pack, awaits))
     }
 }
 
@@ -1016,18 +1064,30 @@ impl Door for ServerDoor {
         self.changed.notify_one();
     }
 
+    fn list_within(&self) -> Duration {
+        HOLD
+    }
+
     async fn ready(&self, id: &str) {
-        let until = Instant::now() + HOLD;
-        let mut content = self.core.ctx.contents.changed();
-        while self.shown(id).await {
-            // What changes from here on is of a later list.
+        let contents = &self.core.ctx.contents;
+        let (mut content, mut shows) = (contents.changed(), self.core.shows.subscribe());
+        loop {
             content.borrow_and_update();
-            let Some((_, Some(since))) = self.list(id, true).await else {
+            shows.borrow_and_update();
+            if !self.shown(id).await {
+                return;
+            }
+            let archive = contents.archive_of(id).await.ok().flatten();
+            let Some(archive) = archive.filter(|archive| archive.awaited) else {
                 return;
             };
-            let until = until.min(Instant::now() + PACK_COMES.saturating_sub(since));
-            if !matches!(timeout_at(until, content.changed()).await, Ok(Ok(()))) {
-                return;
+            let comes = contents.fetch_archive(&archive, PACK_COMES);
+            // Held on there when this one is refused.
+            self.fetches.send(archive).ok();
+            tokio::select! {
+                () = comes => {}
+                _ = content.changed() => {}
+                _ = shows.changed() => {}
             }
         }
     }
@@ -1036,15 +1096,15 @@ impl Door for ServerDoor {
         if !self.shown(id).await {
             return None;
         }
-        let made = self.list(id, true).await;
+        let made = self.list(id).await;
         #[cfg(test)]
         if let Some(hook) = locked(&self.core.listed).take() {
             hook();
         }
         let pack = match made {
             // The launcher asks again by itself.
-            Some((_, Some(_))) => return None,
-            Some((pack, None)) => Some(pack),
+            Some((_, true)) => return None,
+            Some((pack, false)) => Some(pack),
             None => {
                 locked(&self.seen).refused.insert(id.to_string());
                 None

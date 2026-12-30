@@ -69,6 +69,7 @@ use mcsm_core::{
     },
     paths::{Paths, may_look_at},
     people::{self, Account, Found, Names, People, lists, live},
+    ping::Players,
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
     provider::{Build, GameVersion},
@@ -902,9 +903,14 @@ pub trait Backend: 'static {
     fn renew_link(&self) -> Fut<Result<String>>;
     /// How many launchers are on now, also those that are only open.
     fn friends(&self) -> watch::Receiver<usize>;
-    /// How many friends are in a game that goes through this app: whom its end cuts
-    /// off.
-    fn playing(&self) -> watch::Receiver<usize>;
+    /// How many the end of the app cuts off, by what is so at this moment: all on the
+    /// servers that it stops, and on one that goes on, as an earlier run left it, those
+    /// whose game goes through this app. Each once.
+    fn cut_off_by_end(&self) -> usize;
+    /// Whether a friend may begin a game through this app from now on. For the end of
+    /// the app: from when it is looked whom it cuts off. [`Self::take_starts`] does it
+    /// too.
+    fn let_games_in(&self, may: bool);
     /// Those who came to the server and are not on its whitelist, the latest first.
     ///
     /// Name and number are what their launcher says, and anybody with the link
@@ -1518,6 +1524,8 @@ impl CoreBackend {
             #[cfg(test)]
             processes: Mutex::default(),
             #[cfg(test)]
+            players: Mutex::default(),
+            #[cfg(test)]
             slow: Mutex::default(),
             #[cfg(test)]
             stops_begun: AtomicU64::new(0),
@@ -1652,8 +1660,22 @@ impl CoreBackend {
     }
 
     #[cfg(test)]
+    pub(crate) fn stand_in_players(&self, id: &str, players: Option<Players>) {
+        let mut all = locked(&self.joined.players);
+        match players {
+            Some(players) => all.insert(id.to_string(), players),
+            None => all.remove(id),
+        };
+    }
+
+    #[cfg(test)]
     pub(crate) fn slow_to_be_read(&self, id: &str, slow: Arc<Mutex<()>>) {
         locked(&self.joined.slow).insert(id.to_string(), slow);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contents_here(&self) -> Arc<Contents> {
+        self.ctx.contents.clone()
     }
 
     #[cfg(test)]
@@ -2181,6 +2203,7 @@ impl Backend for CoreBackend {
 
     fn take_starts(&self, takes: bool) {
         *locked(&self.joined.closing) = !takes;
+        self.let_games_in(takes);
         if !takes {
             for starts in self.joined.stops().values() {
                 starts.send_modify(|_| ());
@@ -3392,8 +3415,30 @@ impl Backend for CoreBackend {
         self.link.count()
     }
 
-    fn playing(&self) -> watch::Receiver<usize> {
-        self.link.playing()
+    fn cut_off_by_end(&self) -> usize {
+        let (mut names, mut friends) = (HashSet::new(), HashSet::new());
+        let mut unnamed = 0;
+        for id in self.ctx.store.ids() {
+            let state = self.joined.state_of(&id).borrow().state.clone();
+            let told = match state {
+                RunState::Left { .. } => None,
+                state if state.is_ours() => self.joined.players_told(&id),
+                _ => continue,
+            };
+            match told {
+                Some(players) => {
+                    unnamed += (players.online as usize).saturating_sub(players.names.len());
+                    names.extend(players.names.iter().map(|name| name.to_lowercase()));
+                }
+                // Nobody else tells who is there.
+                None => friends.extend(self.link.games().of(&id)),
+            }
+        }
+        names.len() + unnamed + friends.len()
+    }
+
+    fn let_games_in(&self, may: bool) {
+        self.link.games().let_in(may);
     }
 
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {
@@ -3429,9 +3474,11 @@ impl Backend for CoreBackend {
     }
 
     fn show_to_friends(&self, id: &str, shown: bool) -> Fut<Result<()>> {
-        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        let (ctx, link, id) = (self.ctx.clone(), self.link.clone(), id.to_string());
         result(&self.runtime, move || {
-            Friends::open(&ctx.paths).show(&id, shown)
+            let saved = Friends::open(&ctx.paths).show(&id, shown);
+            link.shows_others();
+            saved
         })
     }
 
@@ -3788,6 +3835,9 @@ struct Joined {
     /// The number of a process that a test says runs a server.
     #[cfg(test)]
     processes: Mutex<HashMap<String, u32>>,
+    /// Who a test says is on a server.
+    #[cfg(test)]
+    players: Mutex<HashMap<String, Players>>,
     /// Servers that are slow to be read, as long as a test holds what is here.
     #[cfg(test)]
     slow: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -3870,6 +3920,15 @@ impl Joined {
         if let Some(stops) = self.stops().get(id) {
             stops.send_modify(|count| *count += u64::from(stays_off));
         }
+    }
+
+    /// [`Supervisor::players_told`], or those that a test stands in.
+    fn players_told(&self, id: &str) -> Option<Players> {
+        #[cfg(test)]
+        if let Some(players) = locked(&self.players).get(id) {
+            return Some(players.clone());
+        }
+        self.supervisor.players_told(id)
     }
 
     /// The state of a server, as whoever runs it tells it.

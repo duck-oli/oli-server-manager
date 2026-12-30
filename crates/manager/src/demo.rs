@@ -2703,6 +2703,7 @@ impl Backend for DemoBackend {
 
     fn take_starts(&self, takes: bool) {
         self.refuses_starts.store(!takes, Ordering::SeqCst);
+        self.let_games_in(takes);
     }
 
     fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
@@ -4070,8 +4071,12 @@ impl Backend for DemoBackend {
         self.friends.count.subscribe()
     }
 
-    fn playing(&self) -> watch::Receiver<usize> {
-        self.friends.playing.subscribe()
+    fn cut_off_by_end(&self) -> usize {
+        self.friends.cut_off()
+    }
+
+    fn let_games_in(&self, may: bool) {
+        self.friends.let_games_in(may);
     }
 
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {

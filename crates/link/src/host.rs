@@ -28,6 +28,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     carry::{AMISS, Room, datagram_comes, game_of, pipe},
+    games::Games,
     invite::Secret,
     net::{
         CLOSED, FILE_ON_WAY, FILE_READ, FILES, Key, MAX_STREAMS, Net, NetError, NetResult, Side,
@@ -86,11 +87,18 @@ pub trait Door: Send + Sync {
     /// `number` is larger for each that is said on a connection, and they can
     /// come out of order.
     fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>);
-    /// Waits for what the list of the server still lacks, for less than a friend waits
-    /// for an answer. It is asked before each list, and nothing of the friend's waits
-    /// with it. Dropped if they do not wait any more.
+    /// How long a friend waits for a list, with all that is done for it, before they
+    /// are refused. A launcher asks again then; it gives up on one that it hears
+    /// nothing of for half a minute.
+    fn list_within(&self) -> Duration {
+        Duration::from_secs(25)
+    }
+    /// Waits for what the list of the server still lacks. It is asked before each
+    /// list, and nothing of the friend's waits with it. Dropped if they do not wait
+    /// any more.
     async fn ready(&self, _id: &str) {}
-    /// `None` if there is no such server, or its list cannot be made.
+    /// `None` if there is no such server, or its list cannot be made. Dropped if that
+    /// takes too long.
     async fn pack(&self, id: &str) -> Option<Pack>;
     /// Only a file that is on a list and `Source::Host`, and the id of the
     /// server it is given for. It may read the disk.
@@ -165,8 +173,18 @@ pub struct Host {
 
 impl Host {
     pub async fn open(key: Key, door: Arc<dyn Door>, net: Net) -> NetResult<Host> {
+        Host::open_with(key, door, net, Arc::default()).await
+    }
+
+    /// With who counts the games, which can be asked and shut before this is open.
+    pub async fn open_with(
+        key: Key,
+        door: Arc<dyn Door>,
+        net: Net,
+        open: Arc<Games>,
+    ) -> NetResult<Host> {
         let endpoint = net.endpoint(&key, Side::Host).await?;
-        let house = Arc::new(House::new(door));
+        let house = Arc::new(House::new(door, open));
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(receive(house.clone(), endpoint.clone(), stop.clone()));
@@ -181,11 +199,6 @@ impl Host {
     /// How many are in.
     pub fn friends(&self) -> watch::Receiver<usize> {
         self.house.count.subscribe()
-    }
-
-    /// How many of them have a connection to the game of a server open.
-    pub fn playing(&self) -> watch::Receiver<usize> {
-        self.house.playing.subscribe()
     }
 
     /// Throws everybody out. They are back at once unless the secret is another by
@@ -260,9 +273,8 @@ struct House {
     /// Everything that reads the disk, also for friends who are gone meanwhile.
     disk: TaskTracker,
     count: watch::Sender<usize>,
-    /// Of each friend who plays, how many games are carried.
-    players: Mutex<HashMap<[u8; 32], usize>>,
-    playing: watch::Sender<usize>,
+    /// Who has one open.
+    open: Arc<Games>,
     rooms: Mutex<Rooms>,
     /// How many were let in.
     let_in: AtomicU64,
@@ -354,7 +366,7 @@ impl Rooms {
 }
 
 impl House {
-    fn new(door: Arc<dyn Door>) -> House {
+    fn new(door: Arc<dyn Door>, open: Arc<Games>) -> House {
         let addresses = restored(door.addresses());
         House {
             door,
@@ -364,8 +376,7 @@ impl House {
             looks: Arc::new(Semaphore::new(LOOKS)),
             disk: TaskTracker::new(),
             count: watch::Sender::new(0),
-            players: Mutex::default(),
-            playing: watch::Sender::new(0),
+            open,
             rooms: Mutex::new(Rooms {
                 strangers: VecDeque::new(),
                 friends: HashMap::new(),
@@ -798,13 +809,19 @@ impl Guest {
     }
 
     async fn pack(&self, mut stream: Stream, id: &str) -> NetResult<()> {
+        let door = &self.house.door;
+        let made = async {
+            door.ready(id).await;
+            let one = self.long.acquire().await;
+            Some((one, door.pack(id).await?))
+        };
         let stopped = stream.send.stopped();
-        tokio::select! {
-            () = self.house.door.ready(id) => {}
-            _ = stopped => return Err(NetError::NotThere),
-        }
-        let _one = self.long.acquire().await;
-        let pack = self.house.door.pack(id).await.ok_or(NetError::NotThere)?;
+        // All of it, from when it was asked.
+        let made = tokio::select! {
+            made = timeout(door.list_within(), made) => made.ok().flatten(),
+            _ = stopped => None,
+        };
+        let (_one, pack) = made.ok_or(NetError::NotThere)?;
         send(&mut stream, &pack.frame()?).await?;
         stream.end();
         Ok(())
@@ -886,7 +903,15 @@ impl Guest {
         self.reaches(&way, server.local_addr()?).await?;
         let _game = Game::begin(&self.house, self.told());
         // Another port of a server can be that of a map in the browser.
-        let _plays = is_game(&self.told(), id, port).then(|| Plays::begin(&self.house, self.id));
+        let _open = match is_game(&self.told(), id, port) {
+            true => Some(
+                self.house
+                    .open
+                    .begin(id, self.id)
+                    .ok_or(NetError::NotThere)?,
+            ),
+            false => None,
+        };
         // Asked at once again, as it took a while to get there.
         tokio::select! {
             biased;
@@ -1075,34 +1100,6 @@ fn is_game(servers: &watch::Receiver<Told>, id: &str, port: u16) -> bool {
     let card = servers.servers.iter().find(|card| card.id == id);
     card.and_then(|card| game_of(&card.ports))
         .is_some_and(|game| game.number == port)
-}
-
-/// A friend is one who plays as long as one of these lives.
-struct Plays<'a> {
-    house: &'a House,
-    friend: [u8; 32],
-}
-
-impl Plays<'_> {
-    fn begin(house: &House, friend: [u8; 32]) -> Plays<'_> {
-        let mut players = house.players.lock().unwrap();
-        *players.entry(friend).or_default() += 1;
-        house.playing.send_replace(players.len());
-        Plays { house, friend }
-    }
-}
-
-impl Drop for Plays<'_> {
-    fn drop(&mut self) {
-        let mut players = self.house.players.lock().unwrap();
-        if let Some(games) = players.get_mut(&self.friend) {
-            *games -= 1;
-            if *games == 0 {
-                players.remove(&self.friend);
-            }
-        }
-        self.house.playing.send_replace(players.len());
-    }
 }
 
 /// Counted as long as it lives.

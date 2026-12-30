@@ -23,6 +23,8 @@ mod carry;
 #[cfg(feature = "net")]
 mod friend;
 #[cfg(feature = "net")]
+mod games;
+#[cfg(feature = "net")]
 mod host;
 #[cfg(feature = "net")]
 mod net;
@@ -48,6 +50,7 @@ pub use words::{
 pub use {
     carry::{Carried, Taken},
     friend::{Coming, Friend, Linked, Way},
+    games::Games,
     host::{Door, Host, MAX_FRIENDS, Reachable, Released, address_of},
     net::{Key, Net, NetError, NetResult, may_log},
 };

@@ -12,7 +12,6 @@ use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use mcsm_link::{
     Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_OPTIONS, MAX_SIZE, MODRINTH_FILES, Modpack, Pack,
@@ -279,31 +278,25 @@ impl Contents {
     /// [`Self::for_friends`], with what was chosen for friends and is not on the
     /// list.
     pub async fn for_friends_told(&self, id: &str) -> Result<(Pack, Vec<Unsent>)> {
-        Ok(self.listed(id, false).await?.0)
+        Ok(self.listed(id).await?.0)
     }
 
-    /// [`Self::for_friends`] for a friend who is to have it: the file of an old
-    /// modpack is downloaded if only that says what the pack is for. While it is on
-    /// its way for the first time and may be for the server, the list comes with how
-    /// long it has been: the pack is missing on it, and a game may need it.
-    /// [`Self::changed`] tells when that is over.
-    pub async fn for_a_friend(&self, id: &str) -> Result<(Pack, Option<Duration>)> {
-        let ((pack, _), comes) = self.listed(id, true).await?;
-        Ok((pack, comes))
+    /// [`Self::for_friends`], and whether friends are not to have it yet: the
+    /// server's pack is missing on it, whose own file is still to be read, and a
+    /// game may need it. See [`Self::archive_of`].
+    pub async fn for_a_friend(&self, id: &str) -> Result<(Pack, bool)> {
+        let ((pack, _), awaits) = self.listed(id).await?;
+        Ok((pack, awaits))
     }
 
-    async fn listed(
-        &self,
-        id: &str,
-        fetches: bool,
-    ) -> Result<((Pack, Vec<Unsent>), Option<Duration>)> {
+    async fn listed(&self, id: &str) -> Result<((Pack, Vec<Unsent>), bool)> {
         let listing = self.listing(id);
         let _turn = listing.turn.lock().await;
-        let mods = self.mods_now(id, fetches).await?;
-        let comes = mods.pack_comes;
+        let mods = self.mods_now(id).await?;
+        let awaits = mods.awaits_pack;
         let (id, kept) = (id.to_string(), listing.clone());
         let made = self.blocking(move |contents| contents.put_together(&id, &kept, mods));
-        Ok((made.await?, comes))
+        Ok((made.await?, awaits))
     }
 
     /// The file with this hash, if it is one of a list that was made for a

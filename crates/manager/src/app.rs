@@ -1781,11 +1781,16 @@ impl AppModel {
         }
     }
 
-    /// Asks before the app ends while friends are in a game that goes through it, whom
-    /// that cuts off. `false` if nobody is: a launcher that is only open goes on by
-    /// itself later.
+    /// Asks before the app ends while anyone plays whom that cuts off. `false` if
+    /// nobody does, and then the end is to come at once: no friend gets into a game
+    /// through the app any more. A launcher that is only open goes on by itself later.
     fn asks_for_friends(&mut self, cx: &mut Context<Self>) -> bool {
-        let friends = *self.backend.playing().borrow();
+        // First, so that nobody comes between the look and the end.
+        self.backend.let_games_in(false);
+        let friends = self.backend.cut_off_by_end();
+        if friends > 0 {
+            self.backend.let_games_in(true);
+        }
         let asked = |(_, question): &(u64, Question)| matches!(question, Question::Friends(_));
         if friends > 0 && !self.questions.iter().any(asked) {
             self.ask(Question::Friends(friends), cx);
