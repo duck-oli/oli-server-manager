@@ -1639,6 +1639,7 @@ impl CoreBackend {
             // The schedules tell when it may be another: an app in which nothing
             // happens is not woken each second for it.
             while told.changed().await.is_ok() {
+                looking.changes.fetch_add(1, Ordering::SeqCst);
                 look_ahead(&looked, &looking).await;
             }
         });
@@ -1785,7 +1786,6 @@ impl CoreBackend {
         Box::pin(async move { opened.await.unwrap_or(Err(OpenError::Failed)) })
     }
 
-    /// Reads anew when the schedules are due, after something of them changed.
     /// Whether the clock or the time zone is another since it was looked at what is due.
     /// Then it is looked again, beside what is done here.
     fn look_again_by_another_clock(&self) -> bool {
@@ -1806,6 +1806,7 @@ impl CoreBackend {
     fn looks_ahead(&self) -> impl FnOnce() + Send + 'static {
         let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
         move || {
+            outlook.changes.fetch_add(1, Ordering::SeqCst);
             let since = outlook.looks.load(Ordering::SeqCst);
             look_ahead_now(&schedules, &outlook, Some(since));
         }
@@ -3725,8 +3726,12 @@ struct Outlook {
     known: Mutex<Option<Ahead>>,
     /// Held during a look, so that an earlier one does not take the place of a later.
     looking: Mutex<()>,
-    /// How many looks have begun.
+    /// How many looks are over.
     looks: AtomicU64,
+    /// How often something was changed of what they look at, and how much of that the last
+    /// look knew as it began.
+    changes: AtomicU64,
+    known_changes: AtomicU64,
     /// One is to come for the sake of the clock.
     waits: AtomicBool,
 }
@@ -3739,9 +3744,9 @@ impl Outlook {
     }
 }
 
-/// Looks anew, but for what another look has found meanwhile. That has to be by the clock
-/// of now, and `since` is how many had begun when this was asked for: one that began before
-/// may not know what was changed just then.
+/// Looks anew, but for what another look has found meanwhile: `since` is how many were over
+/// when this was asked for. That one has to be by the clock of now, and to have begun after
+/// the last change.
 fn look_ahead_now(schedules: &Schedules, outlook: &Outlook, since: Option<u64>) {
     let _one = locked(&outlook.looking);
     outlook.waits.store(false, Ordering::SeqCst);
@@ -3749,12 +3754,15 @@ fn look_ahead_now(schedules: &Schedules, outlook: &Outlook, since: Option<u64>) 
     let is_known = locked(&outlook.known)
         .as_ref()
         .is_some_and(|known| schedules.is_by_this_clock(known));
-    if is_later && is_known {
+    let changes = outlook.changes.load(Ordering::SeqCst);
+    let is_whole = outlook.known_changes.load(Ordering::SeqCst) == changes;
+    if is_later && is_known && is_whole {
         return;
     }
-    outlook.looks.fetch_add(1, Ordering::SeqCst);
     let now = schedules.ahead();
     *locked(&outlook.known) = Some(now);
+    outlook.known_changes.store(changes, Ordering::SeqCst);
+    outlook.looks.fetch_add(1, Ordering::SeqCst);
 }
 
 async fn look_ahead(schedules: &Arc<Schedules>, outlook: &Arc<Outlook>) {
@@ -7561,6 +7569,56 @@ mod tests {
             assert!(!gpui_kit::block_on(one));
         }
         assert_eq!(looks() - before, 1);
+    }
+
+    /// Who comes while it is looked takes what is found, unless something was changed since
+    /// that look began: then one more is for all of them.
+    #[test]
+    fn a_look_that_is_under_way_is_for_those_who_come_meanwhile() {
+        use std::sync::mpsc;
+
+        /// Stands still once each time it is told to.
+        struct Gate(Mutex<mpsc::Receiver<()>>, AtomicBool);
+        impl mcsm_core::schedule::Clock for Gate {
+            fn now(&self) -> SystemTime {
+                if self.1.swap(false, Ordering::SeqCst) {
+                    let _ = locked(&self.0).recv_timeout(PATIENCE);
+                }
+                SystemTime::now()
+            }
+
+            fn local(&self, at: SystemTime) -> mcsm_core::schedule::Local {
+                WindowsClock.local(at)
+            }
+        }
+        let (_temp, _runtime, backend) = core();
+        let (go_on, waits) = mpsc::channel();
+        let clock = Arc::new(Gate(Mutex::new(waits), AtomicBool::new(false)));
+        let store = backend.ctx.store.clone();
+        let schedules = Schedules::new(
+            backend.ctx.plans.clone(),
+            backend.joined.clone(),
+            clock.clone(),
+            Arc::new(move || store.settings()),
+        );
+        for (is_changed, looks) in [(false, 1), (true, 2)] {
+            let outlook = Outlook::default();
+            clock.1.store(true, Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                scope.spawn(|| look_ahead_now(&schedules, &outlook, Some(0)));
+                until("it is looked", || !clock.1.load(Ordering::SeqCst));
+                if is_changed {
+                    outlook.changes.fetch_add(1, Ordering::SeqCst);
+                }
+                for _ in 0..5 {
+                    let since = outlook.looks.load(Ordering::SeqCst);
+                    let (schedules, outlook) = (&schedules, &outlook);
+                    scope.spawn(move || look_ahead_now(schedules, outlook, Some(since)));
+                }
+                go_on.send(()).unwrap();
+            });
+            assert_eq!(outlook.looks.load(Ordering::SeqCst), looks);
+        }
     }
 
     /// Whether the app stays is asked when the window is closed: the server can have
