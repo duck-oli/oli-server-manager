@@ -3813,8 +3813,16 @@ fn counted(options: Options) -> (Options, Arc<AtomicU32>) {
 /// Whoever sees a server elsewhere, or has the app in the tray, has nothing counted.
 #[tokio::test]
 async fn a_folder_is_counted_only_while_its_room_is_looked_at() {
+    let hold = Arc::new(Mutex::new(()));
+    let held = hold.clone();
     let (options, counts) = counted(Options {
         count_interval: Duration::from_millis(50),
+        // Each count waits here for as long as the test has it.
+        on_step: Arc::new(move |step| {
+            if step == Step::Counting {
+                drop(held.lock());
+            }
+        }),
         ..quick()
     });
     let world = World::with(options).await;
@@ -3840,15 +3848,19 @@ async fn a_folder_is_counted_only_while_its_room_is_looked_at() {
 
     // Another page, or no window: what is under way ends, and nothing follows.
     world.supervisor.look_at_room(None);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // One after the other: with this one what was under way is over.
+    world.supervisor.recount("b");
+    world.seen("b", |now| now.space.folder.other != 0).await;
     let before = counts.load(Ordering::SeqCst);
     std::fs::write(dir.join("mods/one.jar"), "1234").unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(counts.load(Ordering::SeqCst), before);
 
-    // Back on it the last size is there at once, and it is counted anew.
+    // Back on it the last size is there before it is counted anew.
+    let held = hold.lock().unwrap();
     world.supervisor.look_at_room(Some("a"));
     assert_eq!(overview.borrow().space.folder.content, 2);
+    drop(held);
     world.seen("a", |now| now.space.folder.content == 4).await;
 }
 
