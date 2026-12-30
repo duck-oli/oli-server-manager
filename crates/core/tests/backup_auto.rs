@@ -497,13 +497,11 @@ fn a_change_that_no_time_tells_is_found_by_the_weekly_look() {
     world.write("world/level.dat", b"old");
     let level = world.path("world/level.dat");
     let home = world.home();
-    let first = world.now(&["world"]);
     world.back_up(&home, day(0));
     unnoticed(&level, || fs::write(&level, b"new").unwrap());
 
-    // This is what makes a backup short: a file with its old marks is not read.
-    let soon = world.back_up(&home, day(6)).info.id;
-    assert_holds(&home, &soon, &first);
+    // Nobody can tell it before that without reading all.
+    world.back_up(&home, day(6));
     let later = world.back_up(&home, day(7)).info.id;
     assert_holds(&home, &later, &world.now(&["world"]));
 }
@@ -570,10 +568,8 @@ fn a_file_is_read_again_where_the_last_list_does_not_tell_enough() {
         let next = world.back_up(&home, day(0) + HOUR).info.id;
         assert_holds(&home, &next, &world.now(&["world"]));
         // That one says all of it.
-        let expected = world.now(&["world"]);
-        unnoticed(&level, || fs::write(&level, b"odd").unwrap());
-        let last = world.back_up(&home, day(0) + 2 * HOUR).info.id;
-        assert_holds(&home, &last, &expected);
+        let text = fs::read_to_string(list_file(&home, &next)).unwrap();
+        assert!(without.iter().all(|mark| text.contains(mark)));
     }
 }
 
@@ -598,12 +594,14 @@ fn a_world_that_is_on_another_drive_now_is_read_whole() {
     }
     unnoticed(&level, || fs::write(&level, b"new").unwrap());
     let next = world.back_up(&home, day(0) + HOUR).info.id;
-    let expected = world.now(&["world"]);
-    assert_holds(&home, &next, &expected);
+    assert_holds(&home, &next, &world.now(&["world"]));
     // That one is of this drive.
-    unnoticed(&level, || fs::write(&level, b"odd").unwrap());
-    let last = world.back_up(&home, day(0) + 2 * HOUR).info.id;
-    assert_holds(&home, &last, &expected);
+    let of = |text: &str| {
+        let from = text.find(mark).unwrap();
+        text[from..].split(',').next().unwrap().to_string()
+    };
+    let now = fs::read_to_string(list_file(&home, &next)).unwrap();
+    assert_eq!(of(&now), of(&text));
 }
 
 /// Writes `bytes` at the start of the file through a map of it, as databases do.
@@ -632,28 +630,77 @@ fn write_mapped(path: &Path, bytes: &[u8]) {
     }
 }
 
+/// Changes the byte at `at` of the file through a map of it.
+fn change_mapped(path: &Path, at: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes.truncate(at + 1);
+    bytes[at] ^= 1;
+    write_mapped(path, &bytes);
+}
+
+/// Windows notes no such write. In a region the first 8 KB change with every chunk; of
+/// what is not of the game all is read, or its first and last 64 KB if it is large or
+/// of a length that no map has.
 #[test]
-fn what_a_mod_writes_through_a_map_of_its_file_is_in_the_next_backup() {
+fn what_is_written_through_a_map_is_in_the_next_backup() {
+    const LARGE: usize = (64 << 20) + 4096;
+    let odd = 50 * 4096 + 7;
+    for (path, size, changed) in [
+        ("world/a_mod/data.mdb", 50 * 4096, 25 * 4096),
+        ("world/region/r.0.0.mca", 50 * 4096, 5000),
+        ("world/region/r.0.0.mca", 50 * 4096, 3),
+        ("world/DIM-1/region/c.0.0.mcc", 50 * 4096, 0),
+        ("world/a_mod/data.db", odd, 60_000),
+        ("world/a_mod/data.db", odd, odd - 60_000),
+        ("world/a_mod/data.db", LARGE, 9),
+        ("world/a_mod/data.db", LARGE, LARGE - 9),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"level");
+        world.write(path, &noise(1, size));
+        let home = world.home();
+        world.back_up(&home, day(0));
+        change_mapped(&world.path(path), changed);
+        let next = world.back_up(&home, day(0) + HOUR).info.id;
+        assert_holds(&home, &next, &world.now(&["world"]));
+    }
+}
+
+/// What touches none of these is not told by anything but reading all.
+#[test]
+fn what_is_written_through_a_map_elsewhere_is_in_a_backup_after_a_week() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
     world.write("world/level.dat", b"level");
-    world.write("world/a_mod/data.mdb", &noise(1, 5 * 4096));
-    // The game itself writes none of its files so, and those are most of a world.
-    world.write("world/region/r.0.0.mca", &noise(2, 5 * 4096));
+    world.write("world/region/r.0.0.mca", &noise(1, 50 * 4096));
     let home = world.home();
     world.back_up(&home, day(0));
-    write_mapped(&world.path("world/a_mod/data.mdb"), b"mapped");
-    let region = world.path("world/region/r.0.0.mca");
-    let mut expected = world.now(&["world"]);
-    let next = world.back_up(&home, day(0) + HOUR).info.id;
-    assert_holds(&home, &next, &expected);
+    change_mapped(&world.path("world/region/r.0.0.mca"), 25 * 4096);
+    world.back_up(&home, day(6));
+    let last = world.back_up(&home, day(7)).info.id;
+    assert_holds(&home, &last, &world.now(&["world"]));
+}
 
-    let time = fs::metadata(&region).unwrap().modified().unwrap();
-    unnoticed(&region, || fs::write(&region, noise(3, 5 * 4096)).unwrap());
-    let id = world.back_up(&home, day(0) + 2 * HOUR).info.id;
-    let old = Some((noise(2, 5 * 4096), time));
-    expected.insert("world/region/r.0.0.mca".to_string(), old);
-    assert_holds(&home, &id, &expected);
+/// While the last part of a region is read, a chunk is written in the first.
+#[test]
+fn what_is_written_through_a_map_while_a_file_is_read_is_in_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    let path = "world/region/r.0.0.mca";
+    world.write(path, &noise(1, 40 * PIECE));
+    let home = world.home();
+    let written = AtomicU64::new(0);
+    let on = |done: u64, _: u64| {
+        if done > 20 * PIECE as u64 && written.fetch_add(1, Ordering::Relaxed) == 0 {
+            change_mapped(&world.path(path), 2 * PIECE);
+            change_mapped(&world.path(path), 100);
+        }
+    };
+    let made = world.back_up_with(&home, day(0), &on, &CancellationToken::new());
+    assert!(written.into_inner() > 0);
+    assert_holds(&home, &made.unwrap().info.id, &world.now(&["world"]));
 }
 
 #[test]

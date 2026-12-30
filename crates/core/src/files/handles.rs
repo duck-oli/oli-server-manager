@@ -416,14 +416,16 @@ pub(crate) fn marks_of(file: &File) -> std::io::Result<Option<Marks>> {
             size_of::<FILE_BASIC_INFO>() as u32,
         )
     };
-    if told == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    // A drive that cannot say it is like one that does not note it.
+    let changed = match told {
+        0 => 0,
+        _ => u64::try_from(info.ChangeTime).unwrap_or(0),
+    };
     Ok(Some(Marks {
         size,
         modified,
         number: stamp.id.1,
-        changed: u64::try_from(info.ChangeTime).unwrap_or(0),
+        changed,
     }))
 }
 

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -127,6 +127,9 @@ struct Listed {
     number: u64,
     #[serde(default, skip_serializing_if = "is_none")]
     changed: u64,
+    /// The hash of its [`ends`], for one of which its marks do not tell enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ends: Option<PieceId>,
     pieces: Vec<PieceId>,
 }
 
@@ -493,7 +496,6 @@ impl Home {
         let step = NUMBER_LEAP.saturating_mul(unreadable as u64).max(1);
         let number = numbers.max().unwrap_or(0).saturating_add(step);
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
-        writer.distrust(bad);
         writer.distrust(bad);
         let reader = Reader {
             root: &root,
@@ -1749,8 +1751,10 @@ impl Reader<'_> {
             return Err(Untaken::Unread(ErrorKind::NotFound.into()));
         };
         let size = before.size;
-        if (self.is_games_own(path) || !may_be_mapped(size))
-            && let Some(file) = self.unchanged(path, &before, now)
+        let trust = self.trust(path, size);
+        let marked = ends(&mut file, trust, size).map_err(Untaken::Unread)?;
+        if trust != Trust::None
+            && let Some(file) = self.unchanged(path, &before, marked, now)
         {
             return Ok(Some(file));
         }
@@ -1772,7 +1776,10 @@ impl Reader<'_> {
                 break;
             }
         }
-        if read != size || marks_of(&file).map_err(Untaken::Unread)? != Some(before) {
+        if read != size
+            || marks_of(&file).map_err(Untaken::Unread)? != Some(before)
+            || ends(&mut file, trust, size).map_err(Untaken::Unread)? != marked
+        {
             return Ok(None);
         }
         Ok(Some(Listed {
@@ -1782,8 +1789,23 @@ impl Reader<'_> {
             recent: !do_tell(&before, now),
             number: before.number,
             changed: before.changed,
+            ends: marked,
             pieces,
         }))
+    }
+
+    /// What tells of a file of this size whether it is still the same.
+    fn trust(&self, path: &str, size: u64) -> Trust {
+        let is_region = |path: &str| {
+            let ending = path.rsplit_once('.').map(|(_, ending)| ending);
+            matches!(ending, Some("mca" | "mcc"))
+        };
+        match self.is_games_own(path) {
+            true if is_region(path) => Trust::Head,
+            true => Trust::Marks,
+            false if may_be_mapped(size) => Trust::None,
+            false => Trust::Ends,
+        }
     }
 
     fn is_games_own(&self, path: &str) -> bool {
@@ -1795,11 +1817,18 @@ impl Reader<'_> {
     }
 
     /// What the previous backup has of the file, if its marks, which are `marks` at
-    /// `now`, tell that it is still the same.
-    fn unchanged(&self, path: &str, marks: &Marks, now: SystemTime) -> Option<Listed> {
+    /// `now`, and its `ends` tell that it is still the same.
+    fn unchanged(
+        &self,
+        path: &str,
+        marks: &Marks,
+        ends: Option<PieceId>,
+        now: SystemTime,
+    ) -> Option<Listed> {
         let known = self.known.get(path)?;
         let is_same = !known.recent
             && known.marks() == *marks
+            && known.ends == ends
             && do_tell(marks, now)
             && self.writer.has(&known.pieces);
         is_same.then(|| {
@@ -1862,6 +1891,43 @@ pub(crate) fn is_as_read(path: &Path, now: Seen, read: Seen) -> bool {
             .is_ok_and(|stamp| stamp.file == Some((read.size, read.modified)))
 }
 
+/// What is asked of a file to know whether it is still the same. Its marks always are,
+/// but Windows notes no write there that was done through a map of the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    /// Nothing tells it, so all of it is read.
+    None,
+    Marks,
+    /// And its first 8 KB: there a region has where its chunks are, and since when.
+    Head,
+    /// And its first and its last 64 KB.
+    Ends,
+}
+
+/// The hash of what is read of a file, of this size, to tell whether it is still the
+/// same. The file is at its start then.
+fn ends(file: &mut File, trust: Trust, size: u64) -> io::Result<Option<PieceId>> {
+    const HEAD: u64 = 8 << 10;
+    const END: u64 = 64 << 10;
+    let (first, last) = match trust {
+        Trust::Marks => return Ok(None),
+        Trust::Head => (HEAD.min(size), 0),
+        Trust::None | Trust::Ends => (END.min(size), END.min(size.saturating_sub(END))),
+    };
+    let mut bytes = vec![0; (first + last) as usize];
+    let (head, end) = bytes.split_at_mut(first as usize);
+    file.seek(SeekFrom::Start(0))?;
+    let mut read = fill(file, head)?;
+    if last > 0 {
+        file.seek(SeekFrom::Start(size - last))?;
+        read += fill(file, end)?;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    // One that got shorter is found out by its size.
+    bytes.truncate(read);
+    Ok(Some(PieceId::of(&bytes)))
+}
+
 /// Whether a file of this size, which the game has no name for, may be one that a mod
 /// writes through a map: Windows notes no such write, so its marks tell nothing.
 fn may_be_mapped(size: u64) -> bool {
@@ -1873,7 +1939,7 @@ fn may_be_mapped(size: u64) -> bool {
 fn is_as_marked(path: &Path, read: Marks) -> bool {
     // What is no plain file is one of OneDrive, or is not what was read.
     let now = match marks_at(path) {
-        Ok(None) => open(path).and_then(|file| marks_of(&file)),
+        Ok(None) | Err(_) => open(path).and_then(|file| marks_of(&file)),
         now => now,
     };
     now.is_ok_and(|now| now == Some(read))
@@ -2064,6 +2130,7 @@ impl Home {
                     recent: false,
                     number: 0,
                     changed: 0,
+                    ends: None,
                     pieces,
                 })
                 .collect(),
