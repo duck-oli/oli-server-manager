@@ -38,6 +38,8 @@ pub enum Error {
     BadHome,
     #[error("the folder of the game is in that of another")]
     FolderTaken,
+    #[error("the folder of the game is not the one that was shown")]
+    OtherFolder,
     /// So many bytes are lacking on the drive, for all that is to come.
     #[error("there is no room for what is to come")]
     NoRoom(u64),

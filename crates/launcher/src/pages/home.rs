@@ -2,7 +2,7 @@
 //! the way.
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Pixels, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     base::Button, div, prelude::FluentBuilder as _,
@@ -10,16 +10,17 @@ use gpui_kit::{
 use mcsm_core::update::LAUNCHER_SETUP;
 use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Rise as _, Surface, arriving, button, card, clearing,
+    BtnStyle, Dot, IconName, InputState, MenuAt, Rise as _, Side, Surface, arriving, button, card,
+    clearing,
     fields::InputEvent,
-    focus_mark, icon, keyed_focus, newcomers, nothing_found, progress_bar, reveal_drawn, segmented,
-    status_dot, text_input,
+    focus_mark, icon, icon_button, keyed_focus, menu_area, newcomers, nothing_found, progress_bar,
+    reveal_drawn, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
 
 use crate::{
-    app::Page,
+    app::{Page, ShowsMenu},
     backend::Reach,
     line::{self, Big, Mark, kind_and_version, line, of_manager, so_far},
     parts::{chip, colour_of, cut, header, nothing_here, said, state_of, tile},
@@ -487,18 +488,43 @@ impl Shell {
                 }
                 go_on_at(&shell.server.go, event, window, cx);
             }));
-        div()
+        let menu = self.server_menu(&row.id, cx);
+        let more = icon_button(
+            part("more"),
+            IconName::Ellipsis,
+            &format!("{} 메뉴", row.name),
+        )
+        .small()
+        .on_click({
+            let scroll = self.home.scroll.clone();
+            move |event: &ClickEvent, window, cx| {
+                menu(MenuAt::of_button(event, &scroll, window), window, cx);
+            }
+        });
+        let line = div()
             .id(part("row"))
             .test_support()
+            .w_full()
             .flex()
             .items_center()
             .gap(size::HOME_ROW_GAP)
             .px(size::HOME_ROW_PAD_X)
             .rounded(radius::CONTROL)
             .hover(|row| row.bg(color::RAIL))
-            .risen(came, Pixels::ZERO)
             .child(opens)
             .child(acts)
+            .child(more);
+        let menu = self.server_menu(&row.id, cx);
+        let demo = self.menu_demo(ShowsMenu::Home, &row.id, cx);
+        div()
+            .flex_none()
+            .risen(came, Pixels::ZERO)
+            .child(
+                menu_area(part("area"), Side::Below, line, menu)
+                    .full()
+                    .scrolls(&self.home.scroll)
+                    .demo(demo),
+            )
             .into_any_element()
     }
 }

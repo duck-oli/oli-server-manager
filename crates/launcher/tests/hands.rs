@@ -659,7 +659,7 @@ async fn a_folder_that_became_minecraft_while_the_turn_was_waited_for_is_left_al
         tokio::join!(
             world.hands.mine(&site, None, None, Change::Follow, &never),
             world.hands.plan(&site, &pack, &never),
-            world.hands.to_bin(&site),
+            world.hands.to_bin(&site, (0, 0, 0), Box::new(|| true)),
         )
     };
     tokio::pin!(all);

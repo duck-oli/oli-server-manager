@@ -27,8 +27,9 @@ use gpui_kit::{
 };
 use mcsm_core::layout::{Group, Item, Layout, LayoutChange};
 use mcsm_ui::{
-    Dot, Glide, IconName, Mini, Rise as _, coming_or_going, folder_face, folder_tile, glide,
-    icon_button, mix, newcomers, rail_mark, reveal, server_face, server_tile,
+    Dot, Glide, IconName, MenuAt, Mini, Open, Rise as _, Side, coming_or_going, folder_face,
+    folder_tile, glide, icon_button, menu_area, mix, newcomers, rail_mark, reveal, server_face,
+    server_tile,
     tokens::{self, color, radius, size},
 };
 
@@ -38,9 +39,7 @@ use crate::{
     app::{AppModel, HomeDemo, Page, ServerItem},
     downloads,
     pages::home,
-    server_menu::{
-        MenuAt, Named, Open, Rename, Side, group_menu, menu_area, name_beside, server_menu,
-    },
+    server_menu::{Named, Rename, group_menu, name_beside, server_menu},
     shell::{Shell, letter, state_word},
 };
 use aim::{Aimed, Mark, aim, blocks, dropped, mark, one_step, square};
@@ -472,7 +471,9 @@ impl Shell {
             }
         };
         let demo = demo_of_server(model, &self.model, id, menu());
-        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu()).demo(demo);
+        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu())
+            .scrolls(&self.rail.scroll)
+            .demo(demo);
         let came = self.rail.came.get(id).copied().unwrap_or(1.);
         Some(
             self.held_row(Held::Server(id.to_string()), area, cx)
@@ -568,7 +569,9 @@ impl Shell {
             }
         };
         let demo = demo_of_folder(model, &self.model, id);
-        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu()).demo(demo);
+        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu())
+            .scrolls(&self.rail.scroll)
+            .demo(demo);
         let head = self.held_row(Held::Folder(id.to_string()), area, cx);
         let opened = format!("folder-opened-{id}");
         let opened = coming_or_going(opened, group.open, window, cx);

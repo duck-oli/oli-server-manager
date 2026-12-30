@@ -20,13 +20,13 @@ use crate::{
     desk::Desk,
     line::{Big, NOT_KEPT, line},
     one::Taken,
-    pages::own::as_typed,
+    pages::own::{as_typed, busy},
     paths::APP_NAME,
-    shell::Shell,
+    shell::{BEHIND, Shell, holds_back},
     shown::{Consent, Goto, Id, Login, Shown, Step},
 };
 
-const TOO_MANY: &str = "서버를 더 추가할 수 없습니다. 안 쓰는 서버를 목록에서 빼세요";
+const TOO_MANY: &str = "서버를 더 추가할 수 없습니다. 안 쓰는 서버를 삭제하세요";
 const STAYS: &str = "게임하는 동안 런처가 시계 옆에 남습니다";
 const STAYS_TO_FETCH: &str = "받는 동안 런처가 시계 옆에 남습니다";
 
@@ -43,6 +43,17 @@ pub trait Desktop {
         window.minimize_window();
         true
     }
+}
+
+/// What `--demo` opens of a server once that is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShowsMenu {
+    /// The menu at its tile in the rail.
+    Rail,
+    /// The menu at its line on home.
+    Home,
+    /// The question whether it goes, and whether the box in it is ticked.
+    Delete { bin: bool },
 }
 
 /// Without the notification area.
@@ -138,6 +149,10 @@ pub struct Launcher {
     since: Instant,
     /// The window is to ask whether the launcher may end.
     asks_to_quit: bool,
+    /// The last time the friend was asked anew about a folder.
+    asked_anew: u64,
+    /// The servers of which they are still to be asked anew.
+    folder_questions: Vec<Id>,
     /// A link from outside that the window is to ask about: the last one only.
     link: Option<Invite>,
     /// It waits behind another question, or did.
@@ -152,6 +167,8 @@ pub struct Launcher {
     asked: u64,
     /// The window is to begin to look for something, as `--demo` shows it.
     asks_to_find: Option<Find>,
+    /// What `--demo` shows of the menu of a server, and of which.
+    pub(crate) shows_menu: Option<(Id, ShowsMenu)>,
     quits: bool,
     /// Whether a new version waits, by who fetches it: what is shown of it can lag.
     update_waits: Box<dyn Fn() -> bool>,
@@ -193,6 +210,8 @@ impl Launcher {
             big: None,
             since: cx.background_executor().now(),
             asks_to_quit: false,
+            asked_anew: 0,
+            folder_questions: Vec::new(),
             link: None,
             waited: false,
             handed: Vec::new(),
@@ -200,6 +219,7 @@ impl Launcher {
             came: 0,
             asked: 0,
             asks_to_find: None,
+            shows_menu: None,
             quits: false,
             update_waits: Box::new(|| false),
             unsaid: None,
@@ -529,6 +549,21 @@ impl Launcher {
         self.desk.press(&id, big, agreed.as_ref());
     }
 
+    /// The big button of a server from its menu, while it is `big`. Nothing that is fetched
+    /// is ever agreed to there: its page is opened, where size and sender stand beside the
+    /// button.
+    pub(crate) fn press_of(&mut self, id: &Id, big: Big, cx: &mut Context<Self>) {
+        let page = Page::Server(id.clone());
+        if self.page != page {
+            self.go_to(page, cx);
+        }
+        if !matches!(big, Big::Get { .. } | Big::Sizing { .. }) {
+            // It is played with what stands there.
+            self.keep_draft();
+            self.desk.press(id, big, None);
+        }
+    }
+
     /// Opens a server and plays on it, from home.
     pub(crate) fn play_at(&mut self, id: Id, cx: &mut Context<Self>) {
         self.go_to(Page::Server(id.clone()), cx);
@@ -558,7 +593,44 @@ impl Launcher {
         }
         self.came += 1;
         self.looking.push((self.came, taken));
-        self.look_up(invite, self.came, cx);
+        if self.holds_back(cx) {
+            self.look_up_later(invite, self.came, cx);
+        } else {
+            self.look_up(invite, self.came, cx);
+        }
+    }
+
+    /// What comes of a link can go to another page and tells something: not under an open
+    /// menu, and not over a notice by which something is taken back.
+    fn holds_back(&self, cx: &mut App) -> bool {
+        self.window.is_some_and(|window| {
+            let held = window.update(cx, |_, window, cx| holds_back(window, cx));
+            held.unwrap_or(false)
+        })
+    }
+
+    fn look_up_later(&mut self, invite: Invite, number: u64, cx: &mut Context<Self>) {
+        // There is a window that will tell what comes of it: the second start is not kept.
+        let looking = self.looking.iter_mut().find(|(of, _)| *of == number);
+        let taken = looking.and_then(|(_, taken)| taken.take());
+        taken.into_iter().for_each(Taken::answer);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BEHIND).await;
+                let held = this.update(cx, |this, cx| this.holds_back(cx));
+                match held {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !this.quits {
+                    this.look_up(invite, number, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Adds the manager of a link from outside, the `number`th that came, if it is there,
@@ -768,6 +840,29 @@ impl Launcher {
 
     pub(crate) fn take_quit_question(&mut self) -> bool {
         std::mem::take(&mut self.asks_to_quit)
+    }
+
+    /// Notes the servers whose folder was another than the friend was asked about, each
+    /// once. `false` if there is none.
+    pub(crate) fn has_folder_question(&mut self) -> bool {
+        for (number, id) in &self.shown.asks_anew {
+            if *number > self.asked_anew && !self.folder_questions.contains(id) {
+                self.folder_questions.push(id.clone());
+            }
+        }
+        let numbers = self.shown.asks_anew.iter().map(|(number, _)| *number);
+        self.asked_anew = numbers.max().unwrap_or(0).max(self.asked_anew);
+        let shown = &self.shown;
+        self.folder_questions.retain(|id| shown.find(id).is_some());
+        !self.folder_questions.is_empty()
+    }
+
+    /// The first of them that can be deleted now.
+    pub(crate) fn take_folder_question(&mut self) -> Option<Id> {
+        let shown = &self.shown;
+        let mut waits = self.folder_questions.iter();
+        let free = waits.position(|id| busy(shown, id).is_none())?;
+        Some(self.folder_questions.remove(free))
     }
 
     pub(crate) fn ask_to_find(&mut self, find: Find) {

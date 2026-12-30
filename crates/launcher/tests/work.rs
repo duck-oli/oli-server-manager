@@ -18,7 +18,7 @@ use mcsm_launcher::{
     account::Out,
     backend::{Added, Backend as _, Reach, Real, Server},
     choices::Choices,
-    desk::{Desk as _, Moved},
+    desk::{Desk as _, Moved, OnDisk},
     fit::{self, Ask, Web},
     line::{Act, Big, Line, Mark, line},
     logs::Why as Reason,
@@ -1677,7 +1677,7 @@ async fn a_server_that_is_played_on_is_not_taken_out_and_that_is_told() {
     let world = world().await;
     world.plays("lab").await;
     assert!(!world.work.take_out(&id("lab"), None));
-    assert!(!world.work.take_out(&id("lab"), world.folder("lab")));
+    assert!(!world.work.take_out(&id("lab"), world.folder("lab").await));
     assert!(world.now().find(&id("lab")).is_some());
     assert!(world.work.take_out(&id("oak"), None));
 }
@@ -1748,7 +1748,7 @@ async fn a_folder_goes_to_the_bin_before_its_server_does() {
         let refuse = || Error::NotWritten;
         told.refusals.insert("to_bin", Box::new(refuse));
     });
-    world.work.take_out(&id("lab"), world.folder("lab"));
+    world.work.take_out(&id("lab"), world.folder("lab").await);
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_some(), "it is there still");
     assert_eq!(
@@ -1756,7 +1756,7 @@ async fn a_folder_goes_to_the_bin_before_its_server_does() {
         ["게임 폴더를 휴지통으로 보내지 못했습니다"]
     );
     world.fake.told(|told| told.refusals.clear());
-    world.work.take_out(&id("lab"), world.folder("lab"));
+    world.work.take_out(&id("lab"), world.folder("lab").await);
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_none());
     assert_eq!(world.notices()[1], "게임 폴더를 휴지통으로 보냈습니다");
@@ -1769,7 +1769,7 @@ async fn a_server_that_is_played_on_stays() {
     for bin in [false, true] {
         world
             .work
-            .take_out(&id("lab"), world.folder("lab").filter(|_| bin));
+            .take_out(&id("lab"), world.folder("lab").await.filter(|_| bin));
     }
     world.rest().await;
     assert!(world.now().find(&id("lab")).is_some());
@@ -2749,7 +2749,7 @@ async fn a_game_that_was_started_is_known_before_its_window_is_there() {
 async fn nothing_is_begun_in_a_folder_on_its_way_to_the_bin() {
     let world = world().await;
     world.fake.hold("to_bin");
-    world.work.take_out(&id("lab"), world.folder("lab"));
+    world.work.take_out(&id("lab"), world.folder("lab").await);
     world.called("to_bin lab").await;
     world.press("lab");
     assert_eq!(world.now().doing, None);
@@ -2945,30 +2945,268 @@ async fn the_size_of_a_game_is_gone_with_it_also_where_nobody_looks() {
     assert_eq!(world.line("lab").big, GET);
 }
 
+/// Whatever way it is another: by its path, or one that came to the same path.
 #[tokio::test(start_paused = true)]
 async fn only_the_folder_that_was_shown_goes_to_the_bin() {
     let world = world().await;
-    let shown = world.now().of[&id("lab")].folder.clone();
-    let new = PathBuf::from("X:/new");
-    let id = id("lab");
-    let moves = world.work.set_folder(&id, new.clone());
-    let takes_out = async {
-        // It has begun, and is not through.
-        tokio::task::yield_now().await;
-        assert_ne!(world.now().of[&id].folder, new);
-        world.work.take_out(&id, Some(shown));
-    };
-    let (moved, ()) = tokio::join!(moves, takes_out);
-    assert_eq!(moved, Moved::LeftSome);
-    world.rest().await;
-    assert_eq!(count(&world, "to_bin lab"), 0);
-    let told = "게임 폴더를 휴지통으로 보내지 못했습니다";
-    assert_eq!(world.notices(), [told]);
-    assert!(world.now().find(&id).is_some());
-    // What is shown now does.
-    world.work.take_out(&id, Some(new.clone()));
+    let lab = id("lab");
+    let mut asked = 0;
+    for another in [
+        "by its path",
+        "at its path",
+        "gone",
+        "gone before",
+        "unread",
+    ] {
+        let seen = world.work.see_folder(&lab).await;
+        match another {
+            "by its path" => {
+                let moved = world.work.set_folder(&lab, "X:/new".into()).await;
+                assert_eq!(moved, Moved::LeftSome);
+            }
+            "at its path" => world.fake.told(|told| {
+                told.others.insert(seen.folder.clone(), 1);
+            }),
+            "gone" => world
+                .fake
+                .told(|told| _ = told.gone.insert(seen.folder.clone())),
+            // Unknown is never the same as unknown.
+            "gone before" => assert_eq!(seen.there, OnDisk::Nothing),
+            _ => world.fake.told(|told| {
+                told.gone.clear();
+                told.unseen = true;
+            }),
+        }
+        let seen = match another {
+            "unread" => world.work.see_folder(&lab).await,
+            _ => seen,
+        };
+        assert!(world.work.take_out(&lab, Some(seen)));
+        world.rest().await;
+        assert_eq!(count(&world, "to_bin lab"), 0, "{another}");
+        assert!(world.now().find(&lab).is_some(), "{another}");
+        // They are asked anew, and nothing says that it failed.
+        let (number, of) = world.now().asks_anew.pop().expect(another);
+        assert!(number > asked && of == lab, "{another}");
+        asked = number;
+        assert!(world.notices().is_empty(), "{another}");
+    }
+    // What is there now does.
+    world.fake.told(|told| told.unseen = false);
+    let seen = world.work.see_folder(&lab).await;
+    world.work.take_out(&lab, Some(seen));
     world.rest().await;
     assert_eq!(count(&world, "to_bin lab"), 1);
+    assert_eq!(world.now().asks_anew, [(asked, lab)]);
+}
+
+/// Its owner hides it while the friend is asked, or after they said yes.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_left_the_list_is_not_deleted_and_not_asked_about() {
+    let world = world().await;
+    let lab = id("lab");
+    let seen = world.folder("lab").await;
+    // It waits for the folder of another server, and is gone by then.
+    world.fake.hold("can_hold");
+    let oak = id("oak");
+    let moves = world.work.set_folder(&oak, "X:/oak".into());
+    let meanwhile = async {
+        world.rest().await;
+        assert!(world.work.take_out(&lab, seen.clone()));
+        world.rest().await;
+        unlist(&world, "lab");
+        world.rest().await;
+        world.fake.let_on();
+    };
+    let _ = tokio::join!(moves, meanwhile);
+    world.rest().await;
+    assert_eq!(count(&world, "to_bin lab"), 0);
+    assert!(world.now().asks_anew.is_empty());
+    // Nor is one that was gone before.
+    assert!(!world.work.take_out(&lab, seen));
+    assert!(!world.work.take_out(&lab, None));
+}
+
+/// Its owner hides it at the last: the folder stays, and all that was chosen.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_hidden_on_the_way_to_the_bin_keeps_all() {
+    let lab = id("lab");
+    for point in ["whose", "turn", "before the bin", "to_bin"] {
+        let world = world().await;
+        world.work.set_memory(&lab, Some(3072));
+        let seen = world.folder("lab").await;
+        world.fake.hold(point);
+        assert!(world.work.take_out(&lab, seen));
+        world.rest().await;
+        unlist(&world, "lab");
+        world.rest().await;
+        world.fake.let_on();
+        world.rest().await;
+        // Windows had it already when the last of them began.
+        let went = point == "to_bin";
+        assert_eq!(count(&world, "to_bin lab"), usize::from(went), "{point}");
+        let said = match went {
+            true => "게임 폴더를 휴지통으로 보냈습니다",
+            false => "게임 폴더를 휴지통으로 보내지 못했습니다",
+        };
+        assert_eq!(world.notices(), [said], "{point}");
+        assert!(world.now().asks_anew.is_empty(), "{point}");
+        relist(&world.managers, "lab");
+        world.rest().await;
+        assert!(world.now().find(&lab).is_some(), "{point}");
+        assert_eq!(world.now().of[&lab].own.memory_mb, Some(3072), "{point}");
+    }
+}
+
+/// The list is another already and nobody was told yet: the list itself is asked before
+/// what was chosen is forgotten.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_hidden_while_its_folder_goes_keeps_what_was_chosen() {
+    let world = world().await;
+    let lab = id("lab");
+    world.work.set_memory(&lab, Some(3072));
+    let seen = world.folder("lab").await;
+    let (managers, shown) = (world.managers.clone(), world.work.shown());
+    let hides = move || {
+        managers
+            .list
+            .send_modify(|list| list[0].servers.retain(|one| one.id != "lab"));
+        assert!(shown.borrow().find(&id("lab")).is_some(), "still shown");
+    };
+    world
+        .fake
+        .told(|told| told.after_bin = Some(Box::new(hides)));
+    assert!(world.work.take_out(&lab, seen));
+    world.rest().await;
+    assert_eq!(count(&world, "to_bin lab"), 1);
+    assert!(world.now().find(&lab).is_none());
+    relist(&world.managers, "lab");
+    world.rest().await;
+    assert!(world.now().find(&lab).is_some());
+    assert_eq!(world.now().of[&lab].own.memory_mb, Some(3072));
+}
+
+/// The list comes on one thread while a server is put back on another. Which ones are
+/// hidden is read as the list is shown, and not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_comes_as_a_server_is_put_back_does_not_hide_it_again() {
+    use std::sync::mpsc::channel;
+    let world = world().await;
+    let lab = id("lab");
+    let long = Duration::from_secs(10);
+    assert!(world.work.take_out(&lab, None));
+    assert!(world.now().find(&lab).is_none());
+    // Putting it back stops once it is noted, before anything is shown of it.
+    let (tell, noted) = channel();
+    let (go_on, goes_on) = channel::<()>();
+    let stops = move || {
+        tell.send(()).unwrap();
+        let _ = goes_on.recv_timeout(long);
+    };
+    world
+        .fake
+        .told(|told| told.meanwhile = Some(Box::new(stops)));
+    let mut shown = world.work.shown();
+    {
+        // Nothing can be shown while this is held: the list has come that far and waits.
+        let _held = shown.borrow();
+        world.managers.change("oak", |one| one.name = "new".into());
+        std::thread::sleep(Duration::from_millis(200));
+        world.work.put_back(&lab);
+        noted.recv_timeout(long).unwrap();
+    }
+    let oak = id("oak");
+    let came = shown.wait_for(|shown| shown.find(&oak).is_some_and(|(_, one)| one.name == "new"));
+    assert!(tokio::time::timeout(long, came).await.is_ok());
+    assert!(world.now().find(&lab).is_some());
+    go_on.send(()).unwrap();
+}
+
+/// A drive that wakes up answers the first question after the second.
+#[tokio::test(start_paused = true)]
+async fn of_several_looks_for_a_folder_the_last_one_counts() {
+    let world = world().await;
+    let lab = id("lab");
+    let folder = world.now().of[&lab].folder.clone();
+    world.fake.told(|told| _ = told.gone.insert(folder));
+    world.fake.hold("not there");
+    world.work.look_for_folder(&lab);
+    world.rest().await;
+    world.fake.told(|told| told.gone.clear());
+    world.work.look_for_folder(&lab);
+    world.rest().await;
+    assert_eq!(world.now().of[&lab].there, Some(true));
+    world.fake.let_on();
+    world.rest().await;
+    assert_eq!(world.now().of[&lab].there, Some(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn whether_the_folder_is_there_is_looked_for_on_the_disk() {
+    let world = world().await;
+    let lab = id("lab");
+    let there = |world: &World| world.now().of[&lab].there;
+    world.work.look_for_folder(&lab);
+    world.rest().await;
+    assert_eq!(there(&world), Some(true));
+    // It was fitted once, and somebody took it away.
+    let folder = world.now().of[&lab].folder.clone();
+    world.fake.told(|told| _ = told.gone.insert(folder));
+    world.rest().await;
+    assert_eq!(there(&world), Some(true), "nothing looks by itself");
+    world.work.look_for_folder(&lab);
+    world.rest().await;
+    assert_eq!(there(&world), Some(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_does_not_go_while_its_folder_is_being_changed() {
+    let world = world().await;
+    let lab = id("lab");
+    world.fake.hold("can_hold");
+    let moves = world.work.set_folder(&lab, "X:/new".into());
+    let meanwhile = async {
+        world.rest().await;
+        assert_eq!(world.now().of[&lab].moves, 1);
+        assert!(!world.work.take_out(&lab, None));
+        assert!(!world.work.take_out(&lab, world.folder("lab").await));
+        // Another one is not concerned.
+        assert!(world.work.take_out(&id("oak"), None));
+        world.fake.let_on();
+    };
+    let (moved, ()) = tokio::join!(moves, meanwhile);
+    assert_eq!(moved, Moved::LeftSome);
+    assert_eq!(world.now().of[&lab].moves, 0);
+    assert!(world.now().find(&lab).is_some());
+    assert!(world.work.take_out(&lab, None));
+    // One that was taken out before gets no other folder.
+    assert_eq!(
+        world.work.set_folder(&lab, "X:/newer".into()).await,
+        Moved::No
+    );
+    assert_eq!(world.now().of[&lab].moves, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_folder_that_was_offered_is_opened() {
+    let world = world().await;
+    let lab = id("lab");
+    let seen = world.folder("lab").await.unwrap().folder;
+    world.fake.took();
+    world.work.open_folder(&lab, &seen);
+    world.rest().await;
+    assert_eq!(world.fake.took(), ["open lab"]);
+    assert!(world.notices().is_empty());
+    world
+        .work
+        .open_folder(&lab, std::path::Path::new("X:/before"));
+    world.rest().await;
+    assert!(world.fake.took().is_empty());
+    assert_eq!(world.notices(), ["게임 폴더가 바뀌었습니다"]);
+    world.fake.told(|told| _ = told.gone.insert(seen.clone()));
+    world.work.open_folder(&lab, &seen);
+    world.rest().await;
+    assert_eq!(world.notices()[1], "게임 폴더가 없습니다");
 }
 
 #[tokio::test(start_paused = true)]
@@ -3519,7 +3757,7 @@ async fn what_was_written_is_over_with_the_work() {
 async fn the_launcher_does_not_end_under_a_folder_that_goes_to_the_bin() {
     let world = world().await;
     world.fake.hold("to_bin");
-    world.work.take_out(&id("lab"), world.folder("lab"));
+    world.work.take_out(&id("lab"), world.folder("lab").await);
     world.called("to_bin lab").await;
     assert!(world.now().writes > 0);
     let closing = world.work.close();
@@ -4116,4 +4354,23 @@ async fn the_folder_of_a_gone_server_is_still_not_that_of_another() {
     world.rest().await;
     let moved = world.work.set_folder(&id("lab"), folder).await;
     assert_eq!(moved, Moved::No);
+}
+
+/// Pressed twice, or asked once more while the folder is on its way.
+#[tokio::test(start_paused = true)]
+async fn a_server_goes_once_however_often_it_is_said() {
+    let world = world().await;
+    let lab = id("lab");
+    let seen = world.folder("lab").await;
+    world.fake.hold("to_bin");
+    assert!(world.work.take_out(&lab, seen.clone()));
+    assert!(!world.work.take_out(&lab, seen.clone()));
+    world.called("to_bin lab").await;
+    assert!(!world.work.take_out(&lab, seen));
+    assert!(!world.work.take_out(&lab, None));
+    world.fake.let_on();
+    world.rest().await;
+    assert_eq!(count(&world, "to_bin lab"), 1);
+    assert_eq!(world.notices(), ["게임 폴더를 휴지통으로 보냈습니다"]);
+    assert!(world.now().find(&lab).is_none());
 }

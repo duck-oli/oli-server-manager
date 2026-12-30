@@ -38,6 +38,8 @@ pub(crate) struct Server {
     pub(crate) finding: Option<Finding>,
     /// Of the button that opens the finding.
     pub(crate) find: FocusHandle,
+    /// Of the tab that is chosen.
+    pub(crate) tab: FocusHandle,
     pub(crate) settings: Settings,
     /// The record of a game that is being read, and for which button. Let go, it is not
     /// waited for any more.
@@ -53,6 +55,7 @@ impl Server {
             contents: Contents::new(cx),
             finding: None,
             find: cx.focus_handle(),
+            tab: cx.focus_handle(),
             settings: Settings::default(),
             reads: None,
         }
@@ -468,6 +471,7 @@ impl Shell {
             .child(
                 div().flex_1().min_w_0().child(
                     tabs("server-tabs", &items, at)
+                        .track_focus(&self.server.tab)
                         .name("콘텐츠와 설정")
                         .on_select(move |at, _, cx| {
                             launcher.update(cx, |launcher, cx| launcher.choose(Tab::ALL[at], cx));

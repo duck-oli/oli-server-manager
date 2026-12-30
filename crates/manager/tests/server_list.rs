@@ -2304,6 +2304,61 @@ fn home_and_the_buttons_below_never_scroll_away(cx: &mut TestAppContext) {
     assert!(list.bottom() <= add.top(), "{list:?} {add:?}");
 }
 
+/// Nothing is done to a server that is not seen.
+#[gpui_kit::test]
+fn a_menu_by_the_keyboard_brings_its_server_into_view(cx: &mut TestAppContext) {
+    for (list, id, key, entry) in [
+        ("servers", "server-s0", "shift-f10", "menu-delete"),
+        ("servers", "folder-group-mods", "menu", "menu-rename"),
+        ("home-list", "home-more-s0", "shift-f10", "menu-delete"),
+        ("home-list", "home-more-s0", "enter", "menu-delete"),
+        (
+            "home-list",
+            "home-group-group-past",
+            "shift-f10",
+            "menu-rename",
+        ),
+    ] {
+        let run = launch(cx, DemoBackend::many());
+        let window = run.open(cx);
+        cx.simulate_window_resize(window, size(px(940.), px(600.)));
+        cx.run_until_parked();
+        run.click(cx, "홈");
+        for _ in 0..90 {
+            if run.step(cx, |window, _| window.find(id).focused() == Some(true)) {
+                break;
+            }
+            run.press(cx, "tab");
+        }
+        let seen = |cx: &mut TestAppContext| {
+            let (list, at) = (run.bounds(cx, list), run.bounds(cx, id));
+            at.top() >= list.top() && at.bottom() <= list.bottom()
+        };
+        let reached = run.step(cx, |window, _| window.find(id).focused() == Some(true));
+        assert!(reached && seen(cx), "{id}: Tab brings it into view");
+        for by in [-4000., 4000.] {
+            if seen(cx) {
+                run.step(cx, |window, cx| {
+                    let by = ScrollDelta::Pixels(point(px(0.), px(by)));
+                    window.scroll(list, by, cx);
+                });
+            }
+        }
+        assert!(!seen(cx), "{id}: it was scrolled away");
+        run.press(cx, key);
+        assert!(run.has_id(cx, entry), "{id} by {key}");
+        assert!(seen(cx), "{id} by {key}");
+        // Beside its tile or under its row, as far as the window has room.
+        let (menu, at) = (run.bounds(cx, entry), run.bounds(cx, id));
+        let room = if entry == "menu-delete" { 300. } else { 40. };
+        let beside = menu.top() <= at.bottom() + px(room) && menu.bottom() >= at.top();
+        assert!(beside, "{id} by {key}: {menu:?} {at:?}");
+        run.press(cx, "escape");
+        let is_there = run.step(cx, |window, _| window.find(id).focused() == Some(true));
+        assert!(is_there, "{id}: the focus is where it was");
+    }
+}
+
 #[gpui_kit::test]
 fn a_drag_near_an_end_of_the_row_scrolls_it(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::many());

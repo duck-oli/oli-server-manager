@@ -19,6 +19,7 @@ use mcsm_core::{
         modrinth::{Modrinth, Page as Results, Query, Version},
         sha512_of, within,
     },
+    files::{HeldFolder, own_bin},
     http::{Artifact, Hash, Http},
     install::Progress,
     ping::ping,
@@ -41,7 +42,7 @@ use crate::{
     Error, Result,
     account::{Account, Out, Player, Session},
     backend::Friends,
-    desk::Moved,
+    desk::{Mark, Moved, OnDisk},
     fit::{self, Game, Plan},
     game::{Offer, Ready},
     loaders::LoaderVersion,
@@ -235,7 +236,13 @@ pub trait Hands: Send + Sync + 'static {
     async fn free(&self) -> Option<u64>;
     /// Sends the folder of the game to the Recycle Bin and forgets what was in it, unless
     /// it is another's or a game runs from it.
-    async fn to_bin(&self, site: &Site) -> Result<()>;
+    /// Only the folder with this mark, and only if it is in the Recycle Bin then. Right
+    /// before it goes is asked whether the server is still `listed`.
+    async fn to_bin(&self, site: &Site, mark: Mark, listed: InList) -> Result<()>;
+    /// What is at the path of a folder.
+    async fn there(&self, folder: &Path) -> OnDisk;
+    /// Whether a folder can be opened there.
+    async fn is_there(&self, folder: &Path) -> bool;
     /// Whether the folder is one a game can be put into: an empty one that can be
     /// written to. `Done` if it is.
     async fn can_hold(&self, folder: &Path) -> Moved;
@@ -257,12 +264,17 @@ pub trait Hands: Send + Sync + 'static {
     /// Opens a page of the settings of Windows.
     fn open_windows(&self, page: Page);
     fn open_folder(&self, folder: &Path);
+    /// Opens this folder and none above it. `false` where it is not there.
+    async fn open_exactly(&self, folder: &Path) -> bool;
     /// The one folder of the launcher, where the game files are. Empty if there is
     /// none to show.
     fn place(&self) -> PathBuf {
         PathBuf::new()
     }
 }
+
+/// Whether a server is still in the list. Asked on a thread that may wait.
+pub type InList = Box<dyn Fn() -> bool + Send>;
 
 /// A page of the settings of Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,11 +486,79 @@ fn options(own: &Own) -> Option<Vec<String>> {
 fn to_bin(what: &Path) -> Result<()> {
     match what.try_exists() {
         Ok(false) => Ok(()),
-        _ => trash::delete(what).map_err(|_| {
-            let name = String::new();
-            mcsm_core::Error::NoRecycleBin { name }.into()
-        }),
+        _ => recycle(what),
     }
+}
+
+fn recycle(what: &Path) -> Result<()> {
+    trash::delete(what).map_err(|_| no_bin())
+}
+
+fn no_bin() -> Error {
+    let name = String::new();
+    mcsm_core::Error::NoRecycleBin { name }.into()
+}
+
+fn look_at(folder: &Path) -> OnDisk {
+    match HeldFolder::open(folder) {
+        Ok(Some(held)) => OnDisk::Folder(held.id()),
+        Ok(None) => OnDisk::Nothing,
+        Err(_) => OnDisk::Unread,
+    }
+}
+
+/// Has `recycle` take the folder of a game to the bin that `bin_of` names, see [`only`].
+async fn send(
+    game: &Game,
+    mark: Mark,
+    listed: InList,
+    bin_of: impl Fn(&Path) -> std::io::Result<PathBuf> + Send + 'static,
+    recycle: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let to_bin = move |folder: &Path| {
+        only(folder, mark, bin_of, |folder| {
+            // Nothing waits between this and Windows: its owner may have hidden the server
+            // during all that came before.
+            match listed() {
+                true => recycle(folder),
+                false => Err(Error::FolderTaken),
+            }
+        })
+    };
+    fit::take_away(game, to_bin).await
+}
+
+/// Has `to_bin` take the folder away if it is the one with this `mark` still: another can
+/// have come to its path since the friend was asked. What Windows takes is what it finds at
+/// the path, so the folder is held meanwhile and asked afterwards whether it is in the bin
+/// that `bin_of` names for where it lay.
+fn only(
+    folder: &Path,
+    mark: Mark,
+    bin_of: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    to_bin: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let held = match HeldFolder::open(folder) {
+        Ok(Some(held)) if held.id() == mark => held,
+        _ => return Err(Error::OtherFolder),
+    };
+    let bin = held.place().and_then(|place| bin_of(&place));
+    let bin = bin.map_err(|_| no_bin())?;
+    to_bin(folder)?;
+    match held.place().is_ok_and(|place| is_inside(&place, &bin)) {
+        true => Ok(()),
+        false => Err(no_bin()),
+    }
+}
+
+/// Whether a place that Windows told lies in this folder, which is asked for its own place
+/// in the same way.
+fn is_inside(place: &Path, folder: &Path) -> bool {
+    let Ok(Some(folder)) = HeldFolder::open(folder) else {
+        return false;
+    };
+    let folder = folder.place();
+    folder.is_ok_and(|folder| place != folder && place.starts_with(folder))
 }
 
 /// A game that was started, as [`Runs`] looks at it.
@@ -865,8 +945,20 @@ impl Hands for Real {
             .flatten()
     }
 
-    async fn to_bin(&self, site: &Site) -> Result<()> {
-        fit::take_away(&self.own_game(site).await?, to_bin).await
+    async fn to_bin(&self, site: &Site, mark: Mark, listed: InList) -> Result<()> {
+        let game = self.own_game(site).await?;
+        send(&game, mark, listed, own_bin, recycle).await
+    }
+
+    async fn there(&self, folder: &Path) -> OnDisk {
+        let folder = folder.to_path_buf();
+        let looked = blocking(move || look_at(&folder)).await;
+        looked.unwrap_or(OnDisk::Unread)
+    }
+
+    async fn is_there(&self, folder: &Path) -> bool {
+        let folder = folder.to_path_buf();
+        blocking(move || folder.is_dir()).await == Some(true)
     }
 
     async fn can_hold(&self, folder: &Path) -> Moved {
@@ -943,6 +1035,14 @@ impl Hands for Real {
     fn open_folder(&self, folder: &Path) {
         explore(folder, Path::is_dir, |folder| open("explore", folder));
     }
+
+    async fn open_exactly(&self, folder: &Path) -> bool {
+        let is_there = self.is_there(folder).await;
+        if is_there {
+            shell("explore", &as_folder(folder));
+        }
+        is_there
+    }
 }
 
 /// Has Windows show a folder with `open`, or the nearest one above it that `is_there`:
@@ -957,11 +1057,15 @@ fn explore(
     let folder = folder.to_path_buf();
     std::thread::spawn(move || {
         if let Some(folder) = folder.ancestors().find(|folder| is_there(folder)) {
-            // Without the stroke Windows takes a program of the same name for what is
-            // meant.
-            open(&format!("{}\\", folder.display()));
+            open(&as_folder(folder));
         }
     });
+}
+
+/// With a stroke at its end, without which Windows takes a program of the same name for
+/// what is meant.
+fn as_folder(folder: &Path) -> String {
+    format!("{}\\", folder.display())
 }
 
 /// Where a server is that answers at its address.
@@ -1024,6 +1128,258 @@ mod tests {
     use std::thread::current;
 
     use super::*;
+    use crate::fit::Outside;
+
+    const BIN: &str = r"$Recycle.Bin\S-1-5-21-1";
+
+    /// The bin that is beside the folder of a game.
+    fn beside(game: &Path) -> std::io::Result<PathBuf> {
+        Ok(game.with_file_name(BIN))
+    }
+
+    /// A game with a file in it, and a bin beside it that `takes` what it is given.
+    fn with_bin(test: impl Fn(&Path, &dyn Fn(&Path) -> Result<()>)) {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, bin) = (dir.path().join("game"), dir.path().join(BIN));
+        std::fs::create_dir(&game).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(game.join("a"), "of the game").unwrap();
+        test(&game, &|what: &Path| {
+            std::fs::rename(what, bin.join("$R1")).unwrap();
+            Ok(())
+        });
+    }
+
+    fn mark_of(folder: &Path) -> Mark {
+        match look_at(folder) {
+            OnDisk::Folder(mark) => mark,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn never(what: &Path) -> Result<()> {
+        panic!("{} went", what.display())
+    }
+
+    #[test]
+    fn a_folder_that_came_to_the_path_of_another_does_not_go_to_the_bin() {
+        with_bin(|game, to_bin| {
+            let mark = mark_of(game);
+            std::fs::rename(game, game.with_file_name("elsewhere")).unwrap();
+            assert_eq!(look_at(game), OnDisk::Nothing);
+            assert!(matches!(
+                only(game, mark, beside, never),
+                Err(Error::OtherFolder)
+            ));
+            std::fs::create_dir(game).unwrap();
+            assert!(matches!(
+                only(game, mark, beside, never),
+                Err(Error::OtherFolder)
+            ));
+            // What is in it comes and goes. It is held open, and goes all the same.
+            let mark = mark_of(game);
+            std::fs::write(game.join("b"), "").unwrap();
+            assert!(only(game, mark, beside, to_bin).is_ok());
+            assert!(!game.exists());
+        });
+    }
+
+    #[test]
+    fn what_is_no_folder_has_no_mark_and_does_not_go_to_the_bin() {
+        with_bin(|game, _| {
+            let mark = mark_of(game);
+            let real = game.with_file_name("real");
+            std::fs::rename(game, &real).unwrap();
+            std::fs::write(game, "a file").unwrap();
+            assert_eq!(look_at(game), OnDisk::Nothing);
+            assert!(matches!(
+                only(game, mark, beside, never),
+                Err(Error::OtherFolder)
+            ));
+            std::fs::remove_file(game).unwrap();
+            // A junction to the very folder is not that folder.
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([game, &real])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            assert!(game.join("a").exists());
+            assert_eq!(look_at(game), OnDisk::Nothing);
+            assert!(matches!(
+                only(game, mark, beside, never),
+                Err(Error::OtherFolder)
+            ));
+        });
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_looked_at_does_not_go_to_the_bin() {
+        // No path of Windows can have this in it.
+        let bad = Path::new(r"C:\a<b");
+        assert_eq!(look_at(bad), OnDisk::Unread);
+        assert!(matches!(
+            only(bad, (0, 0, 0), beside, never),
+            Err(Error::OtherFolder)
+        ));
+    }
+
+    /// Something came to the path between the look and the bin, or the bin took nothing.
+    #[test]
+    fn it_is_told_as_failed_where_the_folder_is_not_in_the_bin_afterwards() {
+        with_bin(|game, to_bin| {
+            let aside = game.with_file_name("aside");
+            let gone = only(game, mark_of(game), beside, |what| {
+                std::fs::rename(what, &aside).unwrap();
+                std::fs::create_dir(what).unwrap();
+                to_bin(what)
+            });
+            assert!(gone.is_err());
+            assert!(aside.join("a").exists());
+        });
+        with_bin(|game, _| {
+            assert!(only(game, mark_of(game), beside, |_| Ok(())).is_err());
+            assert!(game.join("a").exists());
+        });
+        // Folders that are only named like it, one of another user, and the bin itself.
+        for other in [
+            r"games\$Recycle.Bin\S-1-5-21-1\$R1",
+            r"$Recycle.Bin\S-1-5-21-12\$R1",
+            r"$Recycle.Bin\$R1",
+        ] {
+            with_bin(|game, _| {
+                let to = game.with_file_name(other);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                let gone = only(game, mark_of(game), beside, |what| {
+                    std::fs::rename(what, &to).unwrap();
+                    Ok(())
+                });
+                assert!(gone.is_err(), "{other}");
+            });
+        }
+        // Nothing goes where it cannot be told which bin that is.
+        with_bin(|game, _| {
+            let unknown = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+            assert!(only(game, mark_of(game), unknown, never).is_err());
+        });
+    }
+
+    #[test]
+    fn the_bin_is_that_of_the_user_at_the_root_of_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = HeldFolder::open(dir.path()).unwrap().unwrap();
+        let bin = own_bin(&place.place().unwrap()).unwrap();
+        let name = bin.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("S-1-"), "{}", bin.display());
+        let above = bin.parent().unwrap();
+        assert!(above.ends_with("$Recycle.Bin"));
+        assert!(above.parent().unwrap().parent().is_none());
+    }
+
+    /// Hides the server when it is asked for the `at`th time whether a game runs.
+    struct Hides {
+        at: usize,
+        asked: std::sync::atomic::AtomicUsize,
+        listed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Outside for Hides {
+        async fn sent_by_manager(
+            &self,
+            _: [u8; 64],
+            _: u64,
+        ) -> mcsm_core::Result<Box<dyn tokio::io::AsyncRead + Send + Unpin>> {
+            Err(mcsm_core::Error::Offline)
+        }
+
+        async fn download(
+            &self,
+            _: &mcsm_core::http::Artifact,
+            _: &Path,
+            _: fit::OnBytes<'_>,
+            _: &CancellationToken,
+        ) -> mcsm_core::Result<()> {
+            Err(mcsm_core::Error::Offline)
+        }
+
+        fn runs(&self, _: &Path) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.asked.fetch_add(1, SeqCst) == self.at {
+                self.listed.store(false, SeqCst);
+            }
+            false
+        }
+
+        fn free(&self, _: &Path) -> Option<u64> {
+            None
+        }
+    }
+
+    /// Its owner hides it while the folder waits for its turn, while it is looked whose it
+    /// is, and during the last work before the bin: each time it stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_is_hidden_on_the_way_to_the_bin_keeps_its_folder() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        for hidden in ["in its turn", "first look", "last work", "never"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = crate::paths::Paths::under(dir.path());
+            paths.make().unwrap();
+            let listed = Arc::new(AtomicBool::new(true));
+            let at = match hidden {
+                "first look" => 0,
+                "last work" => 1,
+                _ => usize::MAX,
+            };
+            let hides = Arc::new(Hides {
+                at,
+                asked: AtomicUsize::new(0),
+                listed: listed.clone(),
+            });
+            let game = Game::of(&paths, &[1; 32], "lab", hides.clone()).unwrap();
+            std::fs::create_dir_all(&game.folder).unwrap();
+            let pack = Pack {
+                list: 1,
+                memory_mb: 2048,
+                jvm: Vec::new(),
+                modpack: None,
+                files: Vec::new(),
+                left_out: 0,
+                left_out_needed: false,
+            };
+            // It was played, so there is something to be done before it goes.
+            std::fs::write(game.folder.join("options.txt"), "version:3955\n").unwrap();
+            let turn = fit::turn(&game.folder).await;
+            fit::before_start(&game, &turn, &pack, "1.21.1", None).await;
+            hides.asked.store(0, SeqCst);
+            let bin = dir.path().join(BIN);
+            std::fs::create_dir_all(&bin).unwrap();
+            let (into, told) = (bin.clone(), listed.clone());
+            let gone = tokio::spawn({
+                let (game, mark) = (game.clone(), mark_of(&game.folder));
+                async move {
+                    let bin_of = move |_: &Path| Ok(bin.clone());
+                    let recycle = move |what: &Path| {
+                        std::fs::rename(what, into.join("$R1")).unwrap();
+                        Ok(())
+                    };
+                    let listed = Box::new(move || told.load(SeqCst));
+                    send(&game, mark, listed, bin_of, recycle).await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!gone.is_finished(), "{hidden}");
+            if hidden == "in its turn" {
+                listed.store(false, SeqCst);
+            }
+            drop(turn);
+            let gone = gone.await.unwrap();
+            assert!(hides.asked.load(SeqCst) > 1, "{hidden}");
+            let stays = hidden != "never";
+            assert_eq!(gone.is_err(), stays, "{hidden}: {gone:?}");
+            assert_eq!(game.folder.exists(), stays, "{hidden}");
+        }
+    }
 
     /// A drive that is gone can take long to say so, and the window stands still until
     /// then: a click asks the disk nothing on its own thread.

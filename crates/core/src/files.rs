@@ -48,7 +48,7 @@ use crate::{Error, Result};
 pub(crate) use self::guard::runs_elsewhere;
 pub use self::guard::{Guard, LockReason};
 pub(crate) use self::handles::open_plain;
-pub use self::handles::pin;
+pub use self::handles::{HeldFolder, own_bin, pin};
 pub use self::text::{MAX_TEXT_BYTES, TextEncoding, TextFile, check_syntax};
 
 /// Takes what is trashed in the place of the Recycle Bin, see

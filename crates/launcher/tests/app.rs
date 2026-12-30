@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -25,7 +25,7 @@ use mcsm_launcher::{
     app::{Desktop, Launcher, Page, open_window},
     backend::Reach,
     demo::Demo,
-    desk::{Desk, Moved},
+    desk::{self, Desk, Moved},
     line::{Act, Big},
     one::{Answer as Said, Taken},
     own::At,
@@ -42,6 +42,8 @@ use tokio::sync::{oneshot::error::TryRecvError, watch};
 mod alike;
 #[path = "app/looks.rs"]
 mod looks;
+#[path = "app/menu.rs"]
+mod menu;
 #[path = "app/motion.rs"]
 mod motion;
 
@@ -71,6 +73,10 @@ struct Asked {
     silent: Mutex<bool>,
     /// Something has begun that is not shown yet.
     busy: Mutex<bool>,
+    /// The folder of a game is there and cannot be read.
+    unread: Mutex<bool>,
+    /// Whether the disk answers.
+    disk: watch::Sender<bool>,
     /// No manager is in the list any more, which is not shown yet.
     forgot: Mutex<bool>,
     /// It is still being looked up whether a manager is there.
@@ -206,19 +212,32 @@ impl Desk for Asked {
         self.moved
     }
 
-    fn open_folder(&self, id: &Id) {
-        self.note(format!("open folder {}", id.server));
+    fn open_folder(&self, id: &Id, folder: &Path) {
+        self.note(format!("open folder {} {}", id.server, folder.display()));
+    }
+
+    fn look_for_folder(&self, id: &Id) {
+        self.note(format!("look for {}", id.server));
+    }
+
+    async fn see_folder(&self, id: &Id) -> desk::Seen {
+        let _ = self.disk.subscribe().wait_for(|answers| *answers).await;
+        let mut seen = self.demo.see_folder(id).await;
+        if *self.unread.lock().unwrap() {
+            seen.there = desk::OnDisk::Unread;
+        }
+        seen
     }
 
     fn open_place(&self) {
         self.note("open place");
     }
 
-    fn take_out(&self, id: &Id, bin: Option<PathBuf>) -> bool {
+    fn take_out(&self, id: &Id, bin: Option<desk::Seen>) -> bool {
         if *self.busy.lock().unwrap() {
             return false;
         }
-        let folder = bin.as_ref().and_then(|folder| folder.file_name());
+        let folder = bin.as_ref().and_then(|seen| seen.folder.file_name());
         let folder = folder.map_or("alone".into(), |name| name.to_string_lossy());
         self.note(format!("take out {} {folder}", id.server));
         self.demo.take_out(id, bin)
@@ -367,6 +386,8 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         demo: Demo::new(variant),
         added: Mutex::default(),
         asked: Mutex::default(),
+        unread: Mutex::default(),
+        disk: watch::channel(true).0,
         searched: Mutex::default(),
         stays: Mutex::default(),
         answer,
@@ -2139,9 +2160,9 @@ fn each_server_keeps_its_tab_and_each_list_its_place(cx: &mut TestAppContext) {
     }
     run.click(cx, "설정");
     run.click(cx, "참나무 마을, 꺼짐");
-    assert!(!run.shows(cx, "목록에서 빼기"));
+    assert!(!run.shows(cx, "게임 폴더 바꾸기"));
     run.click(cx, "모드 실험실, 켜짐");
-    assert!(run.shows(cx, "목록에서 빼기"));
+    assert!(run.shows(cx, "게임 폴더 바꾸기"));
 }
 
 /// Something can begin for it while the question stands there.
@@ -2166,9 +2187,9 @@ fn the_question_says_why_a_server_cannot_be_taken_out_now(cx: &mut TestAppContex
     // The desk knows it before the screen does.
     *run.desk.busy.lock().unwrap() = true;
     run.step(cx, |window, cx| window.click(answer, cx));
-    assert!(run.shows(cx, "'모드 실험실'을 목록에서 뺄까요?"));
+    assert!(run.shows(cx, "'모드 실험실'을 삭제할까요?"));
     assert_eq!(run.page(cx), Page::Server(id("lab")));
-    assert!(!run.shows(cx, "뺐습니다"));
+    assert!(!run.shows(cx, "삭제했습니다"));
 }
 
 /// Not only under the mouse.
@@ -2244,7 +2265,7 @@ fn another_folder_is_taken_if_it_is_empty_and_what_was_left_is_told(cx: &mut Tes
 fn a_server_that_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
     let run = launch(cx, "set");
     run.click_id(cx, "take-out");
-    assert!(run.shows(cx, "'모드 실험실'을 목록에서 뺄까요?"));
+    assert!(run.shows(cx, "'모드 실험실'을 삭제할까요?"));
     run.press(cx, "enter");
     assert!(run.asked().is_empty(), "Enter goes to [취소]");
     run.click_id(cx, "take-out");
@@ -2252,7 +2273,7 @@ fn a_server_that_is_taken_out_can_be_put_back(cx: &mut TestAppContext) {
     run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
     assert_eq!(run.asked(), ["take out lab alone"]);
     assert_eq!(run.page(cx), Page::Home);
-    assert!(run.shows(cx, "모드 실험실을 뺐습니다"));
+    assert!(run.shows(cx, "모드 실험실을 삭제했습니다"));
     run.click(cx, "되돌리기");
     assert_eq!(run.asked(), ["put back lab"]);
     assert!(run.shows(cx, "모드 실험실, 켜짐"));
@@ -2269,7 +2290,7 @@ fn a_server_goes_with_its_folder_only_by_a_button_that_says_so(cx: &mut TestAppC
     run.change(cx, |shown| {
         shown.of.get_mut(&id("lab")).unwrap().folder = "X:/new".into();
     });
-    run.click(cx, "빼고 휴지통으로 보내기");
+    run.click(cx, "삭제하고 휴지통으로 보내기");
     assert_eq!(run.asked(), ["take out lab 01010101-lab"]);
     assert!(run.shows(cx, "게임 폴더를 휴지통으로 보냈습니다"));
     assert!(!run.shows(cx, "되돌리기"));
