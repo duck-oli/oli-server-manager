@@ -2971,6 +2971,42 @@ async fn a_server_that_is_hidden_while_its_folder_goes_keeps_what_was_chosen() {
     assert_eq!(world.now().of[&lab].own.memory_mb, Some(3072));
 }
 
+/// The list comes on one thread while a server is put back on another. Which ones are
+/// hidden is read as the list is shown, and not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_comes_as_a_server_is_put_back_does_not_hide_it_again() {
+    use std::sync::mpsc::channel;
+    let world = world().await;
+    let lab = id("lab");
+    let long = Duration::from_secs(10);
+    assert!(world.work.take_out(&lab, None));
+    assert!(world.now().find(&lab).is_none());
+    // Putting it back stops once it is noted, before anything is shown of it.
+    let (tell, noted) = channel();
+    let (go_on, goes_on) = channel::<()>();
+    let stops = move || {
+        tell.send(()).unwrap();
+        let _ = goes_on.recv_timeout(long);
+    };
+    world
+        .fake
+        .told(|told| told.meanwhile = Some(Box::new(stops)));
+    let mut shown = world.work.shown();
+    {
+        // Nothing can be shown while this is held: the list has come that far and waits.
+        let _held = shown.borrow();
+        world.managers.change("oak", |one| one.name = "new".into());
+        std::thread::sleep(Duration::from_millis(200));
+        world.work.put_back(&lab);
+        noted.recv_timeout(long).unwrap();
+    }
+    let oak = id("oak");
+    let came = shown.wait_for(|shown| shown.find(&oak).is_some_and(|(_, one)| one.name == "new"));
+    assert!(tokio::time::timeout(long, came).await.is_ok());
+    assert!(world.now().find(&lab).is_some());
+    go_on.send(()).unwrap();
+}
+
 /// A drive that wakes up answers the first question after the second.
 #[tokio::test(start_paused = true)]
 async fn of_several_looks_for_a_folder_the_last_one_counts() {

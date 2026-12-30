@@ -333,15 +333,14 @@ impl Work {
             stop: CancellationToken::new(),
         });
         let mut list = inner.backend.managers();
-        let now = list.borrow_and_update().clone();
-        inner.merge(&now);
+        list.mark_unchanged();
+        inner.merge();
         inner.goes_on(|inner| async move { inner.forget_the_taken_out().await });
         inner.find_running();
         inner.goes_on(|inner| async move { inner.tidy_the_store().await });
         inner.goes_on(|inner| async move {
             while list.changed().await.is_ok() {
-                let now = list.borrow_and_update().clone();
-                inner.merge(&now);
+                inner.merge();
             }
         });
         inner.goes_on(|inner| async move {
@@ -427,9 +426,11 @@ impl Inner {
     }
 
     fn site(&self, id: &Id) -> Site {
+        // The choices are let go before anything of what is shown is asked, see `take_in`.
+        let own = lock(&self.choices).of(id);
         Site {
             id: id.clone(),
-            own: lock(&self.choices).of(id),
+            own,
             others: self.folders_of_others(id),
         }
     }
@@ -536,12 +537,22 @@ impl Inner {
     // The managers.
 
     /// Takes in how it stands with the managers now.
-    fn merge(self: &Arc<Self>, managers: &[Manager]) {
-        let owns: HashMap<Id, Own> = {
-            let choices = lock(&self.choices);
-            let all = managers.iter().flat_map(ids);
-            all.map(|id| (id.clone(), choices.of(&id))).collect()
-        };
+    fn merge(self: &Arc<Self>) {
+        let mut list = self.backend.managers();
+        loop {
+            let managers = list.borrow_and_update().clone();
+            self.take_in(&managers);
+            // Two of these can run at once, and the slower one would leave a list from
+            // before.
+            if !list.has_changed().unwrap_or(false) {
+                return;
+            }
+        }
+    }
+
+    /// Which servers are hidden is read in the step that shows the others, as that can
+    /// change meanwhile. So nothing may hold the choices and wait for what is shown.
+    fn take_in(self: &Arc<Self>, managers: &[Manager]) {
         let mut new = Vec::new();
         let failed: HashMap<Id, Failed> = {
             let state = lock(&self.state);
@@ -549,6 +560,11 @@ impl Inner {
             games.map(|(id, ran)| (id.clone(), broke(ran))).collect()
         };
         self.change(|shown| {
+            let owns: HashMap<Id, Own> = {
+                let choices = lock(&self.choices);
+                let all = managers.iter().flat_map(ids);
+                all.map(|id| (id.clone(), choices.of(&id))).collect()
+            };
             let before = bases(shown);
             shown.managers = managers.to_vec();
             for manager in &mut shown.managers {
@@ -2373,8 +2389,7 @@ impl Inner {
             number
         };
         self.set(id, |own| own.hidden = hidden);
-        let managers = self.backend.managers().borrow().clone();
-        self.merge(&managers);
+        self.merge();
         if hidden {
             let host = id.host;
             self.goes_on(|inner| async move {
@@ -2567,7 +2582,6 @@ impl Inner {
             state.number += 1;
             state.number
         };
-        let managers = self.backend.managers().borrow().clone();
         self.change(|shown| {
             if added != Added::Same {
                 shown.links.insert(host, number);
@@ -2578,7 +2592,7 @@ impl Inner {
                 }
             }
         });
-        self.merge(&managers);
+        self.merge();
         if added == Added::New {
             // It is told of once its servers are known.
             return Ok(());
