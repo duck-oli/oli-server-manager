@@ -1692,10 +1692,16 @@ fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
     assert!(refused > 0, "each is answered in time");
     assert!(began.elapsed() >= super::PACK_COMES, "it is waited for");
     assert_eq!((pack.left_out, is_settled(&world)), (1, false));
-    // And whoever comes after that does not wait at all: it would be asked for again.
+    // And whoever comes after that does not wait at all, also a while after it: it would
+    // be asked for again.
     world.backend.hold_lists(LONG);
-    assert!(ask(&world.join(4, &invite)).is_ok());
-    assert_eq!(fetched(&world, &modrinth), 1);
+    let later = world.join(4, &invite);
+    let given = Instant::now();
+    while given.elapsed() < super::HOLD {
+        assert!(ask(&later).is_ok());
+        assert_eq!(fetched(&world, &modrinth), 1);
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Also where the list itself takes long, and another is made at the same time: they are
