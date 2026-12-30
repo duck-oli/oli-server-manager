@@ -2231,3 +2231,28 @@ fn a_ring_is_there_until_the_connection_is_read(cx: &mut TestAppContext) {
     assert!(!run.has(cx, "연결을 확인하는 중"));
     assert!(run.has(cx, "포트 추가"));
 }
+
+/// What waits for the reading that is under way does not begin once nobody sees it.
+#[gpui_kit::test]
+fn nothing_is_read_for_a_minimized_window_also_not_what_waited(cx: &mut TestAppContext) {
+    let run = page_of(cx, DemoBackend::reach_mockup());
+    let window = cx.read(|cx| run.model.read(cx).window()).unwrap();
+    let reads = |run: &Run| run.backend.connection_reads();
+    run.backend.hold_reads();
+    let before = reads(&run);
+    // The look that is taken every so often begins one, and the next waits for it.
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+    }
+    assert_eq!(reads(&run), before + 1);
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    run.backend.release_reads();
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 1, "read for a window nobody sees");
+
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 2);
+}

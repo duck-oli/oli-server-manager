@@ -59,6 +59,9 @@ pub struct ConnectionPage {
     reading: bool,
     /// Something changed while a reading was under way.
     again: bool,
+    /// Whether the page is seen. Nothing is read for one that is not: it is read anew
+    /// when it is.
+    is_seen: bool,
     ticking: Option<Task<()>>,
     seen: Seen,
     /// Takes back that the address was copied.
@@ -98,6 +101,7 @@ impl ConnectionPage {
             asked: 0,
             reading: false,
             again: false,
+            is_seen: false,
             ticking: None,
             seen: (0, None),
             copied: None,
@@ -115,9 +119,7 @@ impl ConnectionPage {
         let told = self.model.update(cx, |model, _| model.take_told_of_reach());
         let model = self.model.read(cx);
         let front = model.page() == Page::Connection;
-        // Nothing is read for a window that is minimized: it is read anew at once
-        // when it is back.
-        let read = front && model.window_seen();
+        let is_seen = front && model.window_seen();
         let selected = model.selected().filter(|item| item.view().is_some());
         let server = selected.map(|item| item.id.clone());
         let state = selected.and_then(|item| {
@@ -137,15 +139,16 @@ impl ConnectionPage {
             self.copied = None;
             self.scroll = ScrollHandle::new();
         }
-        let opened = read && (other || self.ticking.is_none());
+        self.is_seen = is_seen;
+        let opened = is_seen && (other || self.ticking.is_none());
         let is_new = seen != self.seen;
         self.seen = seen;
-        if !read {
+        if !is_seen {
             self.ticking = None;
         } else if opened {
             self.ticking = Some(Self::tick(window, cx));
         }
-        if read && (opened || is_new) {
+        if is_seen && (opened || is_new) {
             self.load(window, cx);
         }
 
@@ -176,7 +179,7 @@ impl ConnectionPage {
 
     /// Reads anew what is shown of the server.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(server) = self.server.clone() else {
+        let Some(server) = self.server.clone().filter(|_| self.is_seen) else {
             return;
         };
         if self.reading {

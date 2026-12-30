@@ -1619,3 +1619,40 @@ fn who_came_while_the_window_was_minimized_is_there_when_it_is_back(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(run.description(cx, "유저"), "새 항목 2개");
 }
+
+/// Also when a friend comes meanwhile, and never two at the same time.
+#[gpui_kit::test]
+fn who_came_is_read_only_while_it_is_seen_and_once_at_a_time(cx: &mut TestAppContext) {
+    let run = launch(cx, lab());
+    let window = run.window(cx);
+    cx.run_until_parked();
+    let reads = |run: &Run| run.backend.asked_reads();
+    run.backend.hold_asked();
+    let before = reads(&run);
+    run.backend.set_friends(1);
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 1);
+    // While that one is under way others wait, and are one when it is over.
+    for friends in 2..5 {
+        run.backend.set_friends(friends);
+        cx.run_until_parked();
+    }
+    assert_eq!(reads(&run), before + 1);
+
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    run.backend.release_asked();
+    cx.run_until_parked();
+    for friends in 5..8 {
+        run.backend.set_friends(friends);
+        cx.run_until_parked();
+    }
+    common::timers_in_a_minute(cx);
+    assert_eq!(reads(&run), before + 1, "read for a window nobody sees");
+
+    run.backend.set_asked(LAB, vec![came("oli_friend", 1)]);
+    cx.simulate_window_visibility_change(window, gpui_kit::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 2);
+    assert_eq!(run.description(cx, "유저"), "새 항목 1개");
+}

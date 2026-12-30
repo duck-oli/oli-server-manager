@@ -67,8 +67,9 @@ pub(super) struct FriendsState {
     /// Who came to the server `of`.
     asked: Vec<Asked>,
     of: Option<String>,
-    /// The number of the latest reading: an answer to an earlier one is dropped.
-    number: u64,
+    /// That is being read, and once more after that if it may be another by then.
+    reading: bool,
+    again: bool,
     /// What was pressed and waits to be saved, by server, the oldest first.
     pressed: VecDeque<(String, Press)>,
     /// The server of the one that is being saved: they are saved one at a time,
@@ -226,25 +227,31 @@ impl AppModel {
         }
     }
 
-    /// Reads who came to the chosen server.
+    /// Whether somebody can see who came.
+    fn asked_is_seen(&self) -> bool {
+        self.window.is_some() && self.window_seen() && self.launcher_shown()
+    }
+
+    /// Reads who came to the chosen server, if that is seen: else it is read when it is.
     pub(crate) fn refresh_asked(&mut self, cx: &mut Context<Self>) {
-        if !self.launcher_shown() {
-            return;
-        }
-        let Some(server) = self.selected.clone() else {
+        let Some(server) = self.selected.clone().filter(|_| self.asked_is_seen()) else {
             return;
         };
-        self.friends.number += 1;
-        let number = self.friends.number;
+        if self.friends.reading {
+            self.friends.again = true;
+            return;
+        }
+        self.friends.reading = true;
         let asked = self.backend.asked(&server);
         cx.spawn(async move |model, cx| {
             let asked = asked.await;
             let _ = model.update(cx, |model, cx| {
-                if model.friends.number != number {
-                    return;
-                }
+                model.friends.reading = false;
                 let new = Some(server);
-                if model.friends.of != new || model.friends.asked != asked {
+                if std::mem::take(&mut model.friends.again) {
+                    // What came may be older than what it is to be read again for.
+                    model.refresh_asked(cx);
+                } else if model.friends.of != new || model.friends.asked != asked {
                     model.friends.of = new;
                     model.friends.asked = asked;
                     cx.notify();
@@ -257,7 +264,7 @@ impl AppModel {
     /// Reads that list again and again as long as somebody can see it, and at once when
     /// that is so again.
     pub(super) fn tick_asked(&mut self, cx: &mut Context<Self>) {
-        if self.window.is_none() || !self.window_seen() || !self.launcher_shown() {
+        if !self.asked_is_seen() {
             self.friends.ticking = None;
         } else if self.friends.ticking.is_none() {
             self.refresh_asked(cx);
@@ -283,13 +290,10 @@ impl AppModel {
         let mut friends = self.backend.friends();
         cx.spawn(async move |model, cx| {
             while friends.changed().await.is_ok() {
-                let read = model.update(cx, |model, cx| {
-                    // Nothing shows it while there is no window.
-                    if model.window.is_some() {
-                        model.refresh_asked(cx);
-                    }
-                });
-                if read.is_err() {
+                if model
+                    .update(cx, |model, cx| model.refresh_asked(cx))
+                    .is_err()
+                {
                     return;
                 }
             }
