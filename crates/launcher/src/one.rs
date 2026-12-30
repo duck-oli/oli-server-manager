@@ -722,7 +722,7 @@ pub(crate) mod tests {
         let held = std::sync::Mutex::new(held);
         let first = acquire(&app, None, runtime.handle(), move |said| {
             if let Heard::Link(_, taken) = said {
-                let _ = tell.send(());
+                let _ = tell.send(Instant::now());
                 // Also let go when the test fails.
                 let _ = held.lock().unwrap().recv();
                 drop(taken);
@@ -731,11 +731,23 @@ pub(crate) mod tests {
         let Ok(Instance::First(_first)) = first else {
             panic!("another one runs");
         };
-        let began = Instant::now();
-        let second = starting(runtime.handle(), &app, invite(1, 2));
-        heard.recv_timeout(LONG).expect("no link was heard");
-        assert!(matches!(ended(second), Instance::Unheard));
-        assert!(began.elapsed() >= HAND_OVER, "{:?}", began.elapsed());
+        let handle = runtime.handle().clone();
+        let second = std::thread::spawn(move || {
+            let began = Instant::now();
+            let came = acquire(&app, Some(&invite(1, 2)), &handle, |_| {}).unwrap();
+            (came, began, Instant::now())
+        });
+        let waits = heard.recv_timeout(LONG).expect("no link was heard");
+        let (came, began, ended) = ended(second);
+        assert!(matches!(came, Instance::Unheard));
+        assert!(ended - began >= HAND_OVER, "{:?}", ended - began);
+        // It waits already as the first hears it. What a busy PC may add is well below
+        // what it would take to wait once more.
+        assert!(
+            ended - waits < HAND_OVER + Duration::from_secs(3),
+            "{:?}",
+            ended - waits
+        );
         drop(go_on);
     }
 
@@ -755,7 +767,7 @@ pub(crate) mod tests {
     }
 
     /// What it came to, which is waited for no longer than `LONG`.
-    fn ended(second: std::thread::JoinHandle<Instance>) -> Instance {
+    fn ended<T: Send + 'static>(second: std::thread::JoinHandle<T>) -> T {
         let (done, came) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(second.join().unwrap());
