@@ -1680,11 +1680,15 @@ fn asks_until_the_file_is_given_up() -> Vec<String> {
 
     let mut late = Vec::new();
     let began = Instant::now();
-    let (mut refused, mut within) = (Vec::new(), 0);
+    // Of each friend by itself.
+    let mut refused = [Vec::new(), Vec::new()];
+    let (mut asked, mut within) = (0, 0);
     let pack = loop {
         let was_asked_for = fetched(&world, &modrinth) == 1;
-        match ask(&friends[refused.len() % 2]) {
-            (Err(NetError::NotThere), took) => refused.push(took),
+        let one = asked % 2;
+        asked += 1;
+        match ask(&friends[one]) {
+            (Err(NetError::NotThere), took) => refused[one].push(took),
             (pack, _) => break pack.unwrap(),
         }
         // All of that request lies in the wait for the file, and it was held for its
@@ -1699,12 +1703,12 @@ fn asks_until_the_file_is_given_up() -> Vec<String> {
 
     assert!(waited >= super::PACK_COMES, "it is waited for");
     assert_eq!((pack.left_out, is_settled(&world)), (1, false));
-    // Of each three refusals one after the other, the best.
-    let slow = refused
-        .windows(3)
-        .any(|three| three.iter().all(|took| *took >= launcher_waits()));
-    if refused.len() < 3 || slow {
-        late.push(format!("a launcher gave up: {refused:?}"));
+    // Of any three that one friend gets, the best.
+    for refused in &refused {
+        let slow = |three: &[Duration]| three.iter().all(|took| *took >= launcher_waits());
+        if refused.len() < 3 || refused.windows(3).any(slow) {
+            late.push(format!("a launcher gave up: {refused:?}"));
+        }
     }
     if waited >= super::PACK_COMES + Duration::from_secs(4) {
         late.push(format!("the list came after {waited:?}"));
@@ -1715,16 +1719,16 @@ fn asks_until_the_file_is_given_up() -> Vec<String> {
     world.backend.hold_lists(LONG);
     let later = world.join(4, &invite);
     let given = Instant::now();
-    let mut quickest = LONG;
+    let mut slowest = Duration::ZERO;
     while given.elapsed() < super::HOLD {
         let (pack, took) = ask(&later);
         assert!(pack.is_ok());
         assert_eq!(fetched(&world, &modrinth), 1);
-        quickest = quickest.min(took);
+        slowest = slowest.max(took);
         std::thread::sleep(Duration::from_millis(50));
     }
-    if quickest >= super::HOLD {
-        late.push(format!("the friend after them waited {quickest:?}"));
+    if slowest >= super::HOLD {
+        late.push(format!("the friend after them waited {slowest:?}"));
     }
     late
 }
