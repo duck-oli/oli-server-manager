@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime},
@@ -1683,40 +1683,64 @@ fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
     assert!(began.elapsed() < super::HOLD, "{:?}", began.elapsed());
 }
 
-/// Also where the list itself takes long, and another is made at the same time.
+/// Also where the list itself takes long, and another is made at the same time: they are
+/// refused while it is still being made. How long that may take in earnest is what
+/// `the_released_launcher_still_asks_when_the_file_is_settled` is about.
 #[test]
 fn a_list_that_takes_long_to_make_is_refused_in_time() {
-    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    use wiremock::{Mock, Request, ResponseTemplate, matchers::path};
     let (world, modrinth) = with_an_old_pack(|file| file);
-    let slow = ResponseTemplate::new(200).set_body_json(serde_json::json!({}));
+    let invite = world.invite();
+    // From then on they are refused for nothing but the time.
+    until("the pack is settled", || is_settled(&world));
+    // What the list needs comes when the test lets it, also if it fails.
+    let (let_it, may) = mpsc::channel::<()>();
+    let may = Mutex::new(may);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asks = asked.clone();
     let slow = Mock::given(path("/v2/version_files"))
-        .respond_with(slow.set_delay(super::HOLD * 6))
+        .respond_with(move |_: &Request| {
+            asks.fetch_add(1, Ordering::SeqCst);
+            let _ = may.lock().unwrap().recv();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+        })
         .mount(&modrinth);
     world.block(slow);
     let mods = world.temp.path().join("lab").join("mods");
     std::fs::create_dir_all(&mods).unwrap();
     std::fs::copy(jar_of(world.temp.path(), "one.jar"), mods.join("one.jar")).unwrap();
-    let invite = world.invite();
     let friends = [world.join(2, &invite), world.join(3, &invite)];
+    let both = || {
+        world.block(async {
+            tokio::join!(
+                timeout(LONG, friends[0].pack("lab")),
+                timeout(LONG, friends[1].pack("lab")),
+            )
+        })
+    };
 
-    let mut refused = 0;
     let began = Instant::now();
     loop {
-        let both = world.block(async {
-            let within = launcher_waits();
-            tokio::join!(
-                timeout(within, friends[0].pack("lab")),
-                timeout(within, friends[1].pack("lab")),
-            )
-        });
-        let (one, other) = (both.0.expect("in time"), both.1.expect("in time"));
-        if one.is_ok() && other.is_ok() {
+        let is_made = asked.load(Ordering::SeqCst) > 0;
+        let since = Instant::now();
+        let (one, other) = both();
+        for refused in [one, other] {
+            let refused = refused.expect("they wait for the list");
+            assert!(matches!(refused, Err(NetError::NotThere)), "{refused:?}");
+        }
+        assert!(since.elapsed() >= super::HOLD, "{:?}", since.elapsed());
+        // A round in which it was being made from the first.
+        if is_made {
             break;
         }
-        refused += 1;
-        assert!(began.elapsed() < LONG);
+        assert!(began.elapsed() < LONG, "it is never made");
     }
-    assert!(refused > 0, "the test is too quick");
+
+    drop(let_it);
+    let began = Instant::now();
+    while !matches!(both(), (Ok(Ok(_)), Ok(Ok(_)))) {
+        assert!(began.elapsed() < LONG, "it does not come");
+    }
 }
 
 /// Who waits for a server that is hidden or removed is refused at once.
