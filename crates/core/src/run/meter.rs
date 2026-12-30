@@ -5,7 +5,7 @@
 //! one that does not answer, or whose drive hangs, holds up no other. It ends when
 //! there is no more need for it, or with the supervisor. What it asks a server,
 //! which can take long, is a task of the one runtime all servers share
-//! ([`Asks`]); a drive, which may never answer, is asked in a thread of its own.
+//! ([`super::asks::Asks`]); a drive, which may never answer, is asked in a thread of its own.
 //!
 //! The thread keeps two times. What a process uses is read at the pace the user
 //! chose if they look at that server, and else at one of its own. All else, which
@@ -20,7 +20,6 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 use super::Step;
-use super::asks::Asks;
 use super::counter::count_for_look;
 use super::log::LogEvent;
 use super::preflight::AtStart;
@@ -759,9 +758,12 @@ fn keep_looking(slot: &Arc<Slot>) {
             {
                 // One that is slow to answer does not hold up what is read of it.
                 let (of, process, address) = (slot.clone(), process.clone(), *address);
-                let is_asking = asking.clone();
+                let asked = Asking {
+                    is_asked: asking.clone(),
+                    on_step: shared.on_step.clone(),
+                };
                 let asks = shared.asks.ask(async move {
-                    ask_who_is_there(&of, &process, address, Asking(is_asking)).await;
+                    ask_who_is_there(&of, &process, address, asked).await;
                 });
                 if !asks {
                     asking.store(false, Ordering::SeqCst);
@@ -800,11 +802,15 @@ fn ask_drive(slot: &Arc<Slot>, dir: PathBuf) {
 
 /// That a server is being asked who is there, with what follows of its answer,
 /// until this is let go of.
-struct Asking(Arc<AtomicBool>);
+struct Asking {
+    is_asked: Arc<AtomicBool>,
+    on_step: Arc<dyn Fn(Step) + Send + Sync>,
+}
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        (self.on_step)(Step::Asked);
+        self.is_asked.store(false, Ordering::SeqCst);
     }
 }
 
@@ -816,18 +822,11 @@ async fn ask_who_is_there(
     address: SocketAddr,
     asking: Asking,
 ) {
-    // Whose the port is comes before what is said there: another program can have it, and
-    // be a server too. It has to be this one's before it is asked and after it has
-    // answered, as the other can come and go in between.
-    let listened = process.listens_at(address);
+    let listened = slot.starts_at(process, address);
     if process.has_ended() {
         return;
     }
-    let answer = asked(address).await;
-    if answer.is_some() {
-        (slot.shared.on_step)(Step::Answered);
-    }
-    let answer = answer.filter(|_| listened && process.listens_at(address));
+    let answer = asked(slot, process, address).await;
     // It was there before, and still has to be.
     let Some(answer) = while_there(process, || answer) else {
         return;
@@ -836,15 +835,22 @@ async fn ask_who_is_there(
     // It may have gone unnoticed that it is ready. Seeing to that reads and
     // writes its settings, on a drive that can be slow or while another program
     // has the file: in a thread of its own, as the one that asks all servers
-    // is to wait for nothing. Only a server that is starting gets there, and
+    // is to wait for nothing. Only a server that is starting comes here, and
     // it is not asked again until this is done.
-    if listened && slot.is_starting_now(process) {
+    if listened {
         let (of, process, answered) = (slot.clone(), process.clone(), answer.is_some());
         spawn(format!("ready {}", slot.id), move || {
             of.look_if_ready(&process, address, answered);
             drop(asking);
         });
     }
+}
+
+/// What the server itself says of who is there, asked now. `None` if it does not say.
+pub(super) async fn answer_of(slot: &Slot) -> Option<Players> {
+    let (process, _, address) = slot.meter.target()?;
+    let answer = asked(slot, &process, address?).await;
+    while_there(&process, || answer)??
 }
 
 /// What `ask` gives, if the process is there before and after: another one may listen
@@ -898,15 +904,35 @@ impl Look {
 
 /// Asks the server that listens at `address` who is there, and waits for it in this
 /// thread. `None` if it does not answer, and in it if the answer does not say who.
-pub(super) fn ask(asks: &Asks, address: SocketAddr) -> Option<Option<Players>> {
-    asks.wait_for(asked(address))?
+pub(super) fn ask(
+    slot: &Slot,
+    process: &Arc<Process>,
+    address: SocketAddr,
+) -> Option<Option<Players>> {
+    slot.shared.asks.wait_for(asked(slot, process, address))?
 }
 
-/// What the server that listens at `address` says of who is there. `None` if it does
-/// not answer, and in it if the answer does not say who.
-async fn asked(address: SocketAddr) -> Option<Option<Players>> {
+/// What the server of `process`, which listens at `address`, says of who is there. `None`
+/// if it does not answer, and in it if the answer does not say who.
+///
+/// Another program can have the port, and be a server too: what that says is no answer.
+/// Who has the other end of the very connection is asked of Windows while that is open.
+/// Where it does not tell, the answer counts.
+async fn asked(
+    slot: &Slot,
+    process: &Arc<Process>,
+    address: SocketAddr,
+) -> Option<Option<Players>> {
+    let address = reachable(address);
     // Why there is no answer does not matter, and it says nothing of the server.
-    ping::answer(reachable(address)).await.ok()
+    let (answer, stream) = ping::answer(address).await.ok()?;
+    let (process, on_step) = (process.clone(), slot.shared.on_step.clone());
+    // Not in the thread that asks all servers, which is to wait for nothing.
+    let is_own = tokio::task::spawn_blocking(move || {
+        on_step(Step::Answered);
+        process.can_be_at(address, stream.local_addr().ok())
+    });
+    is_own.await.unwrap_or(true).then_some(answer)
 }
 
 /// Where someone on this PC reaches a server that listens at `address`.

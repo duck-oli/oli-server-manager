@@ -6,7 +6,8 @@
 //!
 //! - `--ready-after <ms>` waits before it is ready.
 //! - `--ready-when <file>` waits for a file in the current folder before that.
-//! - `--port <n>` listens on `127.0.0.1` once it is ready.
+//! - `--port <n>` listens on `127.0.0.1` once it is ready, or on the address that
+//!   `--at <ip>` names.
 //! - `--answer-when <file>` answers there who is on it, once there is this file, or
 //!   with what the file holds. While it holds `wait`, whoever asks is kept waiting.
 //! - `--wrap` only starts the real server, itself without this, and waits for it.
@@ -193,7 +194,8 @@ fn main() {
         wait_for(&file);
     }
     let listener = number("--port").map(|port| {
-        TcpListener::bind(("127.0.0.1", port as u16)).unwrap_or_else(|_| {
+        let at = value("--at").unwrap_or("127.0.0.1".to_string());
+        TcpListener::bind((&*at, port as u16)).unwrap_or_else(|_| {
             info("**** FAILED TO BIND TO PORT!");
             end(1)
         })

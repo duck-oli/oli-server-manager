@@ -3087,33 +3087,81 @@ async fn the_answer_of_another_program_does_not_mean_running() {
     }
 }
 
-/// It was asked and has answered before the server got to the port. By the time that is
-/// looked at, the server is there.
+/// It was asked before the server got to the port, and has answered. By the time it is
+/// looked at whose the answer is, the server is there, and the connection still the other
+/// one's.
 #[tokio::test]
 async fn the_answer_of_another_program_that_went_away_does_not_mean_running() {
-    let (world, answered) = World::held_with(Step::Answered, quick()).await;
+    let (tell, answered) = mpsc::channel();
+    let (open, opened) = mpsc::channel::<()>();
+    let (done, seen_to) = mpsc::channel();
+    let gate = Mutex::new((tell, opened, done, false));
+    let on_step = move |step| {
+        let mut gate = gate.lock().unwrap();
+        match step {
+            Step::Answered if !gate.3 => {
+                gate.3 = true;
+                let _ = gate.0.send(());
+                // Also opened when the test fails and lets go of it.
+                let _ = gate.1.recv();
+            }
+            // The first since then is of that answer: one is asked at a time.
+            Step::Asked if gate.3 => {
+                let _ = gate.2.send(());
+            }
+            _ => {}
+        }
+    };
+    let on_step = Arc::new(on_step);
+    let world = World::with(Options { on_step, ..quick() }).await;
     let port = free_port();
     let args = format!("--silent --ready-when go --port {port} --answer-when never");
     let dir = world.add_with("a", &args, port);
     world.start("a").await.unwrap();
-    let answering = Answering::at(port);
-    answered.wait();
-    // The one that is held is the first, and it is of this program: the server never
-    // answers.
-    answering.wait_until_asked();
-    drop(answering);
+
+    let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (mut asking, _) = other.accept().unwrap();
+    drop(other);
+    let json = br#"{"players":{"max":20,"online":4}}"#;
+    let head = [json.len() as u8 + 2, 0, json.len() as u8];
+    asking.write_all(&[&head, &json[..]].concat()).unwrap();
+    answered.recv_timeout(PATIENCE).unwrap();
     std::fs::write(dir.join("go"), "").unwrap();
     listens(port).await;
 
-    answered.open();
-    // The next question comes only once that answer is seen to, and the server lets go
-    // of it without a word.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seen = world.supervisor.overview("a");
+    open.send(()).unwrap();
+    seen_to.recv_timeout(PATIENCE).unwrap();
     let state = world.now("a");
     assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
     assert!(!listed(&world, "a").settings_ready);
-    let players = world.supervisor.overview("a").borrow().players.clone();
-    assert_eq!(players.online, 0);
+    assert_eq!(seen.borrow().players.online, 0);
+}
+
+/// Where a server listens is not always what its settings say, and it can be started by a
+/// program of its own: who is there is told all the same.
+#[tokio::test]
+async fn a_server_says_who_is_there_wherever_it_listens() {
+    for (ip, args) in [
+        ("127.0.0.1", ""),
+        // Its settings name no address, and it listens on this PC only.
+        ("", ""),
+        ("::", "--at ::1"),
+        ("::1", "--at ::1"),
+        ("127.0.0.1", "--wrap"),
+        ("", "--wrap"),
+    ] {
+        let world = World::with(quick()).await;
+        let port = free_port();
+        let args = format!("--port {port} --answer-when who {args}");
+        let dir = world.add_with("a", &args, port);
+        let settings = format!("server-ip={ip}\nserver-port={port}\n");
+        std::fs::write(dir.join("server.properties"), settings).unwrap();
+        let there = r#"{"players":{"max":20,"online":5}}"#;
+        std::fs::write(dir.join("who"), there).unwrap();
+        world.run("a").await;
+        world.seen("a", |now| now.players.online == 5).await;
+    }
 }
 
 /// A server that takes the question and says nothing is given three seconds, and then

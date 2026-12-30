@@ -1,7 +1,8 @@
 //! Where the servers that run are asked who is there: one runtime for all servers,
 //! made when the first is asked, which stays. Each question is a task of it, which
 //! keeps no thread while it waits for its answer: however many servers do not
-//! answer, the others are asked on time, and no thread is started for a question.
+//! answer, the others are asked on time, and no thread is started for a question. Whose
+//! an answer is, is asked of Windows in one of the threads the runtime has for that.
 //!
 //! Nothing that can hang is done here. A drive is asked in a thread of its own.
 

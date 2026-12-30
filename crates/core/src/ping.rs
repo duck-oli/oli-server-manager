@@ -33,23 +33,26 @@ pub struct Players {
 ///
 /// What answers may be anything, so nothing it says is relied on.
 pub async fn ping(address: SocketAddr) -> Result<Players> {
-    players_of(&status_within(address, LIMIT).await?)
+    let (status, _) = status_within(address, LIMIT).await?;
+    players_of(&status)
 }
 
 /// `ping` that takes any answer of Minecraft. `None` in it if the answer does not
-/// say who is there, which some servers leave out.
-pub(crate) async fn answer(address: SocketAddr) -> Result<Option<Players>> {
-    let status = status_within(address, LIMIT).await?;
-    Ok(players_of(&status).ok())
+/// say who is there, which some servers leave out. With the connection it came by, which
+/// is still open.
+pub(crate) async fn answer(address: SocketAddr) -> Result<(Option<Players>, TcpStream)> {
+    let (status, stream) = status_within(address, LIMIT).await?;
+    Ok((players_of(&status).ok(), stream))
 }
 
-async fn status_within(address: SocketAddr, limit: Duration) -> Result<Value> {
+async fn status_within(address: SocketAddr, limit: Duration) -> Result<(Value, TcpStream)> {
     let asked = tokio::time::timeout(limit, ask(address)).await;
-    read_status(&asked.map_err(|_| Error::Offline)??)
+    let (packet, stream) = asked.map_err(|_| Error::Offline)??;
+    Ok((read_status(&packet)?, stream))
 }
 
-/// Gives the packet the server answers with, without its length.
-async fn ask(address: SocketAddr) -> Result<Vec<u8>> {
+/// Gives the packet the server answers with, without its length, and the connection.
+async fn ask(address: SocketAddr) -> Result<(Vec<u8>, TcpStream)> {
     let offline = |_| Error::Offline;
     let mut stream = TcpStream::connect(address).await.map_err(offline)?;
     stream.write_all(&request(address)).await.map_err(offline)?;
@@ -66,12 +69,12 @@ async fn ask(address: SocketAddr) -> Result<Vec<u8>> {
     }
     // Memory is taken for what comes, not for what is said to come.
     let mut packet = Vec::new();
-    let mut whole = stream.take(length as u64);
+    let mut whole = (&mut stream).take(length as u64);
     whole.read_to_end(&mut packet).await.map_err(offline)?;
     if packet.len() < length {
         return Err(Error::Offline);
     }
-    Ok(packet)
+    Ok((packet, stream))
 }
 
 /// Says that this wants to know how the server stands, and asks.
@@ -201,7 +204,7 @@ mod tests {
         };
         let limit = Duration::from_millis(if open { 300 } else { 30_000 });
         let (status, (request, _)) = tokio::join!(status_within(address, limit), serve);
-        (status.and_then(|status| players_of(&status)), request)
+        (status.and_then(|(status, _)| players_of(&status)), request)
     }
 
     #[tokio::test]

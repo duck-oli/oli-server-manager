@@ -25,6 +25,7 @@ use mcsm_core::run::{Level, Options, RunState, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -1493,6 +1494,36 @@ async fn a_kick_of_one_only_the_answer_names_is_done_by_the_answer() {
     assert!(!asked.is_finished());
     world.write("answers", "");
     assert_eq!(answer(asked).await, Told::Done(None));
+}
+
+/// What another program says that has the port is no answer: neither before the kick is
+/// sent nor after it.
+#[tokio::test]
+async fn nobody_is_missing_because_another_program_at_the_port_says_so() {
+    for is_named in [false, true] {
+        let world = World::running(SHORT).await;
+        if is_named {
+            world.log("Steve joined the game");
+            world.there(&["Steve"]).await;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", world.port)).await.unwrap();
+        let (tell, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let other = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let json = br#"{"players":{"max":20,"online":0}}"#;
+                let head = [json.len() as u8 + 2, 0, json.len() as u8];
+                let _ = stream.write_all(&[&head, &json[..]].concat()).await;
+                // Until who asked has read that and goes.
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+                let _ = tell.send(());
+            }
+        });
+        not_taken(world.kick("Steve", None)).await;
+        assert_eq!(world.typed(), ["minecraft:kick Steve"], "{is_named}");
+        assert!(asked.try_recv().is_ok(), "it was not asked");
+        other.abort();
+    }
 }
 
 // What is nothing a command takes is not said to be done either.

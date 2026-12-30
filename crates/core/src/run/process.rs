@@ -1,6 +1,7 @@
 //! Processes that are known by their number and their start time, and the record
 //! of the ones that belong to servers.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::io;
@@ -195,6 +196,54 @@ impl Process {
         })
     }
 
+    /// Whether it can be this process, or one it started, that has the end `theirs` of a
+    /// connection from `ours` on this PC. `false` only where that is known to be another
+    /// program. To be asked while the connection is open.
+    pub(super) fn can_be_at(&self, theirs: SocketAddr, ours: Option<SocketAddr>) -> bool {
+        // Seldom needed: a server is mostly the process itself.
+        let parents = LazyCell::new(parents);
+        let is_other = |pid: u32| pid != self.pid && self.has_started(pid, &parents) == Some(false);
+        let connections = connection_tables().into_iter().flatten().flatten();
+        let mut there = connections.filter(|&(at, from, pid)| {
+            // One that is closed is nobody's.
+            pid != 0 && same_end(at, theirs) && ours.is_some_and(|ours| same_end(from, ours))
+        });
+        if let Some((.., pid)) = there.next() {
+            return !is_other(pid);
+        }
+        // It is closed already: whoever listens could have been it.
+        let mut could = listeners().into_iter().filter(|(listener, _)| {
+            listener.port() == theirs.port() && serves(listener.ip(), theirs.ip())
+        });
+        could.all(|(_, pid)| !is_other(pid))
+    }
+
+    /// Whether this process started the one with this number, itself or by way of
+    /// others. `None` if that cannot be told: one of those is gone, or Windows does not
+    /// say when it was started.
+    fn has_started(&self, pid: u32, parents: &HashMap<u32, u32>) -> Option<bool> {
+        let started = |pid| Process::open(pid, false).ok()??.started().ok();
+        let own = self.started().ok()?;
+        let (mut below, mut since) = (pid, started(pid)?);
+        // No more steps than there are processes: numbers are given anew.
+        for _ in 0..parents.len() {
+            if since < own {
+                return Some(false);
+            }
+            let parent = *parents.get(&below)?;
+            if parent == self.pid {
+                return Some(true);
+            }
+            let older = started(parent)?;
+            // One that is younger only has the number of the parent, which is gone.
+            if older > since {
+                return None;
+            }
+            (below, since) = (parent, older);
+        }
+        None
+    }
+
     /// Whether this process started the one with this number, itself or by way of
     /// others that still run.
     fn is_above(&self, pid: u32) -> bool {
@@ -348,12 +397,9 @@ impl Holders {
         let (Some(server), Some(connections)) = (process.open(), &self.connections) else {
             return false;
         };
-        let same = |a: SocketAddr, b: SocketAddr| {
-            a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
-        };
         let mut there = connections
             .iter()
-            .filter(|&&(at, from, _)| same(at, theirs) && same(from, ours))
+            .filter(|&&(at, from, _)| same_end(at, theirs) && same_end(from, ours))
             .peekable();
         there.peek().is_some() && there.all(|&(_, _, pid)| self.is_of(&server, pid))
     }
@@ -362,6 +408,11 @@ impl Holders {
     fn is_of(&self, server: &Process, pid: u32) -> bool {
         pid == server.pid || server.is_above_in(pid, &self.parents)
     }
+}
+
+/// Whether both are the same end of a connection, however its address is written.
+fn same_end(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
 }
 
 /// Whether what comes to `address` reaches what `bound` says is there, and all
@@ -875,7 +926,7 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "run::process::tests::listens_for_another_test"])
             .arg("--nocapture")
-            .env(LISTEN, "1")
+            .env(LISTEN, "127.0.0.1:0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -900,15 +951,77 @@ mod tests {
         child.wait().unwrap();
     }
 
+    /// Two can listen at one address, and Windows gives what comes to one of them.
+    #[tokio::test]
+    async fn who_answers_is_told_by_the_connection_and_not_by_who_listens() {
+        let at = |address: SocketAddr| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(address).unwrap();
+            socket.listen(5).unwrap()
+        };
+        let ours = at("127.0.0.1:0".parse().unwrap());
+        let address = ours.local_addr().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run::process::tests::listens_for_another_test"])
+            .arg("--nocapture")
+            .env(LISTEN, address.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It ends when this is dropped, also when this test fails.
+        let stdin = child.stdin.take();
+        let mut printed = BufReader::new(child.stdout.take().unwrap()).lines();
+        let there = printed.by_ref().map(|line| line.unwrap());
+        assert!(there.into_iter().any(|line| line.contains("listens at ")));
+        let this = Process::open(std::process::id(), false).unwrap().unwrap();
+        let server = Process::open(child.id(), false).unwrap().unwrap();
+        let connect = || tokio::net::TcpStream::connect(address);
+
+        // The first gets it, though the server listens there as well.
+        let stream = connect().await.unwrap();
+        let from = stream.local_addr().unwrap();
+        let limit = Duration::from_secs(10);
+        let taken = tokio::time::timeout(limit, ours.accept()).await;
+        let (taken, _) = taken.unwrap().unwrap();
+        assert!(server.listens_at(address));
+        assert!(!server.can_be_at(address, Some(from)));
+        assert!(this.can_be_at(address, Some(from)));
+        // Once the connection is gone, one of the two is not the server.
+        assert!(!server.can_be_at(address, None));
+        drop((stream, taken, ours));
+
+        // Then it is the server that is there alone, which this one has started.
+        let stream = connect().await.unwrap();
+        let from = stream.local_addr().unwrap();
+        assert!(server.can_be_at(address, Some(from)));
+        assert!(this.can_be_at(address, Some(from)));
+        assert!(server.can_be_at(address, None));
+        drop(stream);
+        drop(stdin);
+        // To the end: it cannot finish if no one takes what it still prints.
+        printed.for_each(drop);
+        child.wait().unwrap();
+        // Nobody is there any more: nothing speaks against it.
+        assert!(this.can_be_at(address, None));
+    }
+
     const LISTEN: &str = "MCSM_TEST_LISTEN";
 
-    /// The other process of the test above. By itself this does nothing.
+    /// The other process of the tests above. By itself this does nothing.
     #[test]
     fn listens_for_another_test() {
-        if std::env::var_os(LISTEN).is_none() {
+        let Ok(address) = std::env::var(LISTEN) else {
             return;
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // Also where another one listens already.
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(address.parse().unwrap()).unwrap();
+        let listener = socket.listen(5).unwrap();
         println!("listens at {}", listener.local_addr().unwrap());
         let _ = std::io::stdin().read(&mut [0]);
     }

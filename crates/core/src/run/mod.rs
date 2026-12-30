@@ -19,7 +19,7 @@ mod slot;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -37,7 +37,7 @@ use crate::metrics::{self, Overview};
 use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::people::live::Watched;
-use crate::ping::{self, Players};
+use crate::ping::Players;
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
@@ -235,6 +235,8 @@ pub enum Step {
     Noting,
     /// Who was asked who is there has answered, and nothing is done with it yet.
     Answered,
+    /// All that followed of asking who is there is done, or nothing did.
+    Asked,
 }
 
 impl Default for Options {
@@ -699,11 +701,9 @@ impl Supervisor {
     }
 
     /// What a running server says of who is there, asked now. `None` if it does
-    /// not say.
+    /// not say, also where another program has its port.
     pub(crate) async fn answer_of(&self, id: &str) -> Option<Players> {
-        let (port, address) = self.slot(id).meter.listening()?;
-        let address = meter::reachable(SocketAddr::new(address?, port));
-        ping::answer(address).await.ok().flatten()
+        meter::answer_of(&self.slot(id)).await
     }
 
     /// How a server stands and which run it describes, now and from now on.
