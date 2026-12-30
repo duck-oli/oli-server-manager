@@ -12,7 +12,8 @@ use std::{
 use async_trait::async_trait;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, ExternalPaths, FileDropEvent,
-    InputEvent as _, TestAppContext, VisualTestContext, Window,
+    InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext,
+    Window,
     test::{ClickOptions, ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -35,7 +36,7 @@ use mcsm_ui::{
     find::{Finds, Fut},
     web::Downloads,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot::error::TryRecvError, watch};
 
 #[path = "app/alike.rs"]
 mod alike;
@@ -70,6 +71,10 @@ struct Asked {
     silent: Mutex<bool>,
     /// Something has begun that is not shown yet.
     busy: Mutex<bool>,
+    /// No manager is in the list any more, which is not shown yet.
+    forgot: Mutex<bool>,
+    /// It is still being looked up whether a manager is there.
+    looks_up: watch::Sender<bool>,
 }
 
 impl Asked {
@@ -224,6 +229,16 @@ impl Desk for Asked {
         self.demo.put_back(id);
     }
 
+    async fn add_known(&self, invite: Invite) -> mcsm_launcher::Result<bool> {
+        let mut looks_up = self.looks_up.subscribe();
+        let _ = looks_up.wait_for(|looks_up| !looks_up).await;
+        let is_there = !*self.forgot.lock().unwrap() && self.demo.add_known(invite.clone()).await?;
+        if is_there {
+            self.add(invite).await?;
+        }
+        Ok(is_there)
+    }
+
     async fn add(&self, invite: Invite) -> mcsm_launcher::Result<()> {
         self.added.lock().unwrap().push(invite.clone());
         match self.answer {
@@ -359,6 +374,8 @@ fn launch_with(cx: &mut TestAppContext, variant: &str, answer: Answer, moved: Mo
         reads: watch::Sender::default(),
         silent: Mutex::default(),
         busy: Mutex::default(),
+        forgot: Mutex::default(),
+        looks_up: watch::Sender::default(),
     });
     let corner = Rc::new(Corner {
         takes: true.into(),
@@ -833,22 +850,354 @@ fn the_window_can_be_left_without_adding(cx: &mut TestAppContext) {
     assert!(run.added().is_empty());
 }
 
-fn take(run: &Run, cx: &mut TestAppContext) -> tokio::sync::oneshot::Receiver<Said> {
+/// A link from outside as `main` hands it on.
+fn take(run: &Run, cx: &mut TestAppContext, number: u8) -> tokio::sync::oneshot::Receiver<Said> {
     let (taken, answered) = Taken::pair();
     cx.update(|cx| {
-        run.launcher
-            .update(cx, |launcher, cx| launcher.take(invite(5), taken, cx));
+        run.launcher.update(cx, |launcher, cx| {
+            launcher.take(invite(number), Some(taken), cx);
+            launcher.show(cx);
+        });
     });
     cx.run_until_parked();
     answered
 }
 
+fn key(run: &Run, cx: &mut TestAppContext, key: &'static str, down: bool, is_held: bool) {
+    let window = run.window(cx);
+    let keystroke = Keystroke::parse(key).unwrap();
+    let mut visual = VisualTestContext::from_window(window, cx);
+    match down {
+        true => visual.simulate_event(KeyDownEvent {
+            keystroke,
+            is_held,
+            prefer_character_input: false,
+        }),
+        false => visual.simulate_event(KeyUpEvent { keystroke }),
+    }
+    run.step(cx, |_, _| ());
+}
+
+fn ask_to_quit(run: &Run, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.quit_requested(cx));
+    });
+    cx.run_until_parked();
+}
+
+/// Any web page can hand one over.
+#[gpui_kit::test]
+fn a_link_from_outside_only_fills_in_the_window_until_it_is_agreed_to(cx: &mut TestAppContext) {
+    let run = launch(cx, "home");
+    run.asked();
+    let before = run.desk.shown().borrow().clone();
+    let mut answered = take(&run, cx, 5);
+    assert_eq!(answered.try_recv(), Ok(Said::Done));
+    run.wait(cx, 10_000);
+    assert!(run.shows(cx, "초대 링크"));
+    assert!(run.has_focus(cx, "추가"));
+    assert!(run.added().is_empty(), "added without a yes");
+    assert!(run.asked().is_empty(), "something was asked for it");
+    assert_eq!(run.desk.shown().borrow().managers, before.managers);
+    run.press(cx, "enter");
+    assert_eq!(run.added(), [invite(5)]);
+    assert!(!run.shows(cx, "초대 링크"));
+}
+
+#[gpui_kit::test]
+fn a_link_from_outside_that_is_turned_down_leaves_nothing(cx: &mut TestAppContext) {
+    for by_key in [true, false] {
+        let run = launch(cx, "home");
+        run.asked();
+        take(&run, cx, 5);
+        assert!(run.shows(cx, "초대 링크"));
+        match by_key {
+            true => run.press(cx, "escape"),
+            false => run.click(cx, "취소"),
+        }
+        run.wait(cx, 1000);
+        assert!(!run.shows(cx, "초대 링크"));
+        assert!(run.added().is_empty() && run.asked().is_empty());
+        // Nor does it stand there the next time.
+        run.click_id(cx, "add-server");
+        assert!(run.disabled(cx, "추가"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_link_of_a_manager_that_is_there_is_not_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, "app");
+    assert_eq!(run.page(cx), Page::Settings);
+    let mut answered = take(&run, cx, 1);
+    assert_eq!(answered.try_recv(), Ok(Said::Done));
+    assert_eq!(run.added(), [invite(1)]);
+    assert!(!run.shows(cx, "초대 링크"));
+    // Both of its servers are there.
+    assert_eq!(run.page(cx), Page::Home);
+    run.change(cx, |shown| shown.managers[0].servers.truncate(1));
+    take(&run, cx, 1);
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+}
+
+#[gpui_kit::test]
+fn a_second_link_takes_the_place_of_the_first_in_the_one_window(cx: &mut TestAppContext) {
+    let run = launch(cx, "home");
+    for number in [5, 6, 7] {
+        let mut answered = take(&run, cx, number);
+        assert_eq!(answered.try_recv(), Ok(Said::Done));
+    }
+    run.wait(cx, 600);
+    run.click(cx, "추가");
+    assert_eq!(run.added(), [invite(7)]);
+    run.wait(cx, 1000);
+    assert!(!run.shows(cx, "초대 링크"), "there was another window");
+}
+
+/// The friend may be about to press [추가] for the link they typed.
+#[gpui_kit::test]
+fn a_link_from_outside_waits_behind_a_window_the_friend_has_opened(cx: &mut TestAppContext) {
+    for adds in [true, false] {
+        let run = launch(cx, "home");
+        run.click_id(cx, "add-server");
+        run.input(cx, &invite(3).link());
+        for number in [5, 6] {
+            let mut answered = take(&run, cx, number);
+            assert_eq!(answered.try_recv(), Ok(Said::Done));
+        }
+        run.wait(cx, 1000);
+        assert!(run.has_focus(cx, "초대 링크"));
+        let mut expected = Vec::new();
+        if adds {
+            run.press(cx, "enter");
+            expected.push(invite(3));
+        } else {
+            run.press(cx, "escape");
+        }
+        assert_eq!(run.added(), expected);
+        run.wait(cx, 200);
+        assert!(run.shows(cx, "초대 링크"), "it did not come");
+        run.wait(cx, 600);
+        run.press(cx, "enter");
+        expected.push(invite(6));
+        assert_eq!(run.added(), expected);
+        run.wait(cx, 1000);
+        assert!(!run.shows(cx, "초대 링크"));
+    }
+}
+
+/// The friend can have added its manager by hand meanwhile.
+#[gpui_kit::test]
+fn a_link_that_waited_is_not_asked_about_if_its_manager_is_there_by_then(cx: &mut TestAppContext) {
+    let run = launch(cx, "home");
+    run.click_id(cx, "add-server");
+    take(&run, cx, 5);
+    run.wait(cx, 1000);
+    assert!(run.added().is_empty());
+    run.change(cx, |shown| {
+        let mut other = shown.managers[0].clone();
+        other.host = [5; 32];
+        other.servers.truncate(1);
+        shown.managers.push(other);
+    });
+    run.press(cx, "escape");
+    run.wait(cx, 1000);
+    assert!(!run.shows(cx, "초대 링크"), "it was asked about");
+    assert_eq!(run.added(), [invite(5)]);
+    let there = Id {
+        host: [5; 32],
+        server: "lab".into(),
+    };
+    assert_eq!(run.page(cx), Page::Server(there));
+}
+
+#[gpui_kit::test]
+fn the_same_link_from_outside_again_changes_nothing(cx: &mut TestAppContext) {
+    let run = launch(cx, "home");
+    take(&run, cx, 5);
+    run.wait(cx, 400);
+    let mut answered = take(&run, cx, 5);
+    assert_eq!(answered.try_recv(), Ok(Said::Done));
+    run.click(cx, "초대 링크");
+    take(&run, cx, 5);
+    assert!(run.has_focus(cx, "초대 링크"));
+    run.wait(cx, 200);
+    run.click(cx, "추가");
+    assert_eq!(run.added(), [invite(5)]);
+}
+
+/// What is on the screen can be behind the list itself.
+#[gpui_kit::test]
+fn a_manager_that_is_gone_by_now_is_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, "home");
+    *run.desk.forgot.lock().unwrap() = true;
+    take(&run, cx, 1);
+    run.wait(cx, 1000);
+    assert!(run.added().is_empty());
+    assert!(run.shows(cx, "초대 링크"));
+    run.press(cx, "enter");
+    assert_eq!(run.added(), [invite(1)]);
+}
+
+/// The second start would else end, and nobody would see the link.
+#[gpui_kit::test]
+fn a_second_start_is_answered_only_once_there_is_a_window(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    let hand_over = |cx: &mut TestAppContext| {
+        let (taken, answered) = Taken::pair();
+        cx.update(|cx| {
+            run.launcher
+                .update(cx, |launcher, cx| launcher.take(invite(5), Some(taken), cx));
+        });
+        cx.run_until_parked();
+        answered
+    };
+    let mut answered = hand_over(cx);
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Empty));
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.window_failed(cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed));
+    assert!(!run.quits(cx));
+
+    let mut answered = hand_over(cx);
+    // The launcher would end with the game: it stays for the link, and shows it.
+    run.change(cx, |shown| shown.playing = None);
+    assert!(!run.quits(cx));
+    assert!(run.shows(cx, "초대 링크"));
+    assert_eq!(answered.try_recv(), Ok(Said::Done));
+}
+
+#[gpui_kit::test]
+fn a_link_that_is_looked_up_as_the_window_fails_is_let_go(cx: &mut TestAppContext) {
+    for tried_again in [false, true] {
+        let run = launch(cx, "play");
+        run.close(cx);
+        run.desk.looks_up.send_replace(true);
+        let (taken, mut answered) = Taken::pair();
+        cx.update(|cx| {
+            run.launcher.update(cx, |launcher, cx| {
+                launcher.take(invite(5), Some(taken), cx);
+                launcher.window_failed(cx);
+            });
+        });
+        assert_eq!(answered.try_recv(), Err(TryRecvError::Closed));
+        let show = |cx: &mut TestAppContext| {
+            cx.update(|cx| run.launcher.update(cx, |launcher, cx| launcher.show(cx)));
+            cx.run_until_parked();
+        };
+        if tried_again {
+            show(cx);
+        }
+        run.desk.looks_up.send_replace(false);
+        cx.run_until_parked();
+        show(cx);
+        run.wait(cx, 1000);
+        assert_eq!(run.shows(cx, "초대 링크"), tried_again);
+        assert!(run.added().is_empty());
+    }
+}
+
+#[gpui_kit::test]
+fn a_link_from_outside_waits_behind_another_question(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    ask_to_quit(&run, cx);
+    for number in [5, 6] {
+        let mut answered = take(&run, cx, number);
+        assert_eq!(answered.try_recv(), Ok(Said::Done));
+    }
+    run.wait(cx, 1000);
+    assert!(run.shows(cx, "서버 접속이 끊깁니다"));
+    assert!(!run.shows(cx, "초대 링크"));
+    run.press(cx, "escape");
+    run.wait(cx, 1000);
+    assert!(!run.shows(cx, "서버 접속이 끊깁니다"));
+    assert!(run.shows(cx, "초대 링크"));
+    // The question comes in front of it, too, and gives way again.
+    ask_to_quit(&run, cx);
+    assert!(!run.shows(cx, "초대 링크"));
+    run.press(cx, "escape");
+    run.wait(cx, 1000);
+    run.press(cx, "enter");
+    assert_eq!(run.added(), [invite(6)]);
+    run.wait(cx, 1000);
+    assert!(!run.shows(cx, "초대 링크"));
+}
+
+/// The friend may be typing, or clicking on something else, as it comes.
+#[gpui_kit::test]
+fn a_press_that_began_before_the_link_could_be_read_adds_nothing(cx: &mut TestAppContext) {
+    for by in ["enter", "space"] {
+        let run = launch(cx, "home");
+        take(&run, cx, 5);
+        // Too early, and let go late.
+        key(&run, cx, by, true, false);
+        run.wait(cx, 1000);
+        key(&run, cx, by, true, true);
+        key(&run, cx, by, false, false);
+        assert!(run.added().is_empty(), "{by}");
+        // Begun on another link than it ends on.
+        key(&run, cx, by, true, false);
+        take(&run, cx, 6);
+        key(&run, cx, by, false, false);
+        run.wait(cx, 400);
+        run.click(cx, "추가");
+        assert!(run.added().is_empty(), "{by}");
+        run.wait(cx, 200);
+        run.click(cx, "추가");
+        assert_eq!(run.added(), [invite(6)], "{by}");
+    }
+}
+
+/// A key that is held on would else answer for the friend.
+#[gpui_kit::test]
+fn enter_in_the_field_leads_to_the_button_of_a_link_from_outside(cx: &mut TestAppContext) {
+    let run = launch(cx, "home");
+    take(&run, cx, 5);
+    run.wait(cx, 1000);
+    run.click(cx, "초대 링크");
+    run.press(cx, "enter");
+    assert!(run.added().is_empty());
+    assert!(run.has_focus(cx, "추가"));
+    run.press(cx, "enter");
+    assert_eq!(run.added(), [invite(5)]);
+}
+
+/// While a game is on and the window is closed, or before the first window is there.
+#[gpui_kit::test]
+fn a_link_from_outside_waits_for_the_window(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.close(cx);
+    assert!(run.has_window(cx).is_none());
+    let mut answered = take(&run, cx, 5);
+    assert_eq!(answered.try_recv(), Ok(Said::Done));
+    run.wait(cx, 1000);
+    assert!(run.shows(cx, "초대 링크"));
+    assert!(run.added().is_empty());
+    assert!(run.desk.shown().borrow().playing.is_some());
+
+    let desk = run.desk.clone();
+    let launcher = cx.update(|cx| {
+        let launcher = cx.new(|cx| Launcher::new(desk, Rc::new(Corner::default()), cx));
+        open_window(&launcher, cx);
+        launcher.update(cx, |launcher, cx| launcher.take(invite(6), None, cx));
+        launcher
+    });
+    let first = Run { launcher, ..run };
+    cx.run_until_parked();
+    assert!(first.shows(cx, "초대 링크"));
+    assert!(first.added().is_empty());
+}
+
 #[gpui_kit::test]
 fn a_link_of_a_second_start_is_answered_once_it_is_added(cx: &mut TestAppContext) {
-    let run = launch(cx, "0");
-    let mut answered = take(&run, cx);
-    assert_eq!(run.added(), [invite(5)]);
-    assert_eq!(answered.try_recv(), Ok(Said::Added));
+    let run = launch(cx, "home");
+    let mut answered = take(&run, cx, 1);
+    assert_eq!(run.added(), [invite(1)]);
+    assert_eq!(answered.try_recv(), Ok(Said::Done));
 }
 
 /// The second start then ends: the user reads why in this window.
@@ -858,8 +1207,8 @@ fn a_link_of_a_second_start_that_cannot_be_added_is_refused_and_told(cx: &mut Te
         (Answer::Full, "서버를 더 추가할 수 없습니다"),
         (Answer::Unsaved, "저장하지 못했습니다"),
     ] {
-        let run = launch_with(cx, "0", answer, Moved::Done);
-        let mut answered = take(&run, cx);
+        let run = launch_with(cx, "home", answer, Moved::Done);
+        let mut answered = take(&run, cx, 1);
         assert_eq!(answered.try_recv(), Ok(Said::Refused), "{said}");
         assert!(run.shows(cx, said), "{said}");
     }
@@ -868,8 +1217,17 @@ fn a_link_of_a_second_start_that_cannot_be_added_is_refused_and_told(cx: &mut Te
 /// The second start then tries again, as the first.
 #[gpui_kit::test]
 fn a_link_that_comes_while_closing_is_not_answered(cx: &mut TestAppContext) {
-    let run = launch_with(cx, "0", Answer::Closing, Moved::Done);
-    assert!(take(&run, cx).try_recv().is_err());
+    let run = launch_with(cx, "home", Answer::Closing, Moved::Done);
+    assert!(take(&run, cx, 1).try_recv().is_err());
+    // One of a manager that is not there neither, which nobody could agree to any more.
+    ask_to_quit(&run, cx);
+    assert!(run.quits(cx));
+    let (taken, mut answered) = Taken::pair();
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.take(invite(5), Some(taken), cx));
+    });
+    assert!(answered.try_recv().is_err());
 }
 
 #[gpui_kit::test]

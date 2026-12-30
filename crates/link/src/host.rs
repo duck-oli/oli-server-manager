@@ -22,12 +22,13 @@ use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket},
     sync::{Semaphore, oneshot, watch},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    carry::{AMISS, Room, datagram_comes, pipe},
+    carry::{AMISS, Room, datagram_comes, game_of, pipe},
+    games::Games,
     invite::Secret,
     net::{
         CLOSED, FILE_ON_WAY, FILE_READ, FILES, Key, MAX_STREAMS, Net, NetError, NetResult, Side,
@@ -71,6 +72,26 @@ const LOOK: Duration = Duration::from_secs(1);
 /// The game goes before the files within a connection.
 const GAME_FIRST: i32 = 1;
 
+/// How long the answer to a friend who asks for a list may take, from when they ask.
+#[derive(Debug, Clone, Copy)]
+pub struct ListWithin {
+    /// Until the list is made, with all that is waited for.
+    pub made: Duration,
+    /// Until the last byte of it has arrived.
+    pub sent: Duration,
+}
+
+impl Default for ListWithin {
+    /// A launcher gives up on one that has not come to its end in half a minute, and
+    /// asks again for one that was refused.
+    fn default() -> ListWithin {
+        ListWithin {
+            made: Duration::from_secs(20),
+            sent: Duration::from_secs(27),
+        }
+    }
+}
+
 /// What the manager answers, of the servers that friends may see. All but `pack`,
 /// `reaches` and `bytes` are called where nothing may wait.
 #[async_trait]
@@ -86,7 +107,21 @@ pub trait Door: Send + Sync {
     /// `number` is larger for each that is said on a connection, and they can
     /// come out of order.
     fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>);
-    /// `None` if there is no such server, or its list cannot be made.
+    /// After which time a friend who asks for a list is refused.
+    fn list_within(&self) -> ListWithin {
+        ListWithin::default()
+    }
+    /// Returns once friends do not see the server any more. Who waits for its list is
+    /// refused then, wherever that is by then.
+    async fn withdrawn(&self, _id: &str) {
+        std::future::pending().await
+    }
+    /// Waits for what the list of the server still lacks. It is asked before each
+    /// list, and nothing of the friend's waits with it. Dropped if they do not wait
+    /// any more.
+    async fn ready(&self, _id: &str) {}
+    /// `None` if there is no such server, or its list cannot be made. Dropped if that
+    /// takes too long.
     async fn pack(&self, id: &str) -> Option<Pack>;
     /// Only a file that is on a list and `Source::Host`, and the id of the
     /// server it is given for. It may read the disk.
@@ -161,8 +196,18 @@ pub struct Host {
 
 impl Host {
     pub async fn open(key: Key, door: Arc<dyn Door>, net: Net) -> NetResult<Host> {
+        Host::open_with(key, door, net, Arc::default()).await
+    }
+
+    /// With who counts the games, which can be asked and shut before this is open.
+    pub async fn open_with(
+        key: Key,
+        door: Arc<dyn Door>,
+        net: Net,
+        open: Arc<Games>,
+    ) -> NetResult<Host> {
         let endpoint = net.endpoint(&key, Side::Host).await?;
-        let house = Arc::new(House::new(door));
+        let house = Arc::new(House::new(door, open));
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(receive(house.clone(), endpoint.clone(), stop.clone()));
@@ -251,6 +296,8 @@ struct House {
     /// Everything that reads the disk, also for friends who are gone meanwhile.
     disk: TaskTracker,
     count: watch::Sender<usize>,
+    /// Who has one open.
+    open: Arc<Games>,
     rooms: Mutex<Rooms>,
     /// How many were let in.
     let_in: AtomicU64,
@@ -342,7 +389,7 @@ impl Rooms {
 }
 
 impl House {
-    fn new(door: Arc<dyn Door>) -> House {
+    fn new(door: Arc<dyn Door>, open: Arc<Games>) -> House {
         let addresses = restored(door.addresses());
         House {
             door,
@@ -352,6 +399,7 @@ impl House {
             looks: Arc::new(Semaphore::new(LOOKS)),
             disk: TaskTracker::new(),
             count: watch::Sender::new(0),
+            open,
             rooms: Mutex::new(Rooms {
                 strangers: VecDeque::new(),
                 friends: HashMap::new(),
@@ -784,11 +832,33 @@ impl Guest {
     }
 
     async fn pack(&self, mut stream: Stream, id: &str) -> NetResult<()> {
-        let _one = self.long.acquire().await;
-        let pack = self.house.door.pack(id).await.ok_or(NetError::NotThere)?;
-        send(&mut stream, &pack.frame()?).await?;
-        stream.end();
-        Ok(())
+        let door = &self.house.door;
+        let (within, since) = (door.list_within(), stream.since);
+        let stopped = stream.send.stopped();
+        // All of it, from when it was asked until the last byte is there.
+        let sent = async {
+            let made = async {
+                door.ready(id).await;
+                let one = self.long.acquire().await;
+                Some((one, door.pack(id).await?))
+            };
+            let made = timeout_at(since + within.made, made).await;
+            let (one, pack) = made.ok().flatten().ok_or(NetError::NotThere)?;
+            send(&mut stream, &pack.frame()?).await?;
+            drop(one);
+            stream.end();
+            stream.send.stopped().await.ok();
+            Ok(())
+        };
+        let sent = tokio::select! {
+            sent = timeout_at(since + within.sent, sent) => sent.unwrap_or(Err(NetError::NotThere)),
+            _ = stopped => Ok(()),
+            () = door.withdrawn(id) => Err(NetError::NotThere),
+        };
+        if sent.is_err() {
+            stream.break_off();
+        }
+        sent
     }
 
     /// One byte that it comes, and then the file. The friend says how much was read, so
@@ -866,6 +936,16 @@ impl Guest {
         // Of this very connection, before a byte goes either way.
         self.reaches(&way, server.local_addr()?).await?;
         let _game = Game::begin(&self.house, self.told());
+        // Another port of a server can be that of a map in the browser.
+        let _open = match is_game(&self.told(), id, port) {
+            true => Some(
+                self.house
+                    .open
+                    .begin(id, self.id)
+                    .ok_or(NetError::NotThere)?,
+            ),
+            false => None,
+        };
         // Asked at once again, as it took a while to get there.
         tokio::select! {
             biased;
@@ -1045,6 +1125,15 @@ fn source(at: IpAddr, friend: Ipv4Addr) -> IpAddr {
 /// Whether the servers tell of anybody who plays.
 fn is_online(servers: &watch::Receiver<Told>) -> bool {
     servers.borrow().servers.iter().any(|card| card.online > 0)
+}
+
+/// Whether this is the port the game goes to, as the launcher takes it from the same
+/// list.
+fn is_game(servers: &watch::Receiver<Told>, id: &str, port: u16) -> bool {
+    let servers = servers.borrow();
+    let card = servers.servers.iter().find(|card| card.id == id);
+    card.and_then(|card| game_of(&card.ports))
+        .is_some_and(|game| game.number == port)
 }
 
 /// Counted as long as it lives.

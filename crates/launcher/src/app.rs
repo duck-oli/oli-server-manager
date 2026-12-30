@@ -138,6 +138,18 @@ pub struct Launcher {
     since: Instant,
     /// The window is to ask whether the launcher may end.
     asks_to_quit: bool,
+    /// A link from outside that the window is to ask about: the last one only.
+    link: Option<Invite>,
+    /// It waits behind another question, or did.
+    waited: bool,
+    /// The second starts that wait until it is in the window.
+    handed: Vec<Taken>,
+    /// The links from outside of which it is being looked up whether their manager is there,
+    /// by their number, each with the second start that waits.
+    looking: Vec<(u64, Option<Taken>)>,
+    /// The number of the last that came, and that of the last that is asked about.
+    came: u64,
+    asked: u64,
     /// The window is to begin to look for something, as `--demo` shows it.
     asks_to_find: Option<Find>,
     quits: bool,
@@ -181,6 +193,12 @@ impl Launcher {
             big: None,
             since: cx.background_executor().now(),
             asks_to_quit: false,
+            link: None,
+            waited: false,
+            handed: Vec::new(),
+            looking: Vec::new(),
+            came: 0,
+            asked: 0,
             asks_to_find: None,
             quits: false,
             update_waits: Box::new(|| false),
@@ -291,7 +309,9 @@ impl Launcher {
         let Some(id) = self.unsaid.take() else {
             // A fetched update would be lost with this launcher, which ends for it in a
             // moment: see `updates::attend`.
-            if goes_on(before) && !(self.update_waits)() {
+            if self.has_link() && !self.quits {
+                self.show(cx);
+            } else if goes_on(before) && !(self.update_waits)() {
                 self.quit(cx);
             }
             return;
@@ -515,43 +535,151 @@ impl Launcher {
         self.desk.press(&id, Big::Play, None);
     }
 
-    /// Adds the manager of a link, however it came.
+    /// Adds the manager of a link, which the friend has agreed to.
     pub fn add(&mut self, invite: Invite, cx: &mut Context<Self>) {
-        self.add_for(invite, None, cx);
-    }
-
-    /// Adds the manager of a link that a second start handed over, and answers it.
-    pub fn take(&mut self, invite: Invite, taken: Taken, cx: &mut Context<Self>) {
-        self.add_for(invite, Some(taken), cx);
-    }
-
-    fn add_for(&mut self, invite: Invite, taken: Option<Taken>, cx: &mut Context<Self>) {
         self.went = false;
         let desk = self.desk.clone();
         cx.spawn(async move |this, cx| {
-            let added = desk.add(invite).await;
-            if let Some(taken) = taken {
-                match &added {
-                    Ok(()) => taken.answer(),
+            if let Err(error) = desk.add(invite).await {
+                let _ = this.update(cx, |this, cx| this.not_added(&error, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Takes a link from outside, which `taken` answers where a second start handed it
+    /// over. The friend is asked about a manager that is not there yet, and nothing is
+    /// done with the link before: any web page can send one. That of a manager they have
+    /// is added at once.
+    pub fn take(&mut self, invite: Invite, taken: Option<Taken>, cx: &mut Context<Self>) {
+        // Nobody could agree to it here any more: the second start then tries again.
+        if self.quits {
+            return;
+        }
+        self.came += 1;
+        self.looking.push((self.came, taken));
+        self.look_up(invite, self.came, cx);
+    }
+
+    /// Adds the manager of a link from outside, the `number`th that came, if it is there,
+    /// and has the friend asked about it if not. It stands in `looking` until then.
+    fn look_up(&mut self, invite: Invite, number: u64, cx: &mut Context<Self>) {
+        let of_it = {
+            let shown = self.desk.shown();
+            let shown = shown.borrow();
+            let is_there = shown.managers.iter().any(|one| one.host == invite.host);
+            let ids = shown.servers().map(|(id, ..)| id);
+            is_there.then(|| ids.filter(|id| id.host == invite.host).collect::<Vec<_>>())
+        };
+        if of_it.is_some() {
+            self.went = false;
+        }
+        match of_it.as_deref().unwrap_or_default() {
+            // It leads to them once they are there.
+            [] => {}
+            // The page stays under a question that is about it.
+            _ if mcsm_ui::dialog_is_open(cx) => {}
+            [one] => self.open(Page::Server(one.clone()), cx),
+            _ => self.open(Page::Home, cx),
+        }
+        let desk = self.desk.clone();
+        cx.spawn(async move |this, cx| {
+            // What is on the screen can be behind the list.
+            let added = desk.add_known(invite.clone()).await;
+            let _ = this.update(cx, |this, cx| {
+                let looked = this.looking.iter().position(|(of, _)| *of == number);
+                let looked = looked.map(|at| this.looking.swap_remove(at).1);
+                // The window failed meanwhile, and none is tried again.
+                let is_lost = looked.is_none() && this.window.is_none() && !this.opens;
+                let taken = looked.flatten();
+                match added {
+                    Ok(true) => taken.into_iter().for_each(Taken::answer),
+                    Ok(false) if is_lost => {}
+                    Ok(false) => this.ask_about(invite, number, taken, cx),
                     // One that came while closing is not answered: the second start then
                     // tries again.
                     Err(Error::Closed) => {}
-                    // The user reads why in this window.
-                    Err(_) => taken.refuse(),
+                    Err(error) => {
+                        // The user reads why in this window.
+                        taken.into_iter().for_each(Taken::refuse);
+                        this.not_added(&error, cx);
+                    }
                 }
-            }
-            let Err(error) = added else {
-                return;
-            };
-            let said = match error {
-                Error::Closed => return,
-                Error::TooMany => TOO_MANY,
-                _ => NOT_KEPT,
-            };
-            tracing::warn!("a manager was not added");
-            let _ = this.update(cx, |this, cx| this.say(said, cx));
+            });
         })
         .detach();
+    }
+
+    /// The window is to ask about a link from outside, the `number`th that came.
+    fn ask_about(
+        &mut self,
+        invite: Invite,
+        number: u64,
+        taken: Option<Taken>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quits {
+            return;
+        }
+        // A later one can have been looked up sooner.
+        if number >= self.asked {
+            self.asked = number;
+            self.link = Some(invite);
+        }
+        self.handed.extend(taken);
+        cx.notify();
+    }
+
+    /// Whether a link from outside is still to be asked about.
+    pub(crate) fn has_link(&self) -> bool {
+        self.link.is_some() || !self.looking.is_empty()
+    }
+
+    /// The window asks something else now.
+    pub(crate) fn link_waits(&mut self) {
+        self.waited = true;
+    }
+
+    /// Looks the link up anew if it has waited: its manager can be there by now. `false` if
+    /// it is to be shown as it is.
+    pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if !std::mem::take(&mut self.waited) {
+            return false;
+        }
+        if let Some(invite) = self.link.take() {
+            // A later one that is still being looked up goes before it.
+            self.looking.push((self.asked, None));
+            self.look_up(invite, self.asked, cx);
+        }
+        true
+    }
+
+    /// There is a window that asks about the last link, or will after another question.
+    pub(crate) fn link_is_seen(&mut self) {
+        self.handed.drain(..).for_each(Taken::answer);
+    }
+
+    pub(crate) fn link(&self) -> Option<&Invite> {
+        self.link.as_ref()
+    }
+
+    pub(crate) fn take_link(&mut self) -> Option<Invite> {
+        self.link.take()
+    }
+
+    /// The window asks something else first. One that came since is asked about instead.
+    pub(crate) fn keep_link(&mut self, invite: Invite) {
+        self.link.get_or_insert(invite);
+    }
+
+    fn not_added(&self, error: &Error, cx: &mut Context<Self>) {
+        let said = match error {
+            Error::Closed => return,
+            Error::TooMany => TOO_MANY,
+            _ => NOT_KEPT,
+        };
+        tracing::warn!("a manager was not added");
+        self.say(said, cx);
     }
 
     /// A notice in the window, if there is one.
@@ -596,6 +724,10 @@ impl Launcher {
     /// stay for, or nothing to come back by.
     pub fn window_failed(&mut self, cx: &mut Context<Self>) {
         self.opens = false;
+        // Nobody will see the link here: who handed it over tries again.
+        self.link = None;
+        self.handed.clear();
+        self.looking.clear();
         if !self.goes_on() || !self.desktop.stay() {
             self.quit(cx);
         }

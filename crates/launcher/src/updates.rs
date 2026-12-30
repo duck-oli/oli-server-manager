@@ -598,6 +598,7 @@ pub fn attend(
                 launcher.cover(mcsm_ui::dialog_is_open(cx), cx);
                 let held = holds(&launcher.desk().shown().borrow())
                     || launcher.types()
+                    || launcher.has_link()
                     || mcsm_ui::dialog_is_open(cx);
                 if !quiet.seen(updater.fetched(), held) {
                     return false;

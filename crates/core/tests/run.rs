@@ -4102,17 +4102,26 @@ async fn a_drive_is_asked_only_for_the_server_whose_room_is_looked_at() {
 
     world.supervisor.look_at_room(Some("b"));
     world.seen("b", |now| now.space.drive_free == Some(7)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = Instant::now();
+    while asked.lock().unwrap().len() <= 3 {
+        assert!(start.elapsed() < PATIENCE, "it is not asked again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     world.supervisor.look_at_room(None);
-    // What is under way ends.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let so_far = asked.lock().unwrap().clone();
-    assert!(
-        so_far.len() > 3 && so_far.iter().all(|of| of == "b"),
-        "{so_far:?}"
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(asked.lock().unwrap().len(), so_far.len());
+    // What is under way ends, and then nothing is asked for a while.
+    let start = Instant::now();
+    let mut so_far = asked.lock().unwrap().len();
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = asked.lock().unwrap().len();
+        if now == so_far {
+            break;
+        }
+        so_far = now;
+        assert!(start.elapsed() < PATIENCE, "it is asked on and on");
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|of| of == "b"), "{asked:?}");
     // What was known last stays.
     assert_eq!(seen[1].borrow().space.drive_free, Some(7));
     assert_eq!(seen[0].borrow().space.drive_free, None);

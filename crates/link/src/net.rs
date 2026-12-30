@@ -11,7 +11,7 @@ use iroh::{
         Builder, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, time::Instant};
 use url::Url;
 
 use crate::words;
@@ -205,6 +205,8 @@ fn transport(side: Side) -> QuicTransportConfig {
 pub(crate) struct Stream {
     pub send: SendStream,
     pub recv: RecvStream,
+    /// When it was opened, or came.
+    pub since: Instant,
     whole: bool,
 }
 
@@ -213,6 +215,7 @@ impl Stream {
         Stream {
             send,
             recv,
+            since: Instant::now(),
             whole: false,
         }
     }
@@ -220,6 +223,13 @@ impl Stream {
     /// All has been said.
     pub fn end(&mut self) {
         self.send.finish().ok();
+        self.whole = true;
+    }
+
+    /// Breaks it off, also after `end`: what has not arrived yet does not any more, and
+    /// the other side sees no end but a break.
+    pub fn break_off(&mut self) {
+        self.send.reset(BROKEN).ok();
         self.whole = true;
     }
 

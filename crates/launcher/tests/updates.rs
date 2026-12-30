@@ -845,6 +845,25 @@ fn an_open_window_of_a_link_holds_the_update(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// It has no window yet, and would be gone with this launcher.
+#[gpui_kit::test]
+fn a_link_from_outside_holds_the_update(cx: &mut TestAppContext) {
+    let site = Site::new();
+    let updater = waiting(&site);
+    let window = launch(cx, updater, Came::of(std::iter::empty()));
+    let invite = mcsm_link::Invite {
+        host: [5; 32],
+        secret: mcsm_link::Secret::new([5; 32]),
+    };
+    cx.update(|cx| {
+        window
+            .launcher
+            .update(cx, |launcher, cx| launcher.take(invite, None, cx));
+    });
+    window.wait(cx, 10);
+    assert!(!window.quits(cx));
+}
+
 #[gpui_kit::test]
 fn nothing_is_left_for_without_a_new_version(cx: &mut TestAppContext) {
     let site = Site::new();

@@ -21,7 +21,7 @@ use tokio::{
     runtime::Handle,
     sync::watch,
     task::JoinHandle,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +41,8 @@ pub(crate) const KEY: &str = "key";
 const LEAVE: Duration = Duration::from_secs(2);
 /// Of that, what is left for the endpoint however long a watcher holds on.
 const LAST: Duration = Duration::from_millis(500);
+/// How long after another plays here a manager is asked anew, whatever it has told.
+const SAME: Duration = Duration::from_secs(2);
 /// How long it is waited for what comes of a new link of a manager that is there. A second
 /// start waits for the answer.
 const TRIED: Duration = Duration::from_secs(4);
@@ -83,6 +85,8 @@ pub struct Manager {
     pub host: [u8; 32],
     pub reach: Reach,
     pub servers: Vec<Server>,
+    /// Who played here as it told that: what it says of being let in is of them.
+    pub told_for: Option<Player>,
     /// What it told last could not be saved.
     pub unsaved: bool,
 }
@@ -113,6 +117,8 @@ pub trait Backend: Send + Sync + 'static {
     /// connected.
     /// Nothing is fetched or started by it.
     async fn add(&self, invite: Invite) -> Result<Added>;
+    /// The same only if the manager is in the list, and else nothing: `None`.
+    async fn add_known(&self, invite: Invite) -> Result<Option<Added>>;
     async fn remove(&self, host: [u8; 32]) -> Result<()>;
     /// Looks for a manager anew that is not reached, without waiting for the next
     /// time. What went through the connection to it ends.
@@ -285,7 +291,19 @@ impl Backend for Real {
 
     async fn add(&self, invite: Invite) -> Result<Added> {
         let inner = self.inner.clone();
-        let done = self.handle.spawn(async move { add(&inner, invite).await });
+        let done = self
+            .handle
+            .spawn(async move { add(&inner, invite, false).await });
+        let added = done.await.map_err(|_| Error::NotWritten)??;
+        // Only what is to be there already can be missing.
+        added.ok_or(Error::NotWritten)
+    }
+
+    async fn add_known(&self, invite: Invite) -> Result<Option<Added>> {
+        let inner = self.inner.clone();
+        let done = self
+            .handle
+            .spawn(async move { add(&inner, invite, true).await });
         done.await.map_err(|_| Error::NotWritten)?
     }
 
@@ -380,13 +398,14 @@ impl Backend for Real {
 }
 
 /// The same link again leaves the connection, and the game that goes through it,
-/// as it is.
-async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
+/// as it is. `None` if `only_known` and the manager is not in the list: that is looked at
+/// under the lock that each change holds, also one that takes it out.
+async fn add(inner: &Arc<Inner>, invite: Invite, only_known: bool) -> Result<Option<Added>> {
     let mut came = {
         let mut links = inner.links.lock().await;
         let links = links.as_mut().ok_or(Error::Closed)?;
         match links.get_mut(&invite.host) {
-            Some(link) if link.invite == invite => return Ok(Added::Same),
+            Some(link) if link.invite == invite => return Ok(Some(Added::Same)),
             // Whoever sends one can have an old one, or none that ever held: that is no
             // reason to leave a manager. Nor is it that the link there was turned away,
             // which a manager also does while its house is full.
@@ -403,12 +422,13 @@ async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
                     }
                 }
             }
-            None => return add_new(inner, links, invite).await,
+            None if only_known => return Ok(None),
+            None => return add_new(inner, links, invite).await.map(Some),
         }
     };
     // Not under the lock, which what is tried out takes, too.
     let came = timeout_at(Instant::now() + TRIED, came.wait_for(Option::is_some)).await;
-    Ok(match came {
+    Ok(Some(match came {
         Ok(Ok(came)) => match *came {
             Some(Came::NotKept) => return Err(Error::NotWritten),
             Some(Came::Holds) => Added::Changed,
@@ -417,7 +437,7 @@ async fn add(inner: &Arc<Inner>, invite: Invite) -> Result<Added> {
         },
         Ok(Err(_)) => return Err(Error::Closed),
         Err(_) => Added::Later,
-    })
+    }))
 }
 
 /// Tries a link of a manager that is there already, beside the one it has. Nobody is told
@@ -513,6 +533,7 @@ fn waiting(kept: &Kept) -> Manager {
         host: kept.invite.host,
         reach: Reach::Connecting,
         servers: kept.servers.iter().map(away).collect(),
+        told_for: None,
         unsaved: false,
     }
 }
@@ -564,14 +585,47 @@ fn follow_by(inner: &Arc<Inner>, invite: Invite, friend: Friend) -> Link {
     }
 }
 
+/// The lists of a manager, each with who was said to play as it came.
+struct Lists {
+    told: watch::Receiver<Option<Told>>,
+    /// Who is said to play now.
+    who: Option<Player>,
+    told_for: Option<Player>,
+}
+
+impl Lists {
+    /// What was told last. The only place where a list is taken as read, so that none is
+    /// without the one it was told for.
+    fn read(&mut self) -> Option<Told> {
+        let told = self.told.borrow_and_update();
+        if told.has_changed() {
+            self.told_for.clone_from(&self.who);
+        }
+        told.clone()
+    }
+
+    /// Waits for a list that is still to be read. `false` once none comes any more.
+    async fn comes(&mut self) -> bool {
+        let comes = self.told.changed().await.is_ok();
+        self.told.mark_changed();
+        comes
+    }
+}
+
 async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: CancellationToken) {
     let friend = Arc::new(friend);
     inner.friends.lock().insert(host, Arc::downgrade(&friend));
     let mut me = inner.me.subscribe();
     let who = me.borrow_and_update().clone();
     say(&friend, who.as_ref());
+    let mut lists = Lists {
+        told: friend.servers(),
+        told_for: who.clone(),
+        who,
+    };
+    // When it is said again, once, that another plays.
+    let mut again = None;
     let mut state = friend.state();
-    let mut told = friend.servers();
     let kept = inner.change(move |servers| {
         let all = servers.all().iter();
         let one = all.into_iter().find(|one| one.invite.host == host);
@@ -587,7 +641,7 @@ async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: Cancella
         let linked = *state.borrow_and_update();
         // Once something came of an attempt, it is not looked for the first time.
         waited |= linked != Linked::Away;
-        let heard: Option<Told> = told.borrow_and_update().clone();
+        let heard = lists.read();
         if let Some(heard) = &heard {
             let now: Vec<Known> = heard.servers.iter().map(Known::from).collect();
             if now == kept {
@@ -620,17 +674,29 @@ async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: Cancella
                 host,
                 reach: now,
                 servers,
+                told_for: lists.told_for.clone(),
                 unsaved,
             },
         );
         tokio::select! {
             () = stop.cancelled() => break,
             changed = state.changed() => if changed.is_err() { break },
-            changed = told.changed() => if changed.is_err() { break },
+            comes = lists.comes() => if !comes { break },
             // The one who tells lives as long as this.
             _ = me.changed() => {
-                let who = me.borrow_and_update().clone();
-                say(&friend, who.as_ref());
+                let now = me.borrow_and_update().clone();
+                if now != lists.who {
+                    again = Some(Instant::now() + SAME);
+                }
+                lists.who = now;
+                say(&friend, lists.who.as_ref());
+            }
+            // A manager that finds the same for them as for the one before tells it only
+            // when it is asked anew. And a list that came meanwhile can be one that was on
+            // its way before.
+            () = sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {
+                again = None;
+                say(&friend, lists.who.as_ref());
             }
             () = &mut connecting, if !waited => waited = true,
         }
@@ -745,6 +811,66 @@ mod tests {
         let removed = real.remove([1; 32]).await;
         assert!(matches!(removed, Err(Error::Closed)), "{removed:?}");
         assert!(!paths.state.join("servers.json").exists());
+    }
+
+    /// An answer can come right before it is read, and nothing else tells of it then.
+    #[test]
+    fn a_list_is_read_with_the_one_it_was_told_for() {
+        let player = |name: &str| {
+            Some(Player {
+                name: name.into(),
+                id: uuid::Uuid::from_u128(1),
+            })
+        };
+        let (tell, told) = watch::channel(None);
+        let mut lists = Lists {
+            told,
+            who: player("oli_friend"),
+            told_for: player("oli_friend"),
+        };
+        tell.send_replace(Some(common::told(Vec::new())));
+        assert!(lists.read().is_some());
+        lists.who = player("oli_other");
+        // Nothing new was told.
+        assert!(lists.read().is_some());
+        assert_eq!(lists.told_for, player("oli_friend"));
+        tell.send_replace(Some(common::told(Vec::new())));
+        assert!(lists.read().is_some());
+        assert_eq!(lists.told_for, player("oli_other"));
+    }
+
+    /// A link from outside is no yes to have back what is just being taken out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manager_that_is_being_taken_out_is_not_known_any_more() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, real) = launcher(&temp).await;
+        let none = timeout(LONG, real.add_known(invite(1, 2))).await.unwrap();
+        assert_eq!(none.unwrap(), None);
+        assert!(real.managers().borrow().is_empty());
+        real.add(invite(1, 2)).await.unwrap();
+        let known = timeout(LONG, real.add_known(invite(1, 2))).await.unwrap();
+        assert_eq!(known.unwrap(), Some(Added::Same));
+        let release = writing(&real);
+        let removing = {
+            let real = real.clone();
+            tokio::spawn(async move { real.remove(invite(1, 2).host).await })
+        };
+        sleep(SHORT).await;
+        assert_eq!(real.managers().borrow().len(), 1);
+        let taking = {
+            let real = real.clone();
+            tokio::spawn(async move { real.add_known(invite(1, 3)).await })
+        };
+        sleep(SHORT).await;
+        assert!(!removing.is_finished() && !taking.is_finished());
+        release.send(()).unwrap();
+        timeout(LONG, removing).await.unwrap().unwrap().unwrap();
+        let taken = timeout(LONG, taking).await.unwrap().unwrap();
+        assert_eq!(taken.unwrap(), None);
+        assert!(real.managers().borrow().is_empty());
+        assert!(real.friends().of(&invite(1, 3).host).is_none(), "dialled");
+        timeout(LONG, real.close()).await.unwrap();
+        assert!(Servers::open(&paths).unwrap().all().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

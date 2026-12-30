@@ -12,8 +12,8 @@ use std::{
 
 use common::{wrong as wrong_secret, *};
 use mcsm_link::{
-    Ask, Coming, Door, Friend, Host, Invite, Key, Linked, NetError, Pack, Player, Proto, Reachable,
-    Secret, Told, body_length,
+    Ask, Coming, Door, File, Friend, Host, Invite, Key, Linked, ListWithin, NetError, Pack, Place,
+    Player, Proto, Reachable, Secret, Source, Told, body_length,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -129,19 +129,31 @@ async fn one_who_says_nothing_is_put_out_after_five_seconds() {
 
 #[tokio::test]
 async fn those_who_show_no_secret_take_no_place_from_one_who_does() {
-    let door = TestDoor::new();
-    let host = open(&door).await;
-    let mut silent = vec![];
-    for one in 0..32 {
-        silent.push(Stranger::from(2 + one / 4, &host).await);
-    }
-    sleep(Duration::from_millis(100)).await;
+    // On a PC that is busy, bringing them all in can take as long as one that says
+    // nothing is let stay, which is five seconds: then the first is out for that,
+    // and nothing is shown. So it is done again until the first had time left, and
+    // what follows is held against that time, not against a time of its own.
+    let mut tries = 0;
+    let (door, host, silent, first) = loop {
+        let door = TestDoor::new();
+        let host = open(&door).await;
+        let began = Instant::now();
+        let mut silent = vec![];
+        for one in 0..32 {
+            silent.push(Stranger::from(2 + one / 4, &host).await);
+        }
+        sleep(Duration::from_millis(100)).await;
+        if began.elapsed() < Duration::from_secs(3) {
+            break (door, host, silent, began);
+        }
+        tries += 1;
+        assert!(tries < 30, "the PC is too busy to tell");
+    };
     assert!(silent[0].connection.close_reason().is_none());
-    // One more puts the oldest out, long before its time.
-    let began = Instant::now();
+    // One more puts the oldest out, before its time.
     Stranger::inside(&host, &door).await;
     silent[0].thrown_out().await;
-    assert!(began.elapsed() < Duration::from_secs(3));
+    assert!(first.elapsed() < Duration::from_secs(5), "{first:?}");
     assert!(silent[31].connection.close_reason().is_none());
 }
 
@@ -608,6 +620,127 @@ async fn only_what_is_listed_is_sent() {
     let mut end = friend.bytes([5; 64], 5).await.unwrap();
     end.read_to_end(&mut read).await.unwrap();
     assert!(read.is_empty());
+}
+
+#[tokio::test]
+async fn who_waits_for_a_list_still_hears_of_the_servers() {
+    let door = TestDoor::with(vec![]);
+    let pack = Pack {
+        list: 3,
+        memory_mb: 4096,
+        jvm: vec![],
+        modpack: None,
+        files: vec![],
+        left_out: 0,
+        left_out_needed: false,
+    };
+    door.packs.lock().unwrap().insert("one".into(), pack);
+    door.not_yet.send_replace(true);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let mut servers = friend.servers();
+
+    let asked = friend.pack("one");
+    tokio::pin!(asked);
+    let early = timeout(Duration::from_millis(300), &mut asked).await;
+    assert!(early.is_err(), "the list is not to be had yet");
+    door.told
+        .send_replace(told(vec![card("one", vec![]), card("two", vec![])]));
+    let two = servers.wait_for(|told| told.as_ref().is_some_and(|told| told.servers.len() == 2));
+    let two = tokio::select! {
+        two = timeout(Duration::from_secs(5), two) => two.map(|_| ()),
+        _ = &mut asked => panic!("the list came"),
+    };
+    assert!(two.is_ok(), "what is told waits for the list");
+
+    door.not_yet.send_replace(false);
+    let list = timeout(LONG, asked).await.unwrap();
+    assert_eq!(list.unwrap().list, 3);
+}
+
+/// A list of more than is on its way at once.
+fn long_list() -> Pack {
+    let file = |number: u16| {
+        let mut sha512 = [0; 64];
+        // Nothing that could be made smaller on the way.
+        let mut state = u32::from(number) + 1;
+        for byte in &mut sha512 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        File {
+            place: Place::Mod,
+            name: format!("a-mod-with-a-long-name-{number}.jar"),
+            title: "모드".repeat(50),
+            number: None,
+            size: 1,
+            sha512,
+            must: true,
+            from: Source::Host,
+        }
+    };
+    Pack {
+        list: 3,
+        memory_mb: 4096,
+        jvm: vec![],
+        modpack: None,
+        files: (0..4000).map(file).collect(),
+        left_out: 0,
+        left_out_needed: false,
+    }
+}
+
+/// What a launcher waits for ends in time also where the list is made at once and is
+/// slow to arrive: it breaks off in the middle, which a launcher takes for "not now".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_does_not_get_through_in_time_is_broken_off() {
+    let door = TestDoor::with(vec![]);
+    let list = long_list();
+    let whole = list.frame().unwrap().len();
+    door.packs.lock().unwrap().insert("one".into(), list);
+    let host = open(&door).await;
+    let friend = Stranger::inside(&host, &door).await;
+    *door.within.lock().unwrap() = Some(ListWithin {
+        made: Duration::from_secs(1),
+        sent: Duration::from_secs(2),
+    });
+
+    let began = Instant::now();
+    let slow = timeout(Duration::from_secs(5), friend.reads_list("one", 100 << 10)).await;
+    let (read, ended) = slow.expect("it goes on and on");
+    assert!(!ended && read > 0 && read < whole, "{read} of {whole}");
+    assert!(began.elapsed() >= Duration::from_secs(2));
+
+    // On the same connection, as soon as it can be had.
+    let again = timeout(LONG, friend.reads_list("one", usize::MAX)).await;
+    assert_eq!(again.unwrap(), (whole, true));
+}
+
+/// Wherever it waits: for the list, or for what is sent of it to arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_waits_for_a_list_is_refused_once_the_server_is_withdrawn() {
+    for made in [false, true] {
+        let door = TestDoor::with(vec![]);
+        door.packs.lock().unwrap().insert("one".into(), long_list());
+        door.not_yet.send_replace(!made);
+        let host = open(&door).await;
+        let friend = Stranger::inside(&host, &door).await;
+
+        let asked = async {
+            let asked = friend.reads_list("one", 100 << 10);
+            let asked = timeout(Duration::from_secs(4), asked).await;
+            let (read, ended) = asked.expect("it goes on and on");
+            assert!(!ended && (read > 0) == made, "{read}");
+            Instant::now()
+        };
+        let withdraws = async {
+            sleep(Duration::from_secs(1)).await;
+            door.withdrawn.send_replace(true);
+            Instant::now()
+        };
+        let (refused, withdrawn) = tokio::join!(asked, withdraws);
+        assert!(refused >= withdrawn, "it did not wait");
+    }
 }
 
 #[tokio::test]

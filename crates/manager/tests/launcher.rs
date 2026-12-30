@@ -667,6 +667,7 @@ fn a_new_link_asks_first_with_how_many_are_on(cx: &mut TestAppContext) {
     assert!(run.has(cx, "전에 준 링크로는 더 들어올 수 없습니다."));
     assert!(run.has(cx, "친구 3명의 접속이 끊깁니다."));
     run.backend.set_friends(5);
+    cx.executor().advance_clock(Duration::from_millis(300));
     cx.run_until_parked();
     assert!(run.has(cx, "친구 5명의 접속이 끊깁니다."));
     // Nothing is made before the answer.
@@ -1004,7 +1005,7 @@ fn a_new_link_is_one_exchange_until_it_is_saved(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_question_at_the_end_waits_behind_a_new_link(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
-    run.backend.set_friends(3);
+    run.backend.set_playing(3);
     cx.run_until_parked();
     run.click(cx, "초대 링크 메뉴");
     run.click(cx, "링크 새로 만들기");
@@ -1090,7 +1091,7 @@ fn a_copy_that_an_exchange_overtakes_writes_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_end_asks_with_the_friends_there_are_when_it_asks(cx: &mut TestAppContext) {
     let run = on_the_page(cx, draft());
-    run.backend.set_friends(3);
+    run.backend.set_playing(3);
     cx.run_until_parked();
     run.click(cx, "초대 링크 메뉴");
     run.click(cx, "링크 새로 만들기");
@@ -1098,12 +1099,12 @@ fn the_end_asks_with_the_friends_there_are_when_it_asks(cx: &mut TestAppContext)
     run.backend.hold_friends_writes();
     run.click(cx, "새로 만들기");
 
-    run.backend.set_friends(1);
+    run.backend.set_playing(1);
     run.let_writes_through(cx);
 
     assert!(run.has(cx, "구동기를 끝낼까요?"));
-    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
-    assert!(!run.has(cx, "친구 3명의 접속이 끊깁니다."));
+    assert!(run.has(cx, "1명의 접속이 끊깁니다."));
+    assert!(!run.has(cx, "3명의 접속이 끊깁니다."));
 }
 
 #[gpui_kit::test]

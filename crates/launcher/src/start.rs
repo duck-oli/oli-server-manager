@@ -231,7 +231,10 @@ impl Inner {
         if let Some(kept) = &mut kept {
             kept.disable_cleanup(true);
         }
-        tidy_outputs(&logs, note.output.as_deref());
+        // Where this one has none, that of the game before is the last there is.
+        if let Some(now) = &note.output {
+            tidy_outputs(&logs, now);
+        }
         let secret = session.token.clone();
         let (tell, printed) = watch::channel(());
         let log = Told(log, tell);
@@ -297,10 +300,10 @@ fn is_output(name: &str) -> bool {
 
 /// Removes what the games before have printed. What another program holds goes with a
 /// later one.
-fn tidy_outputs(logs: &Path, now: Option<&str>) {
+fn tidy_outputs(logs: &Path, now: &str) {
     for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let is_old = |name: &str| is_output(name) && Some(name) != now;
+        let is_old = |name: &str| is_output(name) && name != now;
         if name.to_str().is_some_and(is_old) && std::fs::remove_file(entry.path()).is_err() {
             tracing::warn!("what a game before has printed cannot be removed yet");
         }
