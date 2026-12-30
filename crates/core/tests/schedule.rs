@@ -14,7 +14,9 @@ use mcsm_core::plans::{
     AUTO_BACKUP, Days, LastRun, PlanStore, Power, RunResult, Schedule, Step, TimeOfDay, When,
 };
 use mcsm_core::run::{Problem, RunSnapshot, RunState, StartError};
-use mcsm_core::schedule::{Clock, Hands, Local, Running, Schedules, Told, WindowsClock, next};
+use mcsm_core::schedule::{
+    Ahead, Clock, Hands, Local, Running, Schedules, Told, WindowsClock, next,
+};
 use mcsm_core::store::{AppSettings, Store};
 use mcsm_core::{Error, Result};
 use tempfile::TempDir;
@@ -1023,6 +1025,30 @@ async fn another_time_zone_counts_anew_but_repeats_nothing() {
     // Far away it is still the evening before, and this morning is done.
     *w.clock.zone.lock().unwrap() = Zone::NewYork;
     assert_eq!(next("done"), "2026-12-28 06:00:00");
+}
+
+/// An update that is about to begin goes by what was seen last, up to ten seconds ago.
+#[tokio::test(start_paused = true)]
+async fn what_was_seen_ahead_counts_only_by_the_clock_it_was_counted_by() {
+    let soon = Duration::from_secs(300);
+    let w = World::new().await;
+    w.put("a", at_six("backup", vec![Step::Backup]));
+    // Six o'clock is over, and it is due in a day.
+    w.go_to(6, 59, 50).await;
+    let ahead = w.schedules.ahead();
+    let due = |ahead: &Ahead| ahead.due["a"]["backup"];
+    assert!(w.schedules.is_by_this_clock(&ahead));
+    assert!(due(&ahead) > w.clock.now() + soon);
+    // In the next time zone it is due in ten seconds, before anything looks again.
+    *w.clock.zone.lock().unwrap() = Zone::Taipei;
+    assert!(!w.schedules.is_by_this_clock(&ahead));
+    assert!(w.schedules.due_within(soon));
+    let now = w.schedules.ahead();
+    assert!(due(&now) <= w.clock.now() + soon);
+    assert!(w.schedules.is_by_this_clock(&now));
+    // So does a clock that is set back.
+    *w.clock.now.lock().unwrap() -= Duration::from_secs(2 * 3600);
+    assert!(!w.schedules.is_by_this_clock(&now));
 }
 
 #[tokio::test(start_paused = true)]

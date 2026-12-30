@@ -81,7 +81,7 @@ use mcsm_core::{
     run::{
         ConsoleLine, Orphan, ProcessId, RunSnapshot, RunState, RunsWith, StartError, Supervisor,
     },
-    schedule::{Hands, Keepers, Running, Schedules, Told, WindowsClock},
+    schedule::{Ahead, Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
     web_files::{self, WebFile, gone_of, watch_folder},
@@ -631,6 +631,8 @@ pub trait Backend: 'static {
     fn schedules_told(&self) -> broadcast::Receiver<Told>;
     /// Whether a schedule is due before this much time has gone by. Never waits.
     fn schedule_due(&self, within: Duration) -> bool;
+    /// The same, asked of the schedules themselves by the clock as it is now.
+    fn schedule_due_now(&self, within: Duration) -> Fut<bool>;
     /// Whether a server that crashed is still to be started again. Never waits.
     fn is_reviving(&self) -> bool;
     /// Whether the app has to stay for the schedules although no server is on.
@@ -1526,6 +1528,8 @@ impl CoreBackend {
             Arc::new(move || store.settings()),
         );
         let outlook: Arc<Outlook> = Arc::default();
+        // It hears from here on, before there is anything to tell.
+        let mut told = schedules.looked();
         let (starting, working) = (joined.clone(), schedules.clone());
         let looking = outlook.clone();
         // In hand from now on, before any of it has begun and until the last
@@ -1578,7 +1582,6 @@ impl CoreBackend {
             drop(awaited);
             // The schedules tell when it may be another: an app in which nothing
             // happens is not woken each second for it.
-            let mut told = looked.looked();
             while told.changed().await.is_ok() {
                 look_ahead(&looked, &looking).await;
             }
@@ -1702,6 +1705,20 @@ impl CoreBackend {
     }
 
     /// Reads anew when the schedules are due, after something of them changed.
+    /// Whether the clock or the time zone is another since it was looked at what is due.
+    /// Then it is looked again, beside what is done here.
+    fn look_again_by_another_clock(&self) -> bool {
+        let known = locked(&self.outlook.known);
+        let is_other = known
+            .as_ref()
+            .is_some_and(|known| !self.schedules.is_by_this_clock(known));
+        drop(known);
+        if is_other {
+            self.runtime.spawn_blocking(self.looks_ahead());
+        }
+        is_other
+    }
+
     fn looks_ahead(&self) -> impl FnOnce() + Send + 'static {
         let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
         move || look_ahead_now(&schedules, &outlook)
@@ -2698,10 +2715,11 @@ impl Backend for CoreBackend {
     }
 
     fn schedule_next(&self, id: &str) -> HashMap<String, SystemTime> {
-        locked(&self.outlook.known)
-            .due
-            .get(id)
-            .cloned()
+        self.look_again_by_another_clock();
+        let known = locked(&self.outlook.known);
+        let known = known.as_ref();
+        known
+            .and_then(|known| known.due.get(id).cloned())
             .unwrap_or_default()
     }
 
@@ -2728,10 +2746,18 @@ impl Backend for CoreBackend {
     }
 
     fn schedule_due(&self, within: Duration) -> bool {
-        let end = SystemTime::now() + within;
-        let outlook = locked(&self.outlook.known);
-        let mut due = outlook.due.values().flat_map(HashMap::values);
-        due.any(|due| *due <= end)
+        // By another clock any can be, until it is looked again.
+        self.look_again_by_another_clock() || self.outlook.is_due(SystemTime::now() + within)
+    }
+
+    fn schedule_due_now(&self, within: Duration) -> Fut<bool> {
+        let (schedules, outlook) = (self.schedules.clone(), self.outlook.clone());
+        let asked = self.runtime.spawn_blocking(move || {
+            look_ahead_now(&schedules, &outlook);
+            outlook.is_due(SystemTime::now() + within)
+        });
+        // Rather wait than miss one.
+        Box::pin(async move { asked.await.unwrap_or(true) })
     }
 
     fn is_reviving(&self) -> bool {
@@ -2740,9 +2766,11 @@ impl Backend for CoreBackend {
 
     fn schedules_keep_app(&self) -> bool {
         // Until it is known, the app stays rather than miss a schedule.
-        let Some(keepers) = locked(&self.outlook.known).keepers.clone() else {
+        let known = locked(&self.outlook.known);
+        let Some(keepers) = known.as_ref().map(|known| known.keepers.clone()) else {
             return true;
         };
+        drop(known);
         // What runs is asked now: it can be another since that was looked at.
         !self.schedules.running().borrow().is_empty()
             || keepers.keep_app(|id| self.joined.state_of(id))
@@ -3524,29 +3552,28 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// schedules themselves can wait for the list of servers.
 #[derive(Default)]
 struct Outlook {
-    known: Mutex<Ahead>,
+    /// `None` until it was looked at.
+    known: Mutex<Option<Ahead>>,
     /// Held during a look, so that an earlier one does not take the place of a later.
     looking: Mutex<()>,
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
 }
 
-#[derive(Default)]
-struct Ahead {
-    due: HashMap<String, HashMap<String, SystemTime>>,
-    /// `None` until it was looked at.
-    keepers: Option<Keepers>,
+impl Outlook {
+    fn is_due(&self, by: SystemTime) -> bool {
+        let known = locked(&self.known);
+        let mut due = known.iter().flat_map(|known| known.due.values());
+        due.any(|of| of.values().any(|due| *due <= by))
+    }
 }
 
 fn look_ahead_now(schedules: &Schedules, outlook: &Outlook) {
     let _one = locked(&outlook.looking);
     #[cfg(test)]
     outlook.looks.fetch_add(1, Ordering::SeqCst);
-    let now = Ahead {
-        due: schedules.due(),
-        keepers: Some(schedules.keepers()),
-    };
-    *locked(&outlook.known) = now;
+    let now = schedules.ahead();
+    *locked(&outlook.known) = Some(now);
 }
 
 async fn look_ahead(schedules: &Arc<Schedules>, outlook: &Arc<Outlook>) {
