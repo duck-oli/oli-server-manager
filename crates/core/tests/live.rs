@@ -148,7 +148,8 @@ impl Common {
 /// A port no program uses. Never 25565, and not one Windows picks.
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = (std::process::id() % 300 * 10) as u16;
+    // The number of a process is a multiple of four.
+    let first = (std::process::id() / 4 % 400 * 10) as u16;
     loop {
         let next = first + NEXT.fetch_add(1, Ordering::SeqCst);
         let port = PORTS.start + next % PORTS.len() as u16;

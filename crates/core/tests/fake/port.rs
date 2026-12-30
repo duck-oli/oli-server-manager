@@ -4,7 +4,8 @@ use std::sync::{Mutex, PoisonError};
 
 /// Each run of tests has some of these for itself, so many at a time. Not those Windows
 /// picks: from 49152 on it could give the same to a listener of another test at any time.
-const PORTS: Range<u16> = 20_000..45_000;
+/// Nor those from 26000 to 30000, which the tests with real servers take from.
+const PORTS: Range<u16> = 30_000..45_000;
 const AT_ONCE: u16 = 100;
 
 /// What this run has: the ports it has not given yet, and what holds them. The first of
