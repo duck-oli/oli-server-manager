@@ -145,6 +145,9 @@ struct Core {
     /// What a test holds while Windows is to be slow to answer.
     #[cfg(test)]
     slow: Arc<Mutex<Slow>>,
+    /// What a test holds while it is to be slow to read which servers friends see.
+    #[cfg(test)]
+    slow_scan: Arc<Mutex<Slow>>,
     /// What a test has done before the host is closed.
     #[cfg(test)]
     closing: Arc<Mutex<Option<Hook>>>,
@@ -191,18 +194,23 @@ impl Core {
     }
 
     /// Waits until it is known of all servers that friends see whether they were left on, or
-    /// for [`KNOWN`]. There is no word for not knowing it: a friend would be told that the
+    /// for [`KNOWN`], within which it is also read which these are. There is no word for not knowing it: a friend would be told that the
     /// server is off.
     async fn until_known(&self) {
         let ids = self.blocking(|core| {
+            #[cfg(test)]
+            {
+                let slow = locked(&core.slow_scan).clone();
+                drop(slow.as_ref().map(|slow| slow.lock()));
+            }
             let friends = core.friends();
             let ids = core.ctx.store.ids().into_iter();
             Ok(ids.filter(|id| friends.shown(id)).collect::<Vec<_>>())
         });
-        let Ok(ids) = ids.await else {
-            return;
-        };
         let all = async {
+            let Ok(ids) = ids.await else {
+                return;
+            };
             for id in ids {
                 let mut states = (self.states)(&id);
                 let _ = states.wait_for(|now| now.state != RunState::Unknown).await;
@@ -315,6 +323,8 @@ impl Link {
                 questions: Default::default(),
                 #[cfg(test)]
                 slow: Default::default(),
+                #[cfg(test)]
+                slow_scan: Default::default(),
                 #[cfg(test)]
                 closing: Default::default(),
                 notes: Default::default(),
@@ -537,6 +547,17 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn slow_windows(&self, slow: Arc<Mutex<()>>) {
         *locked(&self.core.slow) = Some(slow);
+    }
+
+    /// It is not read which servers friends see as long as the test holds `slow`.
+    #[cfg(test)]
+    pub(crate) fn slow_scan(&self, slow: Arc<Mutex<()>>) {
+        *locked(&self.core.slow_scan) = Some(slow);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn until_known(&self) {
+        self.core.until_known().await;
     }
 
     /// How often Windows was asked about ports.

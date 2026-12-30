@@ -128,8 +128,12 @@ pub fn folder_of<'a>(layout: &'a Layout, id: &str) -> Option<&'a Group> {
 
 /// The tiles that are drawn, in their order.
 pub fn stops(layout: &Layout) -> Vec<&str> {
+    stops_of(&layout.items)
+}
+
+fn stops_of(items: &[Item]) -> Vec<&str> {
     let mut all = Vec::new();
-    for item in &layout.items {
+    for item in items {
         match item {
             Item::Server(id) => all.push(id.as_str()),
             Item::Group(group) => {
@@ -142,13 +146,49 @@ pub fn stops(layout: &Layout) -> Vec<&str> {
     all
 }
 
+/// The place of a folder: what is shown above and below it. It stays the same whatever
+/// becomes of the servers in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    above: Vec<String>,
+    below: Vec<String>,
+}
+
+impl Place {
+    pub fn in_rail(layout: &Layout, folder: &str) -> Place {
+        let is_it = |item: &Item| matches!(item, Item::Group(group) if group.id == folder);
+        let Some(at) = layout.items.iter().position(is_it) else {
+            return Place::default();
+        };
+        let ids = |items| stops_of(items).into_iter().map(Into::into).collect();
+        Place {
+            above: ids(&layout.items[..at]),
+            below: ids(&layout.items[at + 1..]),
+        }
+    }
+
+    /// On home, of which these are the parts: each with its folder and the servers of it
+    /// that are shown.
+    pub fn on_home(parts: &[HomePart], folder: &str) -> Place {
+        let is_it = |(of, _): &HomePart| of.as_deref() == Some(folder);
+        let Some(at) = parts.iter().position(is_it) else {
+            return Place::default();
+        };
+        let ids = |parts: &[HomePart]| parts.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        Place {
+            above: ids(&parts[..at]),
+            below: ids(&parts[at + 1..]),
+        }
+    }
+}
+
+/// The id of the folder, if it is one, and the servers that are shown.
+pub type HomePart = (Option<String>, Vec<String>);
+
 /// Who gets the focus of a folder that is `gone`, the first that is still there: the
-/// servers that were in it, then those that were `seen` next to it, below and above.
-pub fn heirs(seen: &[String], gone: &Group) -> Vec<String> {
-    let of_it = |id: &String| *id == gone.id || gone.servers.contains(id);
-    let first = seen.iter().position(of_it).unwrap_or(seen.len());
-    let after = seen.iter().rposition(of_it).map_or(first, |last| last + 1);
-    let (above, below) = (&seen[..first], &seen[after..]);
+/// servers that were in it, then those next to its place, below and above.
+pub fn heirs(place: &Place, gone: &Group) -> Vec<String> {
+    let (above, below) = (&place.above, &place.below);
     let mut heirs = gone.servers.clone();
     for step in 0..above.len().max(below.len()) {
         heirs.extend(below.get(step).cloned());
@@ -380,8 +420,8 @@ pub trait ServerRow: Sized + 'static {
 
     /// The folder is no more. Where its tile has the focus, that goes on in the next frame,
     /// see [`heirs`].
-    fn folder_went(&mut self, gone: &Group, seen: &[String], cx: &mut Context<Self>) {
-        self.row_mut().handed_on = Some((gone.id.clone(), heirs(seen, gone)));
+    fn folder_went(&mut self, gone: &Group, place: &Place, cx: &mut Context<Self>) {
+        self.row_mut().handed_on = Some((gone.id.clone(), heirs(place, gone)));
         cx.notify();
     }
 
@@ -876,12 +916,38 @@ mod tests {
             open: true,
             servers: ids("x y"),
         };
-        // In the rail, open and closed, and on home, which shows some of the servers only.
-        for seen in ["a b g x y c d e", "a b g c d e", "a b y c d e"] {
-            assert_eq!(heirs(&ids(seen), &gone), ids("x y c b d a e"), "{seen}");
+        let folder = |open| {
+            Item::Group(Group {
+                open,
+                ..gone.clone()
+            })
+        };
+        let alone = |all: &str| ids(all).into_iter().map(Item::Server).collect::<Vec<_>>();
+        for open in [true, false] {
+            let mut items = alone("a b c d e");
+            items.insert(2, folder(open));
+            let place = Place::in_rail(&Layout { items }, "g");
+            assert_eq!(heirs(&place, &gone), ids("x y c b d a e"), "{open}");
         }
-        assert_eq!(heirs(&ids("a b g"), &gone), ids("x y b a"));
-        assert_eq!(heirs(&ids("g a"), &gone), ids("x y a"));
-        assert_eq!(heirs(&[], &gone), ids("x y"));
+        // Whatever of it is shown there, also if that is in it no more.
+        for shown in [vec![], ids("y"), ids("z")] {
+            let parts = [
+                (None, ids("a")),
+                (Some("other".to_string()), ids("b")),
+                (Some("g".to_string()), shown),
+                (None, ids("c d e")),
+            ];
+            let place = Place::on_home(&parts, "g");
+            assert_eq!(heirs(&place, &gone), ids("x y c b d a e"));
+        }
+        for (items, all) in [("a b g", "x y b a"), ("g a", "x y a"), ("a", "x y")] {
+            let items = ids(items).into_iter().map(|id| match &*id {
+                "g" => folder(true),
+                _ => Item::Server(id),
+            });
+            let items = items.collect();
+            let place = Place::in_rail(&Layout { items }, "g");
+            assert_eq!(heirs(&place, &gone), ids(all));
+        }
     }
 }

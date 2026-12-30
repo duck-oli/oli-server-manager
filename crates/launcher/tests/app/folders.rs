@@ -697,6 +697,35 @@ fn the_focus_goes_to_the_neighbour_of_a_folder_with_nothing_shown(cx: &mut TestA
     assert!(is_focused(&run, cx, &format!("home-open-{}", key("f"))));
 }
 
+/// The one that is shown of it leaves the list while the menu is open. Another stays in the
+/// folder, which is not shown.
+#[gpui_kit::test]
+fn the_focus_goes_to_the_neighbour_of_a_folder_that_lost_what_was_shown(cx: &mut TestAppContext) {
+    let run = laid(cx, "a b c d 폴더[g1 g2] e f h");
+    run.change(cx, |shown| {
+        for one in &mut shown.managers[0].servers {
+            let is_on = ["a", "c", "g1", "f", "h"].contains(&one.id.as_str());
+            one.card.as_mut().unwrap().state = if is_on { State::On } else { State::Off };
+        }
+    });
+    run.click(cx, "켜짐");
+    for _ in 0..60 {
+        if is_focused(&run, cx, "home-group-폴더") {
+            break;
+        }
+        run.press(cx, "tab");
+    }
+    run.press(cx, "shift-f10");
+    run.press(cx, "end");
+    assert!(run.has_focus(cx, "폴더 삭제"));
+    run.change(cx, |shown| {
+        shown.managers[0].servers.retain(|one| one.id != "g1");
+    });
+    run.press(cx, "enter");
+    assert_eq!(shape(&run, cx), "a b c d g2 e f h");
+    assert!(is_focused(&run, cx, &format!("home-open-{}", key("f"))));
+}
+
 #[gpui_kit::test]
 fn a_folder_name_that_would_be_refused_is_told_in_its_field(cx: &mut TestAppContext) {
     for part in ["folder-모드팩", "home-group-모드팩"] {

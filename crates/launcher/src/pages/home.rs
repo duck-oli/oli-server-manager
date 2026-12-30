@@ -15,8 +15,8 @@ use mcsm_core::{
 };
 use mcsm_link::Who;
 use mcsm_ui::{
-    BtnStyle, Dot, Ended, IconName, InputState, MenuAt, NameField, Rise as _, ServerRow as _, Side,
-    Surface, arriving, button, card, clearing,
+    BtnStyle, Dot, Ended, HomePart, IconName, InputState, MenuAt, NameField, Place, Rise as _,
+    ServerRow as _, Side, Surface, arriving, button, card, clearing,
     fields::InputEvent,
     focus_mark, folder_heading, icon, icon_button, keyed_focus, menu_area, name_field, newcomers,
     nothing_found, progress_bar, reveal_drawn, segmented, status_dot, text_input,
@@ -46,8 +46,8 @@ pub(crate) struct Home {
     renaming: Option<(String, Entity<NameField>, Subscription)>,
     /// Of which servers the first that is shown gets the focus.
     to_focus: Option<Vec<String>>,
-    /// The servers that were shown last, in their order.
-    rows: Vec<String>,
+    /// What was shown last, in its order.
+    parts: Vec<HomePart>,
     _typed: Subscription,
 }
 
@@ -66,7 +66,7 @@ impl Home {
             scroll: ScrollHandle::new(),
             renaming: None,
             to_focus: None,
-            rows: Vec::new(),
+            parts: Vec::new(),
             _typed: typed,
         }
     }
@@ -264,10 +264,16 @@ impl Shell {
         let came = newcomers("home-came", of, ids, window, cx);
         let kept = self.home.renaming.as_ref().map(|(id, ..)| id.as_str());
         let sections = sections(self.layout(cx), rows, kept);
-        let rows = sections.iter().flat_map(|section| &section.rows);
-        self.home.rows = rows.map(|row| key(&row.id)).collect();
+        let parts = sections.iter().map(|section| {
+            let folder = section.folder.as_ref().map(|(id, _)| id.clone());
+            let rows = section.rows.iter().map(|row| key(&row.id));
+            (folder, rows.collect())
+        });
+        self.home.parts = parts.collect();
         if let Some(of) = self.home.to_focus.take()
-            && let Some(id) = of.iter().find(|id| self.home.rows.contains(id))
+            && let Some(id) = of
+                .iter()
+                .find(|id| self.home.parts.iter().any(|(_, rows)| rows.contains(id)))
         {
             let open = SharedString::from(format!("home-open-{id}"));
             keyed_focus(&open.into(), window, cx).focus(window, cx);
@@ -474,8 +480,9 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(crate) fn rows_of_home(&self) -> &[String] {
-        &self.home.rows
+    /// Where the heading of a folder stands now.
+    pub(crate) fn place_on_home(&self, folder: &str) -> Place {
+        Place::on_home(&self.home.parts, folder)
     }
 
     /// Has the first of these servers that is shown get the focus, once it is drawn.

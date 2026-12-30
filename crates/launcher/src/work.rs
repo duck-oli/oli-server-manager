@@ -52,7 +52,7 @@ use crate::{
     hands::{self, Got, Hands, Look, Page, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
     logs::{Ran, Why},
-    order::Order,
+    order::{self, Order},
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
@@ -341,6 +341,28 @@ fn forget_let_in(manager: &mut Manager) {
     }
 }
 
+/// Has `show` show a server again that was taken out, unless its manager is being removed.
+/// Decided and done under one lock, which [`is_going`] takes as well: whichever is first
+/// holds, and the other sees it.
+fn take_back(state: &Mutex<State>, id: &Id, show: impl FnOnce()) -> bool {
+    let mut state = lock(state);
+    if state.going == Some(id.host) {
+        return false;
+    }
+    show();
+    state.leaving.remove(id);
+    true
+}
+
+/// Whether a manager is to be removed as `all_out` says so of its servers. From then on none
+/// of them is taken back, see [`take_back`].
+fn is_going(state: &Mutex<State>, host: [u8; 32], all_out: impl FnOnce(&State) -> bool) -> bool {
+    let mut state = lock(state);
+    let goes = all_out(&state);
+    state.going = goes.then_some(host);
+    goes
+}
+
 impl Work {
     /// Within a tokio runtime, which all of it then runs on.
     pub fn open(
@@ -353,6 +375,13 @@ impl Work {
     ) -> Work {
         let player = hands.player();
         backend.tell_me(player.clone());
+        {
+            // Before anything is shown or placed, and never again: so no place can go while
+            // its server comes back.
+            let managers = backend.managers();
+            let named = managers.borrow().iter().flat_map(ids).collect();
+            order::clear(&order, &named, |id| choices.of(id).hidden);
+        }
         let shown = Shown {
             set_aside: backend.list_set_aside(),
             login: match player {
@@ -601,52 +630,20 @@ impl Inner {
 
     fn write_pending(&self, store: &LayoutStore) {
         loop {
-            loop {
-                let Some(step) = lock(&self.order).next() else {
-                    break;
-                };
-                let wrote = step.write(store);
-                if let Err(error) = &wrote {
-                    tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
-                    self.tell("순서를 저장하지 못했습니다");
-                }
-                self.change(|shown| {
-                    let mut order = lock(&self.order);
-                    order.wrote(wrote.ok());
-                    shown.order = order.now();
-                });
-            }
-            let over = self.places_over();
-            if over.is_empty() || !self.forget(store, |key| over.contains(key)) {
+            let Some(step) = lock(&self.order).next() else {
                 return;
+            };
+            let wrote = step.write(store);
+            if let Err(error) = &wrote {
+                tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
+                self.tell("순서를 저장하지 못했습니다");
             }
+            self.change(|shown| {
+                let mut order = lock(&self.order);
+                order.wrote(wrote.ok());
+                shown.order = order.now();
+            });
         }
-    }
-
-    /// The places that go because there are too many: none of a server that is shown, that
-    /// a manager lists or that can be put back.
-    fn places_over(&self) -> HashSet<String> {
-        let shown: Vec<Id> = self.shown.borrow().servers().map(|(id, ..)| id).collect();
-        let leaving: Vec<Id> = lock(&self.state).leaving.keys().cloned().collect();
-        let managers = self.backend.managers().borrow().clone();
-        let held = managers.iter().flat_map(ids).chain(shown).chain(leaving);
-        let held: HashSet<String> = held.map(|id| id.key()).collect();
-        lock(&self.order).over(|key| held.contains(key))
-    }
-
-    /// `true` if one that is shown lost its place and got another, which is to be written.
-    fn forget(&self, store: &LayoutStore, gone: impl Fn(&str) -> bool) -> bool {
-        let left = store.forget(gone).inspect_err(|error| {
-            tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
-        });
-        let mut came = false;
-        self.change(|shown| {
-            if let Ok(left) = left {
-                lock(&self.order).forgot(left);
-            }
-            came = self.place(shown);
-        });
-        came
     }
 
     /// What the friend took out and cannot put back, and what is of a manager they have no
@@ -664,10 +661,20 @@ impl Inner {
             (state.leaving.clone(), lock(&self.choices).clone())
         };
         let is_out = |id: &Id| choices.of(id).hidden && !leaving.contains_key(id);
-        self.forget(&store, |key| {
+        let left = store.forget(|key| {
             let id = Id::from_key(key);
             id.is_none_or(|id| !hosts.contains(&id.host) || is_out(&id))
         });
+        match left {
+            Ok(left) => self.change(|shown| {
+                lock(&self.order).forgot(left);
+                // One that is shown again since then gets a new one.
+                self.place(shown);
+            }),
+            Err(error) => {
+                tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
+            }
+        }
         self.write_pending(&store);
     }
 
@@ -2588,15 +2595,27 @@ impl Inner {
         }
     }
 
+    /// Shows a server again that was taken out. `false` if its manager is being removed,
+    /// which is too late.
+    fn show_again(self: &Arc<Self>, id: &Id) -> bool {
+        let mut own = Own::default();
+        let taken = take_back(&self.state, id, || {
+            let mut choices = lock(&self.choices);
+            own = choices.of(id);
+            own.hidden = false;
+            choices.set(id, own.clone());
+        });
+        if taken {
+            self.show_own(id, own);
+            self.merge();
+        }
+        taken
+    }
+
     /// Whoever holds the state sees a server that can be put back either among those that
     /// are leaving, or not hidden: it is among them before it is hidden, and until it is
     /// not.
-    fn hide(self: &Arc<Self>, id: &Id, hidden: bool) {
-        if !hidden {
-            self.set(id, |own| own.hidden = false);
-            lock(&self.state).leaving.remove(id);
-            return self.merge();
-        }
+    fn hide(self: &Arc<Self>, id: &Id) {
         let number = {
             let mut state = lock(&self.state);
             state.then.take_if(|then| then.id == *id);
@@ -2647,26 +2666,44 @@ impl Inner {
         true
     }
 
+    /// The servers of a manager that have a place, listed or not. `None` if that is not
+    /// known, as the places that were kept could not be read.
+    fn known_of(&self, host: [u8; 32]) -> Option<Vec<Id>> {
+        if lock(&self.ordering).is_unread() {
+            return None;
+        }
+        let order = lock(&self.order).now();
+        let known = order.servers().into_iter().filter_map(Id::from_key);
+        Some(known.filter(|id| id.host == host).collect())
+    }
+
     /// Forgets the managers of which every server was taken out, and the places of all
-    /// that were, but nothing of what can be put back still.
+    /// that were, but nothing of what can be put back still. A manager stays for any server
+    /// of it that the friend did not take out, also one that it does not list now: it is
+    /// hidden by its owner, and nobody can tell for how long.
     async fn forget_the_taken_out(self: &Arc<Self>) {
         let managers = self.backend.managers().borrow().clone();
         for host in managers.iter().map(|one| one.host) {
             let _one = self.members.lock().await;
             // Looked at only now: one of them may be shown again, or the link be put in
             // anew.
-            let all_hidden = {
-                let mut state = lock(&self.state);
+            let inner = self.clone();
+            let known = tokio::task::spawn_blocking(move || inner.known_of(host)).await;
+            let Some(known) = known.ok().flatten() else {
+                continue;
+            };
+            let all_hidden = is_going(&self.state, host, |state| {
                 let managers = self.backend.managers().borrow().clone();
                 let choices = lock(&self.choices);
                 let is_out = |id: Id| choices.of(&id).hidden && !state.leaving.contains_key(&id);
                 let mut ids = managers.iter().filter(|one| one.host == host).flat_map(ids);
                 // One that can be put back may be hidden by its owner just now.
                 let waits = state.leaving.keys().any(|id| id.host == host);
-                let all_hidden = !waits && ids.next().is_some_and(is_out) && ids.all(is_out);
-                state.going = all_hidden.then_some(host);
-                all_hidden
-            };
+                !waits
+                    && ids.next().is_some_and(is_out)
+                    && ids.all(is_out)
+                    && known.into_iter().all(is_out)
+            });
             let removed = all_hidden && self.backend.remove(host).await.is_ok();
             lock(&self.state).going = None;
             if removed {
@@ -2781,7 +2818,7 @@ impl Inner {
             }
         });
         if self.clear(id) {
-            self.hide(id, true);
+            self.hide(id);
         }
         self.tell("게임 폴더를 휴지통으로 보냈습니다");
     }
@@ -3189,7 +3226,7 @@ impl Desk for Work {
             let goes = lock(&self.0.state).to_bin.contains(id);
             let can = !goes && !self.0.is_busy(id);
             if can {
-                self.0.hide(id, true);
+                self.0.hide(id);
             }
             return can;
         };
@@ -3213,15 +3250,15 @@ impl Desk for Work {
     }
 
     fn put_back(&self, id: &Id) {
-        if lock(&self.0.state).going != Some(id.host) {
-            // At once: whoever forgets or saves something from here on sees it.
-            return self.0.hide(id, false);
+        // At once: whoever forgets or saves something from here on sees it.
+        if self.0.show_again(id) {
+            return;
         }
         // Too late, unless its manager stays after all.
         let id = id.clone();
         self.0.goes_on(|inner| async move {
             let _one = inner.members.lock().await;
-            inner.hide(&id, false);
+            inner.show_again(&id);
         });
     }
 
@@ -3700,11 +3737,49 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use mcsm_link::State as Runs;
 
     use super::*;
+
+    /// Each comes in the middle of the other: it waits, and then sees what was done.
+    #[test]
+    fn taking_back_and_going_are_decided_one_after_the_other() {
+        let id = Id {
+            host: [1; 32],
+            server: "lab".into(),
+        };
+        let held = || std::thread::sleep(Duration::from_millis(200));
+        for back_is_first in [true, false] {
+            let state = Mutex::new(State::default());
+            let hidden = AtomicBool::new(true);
+            let show = || hidden.store(false, Ordering::SeqCst);
+            let is_hidden = || hidden.load(Ordering::SeqCst);
+            let (taken, goes) = std::thread::scope(|scope| {
+                if back_is_first {
+                    let mut goes = None;
+                    let taken = take_back(&state, &id, || {
+                        goes = Some(scope.spawn(|| is_going(&state, id.host, |_| is_hidden())));
+                        held();
+                        show();
+                    });
+                    (taken, goes.unwrap().join().unwrap())
+                } else {
+                    let mut taken = None;
+                    let goes = is_going(&state, id.host, |_| {
+                        let goes = is_hidden();
+                        taken = Some(scope.spawn(|| take_back(&state, &id, show)));
+                        held();
+                        goes
+                    });
+                    (taken.unwrap().join().unwrap(), goes)
+                }
+            });
+            assert_eq!((taken, goes), (back_is_first, !back_is_first));
+            assert_eq!(is_hidden(), !back_is_first);
+        }
+    }
 
     #[tokio::test]
     async fn what_is_told_while_it_settles_is_taken_and_what_comes_later_waits() {

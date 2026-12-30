@@ -2587,6 +2587,38 @@ fn the_focus_goes_to_the_neighbour_of_a_folder_with_nothing_shown(cx: &mut TestA
     assert_eq!(row, Some(true));
 }
 
+/// The one that is shown of it leaves the list while the menu is open. Another stays in the
+/// folder, which is not shown.
+#[gpui_kit::test]
+fn the_focus_goes_to_the_neighbour_of_a_folder_that_lost_what_was_shown(cx: &mut TestAppContext) {
+    let folders = [
+        alone("a"),
+        alone("b"),
+        ("g", "폴더", true, &["g1", "g2"] as &[&str]),
+        alone("c"),
+        alone("d"),
+    ];
+    let run = launch(cx, rowed(&folders));
+    for id in ["a", "b", "g1", "c", "d"] {
+        run.set_state(cx, id, running_for(3));
+    }
+    run.click(cx, "홈");
+    run.click(cx, "켜짐");
+    run.tab_to_id(cx, "home-group-g");
+    run.press(cx, "shift-f10");
+    run.press(cx, "end");
+    // One that runs stays in the list.
+    run.set_state(cx, "g1", RunState::Stopped);
+    run.backend.forget_quietly("g1");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    assert!(!run.has_id(cx, "home-group-g"));
+    run.press(cx, "enter");
+    assert_eq!(run.shape(cx), "a b g2 c d");
+    let row = run.step(cx, |window, _| window.find("home-row-c").focused());
+    assert_eq!(row, Some(true));
+}
+
 /// The mouse can be let go where it was not heard of before.
 #[gpui_kit::test]
 fn a_drop_is_where_the_button_is_let_go(cx: &mut TestAppContext) {

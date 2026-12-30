@@ -638,6 +638,12 @@ impl LayoutStore {
         layout
     }
 
+    /// Whether there is a file that could not be read, so that places are not known that
+    /// were kept.
+    pub fn is_unread(&self) -> bool {
+        self.kept().unread
+    }
+
     /// As it is kept, also with what is not listed now.
     pub fn all(&self) -> Layout {
         self.kept().layout.clone()
@@ -796,6 +802,7 @@ mod tests {
         let store = LayoutStore::open(&paths);
         assert_eq!(store.add(&ids(&["a", "b"])).servers(), ["a", "b"]);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
+        assert!(store.is_unread());
         for (id, to) in [("b", Spot::First), ("b", Spot::Last)] {
             let change = LayoutChange::Move { id: id.into(), to };
             store.change(&ids(&["a", "b"]), &change).unwrap();

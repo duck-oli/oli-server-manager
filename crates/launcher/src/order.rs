@@ -12,8 +12,10 @@ use mcsm_core::{
     layout::{Layout, LayoutChange, LayoutStore},
 };
 
-/// From so many places on those of servers that are nowhere now go: a manager can list ever
-/// new ones.
+use crate::shown::Id;
+
+/// Above so many places those of servers that are nowhere go at the next start: a manager can
+/// list ever new ones.
 const MANY: usize = 10_000;
 
 /// The servers that lose their places so that no more than `most` are left. Only of those
@@ -42,6 +44,38 @@ fn over(kept: &Layout, most: usize, held: impl Fn(&str) -> bool) -> HashSet<Stri
     over
 }
 
+/// Clears the places above [`MANY`], once at the start: those of servers that no manager
+/// names. Waits for the disk.
+pub(crate) fn clear(store: &LayoutStore, named: &HashSet<Id>, is_out: impl Fn(&Id) -> bool) {
+    clear_above(MANY, store, named, is_out);
+}
+
+/// Of each manager one place stays of a server that is not out, or it would be taken for one
+/// of which the friend has deleted all.
+fn clear_above(
+    most: usize,
+    store: &LayoutStore,
+    named: &HashSet<Id>,
+    is_out: impl Fn(&Id) -> bool,
+) {
+    let kept = store.all();
+    let mut held: HashSet<String> = named.iter().map(Id::key).collect();
+    let mut hosts = HashSet::new();
+    for id in kept.servers().into_iter().filter_map(Id::from_key) {
+        if !is_out(&id) && hosts.insert(id.host) {
+            held.insert(id.key());
+        }
+    }
+    let over = over(&kept, most, |key| held.contains(key));
+    if over.is_empty() {
+        return;
+    }
+    tracing::warn!(most, "places of servers that are not there go");
+    if let Err(error) = store.forget(|key| over.contains(key)) {
+        tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
+    }
+}
+
 /// What is to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -68,8 +102,6 @@ pub(crate) struct Order {
     kept: Layout,
     /// What is not written yet, the oldest first.
     pending: VecDeque<Step>,
-    /// It was said that some places went.
-    told: bool,
 }
 
 impl Order {
@@ -80,7 +112,6 @@ impl Order {
         Order {
             kept,
             pending: VecDeque::new(),
-            told: false,
         }
     }
 
@@ -133,15 +164,6 @@ impl Order {
         if let Some(kept) = kept {
             self.kept = kept;
         }
-    }
-
-    /// Which servers lose their places as there are too many, all of which are written.
-    pub(crate) fn over(&mut self, held: impl Fn(&str) -> bool) -> HashSet<String> {
-        let over = over(&self.kept, MANY, held);
-        if !over.is_empty() && !std::mem::replace(&mut self.told, true) {
-            tracing::warn!(most = MANY, "places of servers that are not there go");
-        }
-        over
     }
 
     pub(crate) fn forgot(&mut self, kept: Layout) {
@@ -231,6 +253,30 @@ mod tests {
         // What is held stays, also if there are too many then.
         assert_eq!(gone(6, &["a-5", "a-4", "a-3"]), ["b-2", "b-3"]);
         assert_eq!(gone(1, &["a-1", "a-5", "b-1", "b-2"]).len(), 4);
+    }
+
+    /// A manager stays for a server that its owner hides, see `Work`. One that is out does
+    /// not count for that.
+    #[test]
+    fn of_each_manager_a_place_stays_that_is_not_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        paths.make().unwrap();
+        let store = LayoutStore::open(&paths.core());
+        let id = |host: u8, server: &str| Id {
+            host: [host; 32],
+            server: server.into(),
+        };
+        let listed: Vec<Id> = (0..5).map(|n| id(1, &format!("s{n}"))).collect();
+        let (out, kept, over) = (id(2, "out"), id(2, "kept"), id(2, "over"));
+        let all = [&listed[..], &[out.clone(), kept.clone(), over]].concat();
+        store.add(&all.iter().map(Id::key).collect::<Vec<_>>());
+        clear_above(3, &store, &listed.iter().cloned().collect(), |id| {
+            *id == out
+        });
+        let left = LayoutStore::open(&paths.core()).all();
+        let stay = [&listed[..], &[kept]].concat();
+        assert_eq!(left.servers(), stay.iter().map(Id::key).collect::<Vec<_>>());
     }
 
     /// Servers of a manager that is away for now, say.

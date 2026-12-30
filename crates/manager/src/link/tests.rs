@@ -590,16 +590,49 @@ fn the_link_opens_soon_also_where_it_is_not_known_what_runs() {
     world.add("a", "vanilla", "");
     let states = watch::Sender::new(as_state(RunState::Unknown));
     world.backend.stand_in("a", states.subscribe());
-    let began = std::time::Instant::now();
     let friend = world.join(2, &world.invite());
     world.told(&friend, |told| card(told, "a").is_some());
-    let took = began.elapsed();
-    assert!(took < Duration::from_secs(20), "{took:?}");
     states.send_replace(left());
     world.told(&friend, |told| {
         card(told, "a").is_some_and(|a| a.state == State::On)
     });
     world.block(friend.close());
+}
+
+/// Nor does it where it cannot be read which servers friends see.
+#[test]
+fn the_link_opens_without_what_hangs() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let slow = Arc::new(Mutex::new(()));
+    world.backend.link().slow_scan(slow.clone());
+    let held = slow.lock().unwrap();
+    let friend = world.join(2, &world.invite());
+    world.told(&friend, |told| card(told, "a").is_some());
+    drop(held);
+    world.block(friend.close());
+}
+
+/// It is two seconds for all of it: here the reading alone takes most of them.
+#[test]
+fn what_the_link_waits_for_has_one_end() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let states = watch::Sender::new(as_state(RunState::Unknown));
+    world.backend.stand_in("a", states.subscribe());
+    let link = world.backend.link();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_scan(slow.clone());
+    let held = slow.lock().unwrap();
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| world.block(link.until_known()));
+        std::thread::sleep(Duration::from_millis(1900));
+        drop(held);
+    });
+    let took = began.elapsed();
+    let range = Duration::from_millis(1950)..Duration::from_millis(3500);
+    assert!(range.contains(&took), "{took:?}");
 }
 
 #[test]

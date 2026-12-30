@@ -12,9 +12,9 @@ use gpui_kit::{
 };
 use mcsm_core::layout::{Group, Item, Layout, LayoutChange};
 use mcsm_ui::{
-    Dot, Glide, Held, IconName, MenuAt, Mini, Open, Rise as _, RowState, ServerRow, Side,
+    Dot, Glide, Held, IconName, MenuAt, Mini, Open, Place, Rise as _, RowState, ServerRow, Side,
     coming_or_going, folder, folder_face, folder_tile, glide, icon_button, menu_area, newcomers,
-    rail_mark, row_spill, server_face, server_tile, stops, tile_of,
+    rail_mark, row_spill, server_face, server_tile, tile_of,
     tokens::{color, radius, size},
 };
 
@@ -356,10 +356,10 @@ impl Shell {
             let (model, id) = (self.model.clone(), id.to_string());
             let shell = cx.entity().downgrade();
             move |at: MenuAt, window: &mut Window, cx: &mut App| {
-                let seen = stops(model.read(cx).layout()).into_iter();
-                let (seen, shell) = (seen.map(Into::into).collect::<Vec<_>>(), shell.clone());
+                let place = Place::in_rail(model.read(cx).layout(), &id);
+                let shell = shell.clone();
                 let undone: Undone = Rc::new(move |gone, _, cx| {
-                    let _ = shell.update(cx, |shell, cx| shell.folder_went(gone, &seen, cx));
+                    let _ = shell.update(cx, |shell, cx| shell.folder_went(gone, &place, cx));
                 });
                 group_menu(&model, &id, at, Rename::Beside, undone, window, cx);
             }

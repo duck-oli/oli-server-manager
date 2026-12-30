@@ -13,9 +13,9 @@ use gpui_kit::{
 };
 use mcsm_core::{layout::Item, metrics::Overview, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, Ended, IconName, InputState, MenuAt, NameField, Open, Rise as _, Side, Surface,
-    arriving, button, card, focus_mark, folder_heading, heirs, icon, icon_button, keyed_focus,
-    menu_area, newcomers, segmented, status_dot, text_input,
+    BtnStyle, Dot, Ended, HomePart, IconName, InputState, MenuAt, NameField, Open, Place,
+    Rise as _, Side, Surface, arriving, button, card, focus_mark, folder_heading, heirs, icon,
+    icon_button, keyed_focus, menu_area, newcomers, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_margin_scrollbar,
 };
@@ -46,8 +46,8 @@ pub struct HomePage {
     renaming: Option<(Named, Entity<NameField>, Subscription)>,
     /// Of which servers the first that is shown gets the focus.
     to_focus: Option<Vec<String>>,
-    /// The servers that were shown last, in their order.
-    rows: Vec<String>,
+    /// What was shown last, in its order.
+    parts: Vec<HomePart>,
     _search_sub: Subscription,
     _tick: Task<()>,
 }
@@ -347,7 +347,7 @@ impl HomePage {
             demo_applied: false,
             renaming: None,
             to_focus: None,
-            rows: Vec::new(),
+            parts: Vec::new(),
             _search_sub: search_sub,
             _tick: tick,
         }
@@ -804,13 +804,13 @@ impl HomePage {
             move |at, window, cx| {
                 // As it is now: what is in the folder can go from the page while the menu
                 // is open.
-                let seen = page.read_with(cx, |page, _| page.rows.clone());
-                let seen = seen.unwrap_or_default();
+                let place = page.read_with(cx, |page, _| Place::on_home(&page.parts, &group));
+                let place = place.unwrap_or_default();
                 let (rename, heading, page) = (rename.clone(), heading.clone(), page.clone());
                 let undone: Undone = Rc::new(move |gone, window, cx| {
                     if heading.is_focused(window) {
                         let _ = page.update(cx, |page, cx| {
-                            page.to_focus = Some(heirs(&seen, gone));
+                            page.to_focus = Some(heirs(&place, gone));
                             cx.notify();
                         });
                     }
@@ -899,7 +899,12 @@ impl Render for HomePage {
             Section::Loose(rows) | Section::Group { rows, .. } => rows.iter(),
         });
         let ids: Vec<String> = ids.map(|row| row.id.clone()).collect();
-        self.rows.clone_from(&ids);
+        let parts = sections.iter().map(|section| match section {
+            Section::Loose(rows) => (None, rows),
+            Section::Group { id, rows, .. } => (Some(id.clone()), rows),
+        });
+        let parts = parts.map(|(id, rows)| (id, rows.iter().map(|row| row.id.clone()).collect()));
+        self.parts = parts.collect();
         if let Some(of) = self.to_focus.take()
             && let Some(id) = of.iter().find(|id| ids.contains(id))
         {
