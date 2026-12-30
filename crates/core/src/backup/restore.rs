@@ -225,14 +225,12 @@ pub(crate) fn restore(
                 None => {}
             }
             reached(Moment::Unrecorded);
-            job.check()?;
-            let given_up = match of_pack {
-                true => contents.give_up_for_exchange(id)?,
-                false => None,
-            };
-            Ok((units, files, held, given_up))
+            if of_pack {
+                contents.go_with(id, begun.mark())?;
+            }
+            Ok((units, files, held))
         });
-        let (units, files, held, given_up) = match prepared {
+        let (units, files, held) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 // Nothing of the server was touched.
@@ -243,14 +241,11 @@ pub(crate) fn restore(
         // Nothing goes that is not as the backup of just now has it.
         let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
         let on_step = |step| match step {
-            SwapStep::Swapping => job.stage(Stage::Swapping),
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
         };
+        let begun = begun.unless(|| job.last_look());
         let done = begun.run(units, files, &may_go, &on_step);
-        if done.is_err() {
-            contents.wait_again(id, given_up);
-        }
         if done.is_ok() && asked.what == What::Whole {
             this.supervisor.forget_record(id);
         }

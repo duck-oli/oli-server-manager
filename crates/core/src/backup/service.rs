@@ -280,7 +280,8 @@ impl Backups {
         locked(&self.board.causes).remove(&job)
     }
 
-    /// Asks a job to stop. It counts as active until it has cleaned up.
+    /// Asks a job to stop. It counts as active until it has cleaned up. One
+    /// that exchanges the folder of the server by now goes on.
     pub fn cancel(&self, job: u64) {
         if let Some(cancel) = locked(&self.board.cancels).get(&job) {
             cancel.cancel();
@@ -2391,6 +2392,19 @@ impl Job {
         }
     }
 
+    /// Fails once the user has stopped it, and else nobody can any more: for
+    /// what goes to its end or back from here on. The two are one step, so
+    /// that nobody is told that it is stopped when it goes on.
+    pub(crate) fn last_look(&self) -> Result<()> {
+        {
+            let mut cancels = locked(&self.board.cancels);
+            self.check()?;
+            cancels.remove(&self.id);
+        }
+        self.stage(Stage::Swapping);
+        Ok(())
+    }
+
     pub(crate) fn stage(&self, stage: Stage) {
         *locked(&self.shown) = None;
         self.update(|job| {
@@ -2862,6 +2876,27 @@ pub(crate) mod tests {
         backups.check_before_stop("a", Cause::OnStop).await.unwrap();
         assert!(backups.take_failed().is_empty());
         assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
+    }
+
+    #[tokio::test]
+    async fn nobody_stops_a_job_after_its_last_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let backups = one_server_with(paths);
+        let stage = |job: &Job| {
+            let jobs = backups.board.views.borrow();
+            jobs.iter().find(|one| one.id == job.id).unwrap().stage
+        };
+        let job = Job::begin(&backups.board, "a", Work::Restore);
+        backups.cancel(job.id);
+        assert!(matches!(job.last_look(), Err(Error::Cancelled)));
+        assert_eq!(stage(&job), Stage::Waiting);
+
+        let job = Job::begin(&backups.board, "a", Work::Restore);
+        job.last_look().unwrap();
+        assert_eq!(stage(&job), Stage::Swapping);
+        backups.cancel(job.id);
+        job.check().unwrap();
     }
 
     #[tokio::test]

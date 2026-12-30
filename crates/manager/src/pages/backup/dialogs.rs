@@ -14,9 +14,8 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::AppModel,
     shell::line,
-    stops::{ask_again, of_run},
+    stops::{Refused, ask_again, of_run},
 };
 
 use super::{BackupPage, text::format_note};
@@ -387,7 +386,8 @@ impl BackupPage {
                 if gone || !listed {
                     return true;
                 }
-                let origin = model.read(cx).page_in_front();
+                // Which of the lists is in front goes with it.
+                let place = page.upgrade().map(|page| page.read(cx).place());
                 let done = model.update(cx, |model, cx| {
                     model.restore_backup(&server, tab, &backup_id, what, shown.leave(), cx)
                 });
@@ -400,22 +400,21 @@ impl BackupPage {
                 let (page, model) = (page.clone(), model.clone());
                 window
                     .spawn(cx, async move |cx| {
-                        if !done.await {
+                        let Some(refused) = done.await else {
                             return;
-                        }
-                        let server = again.server.clone();
-                        // What the dialog said of the game version still holds.
-                        let ask = |window: &mut Window, cx: &mut App| {
-                            let asked = page.update(cx, |page, cx| {
-                                page.open_restore_dialog(again, newer, window, cx)
-                            });
-                            asked.unwrap_or(false)
                         };
-                        let tell = |model: &mut AppModel, cx: &mut Context<AppModel>| {
-                            model.tell_restore_refused(&server, cx);
+                        // What the dialog said of the game version still holds.
+                        let ask = |refused: Refused, window: &mut Window, cx: &mut App| {
+                            let _ = page.update(cx, |page, cx| {
+                                if Some(page.place()) == place
+                                    && page.open_restore_dialog(again, newer, window, cx)
+                                {
+                                    refused.asked();
+                                }
+                            });
                         };
                         let _ = cx.update(|window, cx| {
-                            ask_again(&model, &origin, window, cx, ask, tell);
+                            ask_again(&model, refused, window, cx, ask);
                         });
                     })
                     .detach();

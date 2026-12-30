@@ -22,6 +22,7 @@ use mcsm_core::{
 use tokio::sync::watch;
 
 use super::{AppModel, Notification, Page, Question, Waited, Wanted, is_of_rights};
+use crate::stops::{Refused, to_its_end};
 use crate::{
     backend::Fut,
     messages::{Notice, core_taken_back, explain, explain_open, kind_of, taken_back},
@@ -744,11 +745,10 @@ impl AppModel {
     }
 
     /// Puts a backup back into the folder of its server, which is stopped for it
-    /// if `may_stop` says that the user agreed to that. The task gives `true`
-    /// if the server turned out to be on without it, or with another run, and the
-    /// page of its backups is in front: that is to ask anew. A server that is on is told of in the
-    /// task otherwise, so it is to be waited for or detached; how it fails
-    /// else is told with the other backups.
+    /// if `may_stop` says that the user agreed to that. The task gives what was
+    /// refused if the server turned out to be on without it, or with another
+    /// run: that is to ask anew. How it fails else is told, by this or with the
+    /// other backups.
     pub fn restore_backup(
         &mut self,
         id: &str,
@@ -757,35 +757,35 @@ impl AppModel {
         what: What,
         may_stop: MayStop,
         cx: &mut Context<Self>,
-    ) -> Task<bool> {
+    ) -> Task<Option<Refused>> {
         if self.quitting() {
-            return Task::ready(false);
+            return Task::ready(None);
         }
         tracing::info!(server = %id, "a backup is to be put back");
+        let origin = self.page_in_front();
         let done = self.backend.restore_backup(id, tab, backup, what, may_stop);
         cx.notify();
         let of = id.to_string();
-        cx.spawn(async move |this, cx| {
+        let work = cx.spawn(async move |this, cx| {
             let Err(error @ (Error::RunSince(_) | Error::AlreadyRunning(_))) = done.await else {
-                return false;
+                return None;
             };
-            let asks_anew = this.update(cx, |model, cx| {
-                let in_front = model.window.is_some()
-                    && model.page() == Page::Backup
-                    && model.selected().is_some_and(|item| item.id == of);
-                let asks_anew = in_front && model.is_of_another_run(&of, &error, may_stop);
-                if !asks_anew {
+            let refused = this.update(cx, |model, cx| {
+                let asks = model.is_of_another_run(&of, &error, may_stop);
+                let tell = move |model: &mut Self, cx: &mut Context<Self>| {
                     model.tell_restore_refused(&of, cx);
-                }
-                asks_anew
+                };
+                let refused = model.refused(origin, tell, cx);
+                asks.then_some(refused)
             });
-            asks_anew.unwrap_or(false)
-        })
+            refused.ok().flatten()
+        });
+        to_its_end(work, cx)
     }
 
     /// A restore that left a server alone which is on, told as any other that
     /// fails.
-    pub(crate) fn tell_restore_refused(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn tell_restore_refused(&mut self, id: &str, cx: &mut Context<Self>) {
         let title = format!("{} 되살리지 못했습니다", self.quoted(id));
         let notice = explain(&Error::AlreadyRunning(id.to_string()));
         self.tell(Notification::BackupFailed, &title, vec![notice], cx);

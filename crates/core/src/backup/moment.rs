@@ -27,6 +27,9 @@ pub enum Moment {
     /// All is unpacked and what is there is backed up. Nothing says yet what is
     /// exchanged.
     Unrecorded,
+    /// All that is to be exchanged is looked at, and it is asked for the last
+    /// time whether it was stopped.
+    LastLook,
     /// What is exchanged is written down, and nothing is moved yet.
     Recorded,
     /// Something is about to be moved aside or into its place.

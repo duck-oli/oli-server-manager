@@ -7,9 +7,10 @@
 //! the server has another one the question goes, and one about what is there
 //! now takes its place; and when the core finds another one it is asked anew.
 
-use gpui_kit::{App, Context, Entity, Window, component::WindowExt as _};
+use gpui_kit::{App, Context, Entity, Task, Window, component::WindowExt as _};
 use mcsm_core::{Error, backup::MayStop, run::RunState};
 use mcsm_ui::Dialog;
+use tokio::sync::oneshot;
 
 use crate::{
     app::{AppModel, Page},
@@ -80,21 +81,71 @@ impl AppModel {
 /// The page that was in front as a yes was given, with its server.
 pub(crate) type Origin = (Page, Option<String>);
 
-/// Asks again after the core refused a yes for what [`AppModel::is_of_another_run`]
-/// says: with `ask`, which gives whether what it was about is still there, and
-/// only over the page `origin` and no other question. Else `tell` says that
-/// nothing was done, and no question comes over what the user is at by now.
+/// A yes that the core refused, and nothing was done. It is told by itself, once,
+/// when this goes without [`Self::asked`]: also with the window, the page or the
+/// task that had it, so nobody who is given one can forget that.
+pub struct Refused {
+    /// Where the yes was given: only there it is asked about anew.
+    origin: Origin,
+    asked: oneshot::Sender<()>,
+}
+
+impl Refused {
+    /// The user is asked anew, which says all there is to say.
+    pub(crate) fn asked(self) {
+        let _ = self.asked.send(());
+    }
+}
+
+impl AppModel {
+    /// A yes that was given at `origin` is refused: `tell` says so if nobody asks
+    /// about it anew.
+    pub(crate) fn refused(
+        &self,
+        origin: Origin,
+        tell: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Refused {
+        let (asked, was_asked) = oneshot::channel();
+        cx.spawn(async move |model, cx| {
+            if was_asked.await.is_err() {
+                let _ = model.update(cx, tell);
+            }
+        })
+        .detach();
+        Refused { origin, asked }
+    }
+}
+
+/// `work`, which goes on when nobody waits for it any more: what it gives is let
+/// go of then, as a [`Refused`] is that is to be told.
+pub(crate) fn to_its_end<T: 'static>(work: Task<T>, cx: &App) -> Task<T> {
+    let (gives, given) = oneshot::channel();
+    cx.spawn(async move |_| {
+        let _ = gives.send(work.await);
+    })
+    .detach();
+    cx.spawn(async move |_| match given.await {
+        Ok(given) => given,
+        // Only as the app ends.
+        Err(_) => std::future::pending().await,
+    })
+}
+
+/// Asks again after a yes was `refused`, with `ask`: only over the page where it was
+/// given and over no other question. `ask` says of `refused` that it is asked, if
+/// what it was about is still there. Else it is told that nothing was done, and no
+/// question comes over what the user is at by now.
 pub(crate) fn ask_again(
     model: &Entity<AppModel>,
-    origin: &Origin,
+    refused: Refused,
     window: &mut Window,
     cx: &mut App,
-    ask: impl FnOnce(&mut Window, &mut App) -> bool,
-    tell: impl FnOnce(&mut AppModel, &mut Context<AppModel>),
+    ask: impl FnOnce(Refused, &mut Window, &mut App),
 ) {
-    let is_there = model.read(cx).page_in_front() == *origin && !window.has_active_dialog(cx);
-    if !is_there || !ask(window, cx) {
-        model.update(cx, tell);
+    let is_there = model.read(cx).page_in_front() == refused.origin;
+    if is_there && !window.has_active_dialog(cx) {
+        ask(refused, window, cx);
     }
 }
 

@@ -1345,6 +1345,68 @@ fn a_refused_change_of_the_pack_is_not_asked_about_over_another_server(cx: &mut 
     );
 }
 
+/// The user turns away as the core says that something else waits: that is not
+/// asked about over what they are at by then.
+#[gpui_kit::test]
+fn what_waits_by_then_is_not_asked_about_over_another_server(cx: &mut TestAppContext) {
+    let waits = |cx: &mut TestAppContext| {
+        let backend = DemoBackend::pack_mockup();
+        backend.set_pack_server("lab");
+        backend.set_pack_update(Err(Error::ContentWaits(COBBLE.to_string())));
+        let run = contents(cx, backend);
+        run.click(cx, "Cobblemon 업데이트");
+        run.backend.hold_pack_updates();
+        run.answer(cx, "끄고 업데이트");
+        run
+    };
+    let run = waits(cx);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select("lab", cx)));
+    cx.run_until_parked();
+    run.backend.release_pack_updates();
+    cx.run_until_parked();
+    // The reason it is told with has the words of the question.
+    assert!(!run.has(cx, "버리고 업데이트"), "{:?}", run.names(cx));
+    let told = common::told(&run.model, cx);
+    assert!(
+        matches!(&told[..], [told] if told.ends_with("업데이트하지 못했습니다")),
+        "{told:?}"
+    );
+
+    // Nor with no window.
+    let run = waits(cx);
+    common::to_the_tray(&run.model, cx);
+    run.backend.release_pack_updates();
+    cx.run_until_parked();
+    assert_eq!(common::told(&run.model, cx).len(), 1);
+
+    // It is where the yes was given.
+    let run = waits(cx);
+    run.backend.release_pack_updates();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."));
+}
+
+#[gpui_kit::test]
+fn what_waits_by_the_look_at_the_pack_is_asked_about_at_once(cx: &mut TestAppContext) {
+    let run = contents(cx, DemoBackend::pack_mockup());
+    run.backend
+        .set_pack_concerns(Err(Error::ContentWaits(COBBLE.to_string())));
+    run.backend.hold_pack_asks();
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+    // Another change is made while the pack is looked at.
+    let other = ItemId::stand_in("mods/겨울도우미.jar");
+    let backend = run.backend.clone();
+    gpui_kit::block_on(backend.change_content(COBBLE, vec![Edit::Off(other)])).unwrap();
+    run.backend.release_pack_asks();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+    assert!(run.shows(cx, "다음에 켤 때 바뀔 콘텐츠 1개가 있습니다."));
+    run.answer(cx, "버리고 업데이트");
+    run.answer(cx, "끄고 업데이트");
+    assert!(dropped(&run.backend));
+}
+
 #[gpui_kit::test]
 fn changes_that_are_others_by_then_are_not_dropped_unasked(cx: &mut TestAppContext) {
     let run = contents(cx, DemoBackend::pack_mockup());

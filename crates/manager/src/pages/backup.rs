@@ -200,6 +200,11 @@ impl BackupPage {
         turns_on || !busy && !model.asks_rights(&Wanted::BackUp(server.to_string()))
     }
 
+    /// What of the page is in front: its settings or a list, and which.
+    fn place(&self) -> (bool, Tab) {
+        (self.settings, self.tab)
+    }
+
     /// Whether this backup is one of those there are of the server.
     fn is_listed(&self, server: &str, tab: Tab, backup: &str, cx: &App) -> bool {
         let overview = self.model.read(cx).backups_of(server);

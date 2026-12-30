@@ -2108,6 +2108,16 @@ fn a_world_refused_for_a_server_that_came_on_is_asked_about_anew(cx: &mut TestAp
     cx.run_until_parked();
     assert!(!run.shows(cx, question));
     assert!(run.shows(cx, not_used));
+
+    // The window is gone by then.
+    let run = refused(cx);
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    cx.run_until_parked();
+    common::to_the_tray(&run.model, cx);
+    run.backend.release_world_uses();
+    cx.run_until_parked();
+    assert_eq!(common::told(&run.model, cx), [not_used]);
 }
 
 #[gpui_kit::test]

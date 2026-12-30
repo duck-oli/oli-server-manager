@@ -33,12 +33,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::ContentPage;
 use crate::{
-    app::{AppModel, WAITS, Wanted, WorldUse},
+    app::{WAITS, Wanted, WorldUse},
     messages::{Notice, explain, explain_open_entry, kind_of},
     open::Place,
     pages::nothing_yet,
     shell::line,
-    stops::{ask_again, of_run},
+    stops::{Refused, ask_again, of_run},
 };
 
 const BACKED_UP: &str = "지금 월드는 먼저 백업합니다.";
@@ -308,36 +308,30 @@ impl ContentPage {
         let Some(server) = self.server.clone() else {
             return;
         };
-        let origin = self.model.read(cx).page_in_front();
         let used = self.model.update(cx, |model, cx| {
             model.use_world(&server, &name, may_stop, cx)
         });
         let model = self.model.clone();
         cx.spawn_in(window, async move |page, cx| {
             let used = used.await;
-            if let WorldUse::Refused(error) = used {
-                let (of, page) = (server.clone(), page.clone());
-                let ask = move |window: &mut Window, cx: &mut App| {
-                    let asked = page.update(cx, |page, cx| {
-                        let can = page.can_use_world(&of, &name, cx);
-                        if can {
-                            page.open_use_world(of, name, newer, window, cx);
+            let is_used = matches!(used, WorldUse::Used);
+            if let WorldUse::Refused(refused) = used {
+                let ask = |refused: Refused, window: &mut Window, cx: &mut App| {
+                    let _ = page.update(cx, |page, cx| {
+                        if page.can_use_world(&server, &name, cx) {
+                            page.open_use_world(server, name, newer, window, cx);
+                            refused.asked();
                         }
-                        can
                     });
-                    asked.unwrap_or(false)
-                };
-                let tell = |model: &mut AppModel, cx: &mut Context<AppModel>| {
-                    model.tell_world_not_used(&server, &error, cx);
                 };
                 let _ = cx.update(|window, cx| {
-                    ask_again(&model, &origin, window, cx, ask, tell);
+                    ask_again(&model, refused, window, cx, ask);
                 });
                 return;
             }
             let _ = page.update_in(cx, |page, window, cx| {
                 let in_front = page.server.as_ref() == Some(&server) && page.shown;
-                if matches!(used, WorldUse::Used) && in_front {
+                if is_used && in_front {
                     toast(format!("'{name}' 월드로 바꿨습니다")).show(window, cx);
                 }
             });

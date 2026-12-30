@@ -15,6 +15,7 @@ use mcsm_core::{
 };
 
 use super::{AppModel, Notification, Wanted};
+use crate::stops::{Refused, to_its_end};
 use crate::{
     backend::CoreSeen,
     messages::{explain, kind_of},
@@ -28,14 +29,13 @@ pub enum CoreOp {
 }
 
 /// How a change or an undo ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreDone {
     Changed,
     /// It did not work, and the user was told or had stopped it.
     Failed,
-    /// The server is not what the answer that was agreed to was given of, and
-    /// the page it was asked over is still in front: the window is to ask anew.
-    Stale,
+    /// The server is not what the answer that was agreed to was given of: it is
+    /// to be asked anew.
+    Stale(Refused),
 }
 
 /// Initial UI state for the `--demo core*` screenshots.
@@ -106,7 +106,7 @@ impl AppModel {
         self.cores.ops.insert(id.to_string(), CoreOp::Change);
         cx.notify();
         let id = id.to_string();
-        cx.spawn(async move |this, cx| {
+        let work = cx.spawn(async move |this, cx| {
             let (done, _press) = done.await;
             let ended = this.update(cx, |model, cx| {
                 model.cores.ops.remove(&id);
@@ -117,7 +117,6 @@ impl AppModel {
                     return (CoreDone::Changed, read);
                 };
                 tracing::warn!(server = %id, kind = kind_of(&error), "cannot change the core");
-                let in_front = model.window.is_some() && model.page_in_front() == asked_at;
                 // Whatever ended the change came after the stop then, and that
                 // is told with it.
                 let stopped = model.backend.was_stopped_for_core(&id);
@@ -125,7 +124,12 @@ impl AppModel {
                 let is_stale = another || (matches!(error, Error::Changing(_)) && !stopped);
                 match error {
                     Error::Cancelled => {}
-                    _ if is_stale && in_front => return (CoreDone::Stale, read),
+                    error if is_stale => {
+                        let tell = move |model: &mut Self, cx: &mut Context<Self>| {
+                            model.tell_not_changed(&id, &error, stopped, cx);
+                        };
+                        return (CoreDone::Stale(model.refused(asked_at, tell, cx)), read);
+                    }
                     error => model.tell_not_changed(&id, &error, stopped, cx),
                 }
                 (CoreDone::Failed, read)
@@ -135,11 +139,12 @@ impl AppModel {
             };
             // The window that opens anew goes by the server as it is.
             match ended {
-                CoreDone::Stale => read.await,
+                CoreDone::Stale(_) => read.await,
                 _ => read.detach(),
             }
             ended
-        })
+        });
+        to_its_end(work, cx)
     }
 
     /// Tells that the core of a server was not changed, and that the server
@@ -190,7 +195,7 @@ impl AppModel {
         self.cores.ops.insert(id.to_string(), CoreOp::Undo);
         cx.notify();
         let id = id.to_string();
-        cx.spawn(async move |this, cx| {
+        let work = cx.spawn(async move |this, cx| {
             let done = done.await;
             let ended = this.update(cx, |model, cx| {
                 model.cores.ops.remove(&id);
@@ -209,9 +214,11 @@ impl AppModel {
                         && !before.contains(&job.id)
                 };
                 let told = model.backend.backup_jobs().borrow().iter().any(is_told);
-                let in_front = model.window.is_some() && model.page_in_front() == asked_at;
-                if model.is_of_another_run(&id, &error, may_stop) && in_front {
-                    return CoreDone::Stale;
+                if model.is_of_another_run(&id, &error, may_stop) {
+                    let tell = move |model: &mut Self, cx: &mut Context<Self>| {
+                        model.tell_not_undone(&id, &error, cx);
+                    };
+                    return CoreDone::Stale(model.refused(asked_at, tell, cx));
                 }
                 if !told && !matches!(error, Error::Cancelled) {
                     model.tell_not_undone(&id, &error, cx);
@@ -219,6 +226,7 @@ impl AppModel {
                 CoreDone::Failed
             });
             ended.unwrap_or(CoreDone::Failed)
-        })
+        });
+        to_its_end(work, cx)
     }
 }

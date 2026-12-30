@@ -1473,12 +1473,10 @@ fn exchanged(
         };
         note_pack_pending(state, server, pending)?;
         reached(Moment::Unrecorded);
-        job.check()?;
-        let given_up = this.ctx.contents.give_up_for_exchange(id)?;
-        let of_pack = (laid.came, laid.changed);
-        Ok((units, stays, files, of_pack, given_up))
+        this.ctx.contents.go_with(id, begun.mark())?;
+        Ok((units, stays, files, laid.came, laid.changed))
     };
-    let (units, stays, files, (came, changed), given_up) = match prepared() {
+    let (units, stays, files, came, changed) = match prepared() {
         Ok(prepared) => prepared,
         Err(error) => {
             // Nothing of the server was touched.
@@ -1490,7 +1488,6 @@ fn exchanged(
     // Nothing goes that is not as the backup of just now has it.
     let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
     let on_step = |step| match step {
-        SwapStep::Swapping => job.stage(Stage::Swapping),
         SwapStep::Tidying => job.stage(Stage::Tidying),
         step => told(this, step),
     };
@@ -1507,11 +1504,8 @@ fn exchanged(
         }
         Ok(())
     };
-    let done = begun.checking(check).run(units, files, &may_go, &on_step);
-    if done.is_err() {
-        this.ctx.contents.wait_again(id, given_up);
-    }
-    done?;
+    let begun = begun.checking(check).unless(|| job.last_look());
+    begun.run(units, files, &may_go, &on_step)?;
     Ok(changed)
 }
 

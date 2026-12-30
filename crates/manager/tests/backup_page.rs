@@ -3,6 +3,8 @@
 //! note, keeping/unkeeping, exporting, deleting, restoring (with safety checks),
 //! page errors, and keyboard operation.
 
+mod common;
+
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -1737,6 +1739,27 @@ fn a_refused_restore_is_asked_about_as_the_server_is_by_then(cx: &mut TestAppCon
     run.answer(cx, "되살리기");
     assert_eq!(run.backend.leaves_to_stop().last(), Some(&MayStop::No));
 
+    // The settings of the backups are in front, or the other list.
+    let other: [fn(&Run, &mut TestAppContext); 2] = [
+        |run, cx| run.click(cx, "백업 설정"),
+        |run, cx| run.click(cx, "수동 백업"),
+    ];
+    for goes_to in other {
+        let run = refused(cx);
+        goes_to(&run, cx);
+        run.backend.release_backup_answers();
+        cx.run_until_parked();
+        assert!(!run.shows(cx, question), "{:?}", run.names(cx));
+        assert_eq!(common::told(&run.model, cx).len(), 1);
+    }
+
+    // The window is gone: it is told, once.
+    let run = refused(cx);
+    common::to_the_tray(&run.model, cx);
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert_eq!(common::told(&run.model, cx).len(), 1);
+
     // Another question is in the way: it is told.
     let run = refused(cx);
     run.step(cx, |window, cx| mcsm_ui::dialog("다른 것").open(window, cx));
@@ -1886,6 +1909,31 @@ fn a_press_on_its_way_does_not_restore_or_delete(cx: &mut TestAppContext) {
     assert!(restores(&run).is_empty());
     run.answer(cx, "끄고 되살리기");
     assert_eq!(restores(&run), [("a1".to_string(), true)]);
+}
+
+/// From the first file that is moved on, a restore goes to its end or back.
+#[gpui_kit::test]
+fn a_restore_offers_to_be_given_up_until_it_moves_files(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    for (stage, can) in [
+        (Stage::Stopping, true),
+        (Stage::Copying, true),
+        (Stage::Swapping, false),
+        (Stage::Tidying, false),
+    ] {
+        run.backend.set_backup_jobs(vec![BackupJob {
+            id: 42,
+            server_id: OAK.into(),
+            work: Work::Restore,
+            stage,
+            done: 0,
+            total: None,
+            state: JobState::Active,
+        }]);
+        cx.run_until_parked();
+        assert_eq!(run.has(cx, "취소"), can, "{stage:?}");
+    }
 }
 
 #[gpui_kit::test]

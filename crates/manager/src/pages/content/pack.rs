@@ -34,7 +34,7 @@ use crate::{
         toward,
     },
     shell::line,
-    stops::{ask_again, of_run},
+    stops::{Refused, ask_again, of_run},
 };
 
 /// The part of the page that the modpack of the server has.
@@ -722,34 +722,53 @@ impl ContentPage {
             server,
             change,
             gives_up,
+            waits,
             refused,
         } = ask;
         let (page, model) = (cx.entity().downgrade(), self.model.clone());
         // Once the page is itself again, which this is asked of.
         window.defer(cx, move |window, cx| {
-            let of = server.clone();
-            let again = change.clone();
-            let ask = move |window: &mut Window, cx: &mut App| {
+            let ask = move |refused: Option<Refused>, window: &mut Window, cx: &mut App| {
                 let asked = page.update(cx, |page, cx| {
-                    page.server.as_ref() == Some(&of)
-                        && match again {
-                            PackChange::Update(to) => page.open_update(to, gives_up, window, cx),
-                            PackChange::Undo(undo) => {
-                                page.has_pack_undo(&of, &undo, cx)
-                                    && page.ask_undo(undo, gives_up, window, cx)
-                            }
+                    if !page.can_change_pack(&server, &change, cx) {
+                        return false;
+                    }
+                    match (waits, change) {
+                        (Some((waits, may_stop)), change) => {
+                            page.model.update(cx, |model, cx| {
+                                model.ask_waits(server, waits, change, may_stop, cx);
+                            });
+                            true
                         }
+                        (None, PackChange::Update(to)) => {
+                            page.open_update(to, gives_up, window, cx)
+                        }
+                        (None, PackChange::Undo(undo)) => page.ask_undo(undo, gives_up, window, cx),
+                    }
                 });
-                asked.unwrap_or(false)
+                if let Some(refused) = refused.filter(|_| asked.unwrap_or(false)) {
+                    refused.asked();
+                }
             };
-            let Some((origin, error)) = refused else {
-                ask(window, cx);
-                return;
-            };
-            ask_again(&model, &origin, window, cx, ask, |model, cx| {
-                model.tell_pack_refused(&server, &change, &error, cx);
-            });
+            match refused {
+                None => ask(None, window, cx),
+                Some(refused) => ask_again(&model, refused, window, cx, |refused, window, cx| {
+                    ask(Some(refused), window, cx);
+                }),
+            }
         });
+    }
+
+    /// Whether the page has this server, and what `change` is about.
+    fn can_change_pack(&self, server: &str, change: &PackChange, cx: &App) -> bool {
+        self.server.as_deref() == Some(server)
+            && match change {
+                PackChange::Update(_) => {
+                    let pack = self.model.read(cx).server_pack(server);
+                    pack.is_some_and(|pack| pack.about.is_some())
+                }
+                PackChange::Undo(undo) => self.has_pack_undo(server, undo, cx),
+            }
     }
 
     /// Whether this is what [되돌리기] of the pack would do now.
@@ -813,6 +832,7 @@ impl ContentPage {
         });
         let (said, of, version) = (self.model.clone(), server.clone(), to.id.clone());
         let (closed, of_closed) = (self.model.clone(), server.clone());
+        let (page, waited, wanted) = (cx.entity().downgrade(), server.clone(), to.clone());
         // Quilt loads the mods of Fabric: those stay on.
         let now = self.model.read(cx).selected();
         let now = now.and_then(|item| Some(item.view()?.config.kind));
@@ -880,12 +900,24 @@ impl ContentPage {
                 true
             });
         let asked = asked.open(window, cx);
-        // A look that ends quietly takes its question with it.
+        // A look that ends quietly takes its question with it. One that found that
+        // something else waits by now has that asked about in its place.
         window
             .spawn(cx, async move |cx| {
-                if quieted.await.is_ok() {
-                    let _ = cx.update(|window, cx| window.close_dialog_by_id(asked, cx));
-                }
+                let Ok(waits) = quieted.await else {
+                    return;
+                };
+                let _ = cx.update(|window, cx| {
+                    window.close_dialog_by_id(asked, cx);
+                    let _ = page.update(cx, |page, cx| {
+                        page.model.update(cx, |model, cx| {
+                            model.forget_can_update(&waited);
+                            if let Some(waits) = waits {
+                                model.ask_update_waits(&waited, waits, wanted, cx);
+                            }
+                        });
+                    });
+                });
             })
             .detach();
         true

@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AppModel, Notification, Page, Press, Question, Wanted};
 use crate::messages::{Notice, explain, kind_of};
+use crate::stops::{Refused, to_its_end};
 
 /// How often updates are looked for while the app runs.
 const LOOK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -118,8 +119,8 @@ pub(crate) enum WorldUse {
     /// It did not work, and the user was told or had stopped it.
     Not,
     /// The server is not as it was shown when the yes was given: it is as it
-    /// was, and to be asked about anew, or else told of.
-    Refused(Error),
+    /// was, and to be asked about anew.
+    Refused(Refused),
 }
 
 impl AppModel {
@@ -404,7 +405,7 @@ impl AppModel {
     }
 
     /// Has the server open the world `name` from now on, and gives what became
-    /// of it. Only [`WorldUse::Refused`] is not told of yet.
+    /// of it.
     pub(crate) fn use_world(
         &mut self,
         server: &str,
@@ -421,9 +422,10 @@ impl AppModel {
         let work = move || backend.use_world(&of, &to, may_stop);
         let wanted = Wanted::World(server.to_string(), name.to_string());
         let used = self.with_rights(wanted, work, cx);
+        let origin = self.page_in_front();
         let server = server.to_string();
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        let work = cx.spawn(async move |this, cx| {
             let (used, _press) = used.await;
             this.update(cx, |model, cx| {
                 model.content.switching.remove(&server);
@@ -433,7 +435,10 @@ impl AppModel {
                     Ok(()) => WorldUse::Used,
                     Err(Error::Cancelled) => WorldUse::Not,
                     Err(error) if model.is_of_another_run(&server, &error, may_stop) => {
-                        WorldUse::Refused(error)
+                        let tell = move |model: &mut Self, cx: &mut Context<Self>| {
+                            model.tell_world_not_used(&server, &error, cx);
+                        };
+                        WorldUse::Refused(model.refused(origin, tell, cx))
                     }
                     Err(error) => {
                         model.tell_world_not_used(&server, &error, cx);
@@ -442,15 +447,11 @@ impl AppModel {
                 }
             })
             .unwrap_or(WorldUse::Not)
-        })
+        });
+        to_its_end(work, cx)
     }
 
-    pub(crate) fn tell_world_not_used(
-        &mut self,
-        server: &str,
-        error: &Error,
-        cx: &mut Context<Self>,
-    ) {
+    fn tell_world_not_used(&mut self, server: &str, error: &Error, cx: &mut Context<Self>) {
         tracing::warn!(server = %server, kind = kind_of(error), "cannot change the world");
         self.tell_world(server, "월드를 바꾸지 못했습니다", explain(error), cx);
     }

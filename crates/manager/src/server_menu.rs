@@ -645,10 +645,21 @@ pub(crate) fn ask_about(
     cx: &mut App,
     then: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
+    ask_to_leave(model, id, ask_first, window, cx, settings::once(then));
+}
+
+/// [`ask_about`], where `then` hears of it too if the user goes on editing.
+pub(crate) fn ask_to_leave(
+    model: &Entity<AppModel>,
+    id: &str,
+    ask_first: &AskFirst,
+    window: &mut Window,
+    cx: &mut App,
+    then: Left,
+) {
     let read = model.read(cx);
     // Only the page about this server holds what would be lost.
     let shown = read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id);
-    let then: Left = settings::once(then);
     if shown {
         ask_first(then, window, cx);
     } else {

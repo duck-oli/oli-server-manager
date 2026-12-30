@@ -3221,6 +3221,9 @@ mod updating {
     const WHERE: &str = "MCSM_TEST_PACK_DIR";
     const WHEN: &str = "MCSM_TEST_PACK_AT";
     const UNDO: &str = "MCSM_TEST_PACK_UNDO";
+    /// Set where the child does not end at its moment, but the user stops the
+    /// job then.
+    const STOP: &str = "MCSM_TEST_PACK_STOP";
     /// How the child ends, unlike a test that passes or fails.
     const ENDED: u32 = 77;
 
@@ -5195,6 +5198,110 @@ mod updating {
         world.backups.undo_pack(&id, &undo, own()).await.unwrap();
         assert_eq!(read(&dir, "mods/a-1.jar"), "a 1");
         assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn what_waits_is_not_lost_where_nothing_can_be_written_of_it() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&first_pack()).await;
+        write(&dir, "mods/mine.jar", b"mine");
+        let to = world.file("second.mrpack", &second_pack());
+        let leave = || Leave {
+            may_stop: MayStop::Any,
+            gives_up: Some(ChangeId::stand_in("one")),
+        };
+        let waits = || world.ctx.contents.waiting_as(&id);
+        let one = (1, Some(ChangeId::stand_in("one")));
+        for undo in [false, true] {
+            let file = mine_waits(&world, &id);
+            let change = async || match world.backups.undo_of_pack(&id) {
+                Some(back) => world.backups.undo_pack(&id, &back, leave()).await,
+                None => {
+                    let done = world.backups.update_pack(&id, to.clone(), &[], leave());
+                    done.await.map(drop)
+                }
+            };
+            let a = if undo { "a two" } else { "a one" };
+
+            // It cannot be noted that it goes: nothing is exchanged.
+            let held = kept_in_place(&file);
+            let failed = change().await;
+            assert!(failed.is_err());
+            assert_eq!(read(&dir, "mods/a.jar"), a);
+            assert_eq!(waits(), one);
+            drop(held);
+
+            // A file is held, and once the exchange is begun nothing can be
+            // written where it is kept what waits.
+            let open = kept_in_place(&dir.join("mods/a.jar"));
+            let held = Arc::new(Mutex::new(None));
+            let (at, holds) = (file.clone(), held.clone());
+            *world.hook.lock().unwrap() = Some(Box::new(move || match at.exists() {
+                true => *holds.lock().unwrap() = Some(kept_in_place(&at)),
+                false => std::fs::create_dir(&at).unwrap(),
+            }));
+            let failed = change().await;
+            assert!(failed.is_err());
+            assert!(world.hook.lock().unwrap().is_none(), "it was begun");
+            assert_eq!(read(&dir, "mods/a.jar"), a);
+            assert_eq!(waits(), one);
+            drop(open);
+            *held.lock().unwrap() = None;
+
+            // And stopping it once it is begun stops nothing.
+            let backups = world.backups.clone();
+            *world.hook.lock().unwrap() = Some(Box::new(move || {
+                let jobs = backups.jobs().borrow().clone();
+                jobs.iter().for_each(|job| backups.cancel(job.id));
+            }));
+            change().await.unwrap();
+            assert_ne!(read(&dir, "mods/a.jar"), a);
+            assert_eq!(waits(), (0, None));
+            assert!(!file.exists());
+            assert_eq!(read(&dir, "mods/mine.jar"), "mine");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_went_with_a_pack_is_over_though_it_cannot_be_removed_yet() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&first_pack()).await;
+        write(&dir, "mods/mine.jar", b"mine");
+        let file = mine_waits(&world, &id);
+        let held = Arc::new(Mutex::new(None));
+        let (at, holds) = (file.clone(), held.clone());
+        let (contents, of) = (world.ctx.contents.clone(), id.clone());
+        *world.hook.lock().unwrap() = Some(Box::new(move || {
+            *holds.lock().unwrap() = Some(kept_in_place(&at));
+            // Someone looks at it in the midst of that.
+            assert_eq!(contents.waiting(&of), 1);
+        }));
+        let to = world.file("second.mrpack", &second_pack());
+        let leave = Leave {
+            may_stop: MayStop::Any,
+            gives_up: Some(ChangeId::stand_in("one")),
+        };
+        let done = world.backups.update_pack(&id, to, &[], leave).await;
+        assert!(matches!(done, Err(Error::PackUnsettled(_))), "{done:?}");
+        assert_eq!(read(&dir, "mods/a.jar"), "a two");
+        // It is there and says nothing any more, and nothing is exchanged that
+        // would take away why.
+        assert!(file.exists());
+        assert_eq!(world.ctx.contents.waiting_as(&id), (0, None));
+        let made = world.backups.manual(&id, "").await.unwrap();
+        let put_back = world
+            .backups
+            .restore(&id, Tab::Manual, &made.info.id, What::Whole, true);
+        let refused = put_back.await;
+        assert!(
+            matches!(refused, Err(Error::PackUnsettled(_))),
+            "{refused:?}"
+        );
+        *held.lock().unwrap() = None;
+        world.ctx.contents.apply(&world.backups, &id).await.unwrap();
+        assert!(!file.exists());
+        assert_eq!(read(&dir, "mods/mine.jar"), "mine");
+        assert_eq!(world.noted(&id)["number"], "2.0.0");
     }
 
     #[tokio::test]
@@ -7194,13 +7301,23 @@ mod updating {
         runtime.block_on(async {
             let world = World::open(Path::new(&root)).await;
             let id = world.ctx.store.ids().remove(0);
+            static STOPS: std::sync::OnceLock<Arc<Backups>> = std::sync::OnceLock::new();
+            if std::env::var_os(STOP).is_some() {
+                assert!(STOPS.set(world.backups.clone()).is_ok());
+            }
             // Only from here on: what was done before is done.
             moment::watch(|reached| {
                 let is_awaited = AWAITED.get() == Some(&format!("{reached:?}"));
                 if is_awaited && LEFT.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    end();
+                    let Some(backups) = STOPS.get() else { end() };
+                    let jobs = backups.jobs().borrow().clone();
+                    jobs.iter().for_each(|job| backups.cancel(job.id));
                 }
             });
+            let leave = Leave {
+                may_stop: MayStop::Any,
+                gives_up: Some(ChangeId::stand_in("one")),
+            };
             match std::env::var(UNDO).ok().as_deref() {
                 // A whole backup from before the update is put back.
                 Some("put back") => {
@@ -7215,14 +7332,48 @@ mod updating {
                 }
                 Some(_) => {
                     let undo = world.backups.undo_of_pack(&id).unwrap();
-                    world.backups.undo_pack(&id, &undo, true).await.unwrap();
+                    let done = world.backups.undo_pack(&id, &undo, leave).await;
+                    ends_if_stopped(done);
                 }
                 None => {
-                    world.update(&id, &second_pack()).await.unwrap();
+                    let to = world.file("second.mrpack", &second_pack());
+                    let done = world.backups.update_pack(&id, to, &[], leave).await;
+                    ends_if_stopped(done.map(drop));
                 }
             }
         });
         panic!("the moment never came");
+    }
+
+    fn ends_if_stopped(done: Result<()>) {
+        match done {
+            Err(Error::Cancelled) => end(),
+            done => done.unwrap(),
+        }
+    }
+
+    /// Has the next start of the server take out its mod `mine.jar`, as the app
+    /// writes that down.
+    fn mine_waits(world: &World, id: &str) -> PathBuf {
+        let step = json!({
+            "kind": "mod",
+            "title": "mine",
+            "was": { "path": "mods/mine.jar", "sha512": sha512(b"mine").hex() },
+            "then": null,
+        });
+        let next = json!({ "schema": 1, "change": "one", "steps": [step] });
+        let file = world.paths.state.join("content");
+        let file = file.join(format!("{id}.next.json"));
+        std::fs::write(&file, next.to_string()).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_change_of_the_pack_can_be_stopped_until_its_first_file_is_moved() {
+        let runtime = Runtime::new().unwrap();
+        for way in ["", "taking back"] {
+            ends_or_stops_at(&runtime, (way, Moment::LastLook, 1), true);
+        }
     }
 
     #[test]
@@ -7237,6 +7388,7 @@ mod updating {
             (NEW, Moment::Noting, 2),
             (NEW, Moment::Owned, 1),
             (NEW, Moment::Unrecorded, 1),
+            (NEW, Moment::LastLook, 1),
             (NEW, Moment::Recorded, 1),
             (NEW, Moment::Unmarked, 1),
             (NEW, Moment::Concluded, 1),
@@ -7295,9 +7447,15 @@ mod updating {
     /// Has a child update the pack of a server, or take that back, or put a
     /// whole backup from before it back, and end at its moment, and looks
     /// at what the next start of the app makes of it.
-    fn ends_at(runtime: &Runtime, (way, moment, count): (&str, Moment, u32)) {
+    fn ends_at(runtime: &Runtime, end: (&str, Moment, u32)) {
+        ends_or_stops_at(runtime, end, false);
+    }
+
+    /// [`ends_at`], where the user stops the job at the moment if it `stops`.
+    fn ends_or_stops_at(runtime: &Runtime, (way, moment, count): (&str, Moment, u32), stops: bool) {
         let name = format!("{moment:?} {count} {way}");
         let undo = !way.is_empty();
+        let by_hand = way == "put back";
         let root = tempfile::tempdir().unwrap();
         let (id, dir) = runtime.block_on(async {
             let world = World::open(root.path()).await;
@@ -7314,6 +7472,10 @@ mod updating {
                 world.update(&id, &second_pack()).await.unwrap();
                 assert_eq!(pack_in(&dir), with_the_second(), "{name}");
             }
+            // It is asked of the pack that is there now, and given up with it.
+            if !by_hand {
+                mine_waits(&world, &id);
+            }
             (id, dir)
         });
         let mut child = Command::new(std::env::current_exe().unwrap());
@@ -7321,6 +7483,9 @@ mod updating {
             .args(["--exact", "updating::child", "--ignored"])
             .env(WHERE, root.path())
             .env(WHEN, format!("{moment:?} {count}"));
+        if stops {
+            child.env(STOP, "");
+        }
         if undo {
             child.env(UNDO, way);
         }
@@ -7366,6 +7531,20 @@ mod updating {
             );
             assert!(!dir.join(".oli-contents.json").exists(), "{name}");
             assert_eq!(read(&dir, "world/region/r.0.0.mca"), "played", "{name}");
+            // What waits is there exactly as long as the pack is that it was
+            // asked of, and by more than what is said of it.
+            let waits = !by_hand && has_new == undo;
+            let known = world.ctx.contents.waiting_as(&id);
+            let one = ChangeId::stand_in("one");
+            let expected = if waits { (1, Some(one)) } else { (0, None) };
+            assert_eq!(known, expected, "{name}");
+            assert_eq!(notes.join(format!("{id}.next.json")).exists(), waits);
+            assert!(!stops || has_new == undo, "{name}: it was stopped");
+            let done = world.ctx.contents.apply(&world.backups, &id).await;
+            let done = done.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(done.changed, usize::from(waits), "{name}");
+            assert_eq!(dir.join("mods/mine.jar").exists(), !waits, "{name}");
+            write(&dir, "mods/mine.jar", b"mine");
 
             // And it goes on from there, either way.
             if !has_new {

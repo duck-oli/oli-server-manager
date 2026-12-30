@@ -1735,6 +1735,7 @@ impl AppModel {
                         .retain(|(_, question)| *question != Question::Minimized);
                     window.remove_window();
                     self.window = None;
+                    self.forget_pack_refused();
                     // The next window begins as a new way in does.
                     self.part_asked = Default::default();
                     self.overview = None;

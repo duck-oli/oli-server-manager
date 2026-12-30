@@ -167,6 +167,8 @@ pub struct Begun<'a> {
     mark: String,
     /// Asked once all is in its place, see [`Begun::checking`].
     check: Option<Box<dyn Fn() -> Result<()> + 'a>>,
+    /// Asked before anything is written down, see [`Begun::unless`].
+    last_look: Option<Box<dyn Fn() -> Result<()> + 'a>>,
 }
 
 impl<'a> Swap<'a> {
@@ -218,6 +220,7 @@ impl<'a> Swap<'a> {
             new,
             mark,
             check: None,
+            last_look: None,
         })
     }
 
@@ -302,6 +305,15 @@ impl<'a> Begun<'a> {
     /// that it is: if it fails, all is taken back as after any other failure.
     pub fn checking(mut self, check: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
         self.check = Some(Box::new(check));
+        self
+    }
+
+    /// Has `last_look` asked right before it is written down what is exchanged,
+    /// when nothing is left to be looked at: if it fails, as when the user has
+    /// stopped it, nothing is exchanged. From then on it goes to its end or
+    /// back, whoever asks for it to stop.
+    pub(crate) fn unless(mut self, last_look: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
+        self.last_look = Some(Box::new(last_look));
         self
     }
 
@@ -406,7 +418,12 @@ impl<'a> Begun<'a> {
             record.done = false;
             Ok((file, record))
         };
-        let (file, mut record) = match recorded(self.mark.clone()) {
+        let recorded = recorded(self.mark.clone()).and_then(|recorded| {
+            reached(Moment::LastLook);
+            self.last_look.as_ref().map_or(Ok(()), |look| look())?;
+            Ok(recorded)
+        });
+        let (file, mut record) = match recorded {
             Ok(recorded) => recorded,
             Err(error) => {
                 // Nothing of the server was touched.
@@ -428,7 +445,6 @@ impl<'a> Begun<'a> {
         }
         reached(Moment::Recorded);
 
-        // From here on it goes to its end or back, whoever asks for it to stop.
         on_step(SwapStep::Swapping);
         let exchanged = exchange(root, &record, limit, may_go, on_step)
             .and_then(|()| self.check.as_ref().map_or(Ok(()), |check| check()));
@@ -660,6 +676,23 @@ pub(crate) fn concluded(state: &Path, id: &str) -> Result<Option<(String, Outcom
         _ => return Err(unsound()),
     };
     Ok(Some((mark.to_string(), outcome)))
+}
+
+/// Whether the exchange `mark` came, as far as that is decided: `None` while
+/// the folder of the server is between the two. Not of a change of contents,
+/// of which nothing says so. It holds until [`forget_outcome`], and until the
+/// next exchange of the server is begun: whoever goes by it sees to what it
+/// has to do before either.
+pub(crate) fn has_come(state: &Path, id: &str, mark: &str) -> Result<Option<bool>> {
+    if is_open(state, id) {
+        return Ok(None);
+    }
+    match concluded(state, id) {
+        Ok(said) => Ok(Some(said == Some((mark.to_string(), Outcome::Came)))),
+        // Nobody will ever read what it says.
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::InvalidData => Ok(Some(false)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether this is in the place of the mark of an exchange that nobody could
@@ -3787,6 +3820,31 @@ mod tests {
             serde_json::json!(["world/data", "world/data/minecraft"])
         );
         assert_eq!(record["units"][1]["from_root"], "world_nether/DIM-1");
+    }
+
+    #[test]
+    fn what_is_stopped_at_the_last_look_leaves_all_as_it_was() {
+        let place = Place::new();
+        let before = place.holds();
+        let swap = place.swap();
+        let begun = swap.new_folder(Purpose::Pack).unwrap();
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
+        let looks = std::cell::Cell::new(0);
+        let begun = begun.unless(|| {
+            looks.set(looks.get() + 1);
+            // Nothing says yet that anything is exchanged.
+            assert!(!is_open(&place.state, "a"));
+            Err(Error::Cancelled)
+        });
+        let steps = std::cell::Cell::new(0);
+        let step = |_| steps.set(steps.get() + 1);
+        let stopped = begun.run(units, Vec::new(), &free, &step);
+        assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+        assert_eq!((looks.get(), steps.get()), (1, 0));
+        assert_eq!(place.holds(), before);
+        assert_eq!(has_come(&place.state, "a", &mark).unwrap(), Some(false));
     }
 
     #[test]

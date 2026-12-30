@@ -13,11 +13,10 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::WindowExt as _, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    Error,
     backup::{BackupJob, Work},
     core_change::{CanChange, Concern, CoreWish, Undo},
     jobs::JobState,
@@ -43,6 +42,7 @@ use crate::{
     downloads::{backup_doing, can_cancel},
     messages::{Notice, explain},
     pages::{
+        Left,
         add_server::{
             AddForm, BUILDS_LOADING, KINDS, LOADERS, NO_BUILDS, NO_VERSIONS, build_name,
             builds_unread, description, forge_support, loader_choice,
@@ -51,9 +51,9 @@ use crate::{
         object, subject, toward,
     },
     put_off::players_line,
-    server_menu::{CHECKING, LEFT, ask_about},
+    server_menu::{CHECKING, LEFT, ask_to_leave},
     shell::{kind_name, line},
-    stops::{Origin, RunShown, ask_again, of_run},
+    stops::{Refused, RunShown, ask_again, of_run},
 };
 
 const TITLE: &str = "코어 바꾸기";
@@ -332,34 +332,39 @@ impl SettingsPage {
     /// [되돌리기] of the line, in the same way.
     fn ask_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((server, undo)) = self.server.clone().zip(self.core.undo.clone()) {
-            self.ask_undo_of(server, undo, |_| {}, window, cx);
+            self.ask_undo_of(server, undo, None, window, cx);
         }
     }
 
-    /// Asks about this very way back of this server, or `gone` where the page
-    /// has another by then. `false` if it has one already.
+    /// Asks about this very way back of this server, if the page still has it: at
+    /// once or after what is not saved. That a yes was `refused` is said by it.
     fn ask_undo_of(
         &mut self,
         server: String,
         undo: Undo,
-        gone: impl FnOnce(&mut App) + 'static,
+        refused: Option<Refused>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if !self.has_undo(&server, &undo, cx) {
-            return false;
+            return;
         }
         let page = cx.entity().downgrade();
-        let then = once(move |window, cx| {
+        let open = move |refused: Option<Refused>, window: &mut Window, cx: &mut App| {
             let opened = page.update(cx, |page, cx| {
                 page.has_undo(&server, &undo, cx) && page.open_undo(undo, window, cx)
             });
-            if !opened.unwrap_or(false) {
-                gone(cx);
+            if let Some(refused) = refused.filter(|_| opened.unwrap_or(false)) {
+                refused.asked();
             }
-        });
+        };
+        let then = match refused {
+            Some(refused) => once_left(refused, |refused, window, cx| {
+                open(Some(refused), window, cx);
+            }),
+            None => once(|window, cx| open(None, window, cx)),
+        };
         self.ask_to_leave(then, window, cx);
-        true
     }
 
     /// Whether this is what [되돌리기] of the page would do now, and the page
@@ -421,9 +426,6 @@ impl SettingsPage {
                     .child(lines(rest))
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
-                // Where, of what and of whose the question was goes with it: the
-                // page can be of another server by the time it is refused.
-                let origin = done_model.read(cx).page_in_front();
                 let done = done_model.update(cx, |model, cx| {
                     model.undo_core(&server, undo.clone(), shown.leave(), cx)
                 });
@@ -434,9 +436,16 @@ impl SettingsPage {
                         CoreDone::Changed => {
                             let _ = cx.update(|window, cx| toast(said).show(window, cx));
                         }
-                        CoreDone::Stale => {
+                        CoreDone::Stale(refused) => {
+                            // Of what and of whose the question was goes with it:
+                            // the page can be of another server by now.
+                            let ask = |refused: Refused, window: &mut Window, cx: &mut App| {
+                                let _ = page.update(cx, |page, cx| {
+                                    page.ask_undo_of(server, undo, Some(refused), window, cx);
+                                });
+                            };
                             let _ = cx.update(|window, cx| {
-                                undo_again(&model, page, origin, server, undo, window, cx);
+                                ask_again(&model, refused, window, cx, ask);
                             });
                         }
                         CoreDone::Failed => {}
@@ -757,62 +766,42 @@ fn ask_players(model: &Entity<AppModel>, mut agreed: Agreed, window: &mut Window
         .open(window, cx);
 }
 
-/// The question of [되돌리기] after a yes that was for a run before, or else
-/// that nothing was done.
-fn undo_again(
-    model: &Entity<AppModel>,
-    page: WeakEntity<SettingsPage>,
-    origin: Origin,
-    server: String,
-    undo: Undo,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let tell = {
-        let server = server.clone();
-        move |model: &mut AppModel, cx: &mut Context<AppModel>| {
-            model.tell_not_undone(&server, &Error::RunSince(server.clone()), cx);
-        }
-    };
-    let gone = {
-        let (model, tell) = (model.clone(), tell.clone());
-        move |cx: &mut App| model.update(cx, tell)
-    };
-    let ask = |window: &mut Window, cx: &mut App| {
-        let asked = page.update(cx, |page, cx| {
-            page.ask_undo_of(server, undo, gone, window, cx)
-        });
-        asked.unwrap_or(false)
-    };
-    ask_again(model, &origin, window, cx, ask, tell);
+/// Has `then` ask anew after what is not saved was asked about. If the user goes on
+/// with that, it is their own answer, and nothing more is told.
+fn once_left(
+    refused: Refused,
+    then: impl FnOnce(Refused, &mut Window, &mut App) + 'static,
+) -> Left {
+    Box::new(move |go, window, cx| match go {
+        true => window.defer(cx, move |window, cx| then(refused, window, cx)),
+        false => refused.asked(),
+    })
 }
 
 /// Asks anew, with what the server is now and with `wish` as it was chosen: but
-/// only over the page `at`, and after what was begun there meanwhile and is not
-/// saved. Where nothing can be asked it is told that the core is as it was.
+/// only where the yes was `refused` that was given, and after what was begun there
+/// meanwhile and is not saved.
 fn ask_anew(
     model: &Entity<AppModel>,
     of: Of,
     wish: CoreWish,
-    at: Origin,
+    refused: Refused,
     window: &mut Window,
     cx: &mut App,
 ) {
     let (to, ask_first, server) = (model.clone(), of.ask_first.clone(), of.server.clone());
-    let tell = {
-        let server = server.clone();
-        move |model: &mut AppModel, cx: &mut Context<AppModel>| tell_stale(model, &server, cx)
-    };
-    let (origin, told) = (at.clone(), tell.clone());
-    let ask = |window: &mut Window, cx: &mut App| {
+    let ask = |refused: Refused, window: &mut Window, cx: &mut App| {
         // The answer about what is not saved comes later: it is looked again.
-        ask_about(model, &server, &ask_first, window, cx, move |window, cx| {
-            let open = |window: &mut Window, cx: &mut App| open_again(&to, of, wish, window, cx);
-            ask_again(&to, &origin, window, cx, open, told);
+        let then = once_left(refused, move |refused, window, cx| {
+            ask_again(&to, refused, window, cx, |refused, window, cx| {
+                if open_again(&to, of, wish, window, cx) {
+                    refused.asked();
+                }
+            });
         });
-        true
+        ask_to_leave(model, &server, &ask_first, window, cx, then);
     };
-    ask_again(model, &at, window, cx, ask, tell);
+    ask_again(model, refused, window, cx, ask);
 }
 
 /// The window anew, with `wish` chosen in it. `false` if there is none to open.
@@ -830,10 +819,6 @@ fn open_again(
     opened.is_some()
 }
 
-fn tell_stale(model: &mut AppModel, server: &str, cx: &mut Context<AppModel>) {
-    model.tell_not_changed(server, &Error::Changing(server.to_string()), false, cx);
-}
-
 fn start_change(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, cx: &mut App) {
     let Agreed {
         of,
@@ -848,8 +833,6 @@ fn start_change(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, c
     let named = |name: &str| format!("'{name}'의 코어를 {said}");
     let said = of.title(model.read(cx), named, &said);
     let (model, asked) = (model.clone(), wish.clone());
-    // Where the user is asked anew, if need be, but not over another page.
-    let at = model.read(cx).page_in_front();
     let done = model.update(cx, |model, cx| {
         model.change_core(&server, (asked, seen), run.leave(), cx)
     });
@@ -858,12 +841,8 @@ fn start_change(model: &Entity<AppModel>, agreed: Agreed, window: &mut Window, c
             CoreDone::Changed => {
                 let _ = cx.update(|window, cx| toast(said).show(window, cx));
             }
-            CoreDone::Stale => {
-                let to = model.clone();
-                let asked = cx.update(|window, cx| ask_anew(&to, of, wish, at, window, cx));
-                if asked.is_err() {
-                    model.update(cx, |model, cx| tell_stale(model, &server, cx));
-                }
+            CoreDone::Stale(refused) => {
+                let _ = cx.update(|window, cx| ask_anew(&model, of, wish, refused, window, cx));
             }
             CoreDone::Failed => {}
         })

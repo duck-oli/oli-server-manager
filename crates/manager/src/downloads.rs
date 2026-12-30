@@ -130,9 +130,14 @@ pub(crate) trait Going {
 
 impl Going for BackupJob {
     /// A change of a core, or an update of a modpack, only can while what
-    /// comes is got: what follows goes to its end or back by itself.
+    /// comes is got: what follows goes to its end or back by itself. So does a
+    /// backup that is put back, once the first file is moved.
     fn can_be_given_up(&self) -> bool {
-        !matches!(self.work, Work::Core | Work::Pack) || self.stage == Stage::Fetching
+        match self.work {
+            Work::Core | Work::Pack => self.stage == Stage::Fetching,
+            Work::Restore => !matches!(self.stage, Stage::Swapping | Stage::Tidying),
+            _ => true,
+        }
     }
 }
 

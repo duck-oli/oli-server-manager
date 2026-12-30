@@ -2754,15 +2754,26 @@ fn child() {
     static LEFT: AtomicU32 = AtomicU32::new(0);
     LEFT.store(count, Ordering::SeqCst);
     AWAITED.set(awaited.to_string()).unwrap();
+    let world = World::open(PathBuf::from(&root));
+    let runtime = Runtime::new().unwrap();
+    // Not ended there, but stopped by the user.
+    static STOPS: std::sync::OnceLock<Arc<Backups>> = std::sync::OnceLock::new();
+    if when.next().is_some() {
+        assert!(STOPS.set(world.backups().clone()).is_ok());
+    }
     moment::watch(|reached| {
         let is_awaited = AWAITED.get() == Some(&format!("{reached:?}"));
         if is_awaited && LEFT.fetch_sub(1, Ordering::SeqCst) == 1 {
-            end();
+            let Some(backups) = STOPS.get() else { end() };
+            let jobs = backups.jobs().borrow().clone();
+            jobs.iter().for_each(|job| backups.cancel(job.id));
         }
     });
+    let ends_if_stopped = |done: Result<()>| match done {
+        Err(Error::Cancelled) => end(),
+        done => done.unwrap(),
+    };
 
-    let world = World::open(PathBuf::from(&root));
-    let runtime = Runtime::new().unwrap();
     match task {
         "recover" => drop(world.backups().recover_telling()),
         // To the core it has, as to mend it.
@@ -2774,16 +2785,14 @@ fn child() {
             let restoring = world
                 .backups()
                 .restore("a", Tab::Auto, &backup, What::World, true);
-            runtime.block_on(restoring).unwrap();
+            ends_if_stopped(runtime.block_on(restoring));
         }
         "undo" => {
             let undo = world.backups().undo_of_core("a").unwrap();
             let undoing = world.backups().undo_core("a", &undo, true);
-            runtime.block_on(undoing).unwrap();
+            ends_if_stopped(runtime.block_on(undoing));
         }
-        _ => runtime
-            .block_on(world.change("a", ServerKind::Vanilla))
-            .unwrap(),
+        _ => ends_if_stopped(runtime.block_on(world.change("a", ServerKind::Vanilla))),
     }
     // The moment never came.
     std::process::exit(0);
@@ -2826,18 +2835,44 @@ fn holds(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
 /// Has a child do its task in the app at `root`, and tells whether it ended at
 /// its moment: otherwise that never came.
 fn ended(root: &Path, task: &str, moment: Moment, count: u32) -> bool {
+    ended_with(root, task, &format!("{moment:?} {count}"))
+}
+
+/// [`ended`] with all of what the child is told beside its task.
+fn ended_with(root: &Path, task: &str, when: &str) -> bool {
     let ended = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child", "--ignored"])
         .env(WHERE, root)
-        .env(WHEN, format!("{task} {moment:?} {count}"))
+        .env(WHEN, format!("{task} {when}"))
         .output()
         .unwrap();
     let code = ended.status.code();
     assert!(
         code == Some(ENDED as i32) || code == Some(0),
-        "{task} {moment:?} {count}: {ended:?}"
+        "{task} {when}: {ended:?}"
     );
     code == Some(ENDED as i32)
+}
+
+#[test]
+fn what_exchanges_the_folder_can_be_stopped_until_its_first_file_is_moved() {
+    for task in ["change", "undo", "restore"] {
+        let root = tempfile::tempdir().unwrap();
+        let world = match task {
+            "restore" => about_to_restore(root.path()),
+            "change" => about_to_change(root.path()),
+            _ => about_to(task, root.path()),
+        };
+        let dir = world.place.dir("a");
+        let before = (holds(&dir), world.config("a"));
+        let undo = world.backups().undo_of_core("a");
+        drop(world);
+        assert!(ended_with(root.path(), task, "LastLook 1 stop"), "{task}");
+        let world = World::open(root.path().to_path_buf());
+        assert_eq!((holds(&dir), world.config("a")), before, "{task}");
+        assert!(world.backups().recover_telling().is_empty(), "{task}");
+        assert_eq!(world.backups().undo_of_core("a"), undo, "{task}");
+    }
 }
 
 #[test]

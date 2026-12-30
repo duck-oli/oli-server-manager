@@ -1,6 +1,8 @@
 //! The line "코어" of the settings of a server with its window and the question
 //! of the undo, and the kept cores in the app's settings.
 
+mod common;
+
 use std::{
     cell::Cell,
     rc::Rc,
@@ -1800,6 +1802,18 @@ fn an_undo_stops_only_the_run_that_was_shown(cx: &mut TestAppContext) {
     assert_eq!(run.told(cx), [NOT_UNDONE]);
     run.click(cx, "서버 실행");
     assert!(run.has(cx, UNDO), "the other has its own");
+
+    // The window is gone by then: it is told all the same, and once.
+    let run = settings_of(cx, DemoBackend::changed_core_mockup());
+    run.click(cx, UNDO);
+    run.backend.hold_core_change();
+    run.backend
+        .fail_next_backup(Error::RunSince(OAK.to_string()));
+    run.answer(cx, "끄고 되돌리기");
+    common::to_the_tray(&run.model, cx);
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    assert_eq!(run.told(cx), [NOT_UNDONE]);
 
     // Another dialog is in the way: then it is told.
     let run = settings_of(cx, DemoBackend::changed_core_mockup());

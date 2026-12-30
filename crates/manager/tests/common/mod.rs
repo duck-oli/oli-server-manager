@@ -7,6 +7,7 @@ use gpui_kit::{
     Background, Bounds, Pixels, Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
+use mcsm_manager::{AppModel, Question};
 use mcsm_ui::tokens::color;
 
 /// Whether what is called `name` is painted as the one blue button.
@@ -105,4 +106,35 @@ pub fn timers_in_a_minute(cx: &mut gpui_kit::TestAppContext) -> usize {
         wakes += 1;
     }
     wakes
+}
+
+/// Closes the window to the notification area, as the close button does while a
+/// server is on.
+pub fn to_the_tray(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::AppContext as _;
+
+    let window = cx.read(|cx| model.read(cx).window()).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        model.update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| model.read(cx).window()).is_none());
+}
+
+/// The titles of all that went wrong and was told, which are answered by this.
+pub fn told(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::TestAppContext) -> Vec<String> {
+    let mut told = Vec::new();
+    cx.update(|cx| {
+        model.update(cx, |model, cx| {
+            while let Some((number, question)) = model.question() {
+                if let Question::Failed { title, .. } = question {
+                    told.push(title.clone());
+                }
+                model.answer(number, false, cx);
+            }
+        });
+    });
+    cx.run_until_parked();
+    told
 }

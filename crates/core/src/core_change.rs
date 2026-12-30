@@ -950,7 +950,10 @@ fn is_agreed(note: &UndoNote, agreed: &Undo) -> bool {
 /// [`Error::PackUnsettled`] while that cannot be.
 ///
 /// [`Contents::settle_restored`]: crate::content::Contents::settle_restored
+/// What waited for the contents and went with the exchange goes first of all:
+/// only what is noted here says that it is over.
 pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
+    end_gone(this, id)?;
     settle_core(this, id)?;
     this.ctx.contents.settle_restored(id).map_err(|error| {
         tracing::warn!(server = %id, kind = error.kind(), "what a backup said of the contents is not noted");
@@ -978,6 +981,15 @@ pub(crate) fn pack_pends(contents: &Contents, id: &str) -> bool {
         Err(_) => contents.has_pack(id) != Some(false),
     };
     contents.has_restored(id) || pending_file(contents.state(), id).is_some_and(of_pack)
+}
+
+fn end_gone(this: &Backups, id: &str) -> Result<()> {
+    let limit = this.options.held_limit.min(HELD_LIMIT);
+    let ended = patiently(limit, || this.ctx.contents.end_gone(id));
+    ended.map_err(|error| {
+        tracing::warn!(server = %id, kind = error.kind(), "what waited of the old pack is not removed");
+        Error::PackUnsettled(id.to_string())
+    })
 }
 
 fn settle_core(this: &Backups, id: &str) -> Result<()> {
@@ -1108,6 +1120,9 @@ fn settle_core(this: &Backups, id: &str) -> Result<()> {
 /// and what is noted of its contents with it, a note that nobody will ever
 /// read goes, whatever it was of.
 pub(crate) fn settle_or_drop(this: &Backups, id: &str, whole: bool) -> Result<()> {
+    // Nor is anything exchanged before what the last exchange took with it is
+    // gone, whatever comes: the next one takes away what says that it is over.
+    end_gone(this, id)?;
     let state = &this.ctx.paths.state;
     let is_lost = || {
         let read = pending_file(state, id).map(|file| read_note(&file));
@@ -1276,7 +1291,6 @@ fn exchanged(
         // its way back, whenever the program ends.
         write_pending(state, id, &note)?;
         reached(Moment::Unrecorded);
-        job.check()?;
         Ok((plan.units, plan.stays, vec![file]))
     };
     let (units, stays, files) = match prepared() {
@@ -1291,14 +1305,14 @@ fn exchanged(
     // Nothing goes that is not as the backup of just now has it.
     let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
     let on_step = |step| match step {
-        SwapStep::Swapping => job.stage(Stage::Swapping),
         SwapStep::Tidying => job.stage(Stage::Tidying),
         step => told(this, step),
     };
     // Nor is it done before all that came is what its publisher made, where
     // it lies now: until here something could still write to it.
     let came = || is_whole(&root, &ready.list, &stays);
-    begun.checking(came).run(units, files, &may_go, &on_step)
+    let begun = begun.checking(came).unless(|| job.last_look());
+    begun.run(units, files, &may_go, &on_step)
 }
 
 /// Fails unless the change of the core of `server` can be taken back: what

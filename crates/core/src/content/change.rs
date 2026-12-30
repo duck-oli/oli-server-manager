@@ -41,7 +41,7 @@ use super::{
 use crate::backup::Backups;
 use crate::backup::moment::{Moment, reached};
 use crate::backup::world::{path_of, resolved};
-use crate::exchange::{last, spot};
+use crate::exchange::{has_come, last, spot};
 use crate::files::handles::{Identity, failed, is_link, locate_directory};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::friends::Friends;
@@ -201,6 +201,11 @@ pub(crate) struct Next {
     /// that say so: only the record is still to be written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     noting: Option<Noting>,
+    /// The mark of the exchange of the folder that it was given up for: it is
+    /// over once that has come, and waits as before if it has not. So it is
+    /// there exactly as long as the files are that it was asked of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goes_with: Option<String>,
     #[serde(flatten)]
     later: Map<String, Value>,
 }
@@ -568,6 +573,7 @@ impl Contents {
                     steps: earlier.steps,
                     earlier: None,
                     noting: None,
+                    goes_with: None,
                     later: next.later,
                 });
                 let before = before.filter(|before| !before.steps.is_empty());
@@ -701,7 +707,7 @@ impl Contents {
     /// what waits for the next start: [`Error::ContentWaits`] if something
     /// waits to be done with the contents or is not brought to its end, unless
     /// that is the change `gives_up`, which goes with the exchange: see
-    /// [`Self::give_up_for_exchange`]. What cannot be read says neither, and
+    /// [`Self::go_with`]. What cannot be read says neither, and
     /// fails.
     pub(crate) fn hold_for_exchange(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<Alone> {
         let alone = self.refuse_waiting(id, gives_up)?;
@@ -745,28 +751,50 @@ impl Contents {
         }
     }
 
-    /// Gives up what waits, which whoever holds the contents was told may go:
-    /// right before the first file is moved, so that nothing is given up for
-    /// an exchange that is refused. What this gives waits again with
-    /// [`Self::wait_again`], if the exchange fails.
-    pub(crate) fn give_up_for_exchange(&self, id: &str) -> Result<Option<Next>> {
+    /// Notes of what waits that it goes with the exchange `mark`, for whoever
+    /// holds the contents and was told that it may: before the first file is
+    /// moved. It is over once that exchange has come, and waits as before if
+    /// it has not, whenever the program ends. If it cannot be noted, nothing
+    /// may be exchanged.
+    pub(crate) fn go_with(&self, id: &str, mark: &str) -> Result<()> {
         let held = self.held(id);
-        let next = self.read_next_anew(id, &held)?;
-        if next.is_some() {
-            self.write_next(id, &held, None)?;
-            self.tell();
-        }
-        Ok(next)
+        let Some(mut next) = self.read_next_anew(id, &held)? else {
+            return Ok(());
+        };
+        next.goes_with = Some(mark.to_string());
+        self.write_next(id, &held, Some(&next))
     }
 
-    pub(crate) fn wait_again(&self, id: &str, next: Option<Next>) {
-        let Some(next) = next else {
-            return;
+    /// Removes what waited, if it went with an exchange that has come. Until
+    /// that is done, what says that it came has to stay: without it, what is
+    /// written down here would wait again.
+    pub(crate) fn end_gone(&self, id: &str) -> Result<()> {
+        let Some(file) = self.next_file(id) else {
+            return Ok(());
         };
-        if let Err(error) = self.write_next(id, &self.held(id), Some(&next)) {
-            tracing::warn!(server = %id, kind = error.kind(), "what waited is lost");
+        let held = self.held(id);
+        // Nobody writes down something else between the look and this.
+        let mut next = lock(&held.next);
+        let is_gone = match read_up_to(&file, MAX_NEXT) {
+            Ok(bytes) => {
+                let read = serde_json::from_slice::<Next>(&bytes).ok();
+                let mark = read.and_then(|read| read.goes_with);
+                let came = mark.map(|mark| has_come(&self.state, id, &mark));
+                came.transpose()?.flatten() == Some(true)
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => {
+                false
+            }
+            Err(error) => return Err(failed(&file, error)),
+        };
+        if !is_gone {
+            return Ok(());
         }
+        std::fs::remove_file(&file).map_err(|error| failed(&file, error))?;
+        *next = Some(None);
+        drop(next);
         self.tell();
+        Ok(())
     }
 
     /// Has `bin` take what is taken out, in place of the Recycle Bin.
@@ -1209,6 +1237,7 @@ impl Contents {
             steps: Vec::new(),
             earlier: None,
             noting: None,
+            goes_with: None,
             later: Map::new(),
         });
         // As it waited, for when this change is taken back.
@@ -1337,7 +1366,10 @@ impl Contents {
     /// What waits, as it was read last. For whoever only shows it: what
     /// cannot be read now is nothing.
     fn read_next(&self, id: &str, held: &Held) -> Option<Next> {
-        if let Some(read) = &*lock(&held.next) {
+        if let Some(read) = &*lock(&held.next)
+            // What goes with an exchange is over at some moment of that.
+            && read.as_ref().is_none_or(|next| next.goes_with.is_none())
+        {
             return read.clone();
         }
         self.read_next_anew(id, held).ok().flatten()
@@ -1346,22 +1378,24 @@ impl Contents {
     /// What waits, as it is written down. What is no such list, of this
     /// version of the app, is moved aside, so that it keeps no server from
     /// starting, and is nothing. A file that cannot be read just now is an
-    /// error: it is there, and says what nobody may guess.
+    /// error: it is there, and says what nobody may guess. What went with an
+    /// exchange that has come is nothing, see [`Self::go_with`].
     fn read_next_anew(&self, id: &str, held: &Held) -> Result<Option<Next>> {
         let Some(file) = self.next_file(id) else {
             return Ok(None);
         };
+        let mut known = lock(&held.next);
         let read = match read_up_to(&file, MAX_NEXT) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                *lock(&held.next) = Some(None);
+                *known = Some(None);
                 return Ok(None);
             }
             Err(error) if error.kind() == ErrorKind::FileTooLarge => None,
             Err(error) => return Err(failed(&file, error)),
         };
         let next: Option<Next> = read.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let next = next.filter(|next| {
+        let mut next = next.filter(|next| {
             let earlier = next.earlier.iter().flat_map(|earlier| &earlier.steps);
             next.schema == SCHEMA && next.steps.iter().chain(earlier).all(is_sound)
         });
@@ -1374,7 +1408,16 @@ impl Contents {
             let _ = std::fs::remove_file(&aside);
             std::fs::rename(&file, aside).map_err(|error| failed(&file, error))?;
         }
-        *lock(&held.next) = Some(next.clone());
+        // Kept with its mark: the exchange can begin right after this.
+        *known = Some(next.clone());
+        if let Some(mark) = next.as_ref().and_then(|next| next.goes_with.as_ref()) {
+            match has_come(&self.state, id, mark)? {
+                Some(true) => next = None,
+                // It did not come: the note means nothing to who writes it anew.
+                Some(false) => next.iter_mut().for_each(|next| next.goes_with = None),
+                None => {}
+            }
+        }
         Ok(next)
     }
 
@@ -1383,6 +1426,7 @@ impl Contents {
         let file = self
             .next_file(id)
             .ok_or_else(|| Error::BadName(id.to_string()))?;
+        let mut known = lock(&held.next);
         match next {
             Some(next) => {
                 let folder = file.parent().unwrap_or(&file);
@@ -1405,7 +1449,7 @@ impl Contents {
                 _ => {}
             },
         }
-        *lock(&held.next) = Some(next.cloned());
+        *known = Some(next.cloned());
         Ok(())
     }
 }
