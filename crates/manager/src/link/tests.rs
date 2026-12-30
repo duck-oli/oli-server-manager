@@ -1690,20 +1690,20 @@ fn a_list_that_takes_long_to_make_is_refused_in_time() {
 #[test]
 fn who_waits_for_a_list_is_refused_once_the_server_is_not_shown() {
     for removed in [false, true] {
-        let (world, modrinth) = with_an_old_pack(|file| file.set_delay(Duration::from_secs(9)));
+        let (world, modrinth) = with_an_old_pack(|file| file.set_delay(LONG));
+        // So that it is not refused by its time.
+        world.backend.hold_lists(LONG);
         let invite = world.invite();
         let friend = world.join(2, &invite);
         until("the file is asked for", || fetched(&world, &modrinth) == 1);
         world.block(async {
-            // The one before is refused by its time, so that this one has just begun.
-            assert!(friend.pack("lab").await.is_err());
             let asked = async {
                 let refused = friend.pack("lab").await;
                 assert!(matches!(refused, Err(NetError::NotThere)), "{refused:?}");
                 Instant::now()
             };
             let hides = async {
-                tokio::time::sleep(super::HOLD / 4).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 let done = match removed {
                     true => world.backend.forget("lab"),
                     false => world.backend.show_to_friends("lab", false),
@@ -1713,7 +1713,7 @@ fn who_waits_for_a_list_is_refused_once_the_server_is_not_shown() {
             };
             let (refused, hidden) = tokio::join!(asked, hides);
             let after = refused.saturating_duration_since(hidden);
-            assert!(after < super::HOLD / 4, "{removed} {after:?}");
+            assert!(after < Duration::from_secs(4), "{removed} {after:?}");
         });
     }
 }
@@ -1727,12 +1727,14 @@ fn who_waits_for_a_list_that_takes_long_is_refused_once_the_server_is_not_shown(
     until("the pack is settled", || is_settled(&world));
     let slow = ResponseTemplate::new(200).set_body_json(serde_json::json!({}));
     let slow = Mock::given(path("/v2/version_files"))
-        .respond_with(slow.set_delay(super::HOLD * 9))
+        .respond_with(slow.set_delay(LONG))
         .mount(&modrinth);
     world.block(slow);
     let mods = world.temp.path().join("lab").join("mods");
     std::fs::create_dir_all(&mods).unwrap();
     std::fs::copy(jar_of(world.temp.path(), "one.jar"), mods.join("one.jar")).unwrap();
+    // So that it is not refused by its time.
+    world.backend.hold_lists(LONG);
     let friend = world.join(2, &invite);
     world.block(async {
         let asked = async {
@@ -1741,14 +1743,14 @@ fn who_waits_for_a_list_that_takes_long_is_refused_once_the_server_is_not_shown(
             Instant::now()
         };
         let hides = async {
-            tokio::time::sleep(super::HOLD / 4).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let hidden = world.backend.show_to_friends("lab", false);
             hidden.await.unwrap();
             Instant::now()
         };
         let (refused, hidden) = tokio::join!(asked, hides);
         let after = refused.saturating_duration_since(hidden);
-        assert!(after < super::HOLD / 4, "{after:?}");
+        assert!(after < Duration::from_secs(4), "{after:?}");
     });
 }
 

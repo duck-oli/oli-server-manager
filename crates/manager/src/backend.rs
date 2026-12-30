@@ -1685,6 +1685,11 @@ impl CoreBackend {
         locked(&self.joined.processes).insert(id.to_string(), pid);
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_lists(&self, made: Duration) {
+        self.link.hold_lists(made);
+    }
+
     /// The turn that a start of the server has to wait for.
     #[cfg(test)]
     pub(crate) fn turn_of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {

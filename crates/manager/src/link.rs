@@ -146,6 +146,9 @@ struct Core {
     /// What a test has done once the next list that a friend asked for is made.
     #[cfg(test)]
     listed: Arc<Mutex<Option<Hook>>>,
+    /// How long a friend waits for a list to be made.
+    #[cfg(test)]
+    hold: Arc<Mutex<Duration>>,
     /// How often something of friends was written to their record.
     #[cfg(test)]
     writes: Arc<std::sync::atomic::AtomicUsize>,
@@ -288,6 +291,8 @@ impl Link {
                 shows: Default::default(),
                 #[cfg(test)]
                 listed: Default::default(),
+                #[cfg(test)]
+                hold: Arc::new(Mutex::new(HOLD)),
                 #[cfg(test)]
                 writes: Default::default(),
             },
@@ -476,6 +481,11 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn after_next_list(&self, hook: impl FnOnce() + Send + 'static) {
         *locked(&self.core.listed) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_lists(&self, made: Duration) {
+        *locked(&self.core.hold) = made;
     }
 
     #[cfg(test)]
@@ -1125,9 +1135,10 @@ impl Door for ServerDoor {
 
     fn list_within(&self) -> ListWithin {
         #[cfg(test)]
-        return ListWithin {
-            made: HOLD,
-            sent: HOLD * 2,
+        return {
+            let made = *locked(&self.core.hold);
+            let sent = made * 2;
+            ListWithin { made, sent }
         };
         #[cfg(not(test))]
         ListWithin::default()
