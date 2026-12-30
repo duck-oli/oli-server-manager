@@ -4165,7 +4165,7 @@ mod tests {
             "{text}"
         );
         let aside = format!("a.{mark}{ASIDE}");
-        assert_eq!(names_of(&content), [aside.clone()]);
+        assert_eq!(names_of(&content), std::slice::from_ref(&aside));
         assert_eq!(
             open_list(&place.state, "a").unwrap(),
             Some(content.join(&aside))
