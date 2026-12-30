@@ -441,6 +441,7 @@ fn every_error() -> Vec<Error> {
         },
         Error::DiskFull { need: None },
         Error::Cancelled,
+        Error::ScheduleGoesOn,
         Error::UnknownVersion("26.4.1".into()),
         Error::UnknownBuild {
             game: "26.4.1".into(),

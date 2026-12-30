@@ -11,11 +11,13 @@ mod when;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +27,7 @@ use crate::plans::{
     AUTO_BACKUP, BadSchedule, LastRun, PlanStore, Plans, Power, RunResult, Schedule, Step,
 };
 use crate::run::{RunSnapshot, RunState, StartError};
-use crate::store::AppSettings;
+use crate::store::{AppSettings, read_json, write_json};
 use crate::{Error, Result};
 
 use run::{Kind, Lane, Run, is_on, kind_of, nap, pass};
@@ -130,6 +132,10 @@ pub struct Schedules {
 }
 
 struct Inner {
+    /// Since when none is begun, see [`Schedules::hold`].
+    held: Option<SystemTime>,
+    /// What became due since then is still to begin, however late that is.
+    owed: Option<SystemTime>,
     servers: BTreeMap<String, Known>,
     /// Which state of the store the plans are from.
     read: u64,
@@ -142,6 +148,13 @@ struct Inner {
     /// How often the clock was found further on than it can be while the PC is
     /// awake.
     sleeps: u64,
+}
+
+/// That none was begun for a while, as it is on the disk.
+#[derive(Serialize, Deserialize)]
+struct HeldNote {
+    since: SystemTime,
+    until: SystemTime,
 }
 
 /// What is known of a listed server.
@@ -229,6 +242,8 @@ impl Schedules {
         let now = clock.now();
         Arc::new(Schedules {
             inner: Mutex::new(Inner {
+                held: None,
+                owed: None,
                 servers: BTreeMap::new(),
                 read: *plans.changed().borrow(),
                 active: Vec::new(),
@@ -337,6 +352,58 @@ impl Schedules {
         self.told.subscribe()
     }
 
+    /// Has none begin until [`Self::go_on`]. `false`, with nothing done, while one
+    /// goes on or is about to begin, or a server that crashed is to be started.
+    pub fn hold(&self) -> bool {
+        let mut inner = self.refreshed();
+        let now = inner.seen;
+        let is_due = |one: &Planned| one.due.is_some_and(|due| due <= now);
+        if !inner.active.is_empty() || inner.planned().any(is_due) || self.is_reviving() {
+            return false;
+        }
+        inner.held.get_or_insert(now);
+        true
+    }
+
+    /// What became due since [`Self::hold`] begins now, once.
+    pub fn go_on(&self) {
+        let mut inner = self.lock();
+        inner.owed = inner.held.take().or(inner.owed);
+        drop(inner);
+        self.woken.notify_one();
+    }
+
+    /// Writes down that they are held, for an app that is started again at once.
+    pub fn note_held(&self, file: &Path) -> Result<()> {
+        let since = self.lock().held;
+        let Some(since) = since else {
+            return Ok(());
+        };
+        let until = self.clock.now();
+        write_json(file, &HeldNote { since, until })
+    }
+
+    /// To be called before [`Self::work`]: what became due since they were held by the
+    /// app before this one, as [`Self::note_held`] wrote it, begins with the others.
+    /// Not where that app was not started again at once: then it was missed.
+    pub fn take_up(&self, file: &Path) {
+        let note = read_json::<HeldNote>(file);
+        // For this start alone.
+        if let Err(error) = std::fs::remove_file(file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(kind = %error.kind(), "cannot remove the note of what is due");
+            }
+            return;
+        }
+        let Ok(Some(note)) = note else {
+            return;
+        };
+        let away = self.clock.now().duration_since(note.until);
+        if note.since <= note.until && away.is_ok_and(|away| away < LATE) {
+            self.lock().owed = Some(note.since);
+        }
+    }
+
     /// Whether any schedule is due before this much time has gone by.
     pub fn due_within(&self, span: Duration) -> bool {
         let inner = self.refreshed();
@@ -366,7 +433,12 @@ impl Schedules {
     /// those of the same time go in their order.
     fn begin_due(&self) -> Vec<Run> {
         let mut inner = self.refreshed();
+        if inner.held.is_some() {
+            return Vec::new();
+        }
         let now = inner.seen;
+        let late = now - LATE;
+        let from = inner.owed.take().map_or(late, |owed| owed.min(late));
         let mut due = Vec::new();
         let mut missed = Vec::new();
         for (id, known) in &mut inner.servers {
@@ -378,7 +450,7 @@ impl Schedules {
                     continue;
                 };
                 let schedule = &planned.schedule;
-                let in_time = self.in_time(schedule, first, now);
+                let in_time = self.in_time(schedule, first, from, now);
                 if in_time.is_some() || schedule.id == AUTO_BACKUP {
                     due.push((id.clone(), schedule.clone()));
                     planned.done = Some(self.clock.local(in_time.unwrap_or(first)));
@@ -404,18 +476,20 @@ impl Schedules {
         runs
     }
 
-    /// When it was due at most `LATE` ago, at `first` or once more since.
+    /// When it was due since `from`, at `first` or once more after it.
     fn in_time(
         &self,
         schedule: &Schedule,
         first: SystemTime,
+        from: SystemTime,
         now: SystemTime,
     ) -> Option<SystemTime> {
         // `next` is later than what it is given, and all that is due is so at a
         // full second.
-        let since = (now - LATE - Duration::from_secs(1)).max(first - Duration::from_secs(1));
+        let second = Duration::from_secs(1);
+        let since = (from - second).max(first - second);
         let mut at = next(&schedule.when, since, &*self.clock);
-        if now.duration_since(at).is_ok_and(|late| late > LATE) {
+        if at < from {
             at = next(&schedule.when, at, &*self.clock);
         }
         (at <= now).then_some(at)
@@ -468,6 +542,9 @@ impl Schedules {
     /// clock can be set, the PC can sleep, and servers come and go.
     fn until_due(&self) -> Duration {
         let inner = self.lock();
+        if inner.held.is_some() {
+            return nap(Duration::MAX);
+        }
         let readable = inner.servers.values().filter(|one| one.unread.is_none());
         let due = readable
             .flat_map(|one| &one.schedules)
@@ -487,6 +564,8 @@ impl Schedules {
         // Before the plans are read: what is written after that is read next time.
         let written = *self.plans.changed().borrow();
         let is_changed = std::mem::replace(&mut inner.read, written) != written;
+        // What the app before this one still owes is due from then on.
+        let owed = inner.owed.unwrap_or(now);
         let Inner {
             servers, active, ..
         } = &mut *inner;
@@ -508,7 +587,8 @@ impl Schedules {
             }
             match self.plans.get(&id) {
                 Ok(plans) => {
-                    known.adopt(plans, active, &id, now, &*self.clock);
+                    let since = if is_new { owed } else { now };
+                    known.adopt(plans, active, &id, since, &*self.clock);
                 }
                 Err(error) => {
                     let kind = kind_of(&error);

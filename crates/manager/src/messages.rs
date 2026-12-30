@@ -210,6 +210,10 @@ pub fn explain(e: &Error) -> Notice {
             },
         ),
         Error::Cancelled => n("작업을 취소했습니다.", "필요하면 다시 시도하세요."),
+        Error::ScheduleGoesOn => n(
+            "예약이 실행되고 있습니다.",
+            "예약이 끝난 뒤 다시 시도하세요.",
+        ),
         Error::UnknownVersion(version) => Notice::new(
             format!("버전 {version}을(를) 찾을 수 없습니다."),
             "버전 목록에서 다시 고르세요.",

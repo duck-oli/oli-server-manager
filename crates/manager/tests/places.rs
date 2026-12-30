@@ -8,6 +8,8 @@ use gpui_kit::{
     size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
+use mcsm_core::plans::Step;
+use mcsm_core::schedule::Running;
 use mcsm_core::{
     Error,
     backup::{BackupJob, Stage, Work},
@@ -246,4 +248,25 @@ fn a_folder_that_is_not_there_is_told_at_the_start(cx: &mut TestAppContext) {
     run.open(cx, Page::Overview);
     run.open_settings(cx);
     assert!(run.has(cx, MOVES));
+}
+
+/// A schedule may start a server, and so does the app after a crash.
+#[gpui_kit::test]
+fn while_a_schedule_goes_on_the_folders_stay(cx: &mut TestAppContext) {
+    let run = launch(cx, demo());
+    run.open_settings(cx);
+    let held = |cx: &mut TestAppContext| cx.read(|cx| run.model.read(cx).holds_places(cx));
+    run.backend.set_running_schedules(vec![Running {
+        server_id: OAK.to_string(),
+        schedule_id: "s".to_string(),
+        step: 0,
+        doing: Step::Backup,
+        until: None,
+    }]);
+    assert_eq!(held(cx), Some("예약이 끝나면 바꿀 수 있습니다"));
+    run.backend.set_running_schedules(Vec::new());
+    run.backend.set_reviving(true);
+    assert_eq!(held(cx), Some("서버를 모두 끄면 바꿀 수 있습니다"));
+    run.backend.set_reviving(false);
+    assert_eq!(held(cx), None);
 }

@@ -116,6 +116,9 @@ pub enum Error {
     /// The user stopped the operation.
     #[error("cancelled")]
     Cancelled,
+    /// A schedule goes on, or a server that crashed is about to be started.
+    #[error("a schedule goes on")]
+    ScheduleGoesOn,
     /// The publisher has no such game version.
     #[error("no such game version: {0}")]
     UnknownVersion(String),
@@ -471,6 +474,7 @@ impl Error {
             Error::HashMismatch { .. } => "hash mismatch",
             Error::DiskFull { .. } => "disk full",
             Error::Cancelled => "cancelled",
+            Error::ScheduleGoesOn => "schedule_goes_on",
             Error::UnknownVersion(_) => "unknown version",
             Error::UnknownBuild { .. } => "unknown build",
             Error::NoBuild(_) => "no build",

@@ -466,6 +466,20 @@ impl World {
         world
     }
 
+    /// As when the app is started once more, which reads what the one before left.
+    fn start_app_anew(&mut self, file: &std::path::Path) {
+        self.work.abort();
+        let read = self.settings.clone();
+        self.schedules = Schedules::new(
+            self.plans.clone(),
+            self.hands.clone(),
+            self.clock.clone(),
+            Arc::new(move || read.lock().unwrap().clone()),
+        );
+        self.schedules.take_up(file);
+        self.work = tokio::spawn(self.schedules.clone().work());
+    }
+
     /// Lists more servers, which are off.
     fn add(&self, ids: &[&str]) {
         for id in ids {
@@ -1480,6 +1494,79 @@ fn start_at_six() -> Schedule {
 
 fn restart_at_six() -> Schedule {
     at_six("r", vec![power(Power::Restart)])
+}
+
+/// However long that takes, and each once.
+#[tokio::test(start_paused = true)]
+async fn while_they_are_held_none_begins_and_what_was_due_does_after_it() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", every("e", 15));
+    w.hands.turn_on("b");
+    w.go_to(5, 58, 30).await;
+    w.calls();
+    assert!(w.schedules.hold());
+    for (hour, minute) in [(5, 59), (6, 0), (6, 1), (6, 15), (6, 30), (6, 40)] {
+        w.go_to(hour, minute, 0).await;
+    }
+    assert_eq!(w.calls(), [""; 0]);
+
+    w.schedules.go_on();
+    settle().await;
+    let mut calls = w.calls();
+    calls.sort_unstable();
+    assert_eq!(calls, ["backed up b", "backup b (이름 e)", "start a"]);
+    assert_eq!(w.result("a", "s"), Some(RunResult::Done));
+    // And then as ever.
+    w.go_to(6, 44, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.go_to(6, 45, 0).await;
+    assert_eq!(w.calls().len(), 2);
+}
+
+/// The app that is started again knows of it, and only that one.
+#[tokio::test(start_paused = true)]
+async fn what_was_due_begins_once_the_app_is_started_again() {
+    for (away, begins) in [(60, true), (3600, false)] {
+        let mut w = World::new().await;
+        w.put("a", start_at_six());
+        settle().await;
+        assert!(w.schedules.hold());
+        w.go_to(6, 10, 0).await;
+        let file = w.paths.state.join("held.json");
+        w.schedules.note_held(&file).unwrap();
+        w.work.abort();
+        *w.clock.now.lock().unwrap() += Duration::from_secs(away);
+
+        w.start_app_anew(&file);
+        settle().await;
+        assert_eq!(!w.calls().is_empty(), begins, "{away}");
+        assert!(!file.exists());
+        // Not another time.
+        w.start_app_anew(&file);
+        settle().await;
+        assert_eq!(w.calls(), [""; 0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn they_are_not_held_while_one_goes_on() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.running().len(), 1);
+    assert!(!w.schedules.hold());
+    w.let_go("start a").await;
+    assert!(w.schedules.hold());
+    w.schedules.go_on();
+
+    // Nor while a server that crashed waits for its start.
+    w.settings.lock().unwrap().restart_after_crash = true;
+    w.hands.crash("a");
+    settle().await;
+    assert!(w.schedules.is_reviving());
+    assert!(!w.schedules.hold());
 }
 
 #[tokio::test(start_paused = true)]

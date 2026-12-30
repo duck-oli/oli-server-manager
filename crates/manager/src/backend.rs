@@ -108,6 +108,8 @@ const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 const MAX_ICON: u64 = 1024 * 1024;
 /// The most it may be wide or high.
 const MAX_ICON_SIDE: u32 = 1024;
+/// Since when no schedule was begun, for the app that is started again.
+const HELD_FILE: &str = "schedules-held.json";
 /// How often it is looked at when the schedules are due, for the screen.
 const OUTLOOK_INTERVAL: Duration = Duration::from_secs(1);
 /// Names the servers that stopped and are still to be backed up for that, one a
@@ -638,7 +640,9 @@ pub trait Backend: 'static {
     /// Where Java and the cache are, in this order.
     fn kept_in(&self) -> Fut<[KeptIn; 2]>;
     /// Moves what there is of it. The app then has to start again, which
-    /// [`Backend::arm_restart`] sees to. If it fails nothing has changed.
+    /// [`Backend::arm_restart`] sees to. If it fails nothing has changed. No schedule
+    /// begins meanwhile, and what was due does after the start:
+    /// [`Error::ScheduleGoesOn`] while one goes on.
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>>;
     /// The app is to be started again when it has ended, which it is about to.
     fn arm_restart(&self);
@@ -1562,6 +1566,7 @@ impl CoreBackend {
             // Read anew each time, so that what the user chooses counts at once.
             Arc::new(move || store.settings()),
         );
+        schedules.take_up(&ctx.paths.state.join(HELD_FILE));
         let outlook: Arc<Mutex<Outlook>> = Arc::default();
         let (starting, working) = (joined.clone(), schedules.clone());
         let looking = outlook.clone();
@@ -2784,7 +2789,8 @@ impl Backend for CoreBackend {
 
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>> {
         let (paths, catalog) = (self.ctx.paths.clone(), self.ctx.catalog.clone());
-        result(&self.runtime, move || {
+        let schedules = self.schedules.clone();
+        let moves = move || {
             let present = Spots::present(&paths);
             let mut wanted = present.clone();
             match kind {
@@ -2794,6 +2800,22 @@ impl Backend for CoreBackend {
             places::check(&paths, &present, &wanted)?;
             catalog.keep_on_disk(false);
             places::change(&paths, kind, &to).inspect_err(|_| catalog.keep_on_disk(true))
+        };
+        let state = self.ctx.paths.state.clone();
+        result(&self.runtime, move || {
+            // The app is started again after it, which would stop a server that one
+            // has started. What is due meanwhile begins then.
+            if !schedules.hold() {
+                return Err(Error::ScheduleGoesOn);
+            }
+            moves().inspect_err(|_| schedules.go_on())?;
+            if let Err(error) = schedules.note_held(&state.join(HELD_FILE)) {
+                tracing::warn!(
+                    kind = error.kind(),
+                    "cannot note what is due after the start"
+                );
+            }
+            Ok(())
         })
     }
 
@@ -8185,5 +8207,25 @@ mod tests {
         };
         assert_eq!(found, [expected]);
         assert_eq!(gpui_kit::block_on(backend.ports_held("x")), []);
+    }
+
+    /// Only a move that was made holds them, and only the next app takes that up.
+    #[test]
+    fn schedules_are_held_from_a_move_until_the_app_is_started_again() {
+        let (temp, runtime, backend) = core();
+        let note = backend.ctx.paths.state.join(HELD_FILE);
+        let into = |name: &str| temp.path().join(name);
+        std::fs::write(into("file"), "").unwrap();
+        let moved = gpui_kit::block_on(backend.move_place(Kind::Cache, into("file")));
+        assert!(moved.is_err(), "it is no folder");
+        assert!(!note.exists());
+
+        std::fs::create_dir(into("folder")).unwrap();
+        gpui_kit::block_on(backend.move_place(Kind::Cache, into("folder"))).unwrap();
+        assert!(note.exists());
+        let paths = backend.ctx.paths.clone();
+        drop(backend);
+        let _next = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        assert!(!note.exists());
     }
 }
