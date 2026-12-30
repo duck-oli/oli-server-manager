@@ -689,9 +689,9 @@ fn a_folder_name_that_would_be_refused_is_told_in_its_field(cx: &mut TestAppCont
     }
 }
 
-/// How many are on is said only where that is known of all.
+/// How many are on is said only where that is known of all, in the rail and on home.
 #[gpui_kit::test]
-fn a_folder_counts_what_is_on_only_if_all_is_known(cx: &mut TestAppContext) {
+fn what_is_on_is_counted_only_if_all_is_known(cx: &mut TestAppContext) {
     let run = laid(cx, "a b");
     let other = Id {
         host: [2; 32],
@@ -714,13 +714,20 @@ fn a_folder_counts_what_is_on_only_if_all_is_known(cx: &mut TestAppContext) {
             })],
         };
     });
+    let counted = |cx: &mut TestAppContext| {
+        let names = run.names(cx);
+        names.into_iter().find(|name| name.starts_with("3개"))
+    };
     assert!(run.shows(cx, "둘 폴더, 서버 2개, 켜짐 0"));
+    assert_eq!(counted(cx).as_deref(), Some("3개, 켜짐 0"));
     run.change(cx, |shown| {
         shown.managers[1].reach = Reach::Away;
         shown.managers[1].servers[0].card = None;
     });
     assert!(run.shows(cx, "둘 폴더, 서버 2개"));
     assert!(!run.shows(cx, "둘 폴더, 서버 2개, 켜짐 0"));
+    // One manager is there still.
+    assert_eq!(counted(cx).as_deref(), Some("3개"));
 }
 
 // What changes meanwhile

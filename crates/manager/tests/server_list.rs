@@ -574,6 +574,29 @@ fn running_for(minutes: u64) -> RunState {
     }
 }
 
+/// At the start it is not found out at once whether one was left on.
+#[gpui_kit::test]
+fn what_is_on_is_counted_only_if_all_is_known(cx: &mut TestAppContext) {
+    let run = launch(
+        cx,
+        rowed(&[("g", "지난 시즌", false, &["a", "b"]), alone("c")]),
+    );
+    run.click(cx, "홈");
+    let counted = |cx: &mut TestAppContext| {
+        let names = run.names(cx);
+        names.into_iter().find(|name| name.starts_with("3개"))
+    };
+    run.set_state(cx, "a", running_for(3));
+    assert_eq!(counted(cx).as_deref(), Some("3개, 켜짐 1"));
+    run.set_state(cx, "b", RunState::Unknown);
+    assert_eq!(counted(cx).as_deref(), Some("3개"));
+    assert!(run.has_label(cx, "지난 시즌 폴더, 서버 2개"));
+    let since = SystemTime::now();
+    run.set_state(cx, "b", RunState::Left { since });
+    assert_eq!(counted(cx).as_deref(), Some("3개, 켜짐 2"));
+    assert!(run.has_label(cx, "지난 시즌 폴더, 서버 2개, 켜짐 2"));
+}
+
 #[gpui_kit::test]
 fn home_lists_all_servers_in_the_order_of_the_layout(cx: &mut TestAppContext) {
     let backend = DemoBackend::new()

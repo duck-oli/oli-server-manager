@@ -22,7 +22,7 @@ use mcsm_ui::{
 use crate::{
     app::{Page, ShowsMenu},
     pages::settings::TITLE,
-    parts::{colour_of, first_letter, state_of},
+    parts::{colour_of, first_letter, how_many_on, state_of},
     server_menu::Rename,
     shell::Shell,
     shown::{Id, Shown, Update},
@@ -343,8 +343,7 @@ impl Shell {
         let inside = || group.servers.iter().filter_map(|id| frame.tiles.get(id));
         let mut name = format!("{} 폴더, 서버 {}개", group.name, group.servers.len());
         // Nobody knows it of one whose manager is away, nor then how many are on.
-        if inside().all(|tile| tile.dot.is_some()) {
-            let on = inside().filter(|tile| tile.dot == Some(Dot::Run)).count();
+        if let Some(on) = how_many_on(inside().map(|tile| tile.dot)) {
             name += &format!(", 켜짐 {on}");
         }
         let hides_chosen =

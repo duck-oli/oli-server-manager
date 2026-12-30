@@ -28,7 +28,7 @@ use crate::{
     app::{Page, ShowsMenu},
     backend::Reach,
     line::{self, Big, Mark, kind_and_version, line, of_manager, so_far},
-    parts::{chip, colour_of, cut, header, nothing_here, said, state_of, tile},
+    parts::{chip, colour_of, cut, header, how_many_on, nothing_here, said, state_of, tile},
     rail::key,
     server_menu::Rename,
     shell::{Shell, go_on_at},
@@ -228,14 +228,9 @@ impl Shell {
         if rows.is_empty() {
             return self.no_server_page(no_server(shown), arrived, cx);
         }
-        let there = shown
-            .managers
-            .iter()
-            .any(|one| matches!(one.reach, Reach::There { .. }));
-        let on = rows.iter().filter(|row| row.dot == Some(Dot::Run)).count();
-        let count = match there {
-            true => format!("{}개, 켜짐 {on}", rows.len()),
-            false => format!("{}개", rows.len()),
+        let count = match how_many_on(rows.iter().map(|row| row.dot)) {
+            Some(on) => format!("{}개, 켜짐 {on}", rows.len()),
+            None => format!("{}개", rows.len()),
         };
         let title = div().text(text::TITLE).child(said("title", "서버"));
         // One button is blue: that which plays, where there is one below.

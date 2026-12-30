@@ -323,24 +323,11 @@ impl Shell {
         let focus = self.rail.row.focus_of(id, cx);
         let (dragged, quiet) = self.rail.row.dragging(id);
         let model = self.model.read(cx);
-        let states = group.servers.iter().filter_map(|id| {
-            let (_, item) = find(model, id)?;
-            model.status(item)
-        });
-        let running = states
-            .filter(|state| {
-                matches!(
-                    state,
-                    mcsm_core::run::RunState::Running { .. }
-                        | mcsm_core::run::RunState::Left { .. }
-                )
-            })
-            .count();
-        let name = format!(
-            "{} 폴더, 서버 {}개, 켜짐 {running}",
-            group.name,
-            group.servers.len()
-        );
+        let mut name = format!("{} 폴더, 서버 {}개", group.name, group.servers.len());
+        let inside = group.servers.iter().filter_map(|id| find(model, id));
+        if let Some(on) = model.how_many_on(inside.map(|(_, item)| item)) {
+            name += &format!(", 켜짐 {on}");
+        }
         let hides_chosen = !group.open
             && model.page().of_a_server()
             && model
