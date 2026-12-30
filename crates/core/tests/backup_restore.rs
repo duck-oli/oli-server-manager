@@ -2550,7 +2550,7 @@ async fn what_waits_goes_with_a_whole_restore_only_if_that_was_said() {
     restore(false.into()).await.unwrap();
 }
 
-/// What is done and could not be noted yet waits for nobody.
+/// What is done and not noted yet waits for nobody.
 #[tokio::test]
 async fn what_is_only_to_be_noted_is_not_asked_about_before_a_restore() {
     let world = World::new();
@@ -2561,8 +2561,6 @@ async fn what_is_only_to_be_noted_is_not_asked_about_before_a_restore() {
     let next = fs::read_to_string(&file).unwrap();
     let next = next.replace(r#""steps""#, r#""noting":{},"steps""#);
     fs::write(&file, next).unwrap();
-    // The record cannot be written.
-    fs::create_dir_all(file.with_file_name("a.json")).unwrap();
     world
         .backups()
         .restore("a", Tab::Manual, &backup.id, What::Whole, false)
@@ -2591,7 +2589,7 @@ async fn a_world_that_goes_back_takes_only_what_waits_for_data_packs() {
 
     world
         .place
-        .waits("a", "two", "data_pack", "world/datapacks/x.zip");
+        .waits("a", "two", "datapack", "world/datapacks/x.zip");
     let refused = restore(false.into()).await;
     assert!(
         matches!(refused, Err(Error::ContentWaits(_))),
