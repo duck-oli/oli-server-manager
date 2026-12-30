@@ -38,7 +38,8 @@ pub use change::folder_id;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Seen, Told, Why};
 pub(crate) use change::{Copied, copy_notes, drop_notes};
 pub use list::sha512_of;
-pub(crate) use list::{Mods, Running, written};
+pub(crate) use list::{Mods, NEWEST_FOR, Running, written};
+pub(crate) use modrinth::HASHES;
 
 use change::{Before, Next};
 pub use list::{any_fits, within};
@@ -695,7 +696,7 @@ impl Contents {
             .collect()
     }
 
-    fn tell(&self) {
+    pub(crate) fn tell(&self) {
         self.changed
             .send_modify(|count| *count = count.wrapping_add(1));
     }
@@ -924,6 +925,14 @@ impl Contents {
     /// Whether a file of Modrinth's may be taken from this address.
     pub(crate) fn is_of_modrinth(&self, url: &str) -> bool {
         self.modrinth.is_ours(url)
+    }
+
+    /// Whether Modrinth clearly has nothing at the address of a file any more.
+    pub(crate) async fn is_gone(&self, url: &str) -> crate::Result<bool> {
+        let below = url.strip_prefix(mcsm_link::MODRINTH_FILES);
+        let of_test = self.test_host().zip(below);
+        let of_test = of_test.map(|(host, below)| format!("{host}{below}"));
+        self.http.is_gone(of_test.as_deref().unwrap_or(url)).await
     }
 
     /// The server of a test that stands in for the hosts of files, as

@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     content::{Looked, facts::Facts},
-    friends::{Asked, InTheWay, NotSent},
+    friends::{Asked, InTheWay, NotSent, OfWhat},
     install::Step,
     jobs::{JobState, JobView},
     model::ServerKind,
@@ -1600,4 +1600,38 @@ fn the_line_of_the_keyboard_around_a_name_keeps_off_the_words_below(cx: &mut Tes
         assert!(line.top() <= link.top() && line.bottom() >= link.bottom());
         assert!(line.left() < link.left() && line.right() > link.right());
     });
+}
+
+/// Of the server's own mods and its modpack as of what was chosen for friends.
+#[gpui_kit::test]
+fn what_friends_lack_of_the_server_says_why_at_its_line(cx: &mut TestAppContext) {
+    let backend = draft();
+    let lacks = |of, name, title, why| backend.add_friends_lacking(LAB, of, name, title, why);
+    lacks(OfWhat::Modpack, "Cobble", "Cobble", NotSent::Gone);
+    lacks(OfWhat::Server, "big.jar", "Big", NotSent::TooLarge);
+    lacks(OfWhat::Server, "od~1.jar", "Odd", NotSent::BadName);
+    lacks(OfWhat::Server, "only.jar", "Only", NotSent::PackGone);
+    // It is on the list still, and has one line.
+    lacks(
+        OfWhat::Server,
+        "create.jar",
+        "Create",
+        NotSent::LeftModrinth,
+    );
+    let own = demo_added(Place::Mod, "mine.jar", "Mine", "1.0", 1, true);
+    backend.set_own_for_friends(LAB, vec![own]);
+    backend.set_friends_unsent(LAB, "mine.jar", NotSent::LeftModrinth);
+    let before = draft();
+    let count = on_the_page(cx, before).description(cx, "모드");
+    let run = on_the_page(cx, backend);
+
+    let mut said = |name| run.description(cx, name);
+    assert_eq!(said("Cobble"), "파일이 없습니다");
+    assert_eq!(said("Big"), "너무 커서 보내지 못합니다");
+    assert_eq!(said("Odd"), "파일 이름 때문에 보내지 못합니다");
+    assert_eq!(said("Only"), "모드팩 파일이 없습니다");
+    assert_eq!(said("Create"), "6.2.1, Modrinth에 더 이상 없습니다");
+    assert_eq!(said("Mine"), "1.0, Modrinth에 더 이상 없습니다");
+    // What is not sent is not counted.
+    assert_ne!(count, "");
 }

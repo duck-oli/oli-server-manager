@@ -1,6 +1,6 @@
 //! The words of the page of the launcher, and what each line of its list says.
 
-use mcsm_core::friends::{Added, AddedFrom, NotSent, Unsent};
+use mcsm_core::friends::{Added, AddedFrom, NotSent, OfWhat, Unsent};
 use mcsm_link::{File, Modpack, Place, Source};
 use mcsm_ui::bar::format_file_size;
 
@@ -75,7 +75,7 @@ pub(super) struct Row {
     next_start: bool,
     /// For what is for friends only: whether their game may not be without it.
     pub(super) own: Option<bool>,
-    /// Why one that was chosen is not sent.
+    /// Why friends do not get it, if they do not.
     pub(super) unsent: Option<NotSent>,
 }
 
@@ -90,6 +90,9 @@ impl Row {
             Some(NotSent::NameTaken) => "같은 이름의 파일이 서버에 있습니다".to_string(),
             Some(NotSent::TooLarge) => "너무 커서 보내지 못합니다".to_string(),
             Some(NotSent::TooMany) => "파일이 너무 많아 보내지 못합니다".to_string(),
+            Some(NotSent::BadName) => "파일 이름 때문에 보내지 못합니다".to_string(),
+            Some(NotSent::PackGone) => "모드팩 파일이 없습니다".to_string(),
+            Some(NotSent::LeftModrinth) => "Modrinth에 더 이상 없습니다".to_string(),
             None => self.from.words().to_string(),
         });
         if self.next_start {
@@ -108,6 +111,19 @@ impl Row {
             next_start: next,
             own: None,
             unsent: None,
+        }
+    }
+
+    /// One of the server that is not on the list.
+    fn left_out(one: &Unsent) -> Row {
+        Row {
+            name: one.name.clone(),
+            title: one.title.clone(),
+            number: None,
+            from: Came::Pc,
+            next_start: false,
+            own: None,
+            unsent: Some(one.why),
         }
     }
 
@@ -134,8 +150,12 @@ impl Row {
 
 /// Why a file that was chosen is not on the list.
 fn why_not(sent: &Sent, one: &Added) -> Option<NotSent> {
-    let is = |other: &&Unsent| other.place == one.place && other.name == one.name;
-    sent.unsent.iter().find(is).map(|other| other.why)
+    not_sent(sent, OfWhat::Own, one.place, &one.name)
+}
+
+fn not_sent(sent: &Sent, of: OfWhat, place: Place, name: &str) -> Option<NotSent> {
+    let is = |one: &&Unsent| one.of == of && one.place == place && one.name == name;
+    sent.unsent.iter().find(is).map(|one| one.why)
 }
 
 /// The lines of a tab: what comes with the server, then what is for friends only.
@@ -149,25 +169,41 @@ pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, V
     // A file of the list that is one of those chosen stands among them.
     let chosen = |file: &File| {
         own.iter()
-            .any(|(one, why)| why.is_none() && one.sha512.0 == file.sha512)
+            .any(|(one, why)| why.is_none_or(NotSent::is_listed) && one.sha512.0 == file.sha512)
     };
     let pack = &sent.pack;
     // The modpack comes first, which is where most of the mods are.
     let modpack = pack.modpack.iter().filter(|_| place == Place::Mod);
     let modpack = modpack.map(|pack| {
         let title = &pack.title;
-        Row::server(title, title, &pack.number, &pack.from, false)
+        Row {
+            unsent: not_sent(sent, OfWhat::Modpack, place, title),
+            ..Row::server(title, title, &pack.number, &pack.from, false)
+        }
     });
     let files = pack.files.iter();
     let files = files.filter(|file| file.place == place && !chosen(file));
     let files = files.map(|file| {
         let next = place == Place::Mod && sent.next_start.contains(&file.name.to_lowercase());
-        Row::server(&file.title, &file.name, &file.number, &file.from, next)
+        Row {
+            unsent: not_sent(sent, OfWhat::Server, place, &file.name),
+            ..Row::server(&file.title, &file.name, &file.number, &file.from, next)
+        }
     });
-    let server = modpack.chain(files).collect();
+    // What is lacking stands before the rest, as it is what the owner can mend.
+    let lacking = |of| {
+        let unsent = sent.unsent.iter();
+        unsent
+            .filter(move |one| one.of == of && one.place == place && !one.why.is_listed())
+            .map(Row::left_out)
+    };
+    let modpack = lacking(OfWhat::Modpack).chain(modpack);
+    let server = modpack.chain(lacking(OfWhat::Server)).chain(files);
+    let server = server.collect();
     let own = own.into_iter().map(|(one, why)| {
         let listed = |file: &&File| file.place == place && file.sha512 == one.sha512.0;
-        let file = why.is_none().then(|| pack.files.iter().find(listed));
+        let on_list = why.is_none_or(NotSent::is_listed);
+        let file = on_list.then(|| pack.files.iter().find(listed));
         Row::own(one, file.flatten(), why)
     });
     (server, own.collect())

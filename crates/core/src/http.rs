@@ -273,6 +273,17 @@ impl Http {
         length.to_str().ok()?.parse().ok()
     }
 
+    /// Whether there is clearly nothing at an address any more. Anything but that and
+    /// that something is there is an error.
+    pub(crate) async fn is_gone(&self, url: &str) -> Result<bool> {
+        let request = self.client.head(url).timeout(SIZE_TIMEOUT);
+        match self.send(request).await {
+            Ok(_) => Ok(false),
+            Err(Error::HttpStatus(404 | 410)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The answer to go on `from` there: the rest, or the whole file from a publisher
     /// that has another one by now or knows no ranges. `None` for anything else.
     async fn rest(&self, a: &Artifact, from: &Onward) -> Result<Option<reqwest::Response>> {
