@@ -5,9 +5,9 @@
 //! first as anything from outside: nothing but a link, and no longer than one.
 //! The second one writes to it only after it has seen that the user made it, as
 //! another account could have made one of that name. It says that the link was
-//! handed over only once the first has answered that its manager is added. Where
-//! the first answers that it could not add it, the user has read why there. Without
-//! an answer the second tries to be the first itself.
+//! handed over only once the first has answered that its manager is added, or that
+//! the user is asked there. Where the first answers that it could not add it, the
+//! user has read why there. Without an answer the second tries to be the first itself.
 
 use std::{
     ffi::OsString,
@@ -44,7 +44,7 @@ const HAND_OVER: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_millis(200);
 /// What closes the link that is said to the first.
 const END: u8 = 0;
-/// What the first answers once the manager of a link is added.
+/// What the first answers once the manager of a link is added, or the user is asked.
 const TAKEN: u8 = 1;
 /// And where it could not be.
 const REFUSED: u8 = 2;
@@ -79,9 +79,9 @@ pub struct Taken(oneshot::Sender<Answer>);
 /// What the first says of a link that was handed to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// Its manager is added.
-    Added,
-    /// It could not be, and the first has told the user why.
+    /// Its manager is added, or the user is asked whether it is to be.
+    Done,
+    /// It could not be added, and the first has told the user why.
     Refused,
 }
 
@@ -93,7 +93,7 @@ impl Taken {
     }
 
     pub fn answer(self) {
-        let _ = self.0.send(Answer::Added);
+        let _ = self.0.send(Answer::Done);
     }
 
     pub fn refuse(self) {
@@ -138,8 +138,8 @@ impl Drop for First {
 
 /// The first of the session keeps what it returns, and hears on `heard` of the
 /// starts that follow. One that follows wakes the first, hands it `link` and
-/// is `Second` once the first has added it, or `Refused` once the first has said
-/// that it cannot. Where the first does not answer, as when it is closing, this
+/// is `Second` once the first has added it or asks the user, or `Refused` once the
+/// first has said that it cannot. Where the first does not answer, as when it is closing, this
 /// tries for up to `HAND_OVER` to be the first in its place, and is `Unheard` if
 /// that does not come either. Waits, so not for a thread that draws.
 pub fn acquire(
@@ -166,7 +166,7 @@ pub fn acquire(
             return Ok(Instance::Unheard);
         }
         match hand_over(app, link, until) {
-            Ok(Answer::Added) => return Ok(Instance::Second),
+            Ok(Answer::Done) => return Ok(Instance::Second),
             Ok(Answer::Refused) => return Ok(Instance::Refused),
             Err(_) => std::thread::sleep(AGAIN),
         }
@@ -240,7 +240,7 @@ async fn serve(mut server: NamedPipeServer, heard: impl Fn(Invite, Taken)) {
                 heard(link, taken);
                 if let Ok(Ok(answer)) = timeout(HAND_OVER, answered).await {
                     let said = match answer {
-                        Answer::Added => TAKEN,
+                        Answer::Done => TAKEN,
                         Answer::Refused => REFUSED,
                     };
                     if server.write_all(&[said]).await.is_ok() {
@@ -311,7 +311,7 @@ fn write_to(name: &str, text: &str) -> io::Result<Answer> {
     let mut answer = [0];
     pipe.read_exact(&mut answer)?;
     match answer {
-        [TAKEN] => Ok(Answer::Added),
+        [TAKEN] => Ok(Answer::Done),
         [REFUSED] => Ok(Answer::Refused),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }

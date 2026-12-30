@@ -552,6 +552,7 @@ pub fn attend(
                 let held = !updater.waits()
                     || holds(&launcher.desk().shown().borrow())
                     || launcher.types()
+                    || launcher.has_link()
                     || mcsm_ui::dialog_is_open(cx);
                 quiet = if held { 0 } else { quiet + 1 };
                 if quiet < QUIET {

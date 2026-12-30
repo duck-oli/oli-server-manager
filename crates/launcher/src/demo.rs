@@ -20,7 +20,7 @@ use mcsm_core::{
     web_files::WebFile,
 };
 use mcsm_link::{
-    File, Invite, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who,
+    File, Invite, Kind, Loader, LoaderKind, Pack, Place, Secret, ServerCard, Source, State, Who,
 };
 use mcsm_ui::{
     find::{Finds, Fut},
@@ -512,6 +512,7 @@ fn failed(shown: &mut Shown, failed: Failed) {
 /// All variants of `--demo`, beside those that only open another page.
 pub const VARIANTS: &[&str] = &[
     "home",
+    "invited",
     "ready",
     "set",
     "set-long",
@@ -876,6 +877,14 @@ impl Demo {
                 launcher.open(Page::Home, cx);
             }
             none if none.starts_with("none-") => launcher.open(Page::Home, cx),
+            "invited" => {
+                launcher.open(Page::Home, cx);
+                let invite = Invite {
+                    host: [7; 32],
+                    secret: Secret::new([7; 32]),
+                };
+                launcher.take(invite, None, cx);
+            }
             "app" | "updated" => launcher.open(Page::Settings, cx),
             app if app.starts_with("app-") => launcher.open(Page::Settings, cx),
             "set" | "set-long" => launcher.choose(Tab::Settings, cx),
@@ -1219,6 +1228,7 @@ mod tests {
         let own_page = |variant: &&&str| {
             let elsewhere = [
                 "home",
+                "invited",
                 "set",
                 "set-long",
                 "app",
