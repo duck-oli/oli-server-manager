@@ -4,7 +4,7 @@
 mod fake;
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -4025,6 +4025,49 @@ async fn settings_that_are_slow_to_write_hold_up_no_question() {
         .await;
 }
 
+/// Takes the question who is there and says nothing. The question stands until it is
+/// given up, or this lets go of it.
+struct Silent {
+    listener: TcpListener,
+    question: Option<TcpStream>,
+}
+
+impl Silent {
+    fn at(port: u16) -> Silent {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Silent {
+            listener,
+            question: None,
+        }
+    }
+
+    fn stands(&mut self) -> bool {
+        let Some(question) = &mut self.question else {
+            return false;
+        };
+        loop {
+            match question.read(&mut [0; 256]) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(error) => return error.kind() == ErrorKind::WouldBlock,
+            }
+        }
+    }
+
+    /// Takes the next one, if there is any. `false` if none that stands has come.
+    fn is_asked(&mut self) -> bool {
+        while !self.stands() {
+            let Ok((question, _)) = self.listener.accept() else {
+                return false;
+            };
+            question.set_nonblocking(true).unwrap();
+            self.question = Some(question);
+        }
+        true
+    }
+}
+
 /// Each that does not answer is waited for, for seconds. That takes nothing from
 /// the others, however many there are.
 #[tokio::test]
@@ -4035,18 +4078,38 @@ async fn servers_that_do_not_answer_keep_no_other_from_being_asked() {
         let (id, port) = (format!("s{n}"), free_port());
         world.add_with(&id, "", port);
         world.run(&id).await;
-        // It takes the question and says nothing.
-        silent.push(TcpListener::bind(("127.0.0.1", port)).unwrap());
+        silent.push(Silent::at(port));
     }
     let port = free_port();
     world.add_with("a", "", port);
     world.run("a").await;
     let answering = Answering::at(port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    while answering.asked.try_recv().is_ok() {}
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let asked = answering.asked.try_iter().count();
-    assert!(asked >= 10, "asked {asked} times in a second");
+
+    // The other one is asked while all of these questions stand. A question is given up
+    // after its time, which can pass on a busy PC before all is seen: then they are
+    // asked anew. Where the silent ones hold it up, it is never so.
+    let start = Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < 2 * PATIENCE,
+            "it waits for the silent ones"
+        );
+        for one in &mut silent {
+            one.question = None;
+        }
+        let asked = Instant::now();
+        while !silent.iter_mut().all(Silent::is_asked) && asked.elapsed() < PATIENCE / 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while answering.asked.try_recv().is_ok() {}
+        if !silent.iter_mut().all(Silent::stands) {
+            continue;
+        }
+        let again = (0..3).all(|_| answering.asked.recv_timeout(PATIENCE / 6).is_ok());
+        if again && silent.iter_mut().all(Silent::stands) {
+            return;
+        }
+    }
 }
 
 #[tokio::test]
