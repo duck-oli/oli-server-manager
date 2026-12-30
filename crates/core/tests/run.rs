@@ -3956,6 +3956,14 @@ async fn a_size_is_old_once_the_folder_was_exchanged() {
     world.seen("a", |now| now.space.folder.logs == 4).await;
 }
 
+/// Off tokio nobody would do what Windows has no thread for: that is seen at once.
+#[tokio::test]
+async fn a_supervisor_is_only_made_on_tokio() {
+    let ctx = World::new().await.ctx.clone();
+    let elsewhere = std::thread::spawn(move || drop(Supervisor::new(ctx)));
+    assert!(elsewhere.join().is_err());
+}
+
 /// A server that answers before it has said that it is ready is noted as ready,
 /// in its `server.json`. Where that takes long, as on a slow drive or while
 /// another program has the file, the other servers are asked all the same.

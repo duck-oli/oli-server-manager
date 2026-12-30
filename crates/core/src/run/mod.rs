@@ -270,7 +270,7 @@ pub struct Supervisor {
     /// Told when this is dropped, so that nobody waits for what was left any more.
     give_up: Option<Arc<GiveUp>>,
     /// Does without a thread what there was none for.
-    runtime: Option<tokio::runtime::Handle>,
+    runtime: tokio::runtime::Handle,
     undone: Mutex<Undone>,
 }
 
@@ -286,7 +286,8 @@ struct Undone {
 }
 
 impl Supervisor {
-    /// Made on tokio, so that a task can do what Windows has no thread for.
+    /// Only on tokio, or it panics: a task does what Windows has no thread for, and that
+    /// there is none for it would else show only then.
     pub fn new(ctx: CoreCtx) -> Arc<Supervisor> {
         Supervisor::with_options(ctx, Options::default())
     }
@@ -306,7 +307,7 @@ impl Supervisor {
             me: me.clone(),
             on_thread,
             give_up: give_up.ok().map(Arc::new),
-            runtime: tokio::runtime::Handle::try_current().ok(),
+            runtime: tokio::runtime::Handle::current(),
             undone: Mutex::default(),
         });
         // Before anyone can ask for a server: a small file and a few processes.
@@ -393,12 +394,11 @@ impl Supervisor {
     fn leave_undone(&self, note: impl FnOnce(&mut Undone)) {
         let mut undone = self.undone();
         note(&mut undone);
-        let Some(runtime) = self.runtime.as_ref().filter(|_| !undone.driven) else {
+        if std::mem::replace(&mut undone.driven, true) {
             return;
-        };
-        undone.driven = true;
+        }
         let supervisor = self.me.clone();
-        runtime.spawn(async move {
+        self.runtime.spawn(async move {
             loop {
                 tokio::time::sleep(WITHOUT_THREAD).await;
                 if supervisor.upgrade().is_none_or(|it| it.catch_up()) {
@@ -408,7 +408,8 @@ impl Supervisor {
         });
     }
 
-    /// Does what there was no thread for. `true` once nothing of it is left.
+    /// Does what there was no thread for. `true` once nothing of it is left. It reads a
+    /// small file on a thread of tokio, as Windows has no other to give it to just then.
     fn catch_up(&self) -> bool {
         let (again, unread) = {
             let mut undone = self.undone();
