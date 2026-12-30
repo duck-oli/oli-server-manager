@@ -1396,7 +1396,10 @@ mod tests {
         for kept in &mut flows {
             assert!(told(kept).await.good().is_some());
         }
-        assert_eq!(looks() - before, 1);
+        // One look for all, or two if it began before all had asked.
+        let asked = looks() - before;
+        assert!((1..=2).contains(&asked), "{asked}");
+        let before = looks() - 1;
         // Nothing is carried and nothing waits: Windows is not asked.
         tokio::time::sleep(EVERY + Duration::from_millis(200)).await;
         assert_eq!(looks() - before, 1);

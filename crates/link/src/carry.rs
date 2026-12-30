@@ -540,6 +540,23 @@ async fn let_in(
     place.map_err(|_| NetError::NotThere)
 }
 
+/// Until the way of a flow is open at the manager, which `open` does. `None` if
+/// the socket is no longer the one that was let in, or its process has ended,
+/// before that. Nothing is sent meanwhile: what becomes too old for it is let go.
+/// The flow is free again if it does not open in time.
+async fn opening<T>(
+    looks: &mut Looks,
+    outlet: &mut Outlet,
+    open: impl Future<Output = NetResult<T>>,
+) -> NetResult<Option<T>> {
+    tokio::select! {
+        biased;
+        () = looks.until_lost() => Ok(None),
+        opened = timeout(OPENING, open) => Ok(Some(opened.map_err(|_| NetError::Away)??)),
+        never = outlet.shed() => match never {},
+    }
+}
+
 /// Until the program has been quiet, or the other end breaks off, or its socket
 /// is no longer the one that was let in.
 async fn go(
@@ -568,16 +585,10 @@ async fn go(
         answer.map_err(|_| NetError::NotThere)?;
         Ok::<_, NetError>(stream)
     };
-    // Nothing is sent meanwhile: what becomes too old for it is let go.
-    let opened = tokio::select! {
-        biased;
-        // Without a rest, as below.
-        () = looks.until_lost() => return Ok(()),
-        opened = timeout(OPENING, open) => opened,
-        never = outlet.shed() => match never {},
+    // Without a rest, as when it ends later.
+    let Some(mut stream) = opening(looks, outlet, open).await? else {
+        return Ok(());
     };
-    // The flow is free again if it does not open.
-    let mut stream = opened.map_err(|_| NetError::Away)??;
     // Only now can the manager send anything for it.
     flow.allow();
     let (back, to_manager) = flow.ends();
@@ -1074,6 +1085,57 @@ mod tests {
         // A place is free again as soon as a flow ends.
         let_go.pop();
         assert!(let_in(&mut all[39], &mut outlet, &places).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_loses_its_socket_while_it_opens_ends_at_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let keeper = MadeUp::default();
+        let waiting = udp::Count::default();
+        let (inlet, mut outlet) = udp::queue(&waiting);
+        let second = Duration::from_secs(1);
+        // The manager says nothing, and the program ends meanwhile.
+        let mut looks = Looks::new(&keeper, PROGRAM);
+        let (answer, ended) = ours(LONG_AGO);
+        keeper.tell(PROGRAM, answer);
+        inlet.put(Instant::now(), Bytes::from_static(&[0; 100]));
+        let ends = async {
+            sleep(second).await;
+            // Nothing is held for longer than it is of use while it opens.
+            assert_eq!(waiting.load(SeqCst), 0);
+            ended.store(true, SeqCst);
+            keeper.tell(PROGRAM, Answer::Lost);
+        };
+        let began = Instant::now();
+        let never = pending::<NetResult<()>>();
+        let (opened, ()) = tokio::join!(opening(&mut looks, &mut outlet, never), ends);
+        assert!(matches!(opened, Ok(None)));
+        assert_eq!(began.elapsed(), second);
+        // The same when the socket is another's by then.
+        let mut looks = Looks::new(&keeper, PROGRAM);
+        keeper.tell(PROGRAM, ours(LONG_AGO).0);
+        let lost = async {
+            sleep(second).await;
+            keeper.tell(PROGRAM, Answer::Lost);
+        };
+        let began = Instant::now();
+        let never = pending::<NetResult<()>>();
+        let (opened, ()) = tokio::join!(opening(&mut looks, &mut outlet, never), lost);
+        assert!(matches!(opened, Ok(None)));
+        assert_eq!(began.elapsed(), second);
+        // An answer that only becomes old ends nothing: the manager has its time,
+        // and no more.
+        let mut looks = Looks::new(&keeper, PROGRAM);
+        keeper.tell(PROGRAM, ours(LONG_AGO).0);
+        let began = Instant::now();
+        let never = pending::<NetResult<()>>();
+        let opened = opening(&mut looks, &mut outlet, never).await;
+        assert!(matches!(opened, Err(NetError::Away)));
+        assert_eq!(began.elapsed(), OPENING);
+        // And what the manager says is taken.
+        let answers = async { Ok(7) };
+        let opened = opening(&mut looks, &mut outlet, answers).await;
+        assert!(matches!(opened, Ok(Some(7))));
     }
 
     #[tokio::test]
