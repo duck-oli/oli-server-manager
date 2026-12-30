@@ -13,7 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures_util::{FutureExt as _, future::join_all};
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use mcsm_core::{
     CoreCtx, Error, Result,
     config::Properties,
@@ -54,11 +54,16 @@ const BETWEEN: Duration = Duration::from_millis(200);
 const LISTS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The same while nobody is on.
 const IDLE_LISTS: Duration = Duration::from_secs(60);
-/// How long the file of an old modpack may take to come. Friends wait for one whose
-/// server may need it. A launcher shows by itself that it looks for files, and asks
-/// ten times: together that is a little longer than this, so that it is given a list
-/// before it gives up.
-const PACK_COMES: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 * 60 });
+/// How long the file of an old modpack may take to come, from when it is first asked
+/// for. Friends wait for one whose server may need it, and then get the list without
+/// it.
+const PACK_COMES: Duration = match cfg!(test) {
+    true => Duration::from_secs(10),
+    false => PACK_SETTLED,
+};
+/// The launcher 1.0.0 asks ten times for a list, for some 218 seconds: this has to end
+/// so long before that one of these is still given the list.
+const PACK_SETTLED: Duration = Duration::from_secs(3 * 60);
 /// How long a friend who asks waits for a list to be made in a test, in place of the
 /// time that is given in earnest, see [`ListWithin`].
 #[cfg(test)]
@@ -664,7 +669,15 @@ async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
 /// friends wait for it, and also while none of them does between two requests. All of
 /// them end with the link.
 #[derive(Default)]
-struct Fetches(Mutex<HashMap<Sha512, Fetch>>);
+struct Fetches(Mutex<OnTheirWay>);
+
+#[derive(Default)]
+struct OnTheirWay {
+    files: HashMap<Sha512, Fetch>,
+    /// Which one each server wants, as it was told last. A file that none of them
+    /// wants is given up.
+    wants: HashMap<String, Sha512>,
+}
 
 struct Fetch {
     task: JoinHandle<()>,
@@ -678,13 +691,24 @@ impl Drop for Fetch {
     }
 }
 
+impl OnTheirWay {
+    fn tidy(&mut self) {
+        let wants = &self.wants;
+        self.files.retain(|file, fetch| {
+            !fetch.task.is_finished() && wants.values().any(|wanted| wanted == file)
+        });
+    }
+}
+
 impl Fetches {
-    /// Has the file, unless it is known by now or was tried a moment ago. One that a
-    /// friend has asked for takes the place of those that nobody waits for.
-    fn hold(&self, core: &Core, archive: &Archive, asked: bool) {
-        let mut all = locked(&self.0);
-        all.retain(|_, fetch| !fetch.task.is_finished());
-        if let Some(fetch) = all.get_mut(&archive.sha512) {
+    /// Has the file for this server, unless it is known by now or was tried a moment
+    /// ago. One that a friend has asked for takes the place of those that nobody waits
+    /// for.
+    fn hold(&self, core: &Core, id: &str, archive: &Archive, asked: bool) {
+        let mut now = locked(&self.0);
+        now.wants.insert(id.to_string(), archive.sha512);
+        now.tidy();
+        if let Some(fetch) = now.files.get_mut(&archive.sha512) {
             fetch.asked |= asked;
         } else {
             let comes = core.ctx.contents.fetch_archive(archive, PACK_COMES);
@@ -692,21 +716,32 @@ impl Fetches {
                 return;
             }
             let task = core.runtime.spawn(comes);
-            all.insert(archive.sha512, Fetch { task, asked });
+            now.files.insert(archive.sha512, Fetch { task, asked });
         }
         if asked {
-            all.retain(|_, fetch| fetch.asked);
+            now.files.retain(|_, fetch| fetch.asked);
         }
     }
 
-    fn held(&self) -> HashSet<Sha512> {
-        let mut all = locked(&self.0);
-        all.retain(|_, fetch| !fetch.task.is_finished());
-        all.keys().copied().collect()
+    /// The server is known to want this one now, or none.
+    fn wants(&self, id: &str, file: Option<Sha512>) {
+        let mut now = locked(&self.0);
+        match file {
+            Some(file) => now.wants.insert(id.to_string(), file),
+            None => now.wants.remove(id),
+        };
+        now.tidy();
     }
 
-    fn give_up(&self, archive: &Sha512) {
-        locked(&self.0).remove(archive);
+    /// The servers of which it is known that they want one.
+    fn wanting(&self) -> Vec<String> {
+        locked(&self.0).wants.keys().cloned().collect()
+    }
+
+    fn is_idle(&self) -> bool {
+        let mut now = locked(&self.0);
+        now.tidy();
+        now.files.is_empty()
     }
 }
 
@@ -720,34 +755,48 @@ async fn fetches(door: Arc<ServerDoor>) {
         content.borrow_and_update();
         shows.borrow_and_update();
         // Those that come from here on are of a server that is shown.
-        let held = door.fetches.held();
+        let wanting = door.fetches.wanting();
         let shown = core.blocking(|core| {
             let mut ids = core.ctx.store.ids();
             ids.retain(|id| core.shows(id));
             Ok(ids)
         });
         let shown = shown.await.unwrap_or_default();
-        let archives = join_all(shown.iter().map(|id| contents.archive_of(id))).await;
-        // What cannot be told now may want one of them.
-        let is_sure = archives.iter().all(Result::is_ok);
-        let wanted: Vec<Archive> = archives.into_iter().flatten().flatten().collect();
-        if is_sure {
-            let is_wanted = |held: &&Sha512| wanted.iter().any(|one| one.sha512 == **held);
-            for archive in held.iter().filter(|held| !is_wanted(held)) {
-                door.fetches.give_up(archive);
-            }
+        for id in wanting.iter().filter(|id| !shown.contains(id)) {
+            door.fetches.wants(id, None);
         }
-        for archive in &wanted {
-            if !door.fetches.held().is_empty() || (core.busy)() {
-                break;
+        // Each by itself: one that takes long, or cannot tell, holds up no other, and
+        // keeps what it wanted before.
+        let look = async |id: &String| (id.clone(), contents.archive_of(id).await);
+        let mut looks: FuturesUnordered<_> = shown.iter().map(look).collect();
+        let mut lacks = false;
+        let looked = async {
+            while let Some((id, archive)) = looks.next().await {
+                let Ok(archive) = archive else {
+                    continue;
+                };
+                door.fetches
+                    .wants(&id, archive.as_ref().map(|one| one.sha512));
+                let Some(archive) = archive else {
+                    continue;
+                };
+                lacks = true;
+                if door.fetches.is_idle() && !(core.busy)() {
+                    door.fetches.hold(core, &id, &archive, false);
+                }
             }
-            door.fetches.hold(core, archive, false);
-        }
-        let wait = if wanted.is_empty() { IDLE_LISTS } else { LISTS };
-        tokio::select! {
-            () = sleep(wait) => {}
-            _ = content.changed() => {}
-            _ = shows.changed() => {}
+        };
+        let is_through = tokio::select! {
+            () = looked => true,
+            _ = shows.changed() => false,
+        };
+        if is_through {
+            let wait = if lacks { LISTS } else { IDLE_LISTS };
+            tokio::select! {
+                () = sleep(wait) => {}
+                _ = content.changed() => {}
+                _ = shows.changed() => {}
+            }
         }
         sleep(BETWEEN).await;
     }
@@ -1170,7 +1219,7 @@ impl Door for ServerDoor {
             };
             let comes = contents.fetch_archive(&archive, PACK_COMES);
             // It goes on there when this one is refused.
-            self.fetches.hold(&self.core, &archive, true);
+            self.fetches.hold(&self.core, id, &archive, true);
             tokio::select! {
                 () = comes => {}
                 _ = content.changed() => {}

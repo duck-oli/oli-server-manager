@@ -2,8 +2,8 @@
 //! who came by the one before. The link goes to the clipboard and nowhere else.
 
 use std::{
-    cell::{Cell, RefCell},
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -88,8 +88,8 @@ pub(crate) struct FriendsOn {
 
 struct Shown {
     on: RefCell<HashSet<Who>>,
-    /// When the last of them came, if that was while it is asked.
-    came: Cell<Option<Instant>>,
+    /// When each of them came, if that was while it is asked.
+    came: RefCell<HashMap<Who, Instant>>,
 }
 
 impl FriendsOn {
@@ -101,10 +101,13 @@ impl FriendsOn {
     /// Whether anyone is on whom the question does not count, or only since a moment
     /// ago. An answer to it is none about them.
     pub(crate) fn have_just_come(&self, now: Instant) -> bool {
-        let came = self.shown.came.get();
-        let is_new = came.is_some_and(|came| now.saturating_duration_since(came) < READ);
-        let on = (self.now)();
-        !on.is_empty() && (is_new || !on.is_subset(&self.shown.on.borrow()))
+        let (shown, came) = (self.shown.on.borrow(), self.shown.came.borrow());
+        let is_new = |who: &Who| {
+            let came = came.get(who);
+            came.is_some_and(|came| now.saturating_duration_since(*came) < READ)
+        };
+        let mut on = (self.now)().into_iter();
+        on.any(|who| is_new(&who) || !shown.contains(&who))
     }
 }
 
@@ -112,7 +115,7 @@ impl FriendsOn {
 pub(crate) fn follow_friends(now: On, window: &mut Window, cx: &mut App) -> Rc<FriendsOn> {
     let shown = Rc::new(Shown {
         on: RefCell::new(now()),
-        came: Cell::new(None),
+        came: RefCell::default(),
     });
     let (watched, looks) = (Rc::downgrade(&shown), now.clone());
     let watching = window.spawn(cx, async move |cx| {
@@ -127,9 +130,9 @@ pub(crate) fn follow_friends(now: On, window: &mut Window, cx: &mut App) -> Rc<F
                 continue;
             }
             let refreshed = cx.update(|window, cx| {
-                if !on.is_subset(&before) {
-                    shown.came.set(Some(cx.background_executor().now()));
-                }
+                let now = cx.background_executor().now();
+                let new = on.difference(&before).map(|who| (who.clone(), now));
+                shown.came.borrow_mut().extend(new);
                 window.refresh();
             });
             if refreshed.is_err() {

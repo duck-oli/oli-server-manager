@@ -1613,6 +1613,39 @@ fn no_file_of_an_old_pack_is_had_ahead_while_a_start_is_prepared() {
     until("the file is had", || is_settled(&world));
 }
 
+/// Nor while it is looked who has its ports, which comes before the start.
+#[test]
+fn no_file_of_an_old_pack_is_had_ahead_while_the_ports_are_looked_at() {
+    let (world, modrinth) = with_an_old_pack(|file| file);
+    world.add("b", "vanilla", "");
+    let look = world.backend.ports_held("b");
+    assert!(world.backend.starting().contains("b"));
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| {
+        card(told, "lab").is_some_and(|it| it.list > 0)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fetched(&world, &modrinth), 0, "a server is about to start");
+    world.block(look);
+    until("the file is had", || is_settled(&world));
+}
+
+/// The launcher that is out, 1.0.0, asks so often and rests so long in between.
+const ASKINGS: u32 = 10;
+const RESTS: Duration = Duration::from_secs(2);
+
+/// It is settled whether the file comes while that launcher still asks, with one whole
+/// request left for the list.
+#[test]
+fn the_released_launcher_still_asks_when_the_file_is_settled() {
+    let within = mcsm_link::ListWithin::default();
+    let last = within.made * ASKINGS + RESTS * (ASKINGS - 1);
+    assert!(super::PACK_SETTLED + RESTS + within.made < last, "{last:?}");
+    // It gives up on one request after half a minute.
+    assert!(within.sent < Duration::from_secs(30));
+}
+
 /// They wait from when the file was first asked for, whoever asks since then. No
 /// answer takes as long as a launcher waits for one, which is half a minute where one
 /// request is held for 25 seconds.
@@ -1875,6 +1908,37 @@ fn a_file_that_no_server_wants_any_more_is_given_up() {
         assert!(since.elapsed() < Duration::from_secs(4), "{removed}");
         assert_eq!(of_one(&world), 1);
     }
+}
+
+/// Also while nothing can be told of another server.
+#[test]
+fn a_file_is_given_up_though_another_server_does_not_answer() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    let (world, modrinth) = with_old_packs(&["one"], LONG);
+    let slow = ResponseTemplate::new(200).set_body_json(serde_json::json!({}));
+    let slow = Mock::given(path("/v2/version_files")).respond_with(slow.set_delay(LONG));
+    world.block(slow.mount(&modrinth));
+    let mods = world.add("other", "fabric", "").join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::copy(jar_of(world.temp.path(), "one.jar"), mods.join("one.jar")).unwrap();
+    let friend = world.join(2, &world.invite());
+    world.block(friend.pack("one")).unwrap_err();
+    until("the other one waits for its answer", || {
+        let requests = world.block(modrinth.received_requests()).unwrap();
+        let mut paths = requests.iter().map(|one| one.url.path());
+        paths.any(|path| path == "/v2/version_files")
+    });
+    assert_eq!(files_asked(&world, &modrinth).len(), 1);
+
+    world
+        .block(world.backend.show_to_friends("one", false))
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    world
+        .block(world.backend.show_to_friends("one", true))
+        .unwrap();
+    world.block(friend.pack("one")).unwrap_err();
+    assert_eq!(files_asked(&world, &modrinth).len(), 2, "it went on");
 }
 
 #[test]

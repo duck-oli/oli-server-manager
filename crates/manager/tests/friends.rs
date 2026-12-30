@@ -380,6 +380,70 @@ fn who_has_come_a_moment_ago_beside_another_is_asked_about_once_more(cx: &mut Te
     assert_eq!(run.quits(), 1);
 }
 
+/// Only who is still there counts: who came and went is no reason to ask again.
+#[gpui_kit::test]
+fn who_came_and_went_is_not_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.backend.set_players(&["Steve"]);
+    run.close(cx);
+    for on in [&["Steve", "Alex"][..], &["Steve"]] {
+        run.backend.set_players(on);
+        cx.executor().advance_clock(LOOKS);
+        cx.run_until_parked();
+    }
+    run.click(cx, "끝내기");
+    assert_eq!(run.quits(), 1);
+}
+
+/// A start that was let in counts before the server says so, and the doors are open
+/// again as long as it is asked.
+#[gpui_kit::test]
+fn a_start_that_is_not_seen_yet_is_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.backend.set_players(&["Steve"]);
+    run.quit_from_tray(cx);
+    run.backend.set_starting(OAK);
+
+    run.click(cx, "끝내기");
+
+    assert_eq!((run.quits(), run.stops()), (0, 0));
+    assert!(run.question(cx).is_some());
+    assert!(run.has(cx, "켜져 있는 서버 1개도 끕니다."));
+    assert!(run.backend.lets_games_in() && !run.backend.refuses_starts());
+    cx.executor().advance_clock(mcsm_ui::tokens::motion::ARM);
+    run.click(cx, "끝내기");
+    assert!(!run.backend.lets_games_in() && run.backend.refuses_starts());
+}
+
+/// The window is closed and servers are to run on: whatever starts meanwhile does, and
+/// the app stays for it.
+#[gpui_kit::test]
+fn an_end_that_lets_servers_run_on_stops_none(cx: &mut TestAppContext) {
+    for seen in [false, true] {
+        for asked in [false, true] {
+            let run = launch(cx, one_server());
+            if asked {
+                run.backend.set_players(&["Steve"]);
+                run.close(cx);
+                assert_eq!(run.question(cx), Some(Question::Friends(1)));
+            }
+            match seen {
+                true => run.start(cx),
+                false => run.backend.set_starting(OAK),
+            }
+            match asked {
+                true => run.click(cx, "끝내기"),
+                false => run.close(cx),
+            }
+            cx.run_until_parked();
+            assert_eq!((run.quits(), run.stops()), (0, 0), "{seen} {asked}");
+            assert_eq!(run.question(cx), None, "{seen} {asked}");
+            assert!(!run.has_window(cx), "{seen} {asked}");
+            assert!(run.backend.lets_games_in() && !run.backend.refuses_starts());
+        }
+    }
+}
+
 /// A server that was off when the end was asked about is not stopped by that answer.
 #[gpui_kit::test]
 fn a_server_that_starts_while_the_end_is_asked_about_is_asked_about(cx: &mut TestAppContext) {

@@ -32,8 +32,8 @@ use mcsm_ui::{
 use crate::{
     address::CopyAddress,
     app::{
-        AppModel, Content, Instead, PackChange, Page, Question, ServerItem, WAITS, Wanted,
-        one_address,
+        AppModel, Content, EndAnswer, Instead, PackChange, Page, Question, ServerItem, WAITS,
+        Wanted, one_address,
     },
     backend::Who,
     downloads,
@@ -544,27 +544,37 @@ impl Shell {
             });
         if let Some((label, style)) = yes {
             let (model, shell) = (self.model.clone(), cx.entity().downgrade());
-            let given = move |_: &mut Window, cx: &mut gpui_kit::App| {
+            let given = move |window: &mut Window, cx: &mut gpui_kit::App| {
                 let now = cx.background_executor().now();
-                // Nobody is cut off who was not told of, and nobody comes from here on.
-                let ends = friends.is_some();
-                if ends {
-                    model.read(cx).backend().let_games_in(false);
-                }
-                // Nor is a server stopped that was off when it was asked.
-                let others = ends && model.read(cx).end_stops_others(number);
-                if others || friends.as_ref().is_some_and(|on| on.have_just_come(now)) {
-                    model.read(cx).backend().let_games_in(true);
-                    let _ = shell.update(cx, |shell, _| {
-                        shell.asked = None;
-                        shell.asks_anew = true;
-                    });
-                    model.update(cx, |model, cx| model.ask_again(number, cx));
+                let Some(friends) = &friends else {
+                    answer(true, cx);
                     return true;
-                }
-                answer(true, cx);
-                if ends && !model.read(cx).quitting() {
-                    model.read(cx).backend().let_games_in(true);
+                };
+                // Nobody is cut off and no server is stopped that was not told of, and
+                // none comes from here on.
+                let others = || friends.have_just_come(now);
+                let ends = model.update(cx, |model, cx| model.end_answered(number, others, cx));
+                match ends {
+                    EndAnswer::Ends => {
+                        answer(true, cx);
+                        if !model.read(cx).quitting() {
+                            model.read(cx).backend().take_starts(true);
+                        }
+                    }
+                    EndAnswer::AskedAgain => {
+                        let _ = shell.update(cx, |shell, _| {
+                            shell.asked = None;
+                            shell.asks_anew = true;
+                        });
+                    }
+                    EndAnswer::RunsOn => {
+                        let _ = shell.update(cx, |shell, _| shell.asked = None);
+                        let model = model.clone();
+                        // Once this press is over, as it may take the window.
+                        window.defer(cx, move |window, cx| {
+                            model.update(cx, |model, cx| model.close_requested(window, cx));
+                        });
+                    }
                 }
                 true
             };

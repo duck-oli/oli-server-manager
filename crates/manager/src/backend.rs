@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -525,10 +525,13 @@ pub trait Backend: 'static {
     /// Whether any start is let in from now on, whoever asks for it. If not, those
     /// under way are given up. For the end of the app, from when it is decided.
     fn take_starts(&self, takes: bool);
+    /// The servers whose start is under way, from when it was asked for until the
+    /// server says so itself.
+    fn starting(&self) -> HashSet<String>;
     /// `take_starts(false)` for an end of the app that is not decided yet: only
     /// if nothing is `in_the_way`, which is asked while no start gets past.
     /// Gives whether starts are taken no more. If they still are, none was
-    /// given up for the asking.
+    /// given up for the asking. No friend gets into a game meanwhile either.
     fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     /// This is for when Windows ends: none is backed up as it stops, which is
@@ -1601,7 +1604,7 @@ impl CoreBackend {
                     starts
                 };
                 // From when it was asked for, and also a copy or a new server.
-                if joined.starting.load(Ordering::SeqCst) > 0
+                if !locked(&joined.starting).is_empty()
                     || *joined.in_hand.borrow() > 0
                     || joined.ctx.jobs.active() > 0
                 {
@@ -1801,7 +1804,7 @@ impl CoreBackend {
     ) -> Fut<Result<(), StartError>> {
         let stops = self.joined.hears_stops(id);
         // From the press on, and not only once there is a process.
-        let starting = StartingOne::of(&self.joined);
+        let starting = StartingOne::of(&self.joined, id);
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         #[cfg(test)]
         let held = self.held.lock().unwrap().clone();
@@ -2031,9 +2034,16 @@ impl Backend for CoreBackend {
     fn ports_held(&self, id: &str) -> Fut<Vec<Held>> {
         let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
         let id = id.to_string();
+        // The start is under way with this look.
+        let starting = StartingOne::of(&self.joined, &id);
         // What cannot be read is no reason to ask.
-        blocking(&self.runtime, Vec::new, move || {
+        let held = blocking(&self.runtime, Vec::new, move || {
             held_of(&ctx, &supervisor, &id).unwrap_or_default()
+        });
+        Box::pin(async move {
+            let held = held.await;
+            drop(starting);
+            held
         })
     }
 
@@ -2266,18 +2276,26 @@ impl Backend for CoreBackend {
         }
     }
 
+    fn starting(&self) -> HashSet<String> {
+        locked(&self.joined.starting).keys().cloned().collect()
+    }
+
     fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
-        {
+        // No game begins either from before the look.
+        self.let_games_in(false);
+        let ends = {
             // Held while it is looked: a start that comes meanwhile waits for
             // the answer, and one that waits for its turn hears of nothing.
             let mut closing = locked(&self.joined.closing);
-            if in_the_way() {
-                return false;
-            }
-            *closing = true;
+            let ends = !in_the_way();
+            *closing |= ends;
+            ends
+        };
+        self.let_games_in(true);
+        if ends {
+            self.take_starts(false);
         }
-        self.take_starts(false);
-        true
+        ends
     }
 
     fn stop_all(&self, limit: Duration) -> Fut<()> {
@@ -3696,19 +3714,25 @@ impl Drop for InHand {
     }
 }
 
-/// A start is under way as long as this is there.
-struct StartingOne(Arc<AtomicUsize>);
+/// A start of this server is under way as long as this is there.
+struct StartingOne(Arc<Mutex<HashMap<String, usize>>>, String);
 
 impl StartingOne {
-    fn of(joined: &Joined) -> StartingOne {
-        joined.starting.fetch_add(1, Ordering::SeqCst);
-        StartingOne(joined.starting.clone())
+    fn of(joined: &Joined, id: &str) -> StartingOne {
+        *locked(&joined.starting).entry(id.to_string()).or_default() += 1;
+        StartingOne(joined.starting.clone(), id.to_string())
     }
 }
 
 impl Drop for StartingOne {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut all = locked(&self.0);
+        if let Some(count) = all.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                all.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -3894,8 +3918,8 @@ struct Joined {
     closing: Mutex<bool>,
     /// It is looked whom the end of the app cuts off: no game begins meanwhile.
     games_held: Mutex<bool>,
-    /// How many starts are under way, from when each was asked for.
-    starting: Arc<AtomicUsize>,
+    /// How many starts of each server are under way, from when each was asked for.
+    starting: Arc<Mutex<HashMap<String, usize>>>,
     /// Whose turn it is to start each server: one start at a time looks at how
     /// the run before ended and takes the place of the next.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -4125,7 +4149,7 @@ impl Joined {
         ignore_low_memory: bool,
         crashed: Option<u64>,
     ) -> Result<(), StartError> {
-        let _starting = StartingOne::of(self);
+        let _starting = StartingOne::of(self, id);
         self.until_ready().await;
         // One start of a server at a time: no other run begins between the
         // look at the one before and the start.

@@ -455,6 +455,32 @@ struct EndAsked {
     on: HashSet<String>,
     /// It was asked again as others were on by then, and says so.
     more: bool,
+    /// Servers are to run on when the window is closed, and none was on: this end is
+    /// to stop none.
+    runs_on: bool,
+}
+
+/// What comes of a yes to a question about the end of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndAnswer {
+    /// It ends: from the look on nobody gets into a game, and no server starts.
+    Ends,
+    /// It would cut off or stop others than it was asked about: it is asked anew.
+    AskedAgain,
+    /// A server is on by now and is to run on: the question is gone, and the window
+    /// is closed as ever while a server is on.
+    RunsOn,
+}
+
+/// What stands before an end of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// Nothing: no start is taken and no game begins any more.
+    Nothing,
+    /// Friends play, and it is asked about them.
+    Friends,
+    /// A server is on by now, which is to run on.
+    Server,
 }
 
 /// Something the user has to answer, one at a time.
@@ -1645,7 +1671,7 @@ impl AppModel {
         let settings = self.settings.as_ref();
         let behavior = settings.map(|s| s.close).unwrap_or_default();
         let told = settings.is_some_and(|s| s.tray_notice_shown);
-        let running = self.live().len();
+        let mut running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
         let downloads = self.active_downloads().count();
         let mut action = on_close(behavior, running, downloads, told, keeps);
@@ -1665,11 +1691,18 @@ impl AppModel {
                 self.close_waits();
             }
         }
-        if matches!(action, CloseAction::Quit | CloseAction::StopThenQuit)
-            && self.asks_for_friends(cx)
-        {
-            cx.notify();
-            return;
+        if matches!(action, CloseAction::Quit | CloseAction::StopThenQuit) {
+            match self.before_end(behavior == CloseBehavior::Background, cx) {
+                Before::Nothing => {}
+                Before::Friends => {
+                    cx.notify();
+                    return;
+                }
+                Before::Server => {
+                    running = self.on_now().len();
+                    action = CloseAction::HideToTray { notify: !told };
+                }
+            }
         }
         match action {
             CloseAction::HideToTray { notify } => {
@@ -1732,10 +1765,10 @@ impl AppModel {
         self.apply_jobs(jobs, cx);
         let settings = self.settings.as_ref();
         let behavior = settings.map(|s| s.close).unwrap_or_default();
-        let running = self.live().len();
+        let mut running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
         let awaited: Vec<u64> = self.active_downloads().map(|job| job.id).collect();
-        let action = on_close(behavior, running, awaited.len(), true, keeps);
+        let mut action = on_close(behavior, running, awaited.len(), true, keeps);
         // What came of a press is kept as a notice: the app stays for it to be
         // seen, and nothing is stopped or ended under it.
         let came = self.questions.iter().any(|(number, question)| {
@@ -1753,11 +1786,18 @@ impl AppModel {
             cx.notify();
             return;
         }
-        if matches!(action, CloseAction::Quit | CloseAction::StopThenQuit)
-            && self.asks_for_friends(cx)
-        {
-            self.show_window(cx);
-            return;
+        if matches!(action, CloseAction::Quit | CloseAction::StopThenQuit) {
+            match self.before_end(behavior == CloseBehavior::Background, cx) {
+                Before::Nothing => {}
+                Before::Friends => {
+                    self.show_window(cx);
+                    return;
+                }
+                Before::Server => {
+                    running = self.on_now().len();
+                    action = CloseAction::HideToTray { notify: false };
+                }
+            }
         }
         match action {
             CloseAction::Quit => {
@@ -1786,28 +1826,49 @@ impl AppModel {
         } else if self.active_downloads().next().is_some() {
             self.show_window(cx);
             self.ask(Question::CancelDownloads, cx);
-        } else if self.asks_for_friends(cx) {
+        } else if self.before_end(false, cx) != Before::Nothing {
             self.show_window(cx);
         } else {
             self.end_as_asked(cx);
         }
     }
 
-    /// Asks before the app ends while anyone plays whom that cuts off. `false` if
-    /// nobody does, and then the end is to come at once: no friend gets into a game
-    /// through the app any more. A launcher that is only open goes on by itself later.
-    fn asks_for_friends(&mut self, cx: &mut Context<Self>) -> bool {
-        // First, so that nobody comes between the look and the end.
-        self.backend.let_games_in(false);
-        let friends = self.backend.cut_off_by_end().len();
-        if friends > 0 {
-            self.backend.let_games_in(true);
+    /// Asks before the app ends while anyone plays whom that cuts off. If nobody does,
+    /// the end is to come at once: no friend gets into a game through the app any more
+    /// and no start is taken. A launcher that is only open goes on by itself later.
+    /// `runs_on`: the end is one that is to stop no server.
+    fn before_end(&mut self, runs_on: bool, cx: &mut Context<Self>) -> Before {
+        let mut before = Before::Nothing;
+        let mut friends = 0;
+        let mut in_the_way = || {
+            friends = self.backend.cut_off_by_end().len();
+            if runs_on && !self.on_now().is_empty() {
+                before = Before::Server;
+            } else if friends > 0 {
+                before = Before::Friends;
+            }
+            before != Before::Nothing
+        };
+        self.backend.end_starts_unless(&mut in_the_way);
+        if before == Before::Friends {
+            let asked = |(_, question): &&(u64, Question)| matches!(question, Question::Friends(_));
+            match self.questions.iter().find(asked) {
+                // Who asks for more than before means that.
+                Some((number, _)) => {
+                    if let Some(end) = self.ends.get_mut(number) {
+                        end.runs_on &= runs_on;
+                    }
+                }
+                None => {
+                    self.ask(Question::Friends(friends), cx);
+                    let asked = self.questions.iter().rev().find(asked);
+                    if let Some(end) = asked.and_then(|(number, _)| self.ends.get_mut(number)) {
+                        end.runs_on = runs_on;
+                    }
+                }
+            }
         }
-        let asked = |(_, question): &(u64, Question)| matches!(question, Question::Friends(_));
-        if friends > 0 && !self.questions.iter().any(asked) {
-            self.ask(Question::Friends(friends), cx);
-        }
-        friends > 0
+        before
     }
 
     /// Ends the app as the user asked for it, the servers first.
@@ -2064,11 +2125,14 @@ impl AppModel {
                     }
                 }
                 if failed.is_empty() {
-                    if self.asks_for_friends(cx) {
-                        self.intent = Intent::Run;
-                        self.show_window(cx);
-                    } else {
-                        self.quit(cx);
+                    match self.before_end(true, cx) {
+                        Before::Nothing => self.quit(cx),
+                        Before::Friends => {
+                            self.intent = Intent::Run;
+                            self.show_window(cx);
+                        }
+                        // The app stays for it, as it does for one that is on.
+                        Before::Server => {}
                     }
                     return;
                 }
@@ -3131,27 +3195,51 @@ impl AppModel {
         let question = self.questions.iter_mut().find(|(of, _)| *of == asked);
         if let Some((number, _)) = question {
             *number = anew;
-            if self.ends.remove(&asked).is_some() {
+            if let Some(end) = self.ends.remove(&asked) {
                 let on = self.on_now();
-                self.ends.insert(anew, EndAsked { on, more });
+                self.ends.insert(anew, EndAsked { on, more, ..end });
             }
             cx.notify();
         }
     }
 
     /// The servers that the end of the app stops, by what the backend says at this
-    /// moment.
+    /// moment: also one whose start was let in and that does not say so yet.
     fn on_now(&self) -> HashSet<String> {
+        // First: a start is over only once the server says so.
+        let mut on = self.backend.starting();
         let ids = self.servers.iter().map(|item| item.id.clone());
-        ids.filter(|id| self.backend.state(id).borrow().state.is_ours())
-            .collect()
+        on.extend(ids.filter(|id| self.backend.state(id).borrow().state.is_ours()));
+        on
     }
 
     /// Whether a yes to this question about the end would stop a server that was off
     /// when it was asked: a schedule can have started one since.
-    pub(crate) fn end_stops_others(&self, asked: u64) -> bool {
+    fn end_stops_others(&self, asked: u64) -> bool {
         let end = self.ends.get(&asked);
         end.is_some_and(|end| !self.on_now().is_subset(&end.on))
+    }
+
+    /// A yes to a question about the end. What it was asked about is held against what
+    /// is so now, while no start and no game gets past. `others`: whether anybody is
+    /// cut off whom it did not show.
+    pub(crate) fn end_answered(
+        &mut self,
+        asked: u64,
+        others: impl Fn() -> bool,
+        cx: &mut Context<Self>,
+    ) -> EndAnswer {
+        let mut in_the_way = || self.end_stops_others(asked) || others();
+        if self.backend.end_starts_unless(&mut in_the_way) {
+            return EndAnswer::Ends;
+        }
+        let runs_on = self.ends.get(&asked).is_some_and(|end| end.runs_on);
+        if runs_on && !self.on_now().is_empty() {
+            self.answer(asked, false, cx);
+            return EndAnswer::RunsOn;
+        }
+        self.ask_again(asked, cx);
+        EndAnswer::AskedAgain
     }
 
     /// How many servers it stops, if it is asked again as there are more of them.
@@ -3164,8 +3252,12 @@ impl AppModel {
         if !self.questions.iter().any(|(_, asked)| *asked == question) {
             let number = self.number();
             if matches!(question, Question::Friends(_) | Question::CancelDownloads) {
-                let (on, more) = (self.on_now(), false);
-                self.ends.insert(number, EndAsked { on, more });
+                let end = EndAsked {
+                    on: self.on_now(),
+                    more: false,
+                    runs_on: false,
+                };
+                self.ends.insert(number, end);
             }
             self.questions.push_back((number, question));
         }
