@@ -22,7 +22,6 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -74,6 +73,8 @@ const KILL_LIMIT: Duration = Duration::from_secs(5);
 const LAST_TRY: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How often what there was no thread for is looked at without one.
+const WITHOUT_THREAD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
@@ -268,13 +269,24 @@ pub struct Supervisor {
     on_thread: Arc<OnThread>,
     /// Told when this is dropped, so that nobody waits for what was left any more.
     give_up: Option<Arc<GiveUp>>,
-    /// Those of `left` nobody waits for, as there was no thread for it.
-    unfollowed: Mutex<Vec<Record>>,
+    /// Does without a thread what there was none for.
+    runtime: Option<tokio::runtime::Handle>,
+    undone: Mutex<Undone>,
+}
+
+/// What there was no thread for.
+#[derive(Default)]
+struct Undone {
+    /// Those that were left and nobody waits for.
+    unfollowed: Vec<Record>,
     /// It is not known yet what was left, and nobody looks again.
-    unread: AtomicBool,
+    unread: bool,
+    /// A task sees to this.
+    driven: bool,
 }
 
 impl Supervisor {
+    /// Made on tokio, so that a task can do what Windows has no thread for.
     pub fn new(ctx: CoreCtx) -> Arc<Supervisor> {
         Supervisor::with_options(ctx, Options::default())
     }
@@ -294,8 +306,8 @@ impl Supervisor {
             me: me.clone(),
             on_thread,
             give_up: give_up.ok().map(Arc::new),
-            unfollowed: Mutex::default(),
-            unread: AtomicBool::new(false),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            undone: Mutex::default(),
         });
         // Before anyone can ask for a server: a small file and a few processes.
         supervisor.look_until_read();
@@ -316,7 +328,9 @@ impl Supervisor {
                 }
             }
         });
-        self.unread.store(!looks, Ordering::SeqCst);
+        if !looks {
+            self.leave_undone(|undone| undone.unread = true);
+        }
     }
 
     /// Runs `work` on a thread of its own. `false` if there is none.
@@ -366,29 +380,53 @@ impl Supervisor {
             }
         });
         if !follows {
-            self.unfollowed().push(record);
+            self.leave_undone(|undone| undone.unfollowed.push(record));
         }
     }
 
-    fn unfollowed(&self) -> MutexGuard<'_, Vec<Record>> {
-        self.unfollowed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn undone(&self) -> MutexGuard<'_, Undone> {
+        self.undone.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Does what there was no thread for before: each time someone asks for a state,
-    /// which is often enough, and nothing if nothing is left to do.
-    fn catch_up(&self) {
-        if self.unread.swap(false, Ordering::SeqCst) {
+    /// Notes what there was no thread for. A task does it every few seconds, and has a
+    /// thread do it as soon as there is one.
+    fn leave_undone(&self, note: impl FnOnce(&mut Undone)) {
+        let mut undone = self.undone();
+        note(&mut undone);
+        let Some(runtime) = self.runtime.as_ref().filter(|_| !undone.driven) else {
+            return;
+        };
+        undone.driven = true;
+        let supervisor = self.me.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(WITHOUT_THREAD).await;
+                if supervisor.upgrade().is_none_or(|it| it.catch_up()) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Does what there was no thread for. `true` once nothing of it is left.
+    fn catch_up(&self) -> bool {
+        let (again, unread) = {
+            let mut undone = self.undone();
+            let unread = std::mem::take(&mut undone.unread);
+            (std::mem::take(&mut undone.unfollowed), unread)
+        };
+        if unread {
             self.look_until_read();
         }
-        let again = std::mem::take(&mut *self.unfollowed());
         for record in again {
             match record.is_alive() {
                 true => self.follow(record),
                 false => self.left_ended(&record),
             }
         }
+        let mut undone = self.undone();
+        undone.driven = undone.unread || !undone.unfollowed.is_empty();
+        !undone.driven
     }
 
     /// Takes a server that was left and has ended out of the books.
@@ -662,7 +700,6 @@ impl Supervisor {
     /// What `borrow` gives must be let go before anything of the supervisor is
     /// called: a new state waits for it, and the calls about this server with it.
     pub fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
-        self.catch_up();
         self.slot(id).state()
     }
 

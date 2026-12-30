@@ -2255,7 +2255,8 @@ async fn nothing_of_a_supervisor_that_is_gone_waits_for_what_was_left() {
     assert!(is_running(&world));
 }
 
-/// Windows can have no thread left. Then it is tried again when the state is asked for.
+/// Windows can have no thread left. Who heard of the server before hears of its end all the
+/// same, whether or not there is a thread again, and without asking anew.
 #[tokio::test]
 async fn a_left_server_without_a_thread_to_wait_for_it_is_followed_later() {
     let mut world = World::new().await;
@@ -2273,14 +2274,33 @@ async fn a_left_server_without_a_thread_to_wait_for_it_is_followed_later() {
         }),
         ..options()
     };
-    world.supervisor = supervisor(&world.ctx, &world.free_mb, options);
-    for _ in 0..3 {
-        assert!(matches!(world.now("a"), RunState::Left { .. }));
-    }
-    has_threads.store(true, Ordering::SeqCst);
+    // Also what was left is not known at first.
+    let record = std::fs::read(world.run_json()).unwrap();
+    std::fs::remove_file(world.run_json()).unwrap();
+    std::fs::create_dir(world.run_json()).unwrap();
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options.clone());
     let mut state = world.supervisor.state("a");
+    assert_eq!(state.borrow().state, RunState::Unknown);
+    std::fs::remove_dir(world.run_json()).unwrap();
+    std::fs::write(world.run_json(), &record).unwrap();
+    until(&mut state, |state| matches!(state, RunState::Left { .. })).await;
     std::fs::write(dir.join("end-of-test"), "").unwrap();
     until(&mut state, |state| *state == RunState::Stopped).await;
+
+    // And once there is a thread, that waits.
+    std::fs::remove_file(dir.join("end-of-test")).unwrap();
+    world.start_app_anew();
+    world.run("a").await;
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, options);
+    let mut state = world.supervisor.state("a");
+    assert!(matches!(state.borrow().state, RunState::Left { .. }));
+    has_threads.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    let ends = until(&mut state, |state| *state == RunState::Stopped);
+    tokio::time::timeout(Duration::from_secs(3), ends)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
