@@ -234,6 +234,8 @@ pub(crate) struct Link {
     core: Core,
     /// How many are on.
     count: Arc<watch::Sender<usize>>,
+    /// How many of them are in a game.
+    playing: Arc<watch::Sender<usize>>,
     open: tokio::sync::Mutex<Option<Open>>,
     /// Whether the start of the app is through with it.
     started: watch::Sender<bool>,
@@ -282,6 +284,7 @@ impl Link {
                 writes: Default::default(),
             },
             count: Arc::new(watch::Sender::new(0)),
+            playing: Arc::new(watch::Sender::new(0)),
             open: Default::default(),
             started: watch::Sender::new(false),
             trouble: Mutex::default(),
@@ -366,6 +369,11 @@ impl Link {
         self.count.subscribe()
     }
 
+    /// How many of them are in a game.
+    pub(crate) fn playing(&self) -> watch::Receiver<usize> {
+        self.playing.subscribe()
+    }
+
     /// Those who came to the server and still are not on its whitelist. Reads the
     /// disk.
     pub(crate) fn asked(&self, id: &str) -> Vec<Asked> {
@@ -433,6 +441,7 @@ impl Link {
         };
         let _ = timeout(LEAVE, leave).await;
         self.count.send_replace(0);
+        self.playing.send_replace(0);
     }
 
     /// The port the door listens on, 0 while it is shut.
@@ -517,6 +526,16 @@ impl Link {
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         let (on, count) = (host.friends(), self.count.clone());
         tasks.spawn_on(counted(on, count, door.clone()), &core.runtime);
+        let (mut on, playing) = (host.playing(), self.playing.clone());
+        let plays = async move {
+            loop {
+                playing.send_replace(*on.borrow_and_update());
+                if on.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tasks.spawn_on(plays, &core.runtime);
         tasks.spawn_on(writer(core.clone()), &core.runtime);
         *open = Some(Open {
             host,

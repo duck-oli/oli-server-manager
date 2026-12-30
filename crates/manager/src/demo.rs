@@ -4070,6 +4070,10 @@ impl Backend for DemoBackend {
         self.friends.count.subscribe()
     }
 
+    fn playing(&self) -> watch::Receiver<usize> {
+        self.friends.playing.subscribe()
+    }
+
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {
         ready(self.friends.asked(id))
     }

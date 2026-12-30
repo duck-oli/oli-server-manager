@@ -163,7 +163,7 @@ fn ports_of(servers: &watch::Receiver<Option<Told>>, id: &str) -> Option<Vec<Por
     Some(card?.ports.clone())
 }
 
-fn game_of(ports: &[Port]) -> Option<Port> {
+pub(crate) fn game_of(ports: &[Port]) -> Option<Port> {
     ports.iter().copied().find(|port| port.proto == Proto::Tcp)
 }
 

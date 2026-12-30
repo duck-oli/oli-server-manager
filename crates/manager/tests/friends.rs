@@ -184,7 +184,7 @@ impl Run {
 #[gpui_kit::test]
 fn closing_the_window_asks_first_and_no_leaves_the_app(cx: &mut TestAppContext) {
     let run = launch(cx, one_server());
-    run.backend.set_friends(3);
+    run.backend.set_playing(3);
 
     run.close(cx);
 
@@ -208,7 +208,7 @@ fn closing_the_window_asks_first_and_no_leaves_the_app(cx: &mut TestAppContext) 
 fn ending_from_the_tray_asks_before_the_servers_are_stopped(cx: &mut TestAppContext) {
     let run = launch(cx, one_server());
     run.start(cx);
-    run.backend.set_friends(1);
+    run.backend.set_playing(1);
 
     run.quit_from_tray(cx);
 
@@ -227,7 +227,7 @@ fn a_close_that_stops_the_servers_asks_first(cx: &mut TestAppContext) {
     drop(backend.save_settings(settings));
     let run = launch(cx, backend);
     run.start(cx);
-    run.backend.set_friends(2);
+    run.backend.set_playing(2);
 
     run.close(cx);
 
@@ -241,7 +241,7 @@ fn a_close_that_stops_the_servers_asks_first(cx: &mut TestAppContext) {
 fn staying_in_the_notification_area_asks_nothing(cx: &mut TestAppContext) {
     let run = launch(cx, one_server());
     run.start(cx);
-    run.backend.set_friends(2);
+    run.backend.set_playing(2);
 
     run.close(cx);
 
@@ -264,7 +264,7 @@ fn without_friends_nothing_is_asked(cx: &mut TestAppContext) {
 fn the_question_of_the_downloads_is_the_only_one(cx: &mut TestAppContext) {
     let run = launch(cx, one_server());
     run.set_jobs(cx, JobState::Active);
-    run.backend.set_friends(2);
+    run.backend.set_playing(2);
 
     run.quit_from_tray(cx);
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
@@ -291,10 +291,10 @@ fn who_comes_while_the_end_is_asked_about_is_told_of(cx: &mut TestAppContext) {
     run.set_jobs(cx, JobState::Active);
     run.quit_from_tray(cx);
 
-    run.backend.set_friends(1);
+    run.backend.set_playing(1);
     cx.run_until_parked();
     assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
-    run.backend.set_friends(2);
+    run.backend.set_playing(2);
     cx.run_until_parked();
     assert!(run.has(cx, "친구 2명의 접속이 끊깁니다."));
 
@@ -311,7 +311,7 @@ fn the_end_is_asked_about_once_more_if_a_friend_has_just_come(cx: &mut TestAppCo
     run.set_jobs(cx, JobState::Active);
     run.quit_from_tray(cx);
 
-    run.backend.set_friends(1);
+    run.backend.set_playing(1);
     run.click(cx, "취소하고 끝내기");
 
     assert_eq!(run.question(cx), Some(Question::CancelDownloads));
@@ -332,7 +332,7 @@ fn an_end_that_waited_for_downloads_asks_when_it_comes(cx: &mut TestAppContext) 
     run.set_jobs(cx, JobState::Active);
     run.close(cx);
     assert!(!run.has_window(cx), "it stays for the download");
-    run.backend.set_friends(1);
+    run.backend.set_playing(1);
 
     run.set_jobs(cx, JobState::Done);
 
@@ -362,4 +362,66 @@ fn a_link_that_cannot_be_read_is_told_at_the_start(cx: &mut TestAppContext) {
     assert_eq!(title, "초대 링크를 읽지 못했습니다");
     assert_eq!(notices.len(), 1);
     assert!(run.has(cx, "구동기가 저장해 둔 정보 파일을 읽을 수 없습니다."));
+}
+
+/// A launcher that is open is no player: closing does what it does without friends.
+#[gpui_kit::test]
+fn closing_asks_nothing_about_a_launcher_that_is_only_open(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.backend.set_friends(1);
+
+    run.close(cx);
+
+    assert_eq!(run.question(cx), None);
+    assert_eq!(run.quits(), 1);
+}
+
+#[gpui_kit::test]
+fn the_tray_asks_nothing_about_a_launcher_that_is_only_open(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.start(cx);
+    run.backend.set_friends(1);
+
+    run.quit_from_tray(cx);
+
+    assert_eq!(run.question(cx), None, "a server is on and nobody is in");
+    assert_eq!(run.stops(), 1);
+}
+
+#[gpui_kit::test]
+fn the_question_of_the_downloads_says_nothing_of_a_launcher_that_is_only_open(
+    cx: &mut TestAppContext,
+) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.backend.set_friends(1);
+
+    run.quit_from_tray(cx);
+
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    assert!(!run.has(cx, "친구 1명의 접속이 끊깁니다."));
+    // One that is opened now is not news, too.
+    run.backend.set_friends(2);
+    run.click(cx, "취소하고 끝내기");
+    assert_eq!(run.question(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_line_goes_with_the_last_who_plays(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server());
+    run.set_jobs(cx, JobState::Active);
+    run.backend.set_playing(1);
+    run.quit_from_tray(cx);
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
+
+    // Their launcher stays open.
+    run.backend.set_playing(0);
+    cx.run_until_parked();
+    assert!(!run.has(cx, "친구 1명의 접속이 끊깁니다."));
+
+    // And who comes while it stands is told of before the end.
+    run.backend.set_playing(1);
+    run.click(cx, "취소하고 끝내기");
+    assert_eq!(run.question(cx), Some(Question::CancelDownloads));
+    assert!(run.has(cx, "친구 1명의 접속이 끊깁니다."));
 }

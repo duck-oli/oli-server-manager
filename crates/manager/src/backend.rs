@@ -900,8 +900,11 @@ pub trait Backend: 'static {
     /// A link in the place of the one before: who came by that one is cut off and
     /// not let in again.
     fn renew_link(&self) -> Fut<Result<String>>;
-    /// How many friends are on now.
+    /// How many launchers are on now, also those that are only open.
     fn friends(&self) -> watch::Receiver<usize>;
+    /// How many friends are in a game that goes through this app: whom its end cuts
+    /// off.
+    fn playing(&self) -> watch::Receiver<usize>;
     /// Those who came to the server and are not on its whitelist, the latest first.
     ///
     /// Name and number are what their launcher says, and anybody with the link
@@ -3387,6 +3390,10 @@ impl Backend for CoreBackend {
 
     fn friends(&self) -> watch::Receiver<usize> {
         self.link.count()
+    }
+
+    fn playing(&self) -> watch::Receiver<usize> {
+        self.link.playing()
     }
 
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {

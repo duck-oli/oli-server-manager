@@ -27,7 +27,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    carry::{AMISS, Room, datagram_comes, pipe},
+    carry::{AMISS, Room, datagram_comes, game_of, pipe},
     invite::Secret,
     net::{
         CLOSED, FILE_ON_WAY, FILE_READ, FILES, Key, MAX_STREAMS, Net, NetError, NetResult, Side,
@@ -183,6 +183,11 @@ impl Host {
         self.house.count.subscribe()
     }
 
+    /// How many of them have a connection to the game of a server open.
+    pub fn playing(&self) -> watch::Receiver<usize> {
+        self.house.playing.subscribe()
+    }
+
     /// Throws everybody out. They are back at once unless the secret is another by
     /// then. Not to be called under a lock that `Door::secret` takes.
     pub fn cut_all(&self) {
@@ -255,6 +260,9 @@ struct House {
     /// Everything that reads the disk, also for friends who are gone meanwhile.
     disk: TaskTracker,
     count: watch::Sender<usize>,
+    /// Of each friend who plays, how many games are carried.
+    players: Mutex<HashMap<[u8; 32], usize>>,
+    playing: watch::Sender<usize>,
     rooms: Mutex<Rooms>,
     /// How many were let in.
     let_in: AtomicU64,
@@ -356,6 +364,8 @@ impl House {
             looks: Arc::new(Semaphore::new(LOOKS)),
             disk: TaskTracker::new(),
             count: watch::Sender::new(0),
+            players: Mutex::default(),
+            playing: watch::Sender::new(0),
             rooms: Mutex::new(Rooms {
                 strangers: VecDeque::new(),
                 friends: HashMap::new(),
@@ -875,6 +885,8 @@ impl Guest {
         // Of this very connection, before a byte goes either way.
         self.reaches(&way, server.local_addr()?).await?;
         let _game = Game::begin(&self.house, self.told());
+        // Another port of a server can be that of a map in the browser.
+        let _plays = is_game(&self.told(), id, port).then(|| Plays::begin(&self.house, self.id));
         // Asked at once again, as it took a while to get there.
         tokio::select! {
             biased;
@@ -1054,6 +1066,43 @@ fn source(at: IpAddr, friend: Ipv4Addr) -> IpAddr {
 /// Whether the servers tell of anybody who plays.
 fn is_online(servers: &watch::Receiver<Told>) -> bool {
     servers.borrow().servers.iter().any(|card| card.online > 0)
+}
+
+/// Whether this is the port the game goes to, as the launcher takes it from the same
+/// list.
+fn is_game(servers: &watch::Receiver<Told>, id: &str, port: u16) -> bool {
+    let servers = servers.borrow();
+    let card = servers.servers.iter().find(|card| card.id == id);
+    card.and_then(|card| game_of(&card.ports))
+        .is_some_and(|game| game.number == port)
+}
+
+/// A friend is one who plays as long as one of these lives.
+struct Plays<'a> {
+    house: &'a House,
+    friend: [u8; 32],
+}
+
+impl Plays<'_> {
+    fn begin(house: &House, friend: [u8; 32]) -> Plays<'_> {
+        let mut players = house.players.lock().unwrap();
+        *players.entry(friend).or_default() += 1;
+        house.playing.send_replace(players.len());
+        Plays { house, friend }
+    }
+}
+
+impl Drop for Plays<'_> {
+    fn drop(&mut self) {
+        let mut players = self.house.players.lock().unwrap();
+        if let Some(games) = players.get_mut(&self.friend) {
+            *games -= 1;
+            if *games == 0 {
+                players.remove(&self.friend);
+            }
+        }
+        self.house.playing.send_replace(players.len());
+    }
 }
 
 /// Counted as long as it lives.

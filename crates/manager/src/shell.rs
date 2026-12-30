@@ -319,7 +319,7 @@ impl Shell {
         };
         // Whom the end of the app cuts off, as long as that is asked.
         let ends = matches!(question, Question::CancelDownloads | Question::Friends(_));
-        let friends = self.model.read(cx).backend().friends();
+        let friends = self.model.read(cx).backend().playing();
         let friends = ends.then(|| follow_friends(friends, window, cx));
         let model = self.model.read(cx);
         let names = |ids: &mut dyn Iterator<Item = &str>| {

@@ -465,7 +465,7 @@ pub enum Question {
     },
     /// Yes cancels the downloads and quits.
     CancelDownloads,
-    /// So many friends are on, whom the end of the app cuts off. Yes ends it.
+    /// So many friends play, whom the end of the app cuts off. Yes ends it.
     Friends(usize),
     /// A new invite link cuts off who came by the one before. Yes makes it.
     NewLink,
@@ -1781,10 +1781,11 @@ impl AppModel {
         }
     }
 
-    /// Asks before the app ends while friends are on, whom that cuts off. `false`
-    /// if nobody is.
+    /// Asks before the app ends while friends are in a game that goes through it, whom
+    /// that cuts off. `false` if nobody is: a launcher that is only open goes on by
+    /// itself later.
     fn asks_for_friends(&mut self, cx: &mut Context<Self>) -> bool {
-        let friends = *self.backend.friends().borrow();
+        let friends = *self.backend.playing().borrow();
         let asked = |(_, question): &(u64, Question)| matches!(question, Question::Friends(_));
         if friends > 0 && !self.questions.iter().any(asked) {
             self.ask(Question::Friends(friends), cx);

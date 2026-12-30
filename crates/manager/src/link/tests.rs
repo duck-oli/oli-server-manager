@@ -161,6 +161,10 @@ impl World {
         *self.backend.friends().borrow()
     }
 
+    fn playing(&self) -> usize {
+        *self.backend.playing().borrow()
+    }
+
     fn record(&self) -> PathBuf {
         self.paths.state.join("friends.json")
     }
@@ -325,6 +329,43 @@ impl Playing {
         drop(self.carried);
         self.world.block(self.friend.close());
     }
+}
+
+/// Only who is in a game is cut off by the end of the app, and once however many
+/// connections they have.
+#[test]
+fn who_plays_is_told_from_who_only_has_the_launcher_open() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let invite = world.invite();
+    let open = world.join(2, &invite);
+    until("the launcher is counted", || world.friends() == 1);
+    assert_eq!(world.playing(), 0, "no server is on");
+    world.block(open.close());
+
+    let playing = Playing::new(std::process::id());
+    let world = &playing.world;
+    until("the launcher is counted", || world.friends() == 1);
+    assert_eq!(world.playing(), 0, "nobody is in");
+
+    let first = playing.connect().unwrap();
+    until("the one who plays is counted", || world.playing() == 1);
+    let second = playing.connect().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(world.playing(), 1, "it is the same friend");
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(world.playing(), 1, "they are in by the other one");
+    drop(second);
+    until("nobody plays", || world.playing() == 0);
+    assert_eq!(world.friends(), 1);
+
+    // A server that is off has nobody in.
+    let _third = playing.connect().unwrap();
+    until("they are in again", || world.playing() == 1);
+    playing.states.send_replace(RunSnapshot::STOPPED);
+    until("the server is off", || world.playing() == 0);
+    playing.close();
 }
 
 fn let_in(told: &Told, id: &str) -> Option<bool> {

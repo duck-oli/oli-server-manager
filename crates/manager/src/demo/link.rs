@@ -30,6 +30,7 @@ const LOADER: &str = "0.18.4";
 #[derive(Default)]
 pub(super) struct DemoLink {
     pub(super) count: watch::Sender<usize>,
+    pub(super) playing: watch::Sender<usize>,
     kept: Mutex<Kept>,
 }
 
@@ -242,7 +243,17 @@ impl DemoLink {
 }
 
 impl DemoBackend {
-    /// So many friends are on now.
+    /// So many friends play now, and their launchers are on.
+    pub fn set_playing(&self, friends: usize) {
+        self.friends.playing.send_replace(friends);
+        self.friends.count.send_if_modified(|on| {
+            let more = friends > *on;
+            *on = friends.max(*on);
+            more
+        });
+    }
+
+    /// So many launchers are on now.
     pub fn set_friends(&self, friends: usize) {
         self.friends.count.send_replace(friends);
     }
