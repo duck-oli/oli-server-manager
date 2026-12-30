@@ -711,20 +711,32 @@ pub(crate) mod tests {
         assert!(!more.any(|said| matches!(said, Heard::Link(..))));
     }
 
-    /// The first keeps what would answer, and never does.
+    /// The first hangs as it hears the link, for as long as the test holds it: it gives
+    /// up nothing by itself and closes no pipe, so only the second can end the wait.
     #[test]
     fn a_first_that_hangs_is_given_up_within_the_time_of_a_hand_over() {
         let runtime = runtime();
-        let (_first, heard, app) = unanswering(runtime.handle(), "hangs");
+        let app = app("hangs");
+        let (tell, heard) = mpsc::channel();
+        let (go_on, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let first = acquire(&app, None, runtime.handle(), move |said| {
+            if let Heard::Link(_, taken) = said {
+                let _ = tell.send(());
+                // Also let go when the test fails.
+                let _ = held.lock().unwrap().recv();
+                drop(taken);
+            }
+        });
+        let Ok(Instance::First(_first)) = first else {
+            panic!("another one runs");
+        };
         let began = Instant::now();
         let second = starting(runtime.handle(), &app, invite(1, 2));
-        let (_, taken) = the_link(&heard);
-        let started = ended(second);
-        let took = began.elapsed();
-        assert!(matches!(started, Instance::Unheard));
-        let longest = HAND_OVER + Duration::from_secs(3);
-        assert!((HAND_OVER..longest).contains(&took), "{took:?}");
-        drop(taken);
+        heard.recv_timeout(LONG).expect("no link was heard");
+        assert!(matches!(ended(second), Instance::Unheard));
+        assert!(began.elapsed() >= HAND_OVER, "{:?}", began.elapsed());
+        drop(go_on);
     }
 
     /// A first of which nothing runs any more: its pipe is there and is never

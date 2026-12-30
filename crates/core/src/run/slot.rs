@@ -573,6 +573,7 @@ impl Slot {
         // `Running`. It is written before the state says so, so that whoever
         // sees that can rely on it, and not under the lock, which writing would
         // hold up.
+        (self.shared.on_step)(Step::Noting);
         if let Err(error) = self.shared.store.mark_settings_ready(&self.id) {
             let kind = match &error {
                 Error::Io { source, .. } => Some(source.kind()),

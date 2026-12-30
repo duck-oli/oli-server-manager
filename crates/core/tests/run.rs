@@ -3981,32 +3981,45 @@ async fn a_supervisor_is_only_made_on_tokio() {
 /// another program has the file, the other servers are asked all the same.
 #[tokio::test]
 async fn settings_that_are_slow_to_write_hold_up_no_question() {
-    use std::os::windows::fs::OpenOptionsExt as _;
-
-    let world = World::with(quick()).await;
+    let (tell, reached) = mpsc::channel();
+    let (open, opened) = mpsc::channel::<()>();
+    let gate = Mutex::new((tell, opened));
+    let holds = Arc::new(AtomicBool::new(false));
+    let held = holds.clone();
+    let on_step = move |step| {
+        if step == Step::Noting && held.load(Ordering::SeqCst) {
+            let gate = gate.lock().unwrap();
+            let _ = gate.0.send(());
+            // Also opened when the test fails and lets go of it.
+            let _ = gate.1.recv();
+        }
+    };
+    let world = World::with(Options {
+        on_step: Arc::new(on_step),
+        ..quick()
+    })
+    .await;
     let port = free_port();
     world.add_with("a", "", port);
     world.run("a").await;
     let answering = Answering::at(port);
 
+    holds.store(true, Ordering::SeqCst);
     let slow = free_port();
     let args = format!("--silent --port {slow} --answer-when who");
     let dir = world.add_with("s", &args, slow);
     std::fs::write(dir.join("who"), "").unwrap();
-    // Another program has it: it can be read and not be written, which is tried
-    // for two seconds.
-    let mut held = std::fs::OpenOptions::new();
-    held.read(true).share_mode(1);
-    let held = held.open(dir.join("server.json")).unwrap();
     world.start("s").await.unwrap();
-    pid(&dir).await;
-    // By now it has answered, and what follows of that is under way.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // It has answered, and that is noted for as long as the test holds it.
+    reached.recv_timeout(PATIENCE).unwrap();
     while answering.asked.try_recv().is_ok() {}
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let asked = answering.asked.try_iter().count();
-    assert!(asked >= 10, "asked {asked} times in a second");
-    drop(held);
+    for asked in 0..10 {
+        let again = answering.asked.recv_timeout(PATIENCE);
+        assert!(again.is_ok(), "asked {asked} times while it is noted");
+    }
+    let state = world.supervisor.state("s").borrow().state.clone();
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+    drop(open);
     world
         .until("s", |state| matches!(state, RunState::Running { .. }))
         .await;

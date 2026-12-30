@@ -231,6 +231,8 @@ pub enum Step {
     Ended,
     /// The folder of a server is about to be counted.
     Counting,
+    /// A server is ready, which is about to be noted in its `server.json`.
+    Noting,
 }
 
 impl Default for Options {
