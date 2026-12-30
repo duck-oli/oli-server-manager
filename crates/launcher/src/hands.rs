@@ -1381,6 +1381,45 @@ mod tests {
         }
     }
 
+    /// That Windows takes a folder which is held open meanwhile, and into the bin that is
+    /// asked afterwards. What it put there is taken out again, and nothing else.
+    #[tokio::test]
+    #[ignore = "puts a folder into the real Recycle Bin of this PC"]
+    async fn windows_takes_the_folder_of_a_game_to_the_bin_that_is_looked_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::under(dir.path());
+        paths.make().unwrap();
+        let listed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hides = Arc::new(Hides {
+            at: usize::MAX,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            listed,
+        });
+        let game = Game::of(&paths, &[1; 32], "lab", hides).unwrap();
+        std::fs::create_dir_all(game.folder.join("mods")).unwrap();
+        std::fs::write(game.folder.join("mods").join("a.jar"), "of the game").unwrap();
+        let mark = mark_of(&game.folder);
+        let gone = send(&game, mark, Box::new(|| true), own_bin, recycle).await;
+        let is_there = game.folder.exists();
+        let (name, parent) = (game.folder.file_name().unwrap(), game.folder.parent());
+        let all = trash::os_limited::list().unwrap();
+        let ours: Vec<_> = all
+            .into_iter()
+            .filter(|item| item.name == name && Some(&*item.original_parent) == parent)
+            .collect();
+        println!(
+            "{gone:?}, still there: {is_there}, in the bin: {}",
+            ours.len()
+        );
+        let found = ours.len();
+        if found == 1 {
+            trash::os_limited::purge_all(ours).unwrap();
+        }
+        gone.unwrap();
+        assert!(!is_there);
+        assert_eq!(found, 1);
+    }
+
     /// A drive that is gone can take long to say so, and the window stands still until
     /// then: a click asks the disk nothing on its own thread.
     #[test]
