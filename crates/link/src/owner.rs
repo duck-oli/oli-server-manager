@@ -1,27 +1,33 @@
 //! Which program of this PC has a port.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsString, c_void},
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
+    sync::Arc,
 };
 
+use tokio::sync::Notify;
+
 use windows_sys::Win32::{
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR},
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
-        TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+        MIB_UDP6ROW_OWNER_MODULE, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_MODULE,
+        MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
+        UDP_TABLE_OWNER_MODULE, UDP_TABLE_OWNER_PID,
     },
     Networking::WinSock::{AF_INET, AF_INET6},
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
     System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
     },
 };
 
@@ -58,12 +64,159 @@ pub(crate) fn is_ours(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
         // A program that speaks both families, as Java does, is listed with the new
         // one.
         Proto::Tcp => connected(from, to, connections(AF_INET), connections(AF_INET6)),
-        Proto::Udp => {
-            let listed = |family| listed(proto, family, false);
-            senders(from, listed(AF_INET), listed(AF_INET6))
-        }
+        Proto::Udp => return sender(from).is_some(),
     };
     same_user(owners, user_of)
+}
+
+/// The UDP sockets that a datagram can have come from, all of them the user's.
+/// A flow is let in for these and for no others: one that is opened anew at the same
+/// address is another, and so is one of a process that came after.
+#[derive(Debug)]
+pub(crate) struct Sender {
+    /// Of each: the process that has it and when it was opened, as Windows counts.
+    sockets: Vec<(u32, u64)>,
+    /// Tells when one of those processes ends.
+    watch: Watch,
+}
+
+/// The sockets that a datagram from `from` can have come from, if there is one and
+/// all of them are of processes of the user of this one. `None` also where Windows
+/// does not tell.
+pub(crate) fn sender(from: SocketAddr) -> Option<Sender> {
+    let sockets = senders(from, opened(family(from)))?;
+    let own = user_of(std::process::id())?;
+    let mut processes = Vec::new();
+    for (pid, since) in &sockets {
+        if *pid == std::process::id() || processes.iter().any(|(known, _)| known == pid) {
+            continue;
+        }
+        let process = open(*pid)?;
+        // A process that began after the socket was opened only has the number of
+        // the one that opened it.
+        let began = began(&process)?;
+        if began > *since || user_of_process(process.as_raw_handle())? != own {
+            return None;
+        }
+        processes.push((*pid, process));
+    }
+    let processes = processes.into_iter().map(|(_, process)| process).collect();
+    Sender::of(sockets, processes).ok()
+}
+
+impl Sender {
+    /// Of these sockets, which are of these processes.
+    pub(crate) fn of(sockets: Vec<(u32, u64)>, processes: Vec<OwnedHandle>) -> io::Result<Sender> {
+        if sockets.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let watch = Watch::of(processes)?;
+        Ok(Sender { sockets, watch })
+    }
+
+    /// Whether what can have sent from `from` is still these very sockets and no
+    /// other. Their processes need no second look: each is held, so its number is
+    /// nobody else's, and a process does not change whose it is.
+    pub(crate) fn still(&self, from: SocketAddr) -> bool {
+        senders(from, opened(family(from))).is_some_and(|now| now == self.sockets)
+    }
+
+    /// Ends once one of the processes has ended. Never for sockets of this process
+    /// alone.
+    pub(crate) async fn ended(&self) {
+        self.watch.ended().await;
+    }
+}
+
+/// Tells when one of some processes ends, for as long as it is kept.
+#[derive(Debug)]
+struct Watch {
+    /// What Windows waits with for each process.
+    waits: Vec<HANDLE>,
+    /// Told by Windows, on a thread of its own. Shared with it until the waits are
+    /// taken back.
+    told: *const Notify,
+    /// Open as long as they are waited for.
+    _processes: Vec<OwnedHandle>,
+}
+
+// SAFETY: the handles are used only to take the waits back, which any thread may
+// do, and what `told` points to is shared between threads as it is.
+unsafe impl Send for Watch {}
+// SAFETY: as above.
+unsafe impl Sync for Watch {}
+
+impl Watch {
+    fn of(processes: Vec<OwnedHandle>) -> io::Result<Watch> {
+        let mut watch = Watch {
+            waits: Vec::new(),
+            told: Arc::into_raw(Arc::new(Notify::new())),
+            _processes: processes,
+        };
+        for process in &watch._processes {
+            let mut wait = std::ptr::null_mut();
+            // SAFETY: the process is open as long as `watch` lives, which takes the
+            // wait back before it closes it, and `told` is valid until then.
+            let waits = unsafe {
+                RegisterWaitForSingleObject(
+                    &mut wait,
+                    process.as_raw_handle(),
+                    Some(ended),
+                    watch.told.cast(),
+                    INFINITE,
+                    WT_EXECUTEONLYONCE,
+                )
+            };
+            if waits == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            watch.waits.push(wait);
+        }
+        Ok(watch)
+    }
+
+    async fn ended(&self) {
+        // SAFETY: it is valid as long as this value lives.
+        unsafe { &*self.told }.notified().await;
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        for wait in &self.waits {
+            // SAFETY: the wait is this value's own. With this handle Windows returns
+            // only once it calls `ended` no more.
+            unsafe { UnregisterWaitEx(*wait, INVALID_HANDLE_VALUE) };
+        }
+        // SAFETY: it was made by `Arc::into_raw`, and nobody else has it any more.
+        drop(unsafe { Arc::from_raw(self.told) });
+    }
+}
+
+/// Called by Windows when a process has ended.
+unsafe extern "system" fn ended(told: *mut c_void, _: bool) {
+    // SAFETY: it is the `Notify` of a `Watch`, which lives until its waits are
+    // taken back.
+    unsafe { (*told.cast::<Notify>()).notify_one() };
+}
+
+/// The process `pid`, to ask whose it is and to see it end.
+fn open(pid: u32) -> Option<OwnedHandle> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: takes no pointers.
+    let process = unsafe { OpenProcess(access, 0, pid) };
+    // SAFETY: the handle is new and belongs to no one else.
+    (!process.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(process) })
+}
+
+/// When a process began, as Windows counts time.
+fn began(process: &OwnedHandle) -> Option<u64> {
+    let mut times = [FILETIME::default(); 4];
+    let [began, ended, kernel, user] = &mut times;
+    // SAFETY: the process is open, and what is filled in outlives the call.
+    let told = unsafe { GetProcessTimes(process.as_raw_handle(), began, ended, kernel, user) };
+    (told != 0)
+        .then(|| u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime))
 }
 
 /// The SID of the user of a process, as bytes. `None` if Windows does not tell.
@@ -102,18 +255,32 @@ fn connected(
     Some(its.map(|one| one.pid).collect())
 }
 
-/// The processes that can have sent a datagram that came from `from`: those with
-/// a socket of the family it came by, at that address or at every one. Windows
-/// lists a socket for both families, as Java has, with the old ones too, and one
-/// of the new family alone cannot send from an old address. `None` if Windows does
-/// not tell of that family.
-fn senders(from: SocketAddr, old: Listed, new: Listed) -> Option<Vec<u32>> {
+/// The family that a datagram from `from` came by. Windows lists a socket for both
+/// families, as Java has, with the old ones too, and one of the new family alone
+/// cannot send from an old address: so only the sockets of that family count.
+fn family(from: SocketAddr) -> u16 {
+    if plain(from).is_ipv4() {
+        AF_INET
+    } else {
+        AF_INET6
+    }
+}
+
+/// Where the UDP sockets of a family are, with the process that has each and when
+/// it was opened. `None` if Windows does not tell.
+type Opened = Option<Vec<(SocketAddr, u32, u64)>>;
+
+/// The sockets that can have sent a datagram that came from `from`, among `opened`
+/// of its family: those at that address or at every one. Each with its process and
+/// when it was opened, in order. `None` if Windows does not tell.
+fn senders(from: SocketAddr, opened: Opened) -> Option<Vec<(u32, u64)>> {
     let from = plain(from);
-    let of_family = if from.is_ipv4() { old } else { new };
     let there = |ip: IpAddr| ip.is_unspecified() || ip == from.ip();
-    let its = of_family?.into_iter();
-    let its = its.filter(|(at, _)| at.port() == from.port() && there(at.ip()));
-    Some(its.map(|(_, pid)| pid).collect())
+    let its = opened?.into_iter();
+    let its = its.filter(|(at, _, _)| at.port() == from.port() && there(at.ip()));
+    let mut its: Vec<(u32, u64)> = its.map(|(_, pid, since)| (pid, since)).collect();
+    its.sort_unstable();
+    Some(its)
 }
 
 /// Whether all of `owners` run as the user of this process, and there is one.
@@ -128,25 +295,19 @@ fn same_user(owners: Option<Vec<u32>>, user_of: UserOf) -> bool {
 
 /// The SID of the user that the process `pid` runs as.
 fn user_of(pid: u32) -> Option<Vec<u8>> {
-    // SAFETY: takes no pointers. The handle of this process itself needs no closing,
-    // and is not closed: it is a number that means it.
-    let process = unsafe {
-        if pid == std::process::id() {
-            GetCurrentProcess()
-        } else {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        }
-    };
-    if process.is_null() {
-        return None;
+    if pid == std::process::id() {
+        // SAFETY: takes no pointers. The handle of this process itself needs no
+        // closing: it is a number that means it.
+        return user_of_process(unsafe { GetCurrentProcess() });
     }
+    user_of_process(open(pid)?.as_raw_handle())
+}
+
+/// The SID of the user that a process runs as, which is open to be asked.
+fn user_of_process(process: HANDLE) -> Option<Vec<u8>> {
     let mut token = std::ptr::null_mut();
     // SAFETY: the process is open, and `token` outlives the call.
     let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
-    if pid != std::process::id() {
-        // SAFETY: the handle is new and belongs to no one else.
-        drop(unsafe { OwnedHandle::from_raw_handle(process) });
-    }
     if opened == 0 {
         return None;
     }
@@ -211,8 +372,13 @@ fn rows<const N: usize>(
     port: usize,
 ) -> Listed {
     let owner = |row: [u32; N]| (at(family, &row[address..], row[port]), row[N - 1]);
+    let kind = match (proto, connected) {
+        (Proto::Tcp, true) => TCP_TABLE_OWNER_PID_CONNECTIONS,
+        (Proto::Tcp, false) => TCP_TABLE_OWNER_PID_LISTENER,
+        (Proto::Udp, _) => UDP_TABLE_OWNER_PID,
+    };
     Some(
-        table::<N>(proto, family, connected)?
+        table::<N>(proto, family, kind, 1)?
             .into_iter()
             .map(owner)
             .collect(),
@@ -234,6 +400,24 @@ fn at(family: u16, ip: &[u32], port: u32) -> SocketAddr {
     SocketAddr::new(ip, u16::from_be(port as u16))
 }
 
+/// The UDP sockets of a family, each with when it was opened.
+fn opened(family: u16) -> Opened {
+    const UDP4: usize = size_of::<MIB_UDPROW_OWNER_MODULE>() / 4;
+    const UDP6: usize = size_of::<MIB_UDP6ROW_OWNER_MODULE>() / 4;
+    // The time is a number of eight bytes, after the process and a gap; the new rows
+    // have a number for the network card after the address.
+    let since = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
+    Some(if family == AF_INET6 {
+        let rows = table::<UDP6>(Proto::Udp, family, UDP_TABLE_OWNER_MODULE, 2)?;
+        let one = |row: [u32; UDP6]| (at(family, &row[0..], row[5]), row[6], since(row[8], row[9]));
+        rows.into_iter().map(one).collect()
+    } else {
+        let rows = table::<UDP4>(Proto::Udp, family, UDP_TABLE_OWNER_MODULE, 2)?;
+        let one = |row: [u32; UDP4]| (at(family, &row[0..], row[1]), row[2], since(row[4], row[5]));
+        rows.into_iter().map(one).collect()
+    })
+}
+
 /// The TCP connections of a family, each with both of its ends.
 fn connections(family: u16) -> Connections {
     const TCP4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
@@ -243,7 +427,7 @@ fn connections(family: u16) -> Connections {
     // The old rows begin with the state; the new ones have it before the process,
     // and a number for the network card after each address.
     Some(if family == AF_INET6 {
-        let rows = table::<TCP6>(Proto::Tcp, family, true)?;
+        let rows = table::<TCP6>(Proto::Tcp, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 1)?;
         let one = |row: [u32; TCP6]| Connection {
             from: at(family, &row[0..], row[5]),
             to: at(family, &row[6..], row[11]),
@@ -252,7 +436,7 @@ fn connections(family: u16) -> Connections {
         };
         rows.into_iter().map(one).collect()
     } else {
-        let rows = table::<TCP4>(Proto::Tcp, family, true)?;
+        let rows = table::<TCP4>(Proto::Tcp, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 1)?;
         let one = |row: [u32; TCP4]| Connection {
             from: at(family, &row[1..], row[2]),
             to: at(family, &row[3..], row[4]),
@@ -264,7 +448,16 @@ fn connections(family: u16) -> Connections {
 }
 
 /// The rows of a table of Windows, which are made of numbers of four bytes.
-fn table<const N: usize>(proto: Proto, family: u16, connected: bool) -> Option<Vec<[u32; N]>> {
+///
+/// `kind` is which table of the protocol, and `first` where its first row begins:
+/// the number of rows comes first, and rows with a number of eight bytes begin at
+/// the next place that such a number can have.
+fn table<const N: usize>(
+    proto: Proto,
+    family: u16,
+    kind: i32,
+    first: usize,
+) -> Option<Vec<[u32; N]>> {
     let mut table: Vec<u32> = vec![0; 4096];
     // It can grow between two calls.
     for _ in 0..10 {
@@ -273,21 +466,13 @@ fn table<const N: usize>(proto: Proto, family: u16, connected: bool) -> Option<V
         // SAFETY: the table is as large as `size` says, and both outlive the call.
         let result = unsafe {
             match proto {
-                Proto::Tcp => {
-                    let kind = if connected {
-                        TCP_TABLE_OWNER_PID_CONNECTIONS
-                    } else {
-                        TCP_TABLE_OWNER_PID_LISTENER
-                    };
-                    GetExtendedTcpTable(to, &mut size, 0, family, kind, 0)
-                }
-                Proto::Udp => GetExtendedUdpTable(to, &mut size, 0, family, UDP_TABLE_OWNER_PID, 0),
+                Proto::Tcp => GetExtendedTcpTable(to, &mut size, 0, family, kind, 0),
+                Proto::Udp => GetExtendedUdpTable(to, &mut size, 0, family, kind, 0),
             }
         };
         match result {
             NO_ERROR => {
-                // The number of rows comes first.
-                let (all, _) = table[1..].as_chunks::<N>();
+                let (all, _) = table[first..].as_chunks::<N>();
                 return Some(all.iter().take(table[0] as usize).copied().collect());
             }
             ERROR_INSUFFICIENT_BUFFER => table.resize(size as usize / 4 + 256, 0),
@@ -479,45 +664,94 @@ mod tests {
 
     #[test]
     fn only_a_socket_that_can_have_sent_it_counts_for_udp() {
-        let rows = |rows: &[(&str, u32)]| -> Listed {
-            Some(rows.iter().map(|(text, pid)| (at(text), *pid)).collect())
+        let rows = |rows: &[(&str, u32, u64)]| -> Opened {
+            let one = |(text, pid, since): &(&str, u32, u64)| (at(text), *pid, *since);
+            Some(rows.iter().map(one).collect())
         };
-        let sent = |from: &str, old: &[(&str, u32)], new: &[(&str, u32)]| {
-            senders(at(from), rows(old), rows(new)).unwrap()
-        };
+        let sent =
+            |from: &str, opened: &[(&str, u32, u64)]| senders(at(from), rows(opened)).unwrap();
         let old = "127.0.0.1:5";
-        assert_eq!(sent(old, &[("127.0.0.1:5", 8)], &[]), [8]);
-        // A socket for both families, as Java has, is listed with the old ones too.
-        assert_eq!(sent(old, &[("0.0.0.0:5", 8)], &[("[::]:5", 8)]), [8]);
-        // One of the new family alone cannot send from an old address.
-        assert_eq!(sent(old, &[("127.0.0.1:5", 8)], &[("[::1]:5", 7)]), [8]);
-        assert_eq!(sent(old, &[("0.0.0.0:5", 8)], &[("[::]:5", 7)]), [8]);
-        assert_eq!(sent(old, &[], &[("[::]:5", 7), ("[::1]:5", 7)]), [0u32; 0]);
+        assert_eq!(sent(old, &[("127.0.0.1:5", 8, 1)]), [(8, 1)]);
+        assert_eq!(sent(old, &[("0.0.0.0:5", 8, 1)]), [(8, 1)]);
         // Another port, or another address of this PC, is not what came.
-        assert_eq!(
-            sent(old, &[("127.0.0.1:6", 7), ("127.0.0.2:5", 7)], &[]),
-            [0u32; 0]
-        );
-        // Two that could be it are both told.
-        assert_eq!(
-            sent(old, &[("127.0.0.1:5", 8), ("0.0.0.0:5", 7)], &[]),
-            [8, 7]
-        );
-        // And the other way round for what came by the new family.
-        let new = "[::1]:5";
+        let others = [("127.0.0.1:6", 7, 1), ("127.0.0.2:5", 7, 1)];
+        assert_eq!(sent(old, &others), [(0u32, 0u64); 0]);
+        // Two that could be it are both told, in an order that is always the same.
+        let two = [("127.0.0.1:5", 8, 2), ("0.0.0.0:5", 7, 1)];
+        assert_eq!(sent(old, &two), [(7, 1), (8, 2)]);
         assert_eq!(
             sent(
-                new,
-                &[("127.0.0.1:5", 7), ("0.0.0.0:5", 7)],
-                &[("[::1]:5", 8)]
+                "[::1]:5",
+                &[("[::1]:5", 8, 1), ("[::]:5", 8, 2), ("[::2]:5", 7, 3)]
             ),
-            [8]
+            [(8, 1), (8, 2)]
         );
-        assert_eq!(sent(new, &[], &[("[::]:5", 8), ("[::2]:5", 7)]), [8]);
-        // Windows does not tell of the family it came by.
-        assert_eq!(senders(at(old), None, rows(&[])), None);
-        assert_eq!(senders(at(new), rows(&[]), None), None);
-        assert_eq!(senders(at(old), rows(&[]), None), Some(vec![]));
+        // Windows does not tell.
+        assert_eq!(senders(at(old), None), None);
+        // What came by the old family is looked for among the old sockets, where
+        // Windows lists one for both families too: one of the new family alone, of
+        // whomever, cannot have sent it. And the other way round.
+        assert_eq!(family(at(old)), AF_INET);
+        assert_eq!(family(at("[::ffff:127.0.0.1]:5")), AF_INET);
+        assert_eq!(family(at("[::1]:5")), AF_INET6);
+    }
+
+    #[test]
+    fn a_socket_that_is_opened_anew_is_not_the_one_that_was_let_in() {
+        let bind = |at: SocketAddr| {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None);
+            let socket = socket.unwrap();
+            socket.bind(&at.into()).unwrap();
+            socket
+        };
+        let first = bind(at("127.0.0.1:0"));
+        let from = first.local_addr().unwrap().as_socket().unwrap();
+        let let_in = sender(from).unwrap();
+        assert_eq!(let_in.sockets.len(), 1);
+        assert_eq!(let_in.sockets[0].0, std::process::id());
+        assert!(let_in.still(from));
+        // Closed, and then nobody's.
+        drop(first);
+        assert!(!let_in.still(from));
+        assert!(sender(from).is_none());
+        // The same program opens the port again, as another could.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _second = bind(from);
+        assert!(!let_in.still(from));
+        let anew = sender(from).unwrap();
+        assert!(anew.still(from));
+        assert_ne!(anew.sockets, let_in.sockets);
+    }
+
+    #[tokio::test]
+    async fn it_is_told_at_once_when_the_program_ends() {
+        use std::os::windows::process::CommandExt;
+        // Without a window, and for longer than this test.
+        let mut program = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let process = open(program.id()).unwrap();
+        // It began before now, and is this user's.
+        assert!(began(&process).unwrap() > 0);
+        assert_eq!(
+            user_of_process(process.as_raw_handle()),
+            user_of(std::process::id())
+        );
+        let let_in = Sender::of(vec![(program.id(), 1)], vec![process]).unwrap();
+        let ended =
+            |limit| tokio::time::timeout(std::time::Duration::from_millis(limit), let_in.ended());
+        assert!(ended(200).await.is_err());
+        program.kill().unwrap();
+        assert!(ended(2000).await.is_ok());
+        program.wait().unwrap();
+        // One of this program alone never ends before the program.
+        let own = Sender::of(vec![(std::process::id(), 1)], Vec::new()).unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_millis(100), own.ended());
+        assert!(ended.await.is_err());
+        assert!(Sender::of(Vec::new(), Vec::new()).is_err());
     }
 
     #[test]
@@ -560,6 +794,10 @@ mod tests {
         let (_, from) = socket.recv_from(&mut [0; 1]).unwrap();
         assert!(is_ours(from, to, Proto::Udp), "{from}");
         assert!(is_ours(to, from, Proto::Udp));
+        // The socket for both families is told by the old one, with when it was opened.
+        let java = sender(from).unwrap();
+        assert_eq!(java.sockets.len(), 1);
+        assert!(java.sockets[0].1 > 0);
         // A socket of the new family alone with the same number changes nothing.
         let other = both(socket2::Type::DGRAM);
         other.set_only_v6(true).unwrap();
@@ -571,6 +809,46 @@ mod tests {
         assert_eq!(user_of(std::process::id()).unwrap().len() % 4, 0);
         // The process that is none.
         assert_eq!(user_of(0), None);
+    }
+
+    /// What it costs to ask Windows whose a UDP socket is: the first time, with the
+    /// process and its user, and each time after, by the table alone. Prints every
+    /// time in microseconds, for the record of the measurement.
+    #[test]
+    #[ignore = "measures, and says nothing of right or wrong"]
+    fn how_long_windows_takes_to_tell_whose_a_udp_socket_is() {
+        let voice = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let from = voice.local_addr().unwrap();
+        let let_in = sender(from).unwrap();
+        let rows = opened(AF_INET).unwrap().len();
+        println!("UDP sockets of the old family on this PC: {rows}");
+        let first = || assert!(sender(from).is_some());
+        let again = || assert!(let_in.still(from));
+        let looks: [(&str, &dyn Fn()); 2] = [("first", &first), ("again", &again)];
+        for (name, look) in looks {
+            let mut took = Vec::new();
+            for _ in 0..2000 {
+                let since = std::time::Instant::now();
+                look();
+                took.push(since.elapsed().as_nanos() / 100);
+            }
+            let tenths: Vec<String> = took
+                .iter()
+                .map(|it| format!("{:.1}", *it as f64 / 10.0))
+                .collect();
+            println!("{name} us: {}", tenths.join(" "));
+            took.sort_unstable();
+            let at =
+                |part: usize| took[(took.len() * part / 100).min(took.len() - 1)] as f64 / 10.0;
+            let mean = took.iter().sum::<u128>() as f64 / took.len() as f64 / 10.0;
+            println!(
+                "{name} us: mean {mean:.1}, median {}, P95 {}, P99 {}, highest {}",
+                at(50),
+                at(95),
+                at(99),
+                at(100)
+            );
+        }
     }
 
     fn at_any() -> socket2::SockAddr {

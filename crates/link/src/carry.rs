@@ -7,7 +7,10 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     os::windows::io::AsRawSocket,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,7 +29,7 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 use crate::{
     friend::Line,
     net::{NetError, NetResult, Stream},
-    owner,
+    owner::{self, Sender},
     udp::{self, Inlet, Outlet},
     words::{Ask, Port, Proto, Told},
 };
@@ -45,8 +48,16 @@ const MAX_CONNECTIONS: usize = 32;
 const QUIET: Duration = Duration::from_secs(60);
 /// How long a flow that was refused is not asked for again.
 const REFUSED: Duration = Duration::from_secs(1);
-/// How long a flow goes on before Windows is asked again whose its socket is.
-const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How old what Windows said of the socket of a flow may be: nothing goes either
+/// way on an older answer. While a flow carries it is asked every `GOOD - EARLY`,
+/// the shortest that keeps the asking below 0.05 % of one core: a look took up to
+/// 152 millionths of a second of a processor in a release build here, see
+/// `how_long_a_flow_takes_to_have_windows_asked_again`.
+const GOOD: Duration = Duration::from_millis(500);
+/// How long before an answer runs out Windows is asked again while the flow
+/// carries, so that nothing waits for the answer: the 99th of a hundred looks took
+/// 22 thousandths of a second by the clock while the PC was busy.
+const EARLY: Duration = Duration::from_millis(100);
 /// How long a flow may take to open, up to the manager's answer.
 const OPENING: Duration = Duration::from_secs(10);
 /// More than the largest datagram there is.
@@ -95,6 +106,7 @@ impl Carried {
             line,
             quiet,
             ours: owner::is_ours,
+            asks: Asks::OF_WINDOWS,
         });
         // Any number does for the game, which is told it.
         let listener = TcpListener::from_std(bind(Type::STREAM, 0)?.into())?;
@@ -194,6 +206,22 @@ fn bind(kind: Type, port: u16) -> io::Result<Socket> {
 
 type Ours = fn(SocketAddr, SocketAddr, Proto) -> bool;
 
+/// How Windows is asked whose the UDP socket is that something came from.
+#[derive(Clone, Copy)]
+struct Asks {
+    /// The first time: the sockets it can have come from, if all are the user's.
+    first: fn(SocketAddr) -> Option<Sender>,
+    /// From then on: whether they are still the very same.
+    again: fn(&Sender, SocketAddr) -> bool,
+}
+
+impl Asks {
+    const OF_WINDOWS: Asks = Asks {
+        first: owner::sender,
+        again: Sender::still,
+    };
+}
+
 /// Which server, and how to get there at this moment.
 struct Way {
     id: String,
@@ -204,6 +232,8 @@ struct Way {
     /// launcher's, is a program of this Windows user: nobody else on this PC goes
     /// through. The tests have their own.
     ours: Ours,
+    /// The same for UDP, where it is asked again and again.
+    asks: Asks,
 }
 
 impl Way {
@@ -346,12 +376,9 @@ impl Room {
 /// One of the server's UDP ports: a flow for each program that sends to it.
 async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
     let socket = Arc::new(socket);
-    let Ok(here) = socket.local_addr() else {
-        return;
-    };
     let mut flows: HashMap<SocketAddr, Inlet> = HashMap::new();
-    // Who was refused, and when: not asked about again for each datagram.
-    let mut strangers: HashMap<SocketAddr, Instant> = HashMap::new();
+    // Which of them Windows has said to be the user's.
+    let mut let_in: HashMap<SocketAddr, Arc<AtomicBool>> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut room = Room::default();
     // How much waits of all programs at this port.
@@ -360,6 +387,7 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
         tokio::select! {
             Some(ended) = tasks.join_next() => {
                 reap(&mut flows, ended.ok());
+                let_in.retain(|program, _| flows.contains_key(program));
                 continue;
             }
             () = datagram_comes(&socket) => {}
@@ -375,25 +403,22 @@ async fn gather(way: Arc<Way>, socket: UdpSocket, port: u16) {
         // Only what waits has a piece of the memory of its own, as long as it is.
         if let Some(inlet) = flows.get(&from) {
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
-        } else if flows.len() < MAX_FLOWS {
-            // Whose the program is, is asked of Windows here, for its first
-            // datagram, and again while its flow carries anything, see `Looks`: its
-            // port can be another program's a moment later.
-            let now = Instant::now();
-            strangers.retain(|_, since| now.duration_since(*since) < REFUSED);
-            if strangers.contains_key(&from) {
-                continue;
-            }
-            if !(way.ours)(from, here, Proto::Udp) {
-                if strangers.len() < MAX_FLOWS {
-                    strangers.insert(from, now);
-                }
-                continue;
-            }
+            continue;
+        }
+        // Those that Windows was not yet asked about, or said no to, do not take
+        // the places of those that go.
+        let going = let_in.values().filter(|it| it.load(Ordering::Relaxed));
+        let going = going.count();
+        if going < MAX_FLOWS && flows.len() - going < MAX_FLOWS {
+            // Whose the program is, is asked of Windows by its flow, off this loop:
+            // what it sends waits for the answer there, and what the others send
+            // goes on meanwhile. A flow that is refused rests, and is not asked
+            // for again for each datagram.
             let (inlet, outlet) = udp::queue(&waiting);
             inlet.put(Instant::now(), Bytes::copy_from_slice(datagram));
             flows.insert(from, inlet);
-            let looks = Looks::new(way.ours, from, here);
+            let looks = Looks::new(way.asks, from);
+            let_in.insert(from, looks.let_in.clone());
             tasks.spawn(flow(way.clone(), socket.clone(), looks, port, outlet));
         }
     }
@@ -409,58 +434,119 @@ fn reap(flows: &mut HashMap<SocketAddr, Inlet>, ended: Option<SocketAddr>) {
     }
 }
 
-/// Looks again whose the socket of a flow is, while the flow carries anything. A
-/// flow is let in for the socket that its first datagram came from: once that is
-/// closed, Windows can give its address to a program of another account, which
-/// would go on with what the user was let in for.
+/// Whose the socket of a flow is. A flow is let in for the very socket that its
+/// first datagram came from: once that is closed, Windows can give its address to
+/// a program of another account, which would go on with what the user was let in
+/// for. So nothing goes either way on an answer of Windows that is older than
+/// `GOOD`, and the flow ends as soon as the process that has the socket does.
 struct Looks {
-    ours: Ours,
+    asks: Asks,
     program: SocketAddr,
-    /// The launcher's port that the program sends to.
-    here: SocketAddr,
-    /// When Windows was last asked.
-    last: Instant,
-    /// What is asked now, on a thread of its own: the datagrams of a voice chat
-    /// do not wait for Windows.
-    looking: Option<JoinHandle<bool>>,
+    /// The sockets the flow is let in for.
+    sender: Option<Arc<Sender>>,
+    /// When Windows was asked what it last said of them.
+    asked: Option<Instant>,
+    /// What is asked now and since when, on a thread of its own: the datagrams of
+    /// other programs do not wait for Windows.
+    looking: Option<(Instant, JoinHandle<Option<Arc<Sender>>>)>,
+    /// Set once Windows has said that it is the user's.
+    let_in: Arc<AtomicBool>,
+}
+
+/// What became of the socket of a flow.
+#[derive(Debug, PartialEq)]
+enum Whose {
+    /// It is the user's, as Windows just said.
+    Ours,
+    /// It is gone, another one, or not the user's, or the process that had it has
+    /// ended.
+    Lost,
 }
 
 impl Looks {
-    /// For a program that was just looked at.
-    fn new(ours: Ours, program: SocketAddr, here: SocketAddr) -> Looks {
+    /// For a program that Windows was not asked about yet.
+    fn new(asks: Asks, program: SocketAddr) -> Looks {
         Looks {
-            ours,
+            asks,
             program,
-            here,
-            last: Instant::now(),
+            sender: None,
+            asked: None,
             looking: None,
+            let_in: Arc::default(),
         }
+    }
+
+    /// Whether what Windows said is young enough to carry on.
+    fn fresh(&self) -> bool {
+        self.asked.is_some_and(|asked| asked.elapsed() < GOOD)
+    }
+
+    /// When what Windows said becomes too old.
+    fn runs_out(&self) -> Option<Instant> {
+        self.asked.map(|asked| asked + GOOD)
+    }
+
+    fn is_looking(&self) -> bool {
+        self.looking.is_some()
     }
 
     /// To be told of every datagram that is carried, either way: Windows is asked
-    /// again if it was not for `LOOK_AGAIN`.
+    /// again before its answer runs out, so that a flow that goes on never waits.
     fn carried(&mut self) {
-        let now = Instant::now();
-        if self.looking.is_none() && now.duration_since(self.last) >= LOOK_AGAIN {
-            self.last = now;
-            let (ours, program, here) = (self.ours, self.program, self.here);
-            let look = move || ours(program, here, Proto::Udp);
-            self.looking = Some(tokio::task::spawn_blocking(look));
+        if self
+            .asked
+            .is_some_and(|asked| asked.elapsed() >= GOOD - EARLY)
+        {
+            self.look();
         }
     }
 
-    /// Ends once the socket is gone or another account's. Never, as long as it is
-    /// the user's.
-    async fn lost(&mut self) {
-        loop {
-            let Some(looking) = &mut self.looking else {
-                return std::future::pending().await;
-            };
-            // A look that did not come to its end has not said that it is the user's.
-            let ours = looking.await.unwrap_or(false);
-            self.looking = None;
-            if !ours {
-                return;
+    /// Asks Windows, if it is not being asked.
+    fn look(&mut self) {
+        if self.looking.is_some() {
+            return;
+        }
+        let (asks, program, sender) = (self.asks, self.program, self.sender.clone());
+        let look = move || match sender {
+            None => (asks.first)(program).map(Arc::new),
+            Some(sender) => (asks.again)(&sender, program).then_some(sender),
+        };
+        self.looking = Some((Instant::now(), tokio::task::spawn_blocking(look)));
+    }
+
+    /// The next that is known of the socket: what Windows says, once it does, or
+    /// that its process has ended. Never, while neither happens.
+    async fn told(&mut self) -> Whose {
+        let ended = async {
+            match &self.sender {
+                Some(sender) => sender.ended().await,
+                None => pending().await,
+            }
+        };
+        let answer = async {
+            match &mut self.looking {
+                // A look that did not come to its end has not said that it is the
+                // user's.
+                Some((_, looking)) => looking.await.ok().flatten(),
+                None => pending().await,
+            }
+        };
+        let answer = tokio::select! {
+            () = ended => return Whose::Lost,
+            answer = answer => answer,
+        };
+        let begun = self.looking.take().map(|(begun, _)| begun);
+        match (answer, begun) {
+            (Some(sender), Some(begun)) => {
+                // Good from when Windows was asked, not from when it answered.
+                self.sender = Some(sender);
+                self.asked = Some(begun);
+                self.let_in.store(true, Ordering::Relaxed);
+                Whose::Ours
+            }
+            _ => {
+                self.asked = None;
+                Whose::Lost
             }
         }
     }
@@ -490,7 +576,8 @@ async fn ended(gone: NetResult<()>, outlet: Outlet) {
     }
 }
 
-/// Until the program has been quiet, or the other end breaks off.
+/// Until the program has been quiet, or the other end breaks off, or its socket
+/// is no longer the one that was let in.
 async fn go(
     way: &Way,
     socket: &UdpSocket,
@@ -499,6 +586,16 @@ async fn go(
     outlet: &mut Outlet,
 ) -> NetResult<()> {
     let program = looks.program;
+    // Whose it is comes before all else. What it sends meanwhile waits, and what
+    // becomes too old for that is let go.
+    looks.look();
+    let whose = tokio::select! {
+        whose = looks.told() => whose,
+        never = outlet.shed() => match never {},
+    };
+    if whose == Whose::Lost {
+        return Err(NetError::NotThere);
+    }
     let line = way.line()?;
     let ask = Ask::Udp {
         id: way.id.clone(),
@@ -526,21 +623,54 @@ async fn go(
     let mut more = [0; 1];
     let mut last = Instant::now();
     loop {
-        tokio::select! {
-            Some(datagram) = outlet.next() => {
-                flow.send(&datagram);
-                last = Instant::now();
-                looks.carried();
-            }
-            Some(datagram) = flow.next() => {
-                socket.send_to(&datagram, program).await.ok();
-                looks.carried();
-            }
-            // Nothing goes either way any more: the flow ends, and with it the one
-            // at the manager.
-            () = looks.lost() => return Err(NetError::NotThere),
-            () = sleep_until(last + way.quiet) => return Ok(()),
-            _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
+        let quiet = sleep_until(last + way.quiet);
+        let whose = match looks.runs_out().filter(|_| looks.fresh()) {
+            Some(runs_out) => tokio::select! {
+                Some(datagram) = outlet.next() => {
+                    flow.send(&datagram);
+                    last = Instant::now();
+                    looks.carried();
+                    continue;
+                }
+                Some(datagram) = flow.next() => {
+                    socket.send_to(&datagram, program).await.ok();
+                    looks.carried();
+                    continue;
+                }
+                // From then on as below.
+                () = sleep_until(runs_out) => continue,
+                whose = looks.told() => whose,
+                () = quiet => return Ok(()),
+                _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
+            },
+            // What Windows said is too old to go on by: nothing goes either way
+            // until it has said it again. What comes has it asked, and waits; what
+            // becomes too old meanwhile is let go.
+            None if looks.is_looking() => tokio::select! {
+                whose = looks.told() => whose,
+                never = outlet.shed() => match never {},
+                () = quiet => return Ok(()),
+                _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
+            },
+            None => tokio::select! {
+                () = outlet.waits() => {
+                    looks.look();
+                    continue;
+                }
+                () = flow.waits() => {
+                    looks.look();
+                    continue;
+                }
+                whose = looks.told() => whose,
+                () = quiet => return Ok(()),
+                _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
+            },
+        };
+        // The flow ends both ways, and with it the one at the manager. Without a
+        // rest: whatever sends from that address next is a new flow, and Windows is
+        // asked about it anew.
+        if whose == Whose::Lost {
+            return Ok(());
         }
     }
 }
@@ -576,6 +706,10 @@ mod tests {
 
     /// A way to nowhere, on which `ours` says who may go.
     fn way(ours: Ours) -> Arc<Way> {
+        way_with(ours, Asks::OF_WINDOWS)
+    }
+
+    fn way_with(ours: Ours, asks: Asks) -> Arc<Way> {
         let (_, servers) = watch::channel(None);
         let (_, line) = watch::channel(None);
         Arc::new(Way {
@@ -584,7 +718,18 @@ mod tests {
             line,
             quiet: QUIET,
             ours,
+            asks,
         })
+    }
+
+    /// For TCP, which is not asked about here.
+    fn never(_: SocketAddr, _: SocketAddr, _: Proto) -> bool {
+        unreachable!()
+    }
+
+    /// A socket of this program, opened at `since`.
+    fn own(since: u64) -> Option<Sender> {
+        Sender::of(vec![(std::process::id(), since)], Vec::new()).ok()
     }
 
     #[tokio::test]
@@ -611,19 +756,23 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         static ASKED: AtomicUsize = AtomicUsize::new(0);
         static STRANGERS: AtomicUsize = AtomicUsize::new(0);
-        fn known(_: SocketAddr, _: SocketAddr, proto: Proto) -> bool {
-            assert_eq!(proto, Proto::Udp);
+        fn known(_: SocketAddr) -> Option<Sender> {
             ASKED.fetch_add(1, SeqCst);
-            true
+            own(1)
         }
-        fn stranger(_: SocketAddr, _: SocketAddr, _: Proto) -> bool {
+        fn stranger(_: SocketAddr) -> Option<Sender> {
             STRANGERS.fetch_add(1, SeqCst);
-            false
+            None
         }
-        for (ours, asked) in [(known as Ours, &ASKED), (stranger, &STRANGERS)] {
+        fn again(_: &Sender, _: SocketAddr) -> bool {
+            unreachable!()
+        }
+        type First = fn(SocketAddr) -> Option<Sender>;
+        for (first, asked) in [(known as First, &ASKED), (stranger, &STRANGERS)] {
             let socket = UdpSocket::from_std(bind(Type::DGRAM, 0).unwrap().into()).unwrap();
             let to = socket.local_addr().unwrap();
-            let _gathering = tokio::spawn(gather(way(ours), socket, to.port()));
+            let way = way_with(never, Asks { first, again });
+            let _gathering = tokio::spawn(gather(way, socket, to.port()));
             let program = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             for number in 0..20 {
                 program.send_to(&[number; 8], to).await.unwrap();
@@ -634,44 +783,238 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_that_takes_long_holds_up_no_other_program() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+        static SLOW: AtomicU16 = AtomicU16::new(0);
+        static ASKED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+        fn slow(from: SocketAddr) -> Option<Sender> {
+            ASKED.lock().unwrap().push(from.port());
+            if from.port() == SLOW.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            own(1)
+        }
+        fn again(_: &Sender, _: SocketAddr) -> bool {
+            true
+        }
+        let socket = UdpSocket::from_std(bind(Type::DGRAM, 0).unwrap().into()).unwrap();
+        let to = socket.local_addr().unwrap();
+        let way = way_with(never, Asks { first: slow, again });
+        let _gathering = tokio::spawn(gather(way, socket, to.port()));
+        let held = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ports = [&held, &other].map(|program| program.local_addr().unwrap().port());
+        SLOW.store(ports[0], SeqCst);
+        held.send_to(&[1; 8], to).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        // Windows is still being asked about the first.
+        other.send_to(&[2; 8], to).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(*ASKED.lock().unwrap(), ports);
+    }
+
     #[tokio::test]
-    async fn a_flow_ends_once_its_socket_is_no_longer_the_users() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-        static ASKED: AtomicUsize = AtomicUsize::new(0);
-        static OURS: AtomicBool = AtomicBool::new(true);
-        fn ours(from: SocketAddr, to: SocketAddr, proto: Proto) -> bool {
-            assert_eq!((from.port(), to.port(), proto), (5, 6, Proto::Udp));
-            ASKED.fetch_add(1, SeqCst);
-            OURS.load(SeqCst)
+    async fn nothing_goes_on_what_windows_said_too_long_ago() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static AGAIN: AtomicUsize = AtomicUsize::new(0);
+        fn first(from: SocketAddr) -> Option<Sender> {
+            assert_eq!(from.port(), 5);
+            FIRST.fetch_add(1, SeqCst);
+            own(1)
         }
-        let at = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let mut looks = Looks::new(ours, at(5), at(6));
-        let lost = async |looks: &mut Looks| timeout(LOOK_AGAIN / 4, looks.lost()).await.is_ok();
-        // It was looked at when it was let in: not again for each datagram.
-        for _ in 0..100 {
+        fn again(_: &Sender, from: SocketAddr) -> bool {
+            assert_eq!(from.port(), 5);
+            AGAIN.fetch_add(1, SeqCst);
+            true
+        }
+        let asked = || (FIRST.load(SeqCst), AGAIN.load(SeqCst));
+        let program = SocketAddr::from((Ipv4Addr::LOCALHOST, 5));
+        let mut looks = Looks::new(Asks { first, again }, program);
+        // Nothing before Windows has said whose it is.
+        assert!(!looks.fresh());
+        assert!(!looks.let_in.load(SeqCst));
+        looks.look();
+        looks.look();
+        assert_eq!(looks.told().await, Whose::Ours);
+        assert!(looks.fresh() && looks.let_in.load(SeqCst));
+        assert_eq!(asked(), (1, 0));
+        // A flow that carries nothing asks nothing, and its answer runs out.
+        sleep(GOOD).await;
+        assert!(!looks.fresh());
+        assert_eq!(asked(), (1, 0));
+        // What comes then waits until Windows has said it again.
+        looks.look();
+        assert!(looks.is_looking() && !looks.fresh());
+        assert_eq!(looks.told().await, Whose::Ours);
+        assert!(looks.fresh());
+        assert_eq!(asked(), (1, 1));
+        // While it carries, Windows is asked before the answer runs out, and no
+        // more often than that: nothing ever waits.
+        let since = Instant::now();
+        let mut renewed = 0;
+        while since.elapsed() < 4 * GOOD {
+            assert!(looks.fresh(), "after {:?}", since.elapsed());
             looks.carried();
+            if timeout(Duration::from_millis(5), looks.told())
+                .await
+                .is_ok()
+            {
+                renewed += 1;
+            }
         }
-        assert!(!lost(&mut looks).await);
-        assert_eq!(ASKED.load(SeqCst), 0);
-        // A flow that carries nothing asks nothing.
-        sleep(LOOK_AGAIN).await;
-        assert!(!lost(&mut looks).await);
-        assert_eq!(ASKED.load(SeqCst), 0);
-        // Once, however many datagrams go meanwhile.
-        for _ in 0..100 {
-            looks.carried();
+        let most = (4 * GOOD).as_millis() / (GOOD - EARLY).as_millis() + 1;
+        assert!((2..=most).contains(&renewed), "{renewed} of at most {most}");
+        assert_eq!(asked(), (1, 1 + renewed as usize));
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_once_its_socket_is_no_longer_the_one_let_in() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static STILL: AtomicBool = AtomicBool::new(true);
+        fn first(_: SocketAddr) -> Option<Sender> {
+            own(1)
         }
-        assert!(!lost(&mut looks).await);
-        assert_eq!(ASKED.load(SeqCst), 1);
-        // The socket is closed, and another account has its address.
-        OURS.store(false, SeqCst);
+        fn again(_: &Sender, _: SocketAddr) -> bool {
+            STILL.load(SeqCst)
+        }
+        let program = SocketAddr::from((Ipv4Addr::LOCALHOST, 5));
+        let mut looks = Looks::new(Asks { first, again }, program);
+        looks.look();
+        assert_eq!(looks.told().await, Whose::Ours);
+        // The socket is closed, and another has its address.
+        STILL.store(false, SeqCst);
+        sleep(GOOD - EARLY).await;
         looks.carried();
-        assert!(!lost(&mut looks).await);
-        assert_eq!(ASKED.load(SeqCst), 1);
-        sleep(LOOK_AGAIN).await;
-        looks.carried();
-        assert!(lost(&mut looks).await);
-        assert_eq!(ASKED.load(SeqCst), 2);
+        assert_eq!(looks.told().await, Whose::Lost);
+        assert!(!looks.fresh());
+        // One that Windows says no to from the first is never let in.
+        fn stranger(_: SocketAddr) -> Option<Sender> {
+            None
+        }
+        let mut looks = Looks::new(
+            Asks {
+                first: stranger,
+                again,
+            },
+            program,
+        );
+        looks.look();
+        assert_eq!(looks.told().await, Whose::Lost);
+        assert!(!looks.fresh() && !looks.let_in.load(SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_flow_ends_at_once_when_the_program_ends() {
+        use std::os::windows::io::AsHandle;
+        use std::os::windows::process::CommandExt;
+        use std::sync::Mutex;
+        static PROGRAM: Mutex<Option<Sender>> = Mutex::new(None);
+        fn first(_: SocketAddr) -> Option<Sender> {
+            PROGRAM.lock().unwrap().take()
+        }
+        fn again(_: &Sender, _: SocketAddr) -> bool {
+            true
+        }
+        // Without a window, and for longer than this test.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        let let_in = Sender::of(vec![(child.id(), 1)], vec![process]).unwrap();
+        *PROGRAM.lock().unwrap() = Some(let_in);
+        let program = SocketAddr::from((Ipv4Addr::LOCALHOST, 5));
+        let mut looks = Looks::new(Asks { first, again }, program);
+        looks.look();
+        assert_eq!(looks.told().await, Whose::Ours);
+        assert!(
+            timeout(Duration::from_millis(100), looks.told())
+                .await
+                .is_err()
+        );
+        // No datagram is carried and Windows is not asked: it is told by itself.
+        child.kill().unwrap();
+        let whose = timeout(Duration::from_millis(100), looks.told()).await;
+        assert_eq!(whose, Ok(Whose::Lost));
+        child.wait().unwrap();
+    }
+
+    /// What it costs a flow to have Windows asked again, on a thread of its own:
+    /// how long it takes by the clock, which `EARLY` is set by, and how much of a
+    /// processor, which the time between two looks is set by. Prints every time in
+    /// microseconds, for the record of the measurement.
+    #[tokio::test]
+    #[ignore = "measures, and says nothing of right or wrong"]
+    async fn how_long_a_flow_takes_to_have_windows_asked_again() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryProcessCycleTime(process: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        }
+        const LOOKS: u32 = 3000;
+        // What all threads of this program have used of the processors, in cycles.
+        let used = || -> u64 {
+            let mut cycles = 0u64;
+            // SAFETY: the handle of this process needs no closing, and `cycles`
+            // outlives the call.
+            assert_ne!(
+                unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) },
+                0
+            );
+            cycles
+        };
+        // How many cycles a microsecond of work is: this thread works for a while.
+        let (since, before) = (std::time::Instant::now(), used());
+        while since.elapsed() < Duration::from_millis(300) {
+            std::hint::spin_loop();
+        }
+        let a_microsecond = (used() - before) as f64 / since.elapsed().as_micros() as f64;
+        let voice = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut looks = Looks::new(Asks::OF_WINDOWS, voice.local_addr().unwrap());
+        looks.look();
+        assert_eq!(looks.told().await, Whose::Ours);
+        // As between two looks of a flow: the thread that asks has gone to rest.
+        let rest = Duration::from_millis(2);
+        // The same without asking, to take away what the waiting alone costs.
+        let before = used();
+        for _ in 0..LOOKS {
+            sleep(rest).await;
+        }
+        let waiting = used() - before;
+        let mut took = Vec::new();
+        let before = used();
+        for _ in 0..LOOKS {
+            let since = std::time::Instant::now();
+            looks.look();
+            assert_eq!(looks.told().await, Whose::Ours);
+            took.push(since.elapsed().as_nanos() / 100);
+            sleep(rest).await;
+        }
+        let asking = used() - before;
+        let each = asking.saturating_sub(waiting) as f64 / f64::from(LOOKS) / a_microsecond;
+        println!(
+            "cycles: {a_microsecond:.0} a microsecond, {waiting} for {LOOKS} waits, \
+             {asking} for {LOOKS} waits with a look each"
+        );
+        println!("a look, of a processor, us: {each:.1}");
+        let tenths = |took: &u128| format!("{:.1}", *took as f64 / 10.0);
+        let all: Vec<String> = took.iter().map(tenths).collect();
+        println!("a look, by the clock, us: {}", all.join(" "));
+        took.sort_unstable();
+        let at = |part: usize| tenths(&took[(took.len() * part / 100).min(took.len() - 1)]);
+        let mean = took.iter().sum::<u128>() as f64 / took.len() as f64 / 10.0;
+        println!(
+            "a look, by the clock, us: mean {mean:.1}, median {}, P95 {}, P99 {}, highest {}",
+            at(50),
+            at(95),
+            at(99),
+            at(100)
+        );
     }
 
     #[test]

@@ -149,6 +149,23 @@ impl Outlet {
         }
     }
 
+    /// Until one waits that is not too old. It stays there for `next`.
+    pub async fn waits(&mut self) {
+        loop {
+            let oldest = match self.oldest.take() {
+                Some(oldest) => oldest,
+                None => match self.queue.recv().await {
+                    Some(oldest) => oldest,
+                    None => pending().await,
+                },
+            };
+            if oldest.since.elapsed() <= MAX_AGE {
+                self.oldest = Some(oldest);
+                return;
+            }
+        }
+    }
+
     /// While nobody can take from it: throws away each as it becomes too old, so
     /// that it counts no longer. It does not come back.
     pub async fn shed(&mut self) -> Infallible {
@@ -302,6 +319,11 @@ pub(crate) struct Flow {
 impl Flow {
     pub async fn next(&mut self) -> Option<Bytes> {
         self.outlet.next().await
+    }
+
+    /// Until one has come that is not too old. It stays there for `next`.
+    pub async fn waits(&mut self) {
+        self.outlet.waits().await;
     }
 
     /// From here on what comes for it is taken: its way is allowed.
