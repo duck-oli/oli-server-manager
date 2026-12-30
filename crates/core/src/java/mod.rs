@@ -1,8 +1,10 @@
 //! Java the app downloads and keeps for itself, from Mojang or Adoptium. The PC's
 //! own Java, `JAVA_HOME` and `PATH` are neither read nor changed.
 //!
-//! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in
-//! `<name>.tmp` beside it and gets its name only once it is whole. One that does
+//! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in a
+//! folder beside it that has a name nobody else makes, and gets its name only once
+//! it is whole. While it is made a file in that folder is held open, shared with
+//! nobody: what is left of an install that ended is told by that, across programs. One that does
 //! not run when a server is to have it, or says that it is of another version, is
 //! made again the same way.
 
@@ -53,6 +55,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// again. Virus scanners hold new programs open for a while.
 const RENAME_TRIES: u32 = 50;
 const RENAME_WAIT: Duration = Duration::from_millis(100);
+/// What follows the name of a Java in the name of the folder it is made in, before
+/// a number of its own.
+const STAGE: &str = ".mcsm-stage-";
+/// The file in that folder that is held open while the Java is made.
+const HELD: &str = "held";
+/// The folders of the earlier kind, `<name>.tmp`, bear no such file. One is taken
+/// away only once it is so old that nothing can still be making it.
+const OLD_STAGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often and how long the folder a Java was made in is tried to be removed.
 const REMOVE_TRIES: u32 = 10;
 const REMOVE_WAIT: Duration = Duration::from_millis(50);
@@ -1051,19 +1061,85 @@ fn remove(path: &Path) -> Result<()> {
 /// Takes away the folders in which a Java was being made when the app ended or
 /// could not remove them. None of them is ever taken for a Java: one has its
 /// name only when it is whole.
+///
+/// Only a folder that is surely such a one, and that nobody makes a Java in any
+/// more, also no other program with the same folder of Javas: one with exactly the
+/// name this app gives, whose file can be opened alone. Of the earlier kind only one
+/// that bears the name of a Java of this app and is older than a day. A link is
+/// never followed, and anything else that lies there is not the app's to remove.
 fn clear_leftovers(root: &Path, state: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let is_stage = name.to_string_lossy().ends_with(".tmp");
         // The entry's own type: a link is no folder of ours.
-        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let dir = entry.path();
-        if is_stage && is_folder && refuse_server(state, &dir).is_ok() && remove(&dir).is_err() {
+        let is_old = || {
+            let made = entry.metadata().and_then(|found| found.modified());
+            made.is_ok_and(|made| made.elapsed().is_ok_and(|age| age > OLD_STAGE))
+        };
+        let ended = match stage_of(&name.to_string_lossy()) {
+            Some(Kind::Held) => is_let_go(&dir).unwrap_or_else(is_old),
+            Some(Kind::Earlier) => is_old(),
+            None => false,
+        };
+        if ended && refuse_server(state, &dir).is_ok() && remove(&dir).is_err() {
             tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
         }
+    }
+}
+
+/// The kinds of folders a Java is made in.
+#[derive(Debug, PartialEq)]
+enum Kind {
+    /// With a file that is held while it is made.
+    Held,
+    /// `<name>.tmp`, as versions before made them.
+    Earlier,
+}
+
+/// Which of them a folder of this name is, if it is one. Only the names this app
+/// gives: the name of a Java of its own, and what it puts behind.
+fn stage_of(name: &str) -> Option<Kind> {
+    let is_java = |name: &str| {
+        let mut parts = name.split('-');
+        let vendor = parts
+            .next()
+            .is_some_and(|it| it == "mojang" || it == "adoptium");
+        let major = parts.next().is_some_and(|it| {
+            (1..=3).contains(&it.len()) && it.bytes().all(|digit| digit.is_ascii_digit())
+        });
+        let image = parts.next().is_some_and(|it| it == "jre" || it == "jdk");
+        vendor && major && image && parts.next().is_none()
+    };
+    if let Some((java, number)) = name.split_once(STAGE) {
+        let is_number = number.len() == 32
+            && number
+                .bytes()
+                .all(|it| matches!(it, b'0'..=b'9' | b'a'..=b'f'));
+        return (is_java(java) && is_number).then_some(Kind::Held);
+    }
+    let java = name.strip_suffix(".tmp")?;
+    is_java(java).then_some(Kind::Earlier)
+}
+
+/// Whether nobody holds the file of the folder a Java is made in. `None` where it
+/// has none: it ended before it had one, or is about to get it.
+fn is_let_go(stage: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Shared with nobody: it opens only if nobody else has it.
+    match OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(stage.join(HELD))
+    {
+        Ok(_) => Some(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(false),
     }
 }
 
@@ -1088,28 +1164,41 @@ struct Stage {
     home: PathBuf,
     target: PathBuf,
     state: PathBuf,
+    /// Open and shared with nobody while the Java is made: by it another program
+    /// with the same folder of Javas knows that this one is not left over.
+    held: Option<std::fs::File>,
     /// Kept until the folder is gone, so that no one else starts on it.
     _lead: Arc<Lead>,
 }
 
 impl Stage {
     fn new(root: &Path, state: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
-        let tmp = root.join(format!("{folder}.tmp"));
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // A name that nobody else makes, and no two installs alike.
+        let number = uuid::Uuid::new_v4().simple();
+        let tmp = root.join(format!("{folder}{STAGE}{number}"));
         let target = root.join(folder);
-        // Both are to be removed. Known now rather than after the download.
-        for dir in [&tmp, &target] {
-            refuse_server(state, dir)?;
-        }
-        // Left by a crash.
-        remove(&tmp)?;
-        let stage = Stage {
-            home: tmp.join("home"),
+        // It is to be removed. Known now rather than after the download.
+        refuse_server(state, &target)?;
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&home).map_err(|source| file_error(&home, source))?;
+        let held = tmp.join(HELD);
+        let held = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&held)
+            .map_err(|source| file_error(&held, source));
+        let mut stage = Stage {
+            home,
             target,
             tmp,
             state: state.to_path_buf(),
+            held: None,
             _lead: lead,
         };
-        std::fs::create_dir_all(&stage.home).map_err(|source| file_error(&stage.home, source))?;
+        // Dropped without it, the folder goes again.
+        stage.held = Some(held?);
         Ok(stage)
     }
 
@@ -1207,6 +1296,8 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        // Its own file goes with the folder.
+        drop(self.held.take());
         if refuse_server(&self.state, &self.tmp).is_err() {
             return;
         }
@@ -1494,19 +1585,135 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
     }
 
+    /// As old as a folder that was left behind days ago.
+    fn aged(dir: &Path) {
+        let folder = OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000) // a folder is opened so
+            .open(dir)
+            .unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * OLD_STAGE;
+        folder.set_modified(long_ago).unwrap();
+    }
+
+    fn store_at(home: &Path) -> (Paths, JavaStore) {
+        let paths = Paths::with_roots(&home.join("home"), &home.join("local"));
+        std::fs::create_dir_all(&paths.java).unwrap();
+        let store = JavaStore::new(&paths);
+        (paths, store)
+    }
+
     #[test]
     fn what_a_broken_download_left_goes_at_the_next_start_and_is_no_java() {
         let home = tempfile::tempdir().unwrap();
-        let paths = Paths::with_roots(&home.path().join("home"), &home.path().join("local"));
+        let (paths, _) = store_at(home.path());
         old_java(&paths.java, "mojang-25-jre");
-        // As whole as a Java, and left where it was made.
+        // As whole as a Java, and left where it was made: by a version before, and
+        // by this one, whose install has ended.
         old_java(&paths.java, "mojang-21-jre.tmp");
+        aged(&paths.java.join("mojang-21-jre.tmp"));
+        let left = {
+            let Turn::Lead(lead) = Downloads::default().join("mojang-17-jre") else {
+                panic!("nothing else is downloading");
+            };
+            let stage = Stage::new(&paths.java, &paths.state, "mojang-17-jre", Arc::new(lead));
+            let stage = stage.unwrap();
+            std::fs::create_dir(stage.home.join("bin")).unwrap();
+            std::fs::write(java_exe(&stage.home), b"half").unwrap();
+            let left = stage.tmp.clone();
+            // As a program that was ended: nothing is removed, and its file is let go.
+            let mut stage = std::mem::ManuallyDrop::new(stage);
+            drop(stage.held.take());
+            left
+        };
+        assert!(left.is_dir());
 
         let store = JavaStore::new(&paths);
 
         assert!(!paths.java.join("mojang-21-jre.tmp").exists());
+        assert!(!left.exists());
         assert!(java_exe(&paths.java.join("mojang-25-jre")).exists());
         assert_eq!(store.find(JavaVendor::Mojang, 21, JavaNeed::Run), None);
+        assert_eq!(store.find(JavaVendor::Mojang, 17, JavaNeed::Run), None);
+    }
+
+    /// Another program, as the manager beside the launcher, can make a Java in the
+    /// same folder at this very moment.
+    #[test]
+    fn a_java_that_another_is_making_is_not_taken_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let Turn::Lead(lead) = Downloads::default().join("mojang-17-jre") else {
+            panic!("nothing else is downloading");
+        };
+        let stage = Stage::new(&paths.java, &paths.state, "mojang-17-jre", Arc::new(lead));
+        let stage = stage.unwrap();
+        std::fs::write(stage.home.join("release"), b"half").unwrap();
+        // Whatever lies in it, also what would go before the file that is held.
+        std::fs::write(stage.tmp.join("a.zip"), b"packed").unwrap();
+        // However long it has been at it.
+        aged(&stage.tmp);
+
+        let _other = JavaStore::new(&paths);
+
+        assert_eq!(std::fs::read(stage.home.join("release")).unwrap(), b"half");
+        assert_eq!(std::fs::read(stage.tmp.join("a.zip")).unwrap(), b"packed");
+    }
+
+    /// A folder is the app's to remove only if it bears exactly a name the app gives.
+    #[test]
+    fn a_folder_that_is_not_of_a_java_stays_whatever_its_name_ends_in() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let number = "0123456789abcdef0123456789abcdef";
+        let theirs = [
+            "holiday.tmp".to_owned(),
+            "mojang-21-jre.tmp.tmp".to_owned(),
+            "mojang-x-jre.tmp".to_owned(),
+            "my-mojang-21-jre.tmp".to_owned(),
+            format!("holiday{STAGE}{number}"),
+            format!("mojang-21-jre{STAGE}short"),
+            format!("mojang-21-jre{STAGE}{}", number.to_uppercase()),
+        ];
+        for name in &theirs {
+            let photo = paths.java.join(name).join("photo.jpg");
+            std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+            std::fs::write(photo, b"the only one").unwrap();
+            aged(&paths.java.join(name));
+        }
+        // One of the earlier kind that may still be in the making, by its age.
+        old_java(&paths.java, "mojang-21-jre.tmp");
+        // And one that holds a server, however old.
+        let server = paths.java.join("adoptium-21-jdk.tmp");
+        std::fs::create_dir_all(server.join("world")).unwrap();
+        std::fs::write(server.join("server.json"), b"{}").unwrap();
+        std::fs::write(server.join("world").join("level.dat"), b"the only one").unwrap();
+        aged(&server);
+        // A link to a folder is never followed.
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("kept.txt"), b"kept").unwrap();
+        let link = paths.java.join("mojang-8-jre.tmp");
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+
+        let _store = JavaStore::new(&paths);
+
+        for name in &theirs {
+            assert!(paths.java.join(name).join("photo.jpg").exists(), "{name}");
+        }
+        assert!(java_exe(&paths.java.join("mojang-21-jre.tmp")).exists());
+        assert!(server.join("world").join("level.dat").exists());
+        assert_eq!(std::fs::read(outside.join("kept.txt")).unwrap(), b"kept");
+
+        assert_eq!(stage_of("mojang-21-jre.tmp"), Some(Kind::Earlier));
+        let ours = format!("adoptium-8-jdk{STAGE}{number}");
+        assert_eq!(stage_of(&ours), Some(Kind::Held));
     }
 
     #[tokio::test]

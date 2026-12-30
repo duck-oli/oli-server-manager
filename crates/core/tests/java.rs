@@ -929,12 +929,14 @@ async fn an_installed_java_is_not_asked_for_again() {
 }
 
 #[tokio::test]
-async fn a_java_without_its_exe_is_made_again_and_a_leftover_tmp_is_replaced() {
+async fn a_java_without_its_exe_is_made_again_and_a_leftover_of_today_is_left_alone() {
     let world = World::new().await;
     world.mojang_files("java-runtime-epsilon", None).await;
     let home = world.paths.java.join("mojang-25-jre");
     write(&home.join("release"), b"half a java");
     write(&home.join("stale"), b"half a java");
+    // Of a version before, which made a Java there. It may still be at it: only a
+    // start takes it away, and only once it is a day old.
     let tmp = world.paths.java.join("mojang-25-jre.tmp");
     write(&tmp.join("home/bin/java.exe"), b"from a crash");
     assert!(world.store.find(Mojang, 25, Run).is_none());
@@ -944,7 +946,9 @@ async fn a_java_without_its_exe_is_made_again_and_a_leftover_tmp_is_replaced() {
     let exe = std::fs::read(world.java_exe("mojang-25-jre")).unwrap();
     assert_eq!(exe, b"the file bin/java.exe");
     assert!(!home.join("stale").exists());
-    assert_eq!(world.java_folder(), ["mojang-25-jre"]);
+    assert_eq!(world.java_folder(), ["mojang-25-jre", "mojang-25-jre.tmp"]);
+    let left = std::fs::read(tmp.join("home/bin/java.exe")).unwrap();
+    assert_eq!(left, b"from a crash");
 }
 
 /// Made there before that was refused: its world is the only one there is.
@@ -954,8 +958,6 @@ async fn a_server_in_the_folder_of_a_java_is_never_removed() {
         ("mojang-25-jre", true, true),
         ("mojang-25-jre", false, true),
         ("mojang-25-jre", true, false),
-        ("mojang-25-jre.tmp", true, false),
-        ("mojang-25-jre.tmp/home", false, true),
     ] {
         let world = World::new().await;
         world.mojang_files("java-runtime-epsilon", None).await;
@@ -990,7 +992,7 @@ async fn a_server_in_the_folder_of_a_java_is_never_removed() {
 /// However they came to lie there: the worlds in them are in no other place.
 #[tokio::test]
 async fn the_backups_of_a_server_in_the_folder_of_a_java_are_never_removed() {
-    for folder in ["mojang-25-jre", "mojang-25-jre.tmp"] {
+    for folder in ["mojang-25-jre"] {
         for mark in ["backup.json", "auto/lists/1-1.json", "auto/pieces/0a/0a"] {
             let world = World::new().await;
             world.mojang_files("java-runtime-epsilon", None).await;
@@ -1027,7 +1029,17 @@ async fn publishing_waits_for_a_scanner_to_let_go() {
         .with_priority(1)
         .mount(&world.server)
         .await;
-    let first = world.paths.java.join("mojang-25-jre.tmp/home");
+    let java = world.paths.java.clone();
+    // Where it is made: a folder with a number of its own.
+    let stage = move || {
+        let entries = std::fs::read_dir(&java).ok()?;
+        let mut folders = entries.flatten().map(|entry| entry.path());
+        let made_in = |folder: &PathBuf| {
+            let name = folder.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("mojang-25-jre.mcsm-stage-")
+        };
+        Some(folders.find(made_in)?.join("home"))
+    };
     let held = Mutex::new(false);
     // Holds one of the new files open, as a virus scanner does, for a moment.
     let on = |_: u64, _: Option<u64>| {
@@ -1041,7 +1053,7 @@ async fn publishing_waits_for_a_scanner_to_let_go() {
                 std::fs::OpenOptions::new()
                     .read(true)
                     .share_mode(1) // others may read, not rename or delete
-                    .open(first.join(name))
+                    .open(stage()?.join(name))
                     .ok()
             })
         else {
@@ -1560,7 +1572,8 @@ async fn the_size_is_known_before_the_download() {
         let java = prepare(Mojang).await.unwrap();
         assert_eq!(java.size(), size);
         // Learning it leaves nothing behind.
-        assert!(!world.java_folder().iter().any(|name| name.contains("tmp")));
+        let left = |name: &String| name.contains("tmp") || name.contains("stage");
+        assert!(!world.java_folder().iter().any(left));
         assert_eq!(world.requests_for("/files/").await, files);
         let asked = world.requests_for(".json").await + world.requests_for("/adoptium/").await;
         let reports = Reports::default();
