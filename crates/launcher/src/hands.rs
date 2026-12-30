@@ -55,6 +55,8 @@ use crate::{
     start::{Ended, Running},
 };
 
+pub use crate::net::Tells;
+
 /// How long the address of a server has to answer before the other way is taken.
 const ANSWERS: Duration = Duration::from_secs(4);
 /// The folder of the lists as they came last, among what is kept.
@@ -255,6 +257,19 @@ pub trait Hands: Send + Sync + 'static {
     fn net_changes(&self) -> watch::Receiver<u64> {
         watch::channel(0).1
     }
+    /// Another number each time this PC is awake again.
+    fn wakes(&self) -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
+    /// What Windows tells of from here on through the two above. What it does not is to
+    /// be looked for.
+    async fn tells(&self) -> Tells {
+        Tells::default()
+    }
+    /// A number that is another where the addresses of this PC are others.
+    fn addresses(&self) -> u64 {
+        0
+    }
     /// The time as the clock tells it, and for how long this PC has been awake. Where
     /// the first has gone on further than the second, the PC has slept.
     fn clocks(&self) -> (Duration, Duration) {
@@ -423,6 +438,19 @@ impl Real {
 fn whose(id: &Id) -> String {
     let host: String = id.host.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{host} {}\n", id.server)
+}
+
+/// The second line of a list that is kept: the version of the launcher that has read it.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What is below the first line of a list that is kept: the version, which is not there
+/// where a launcher of before 1.1.0 wrote it, and the list.
+pub(crate) fn kept_list(below: &[u8]) -> (Option<&str>, &[u8]) {
+    let end = below.iter().position(|byte| *byte == b'\n');
+    match end.filter(|_| !below.starts_with(b"{")) {
+        Some(end) => (std::str::from_utf8(&below[..end]).ok(), &below[end + 1..]),
+        None => (None, below),
+    }
 }
 
 /// Whether one of two folders is the other or in it, however they are written. Waits for
@@ -652,9 +680,10 @@ impl Hands for Real {
 
     fn keep_pack(&self, id: &Id, pack: &Pack) {
         let keep = || {
-            let (file, frame) = (self.kept(id)?, pack.frame().ok()?);
+            let frame = pack.frame().ok()?;
+            let file = self.kept(id)?;
             std::fs::create_dir_all(file.parent()?).ok()?;
-            let mut bytes = whose(id).into_bytes();
+            let mut bytes = format!("{}{VERSION}\n", whose(id)).into_bytes();
             // Without the four bytes that say how long it is.
             bytes.extend_from_slice(frame.get(4..)?);
             if read_up_to(&file, bytes.len() as u64).is_ok_and(|kept| kept == bytes) {
@@ -671,9 +700,16 @@ impl Hands for Real {
         let file = self.kept(id)?;
         let whose = whose(id);
         let read = move || {
-            let most = (MAX_FRAME + whose.len()) as u64;
+            let most = (MAX_FRAME + whose.len() + VERSION.len() + 1) as u64;
             let bytes = read_up_to(&file, most).ok()?;
-            Pack::read(bytes.strip_prefix(whose.as_bytes())?).ok()
+            let (read_by, list) = kept_list(bytes.strip_prefix(whose.as_bytes())?);
+            let list = Pack::read(list).ok()?;
+            // Another version may have passed over what this one knows. No list of a
+            // server has this number, so that it is asked for anew.
+            Some(match read_by == Some(VERSION) {
+                true => list,
+                false => Pack { list: 0, ..list },
+            })
         };
         blocking(read).await?
     }
@@ -1004,6 +1040,18 @@ impl Hands for Real {
 
     fn net_changes(&self) -> watch::Receiver<u64> {
         net::changes()
+    }
+
+    fn wakes(&self) -> watch::Receiver<u64> {
+        net::wakes()
+    }
+
+    async fn tells(&self) -> Tells {
+        net::tells().await
+    }
+
+    fn addresses(&self) -> u64 {
+        net::addresses()
     }
 
     fn clocks(&self) -> (Duration, Duration) {
@@ -1346,6 +1394,8 @@ mod tests {
                 files: Vec::new(),
                 left_out: 0,
                 left_out_needed: false,
+                needed_out: 0,
+                unread_out: 0,
             };
             // It was played, so there is something to be done before it goes.
             std::fs::write(game.folder.join("options.txt"), "version:3955\n").unwrap();
@@ -1379,6 +1429,45 @@ mod tests {
             assert_eq!(gone.is_err(), stays, "{hidden}: {gone:?}");
             assert_eq!(game.folder.exists(), stays, "{hidden}");
         }
+    }
+
+    /// That Windows takes a folder which is held open meanwhile, and into the bin that is
+    /// asked afterwards. What it put there is taken out again, and nothing else.
+    #[tokio::test]
+    #[ignore = "puts a folder into the real Recycle Bin of this PC"]
+    async fn windows_takes_the_folder_of_a_game_to_the_bin_that_is_looked_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::under(dir.path());
+        paths.make().unwrap();
+        let listed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hides = Arc::new(Hides {
+            at: usize::MAX,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            listed,
+        });
+        let game = Game::of(&paths, &[1; 32], "lab", hides).unwrap();
+        std::fs::create_dir_all(game.folder.join("mods")).unwrap();
+        std::fs::write(game.folder.join("mods").join("a.jar"), "of the game").unwrap();
+        let mark = mark_of(&game.folder);
+        let gone = send(&game, mark, Box::new(|| true), own_bin, recycle).await;
+        let is_there = game.folder.exists();
+        let (name, parent) = (game.folder.file_name().unwrap(), game.folder.parent());
+        let all = trash::os_limited::list().unwrap();
+        let ours: Vec<_> = all
+            .into_iter()
+            .filter(|item| item.name == name && Some(&*item.original_parent) == parent)
+            .collect();
+        println!(
+            "{gone:?}, still there: {is_there}, in the bin: {}",
+            ours.len()
+        );
+        let found = ours.len();
+        if found == 1 {
+            trash::os_limited::purge_all(ours).unwrap();
+        }
+        gone.unwrap();
+        assert!(!is_there);
+        assert_eq!(found, 1);
     }
 
     /// A drive that is gone can take long to say so, and the window stands still until

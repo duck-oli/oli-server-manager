@@ -2009,3 +2009,29 @@ fn the_keyboard_stays_on_running_and_stopping(cx: &mut TestAppContext) {
     run.press(cx, "enter");
     assert!(run.focused(cx, play));
 }
+
+// Rest
+
+/// No page looks each second whether there is something for it to do: only the one that
+/// is seen, and only while what it shows goes on by itself.
+#[gpui_kit::test]
+fn an_app_in_which_nothing_happens_is_hardly_woken(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server(OAK, "참나무 마을");
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+    let wakes = common::timers_in_a_minute(cx);
+    // Who came is read every five seconds.
+    assert!(wakes <= 20, "{wakes} wakes");
+    run.backend.set_running_schedules(vec![Running {
+        server_id: OAK.into(),
+        schedule_id: "daily-restart".into(),
+        step: 1,
+        doing: Step::Wait { seconds: 300 },
+        until: Some(SystemTime::now() + Duration::from_secs(3 * 60 + 12)),
+    }]);
+    let waits = common::timers_in_a_minute(cx);
+    assert!(
+        waits >= 60,
+        "how long it takes is written each second: {waits}, {wakes} before"
+    );
+}

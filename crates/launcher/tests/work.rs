@@ -20,7 +20,8 @@ use mcsm_launcher::{
     backend::{Added, Backend as _, Manager, Reach, Real, Server},
     choices::Choices,
     desk::{Desk as _, Moved, OnDisk},
-    fit::{self, Ask, Web},
+    fit::{self, Ask, Lacks, Web},
+    hands::Tells,
     line::{Act, Big, Line, Mark, line},
     logs::Why as Reason,
     own::{At, Why},
@@ -2318,6 +2319,126 @@ async fn a_manager_is_looked_for_at_once_when_the_net_is_back_or_the_pc_has_slep
     assert!(world.managers.took_hurried().is_empty());
 }
 
+const ALL_TOLD: Tells = Tells {
+    level: true,
+    addresses: true,
+    wakes: true,
+};
+
+/// Where Windows tells of all, nothing looks for it while nothing happens.
+#[tokio::test(start_paused = true)]
+async fn where_it_is_told_of_the_net_and_of_sleep_nobody_looks_for_them() {
+    let world = world_with(two(), |told| told.tells = ALL_TOLD).await;
+    world.rest().await;
+    let asked = world.fake.told(|told| told.clocks_asked);
+    world.managers.took_hurried();
+    sleep(Duration::from_secs(3600)).await;
+    assert_eq!(world.fake.told(|told| told.clocks_asked), asked);
+    assert!(world.managers.took_hurried().is_empty());
+    let tell = |told: &mut Told| told.net.send_modify(|times| *times += 1);
+    world.fake.told(tell);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.managers.took_hurried(), [None]);
+}
+
+/// A manager can let in another account by then, which a link that has held does not
+/// tell.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_each_sleep_looks_for_the_managers_and_asks_who_is_let_in_once() {
+    let world = world_with(two(), |told| told.tells = ALL_TOLD).await;
+    world.rest().await;
+    for _ in 0..2 {
+        world.managers.took();
+        world.managers.took_hurried();
+        let tell = |told: &mut Told| told.wakes.send_modify(|times| *times += 1);
+        world.fake.told(tell);
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(world.managers.took_hurried(), [None]);
+        assert_eq!(world.managers.took(), ["me oli_friend"]);
+    }
+}
+
+/// The net, its addresses and the end of a sleep are told of one by one.
+#[tokio::test(start_paused = true)]
+async fn what_comes_with_one_change_of_the_net_has_the_managers_looked_for_once() {
+    let world = world_with(two(), |told| {
+        told.tells = ALL_TOLD;
+        told.offline = true;
+    })
+    .await;
+    world
+        .managers
+        .list
+        .send_modify(|list| list[0].reach = Reach::Away);
+    let net = |told: &mut Told| told.net.send_modify(|times| *times += 1);
+    world.fake.told(net);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.text("lab"), "인터넷에 연결되어 있지 않습니다");
+    world.managers.took_hurried();
+    world
+        .fake
+        .told(|told| told.wakes.send_modify(|times| *times += 1));
+    sleep(Duration::from_millis(20)).await;
+    world.fake.told(|told| told.offline = false);
+    world.fake.told(net);
+    sleep(Duration::from_millis(20)).await;
+    world.fake.told(net);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.text("lab"), "서버 주인의 PC에 연결할 수 없습니다");
+    assert_eq!(world.managers.took_hurried(), [None]);
+}
+
+/// Windows can fail to tell of one of them while it tells of the others.
+#[tokio::test(start_paused = true)]
+async fn what_windows_does_not_tell_of_is_looked_for() {
+    type Change = fn(&mut Told);
+    let second = Duration::from_secs(1);
+    let missing: [(Tells, Change); 3] = [
+        (
+            Tells {
+                level: false,
+                ..ALL_TOLD
+            },
+            |told| told.offline = false,
+        ),
+        (
+            Tells {
+                addresses: false,
+                ..ALL_TOLD
+            },
+            |told| told.addresses = 7,
+        ),
+        (
+            Tells {
+                wakes: false,
+                ..ALL_TOLD
+            },
+            |told| told.clocks = (Duration::from_secs(60), Duration::from_secs(5)),
+        ),
+    ];
+    for (tells, happens) in missing {
+        let world = world_with(two(), |told| {
+            told.tells = tells;
+            told.offline = !tells.level;
+        })
+        .await;
+        world
+            .managers
+            .list
+            .send_modify(|list| list[0].reach = Reach::Away);
+        sleep(12 * second).await;
+        world.managers.took();
+        world.managers.took_hurried();
+        sleep(12 * second).await;
+        assert!(world.managers.took_hurried().is_empty(), "{tells:?}");
+        world.fake.told(happens);
+        sleep(6 * second).await;
+        assert_eq!(world.managers.took_hurried(), [None], "{tells:?}");
+        let asked = world.managers.took() == ["me oli_friend"];
+        assert_eq!(asked, !tells.wakes, "{tells:?}");
+    }
+}
+
 /// Looking for it anew would shut the door of the game.
 #[tokio::test(start_paused = true)]
 async fn a_manager_that_carries_a_game_is_looked_for_without_ending_what_goes_through() {
@@ -3023,7 +3144,7 @@ async fn the_game_goes_to_the_address_that_was_found_last() {
 async fn a_modpack_that_is_not_read_stops_the_game_and_a_mod_that_is_lacking_does_not() {
     let world = world_with(two(), |told| {
         let mut lacking = plan(Ask::Nothing, 0, vec![]);
-        lacking.lacking = true;
+        lacking.lacking = Lacks::Owner(Some(1));
         told.plans.insert("lab".into(), lacking);
         told.fitted = vec!["lab".into()];
         told.unread = true;
@@ -4686,6 +4807,69 @@ async fn the_folder_of_a_gone_server_is_still_not_that_of_another() {
     assert_eq!(moved, Moved::No);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_file_that_is_gone_is_asked_for_again_by_a_press_or_another_list() {
+    let world = world_with(two(), |told| {
+        let refuse = || Error::Gone("sodium.jar".into());
+        told.refusals.insert("fit", Box::new(refuse));
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let text = "sodium을 더 이상 받을 수 없습니다";
+    let press = async |many: usize| {
+        world.press("lab");
+        world.until(|shown| shown.doing.is_none()).await;
+        // Nothing tries it by itself.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        world.rest().await;
+        assert_eq!(world.line("lab").text, text);
+        assert_eq!(count(&world, "fit lab"), many);
+    };
+    press(1).await;
+    press(2).await;
+
+    world.fake.told(|told| told.list = Some(2));
+    world
+        .managers
+        .change("lab", |server| server.card.as_mut().unwrap().list = 2);
+    world.rest().await;
+    assert_ne!(world.line("lab").text, text);
+    assert_eq!(count(&world, "fit lab"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_game_goes_without_holds_nothing_up_and_is_told_once() {
+    let lost = fit::Lost {
+        name: "map.jar".into(),
+        sha512: [7; 64],
+        // All there is to come, with the 428 MB of the game.
+        size: 429 * MB,
+    };
+    let world = world_with(two(), |told| {
+        told.plans
+            .insert("lab".into(), plan(Ask::Nothing, MB, vec![]));
+        told.fitted = vec!["lab".into()];
+        told.lost = vec![lost];
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let left_out = || world.now().of[&id("lab")].left_out.clone().unwrap();
+    world.plays("lab").await;
+    assert_eq!(left_out().files, ["map.jar"]);
+    assert!(!left_out().told);
+    // Nothing of it came.
+    assert!(world.now().fetched.is_empty());
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.text("lab"), "map를 더 이상 받을 수 없습니다");
+
+    world.plays("lab").await;
+    world.ends(Ended::Fine).await;
+    assert!(left_out().told);
+    assert_eq!(world.text("lab"), "3 / 20");
+}
+
 /// Pressed twice, or asked once more while the folder is on its way.
 #[tokio::test(start_paused = true)]
 async fn a_server_goes_once_however_often_it_is_said() {
@@ -4703,4 +4887,107 @@ async fn a_server_goes_once_however_often_it_is_said() {
     assert_eq!(count(&world, "to_bin lab"), 1);
     assert_eq!(world.notices(), ["게임 폴더를 휴지통으로 보냈습니다"]);
     assert!(world.now().find(&lab).is_none());
+}
+
+fn without(file: &str) -> impl FnOnce(&mut Told) {
+    let lost = fit::Lost {
+        name: file.into(),
+        sha512: [7; 64],
+        size: MB,
+    };
+    move |told| {
+        told.fitted = vec!["lab".into()];
+        told.lost = vec![lost];
+    }
+}
+
+/// What the game went without was of the folder that is gone: of the next it is told anew.
+#[tokio::test(start_paused = true)]
+async fn what_a_game_went_without_goes_with_its_folder() {
+    let world = world_with(two(), without("map.jar")).await;
+    let lab = id("lab");
+    world.work.look(&lab);
+    world.rest().await;
+    let text = "map를 더 이상 받을 수 없습니다";
+    for _ in 0..2 {
+        world.plays("lab").await;
+        world.ends(Ended::Fine).await;
+        assert_eq!(world.text("lab"), text);
+        assert!(world.work.take_out(&lab, world.folder("lab").await));
+        world.rest().await;
+        assert!(world.now().find(&lab).is_none());
+        world.work.put_back(&lab);
+        world.rest().await;
+        assert_eq!(world.now().of[&lab].left_out, None);
+        assert_ne!(world.text("lab"), text);
+    }
+}
+
+/// Only taken out of the list, it keeps its folder and what is said of that. A failure
+/// that was of another list is over when it is back.
+#[tokio::test(start_paused = true)]
+async fn what_is_said_of_a_list_stays_with_a_server_that_is_only_taken_out() {
+    let world = world_with(two(), without("map.jar")).await;
+    let lab = id("lab");
+    world.work.look(&lab);
+    world.rest().await;
+    world.plays("lab").await;
+    world.ends(Ended::Fine).await;
+    let text = "map를 더 이상 받을 수 없습니다";
+    let away_and_back = async |list: u64| {
+        assert!(world.work.take_out(&lab, None));
+        world.rest().await;
+        world.fake.told(|told| told.list = Some(list));
+        world
+            .managers
+            .change("lab", |server| server.card.as_mut().unwrap().list = list);
+        world.rest().await;
+        world.work.put_back(&lab);
+        world.rest().await;
+    };
+    let list = world
+        .now()
+        .find(&lab)
+        .unwrap()
+        .1
+        .card
+        .as_ref()
+        .unwrap()
+        .list;
+    away_and_back(list).await;
+    assert_eq!(world.text("lab"), text);
+
+    let refuse = || Error::Gone("sodium.jar".into());
+    world
+        .fake
+        .told(|told| told.refusals.insert("fit", Box::new(refuse)));
+    world.press("lab");
+    world.until(|shown| shown.doing.is_none()).await;
+    let needed = "sodium을 더 이상 받을 수 없습니다";
+    assert_eq!(world.text("lab"), needed);
+    away_and_back(list).await;
+    assert_eq!(world.text("lab"), needed);
+    away_and_back(list + 1).await;
+    assert_eq!(world.now().of[&lab].failed, None);
+    assert_ne!(world.text("lab"), needed);
+}
+
+/// The page still looks at what is to do when the folder goes.
+#[tokio::test(start_paused = true)]
+async fn a_look_from_before_says_nothing_of_a_folder_that_is_gone() {
+    let world = world_with(two(), |told| {
+        told.plans
+            .insert("lab".into(), plan(Ask::First, MB, vec![]));
+    })
+    .await;
+    let lab = id("lab");
+    world.fake.hold("plan");
+    world.work.look(&lab);
+    world.called("plan lab").await;
+    assert!(world.work.take_out(&lab, world.folder("lab").await));
+    world.rest().await;
+    assert!(world.now().find(&lab).is_none());
+    world.fake.let_on();
+    world.rest().await;
+    assert!(matches!(world.now().of[&lab].files, Files::Unknown));
 }

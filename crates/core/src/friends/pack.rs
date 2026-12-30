@@ -25,11 +25,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{Added, AddedFrom, Chosen, Friends, LoaderFor, may_be_required, order};
 use crate::content::facts::Facts;
-use crate::content::{Contents, Kind, Mods, Running, Sha512, fit, sha512_of, written};
+use crate::content::{
+    Contents, HASHES, Kind, Mods, NEWEST_FOR, Running, Sha512, fit, sha512_of, within, written,
+};
 use crate::files::handles::is_link;
 use crate::http::hex;
 use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
-use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir};
+use crate::packs::{PackNote, PlayersFile, PlayersNote, is_for_servers, players_dir, still_laid};
 use crate::provider::neoforge_game;
 use crate::web_files::{curseforge_page, origin, search_for};
 use crate::{Error, Result};
@@ -72,6 +74,10 @@ pub fn recommended_memory(mods: usize) -> u32 {
     }
 }
 
+/// How many addresses in a row may give no answer in time until a look for what is lost
+/// ends, as without a net.
+const SILENT: usize = 3;
+
 /// What the lists for friends of one server keep while the app runs.
 #[derive(Default)]
 pub(crate) struct Listing {
@@ -84,6 +90,13 @@ pub(crate) struct Listing {
     /// The copies of the app's own that were seen to be what they were hashed
     /// as, with their size and time of writing then.
     checked: Mutex<HashMap<PathBuf, (u64, i64)>>,
+    /// What Modrinth was seen to have no more, by the hash and the address: the same bytes
+    /// can be there under another.
+    lost: Mutex<HashSet<([u8; 64], String)>>,
+    /// Held while that is looked at.
+    looking: tokio::sync::Mutex<()>,
+    /// The list that was last looked through for them, and until when that holds.
+    looked: Mutex<Option<(u64, Instant)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,6 +161,7 @@ fn reached<T>(root: &Path, at: &str, open: impl FnOnce(&Path) -> Option<T>) -> O
 }
 
 /// One file of a list, with what is needed to tell it from the others.
+#[derive(Clone)]
 struct Entry {
     file: mcsm_link::File,
     /// Where this PC has it, if it sends it.
@@ -157,21 +171,21 @@ struct Entry {
 }
 
 /// What is not on a list, though it was to be.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Missing {
     count: usize,
-    /// Something the game may not be without is among it.
-    needed: bool,
+    /// How much of it the game may not be without.
+    needed: usize,
 }
 
 impl Missing {
     fn one(&mut self, needed: bool) {
         self.count += 1;
-        self.needed |= needed;
+        self.needed += usize::from(needed);
     }
 }
 
-/// Why a file that was chosen for friends is not on their list.
+/// Why friends do not get a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotSent {
     /// The server has it already, or what it would be twice in the game.
@@ -184,16 +198,57 @@ pub enum NotSent {
     TooLarge,
     /// The list has as many files as one may.
     TooMany,
+    /// Its name is none that a friend's PC would take.
+    BadName,
+    /// Only the file of the modpack has it, and that is not sent.
+    PackGone,
+    /// Modrinth, where a friend would take it from, has it no more. It is the
+    /// one reason for a file that is on the list.
+    LeftModrinth,
 }
 
-/// A file that was chosen for friends and is not on their list.
+/// What a file that friends do not get is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfWhat {
+    /// What was chosen for friends only.
+    Own,
+    /// What comes with the server or with its modpack.
+    Server,
+    /// It is the modpack itself.
+    Modpack,
+}
+
+/// A file that friends were to get and do not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsent {
+    pub of: OfWhat,
     pub place: Place,
-    /// By which it is known among what was chosen.
+    /// By which it is known among what was chosen, or the name it has on the
+    /// server.
     pub name: String,
+    pub title: String,
     pub sha512: [u8; 64],
     pub why: NotSent,
+}
+
+impl NotSent {
+    /// Whether the file is on the list all the same.
+    pub fn is_listed(self) -> bool {
+        self == NotSent::LeftModrinth
+    }
+}
+
+impl Unsent {
+    fn of_own(added: &Added, why: NotSent) -> Unsent {
+        Unsent {
+            of: OfWhat::Own,
+            place: added.place,
+            name: added.name.clone(),
+            title: titled(&added.title, &added.name),
+            sha512: added.sha512.0,
+            why,
+        }
+    }
 }
 
 /// The files of a list as they are gathered: what the server has first, then
@@ -214,7 +269,7 @@ impl Gathered {
             self.missing.one(entry.file.must);
             return Some(match entry.file.size > MAX_SIZE {
                 true => NotSent::TooLarge,
-                false => NotSent::Gone,
+                false => NotSent::BadName,
             });
         }
         let file = &entry.file;
@@ -249,6 +304,24 @@ impl Gathered {
         }
     }
 
+    /// [`Self::add`] of what comes with the server or its modpack. What friends
+    /// lack by it is told to the owner.
+    fn add_of_server(&mut self, entry: Entry, unsent: &mut Vec<Unsent>) {
+        let file = &entry.file;
+        let mut told = Unsent {
+            of: OfWhat::Server,
+            place: file.place,
+            name: file.name.clone(),
+            title: file.title.clone(),
+            sha512: file.sha512,
+            why: NotSent::OnServer,
+        };
+        if let Some(why) = self.add(entry, false).filter(|it| *it != NotSent::OnServer) {
+            told.why = why;
+            unsent.push(told);
+        }
+    }
+
     /// Ends a part: what comes from here on is none of its mods again.
     fn end_part(&mut self) {
         let mods = self
@@ -275,10 +348,86 @@ impl Contents {
         Ok(self.for_friends_told(id).await?.0)
     }
 
-    /// [`Self::for_friends`], with what was chosen for friends and is not on the
-    /// list.
+    /// [`Self::for_friends`], with what friends were to have and do not get.
     pub async fn for_friends_told(&self, id: &str) -> Result<(Pack, Vec<Unsent>)> {
         Ok(self.listed(id).await?.0)
+    }
+
+    /// Looks whether Modrinth still has the files that friends of a server they see
+    /// take from there. Only a clear answer counts: a file is lost where Modrinth
+    /// does not know it by its hash and has nothing at its address. What it cannot
+    /// say now stays as it was.
+    pub(crate) async fn look_for_lost(&self, id: &str) {
+        if !Friends::at(self.state()).shown(id) {
+            return;
+        }
+        let listing = self.listing(id);
+        // One look at a time, and each with the list as it is by then.
+        let _turn = listing.looking.lock().await;
+        let Ok(pack) = self.for_friends(id).await else {
+            return;
+        };
+        {
+            let mut looked = lock(&listing.looked);
+            if looked.is_some_and(|(list, until)| list == pack.list && Instant::now() < until) {
+                return;
+            }
+            *looked = Some((pack.list, Instant::now() + NEWEST_FOR));
+        }
+        let files = pack.files.iter().map(|file| (file.sha512, &file.from));
+        let modpack = pack.modpack.iter().map(|pack| (pack.sha512, &pack.from));
+        let mut at_modrinth: HashMap<[u8; 64], BTreeSet<&str>> = HashMap::new();
+        for (sha512, from) in files.chain(modpack) {
+            if let Source::Modrinth { url, .. } = from {
+                at_modrinth.entry(sha512).or_default().insert(url);
+            }
+        }
+        let before = lock(&listing.lost).clone();
+        // Of another address nothing is known.
+        let mut lost = before.clone();
+        lost.retain(|(sha512, url)| {
+            let urls = at_modrinth.get(sha512);
+            urls.is_some_and(|urls| urls.contains(url.as_str()))
+        });
+        let hashes: Vec<Sha512> = at_modrinth.keys().map(|sha512| Sha512(*sha512)).collect();
+        // How many addresses in a row did not answer in time.
+        let mut silent = 0;
+        'all: for part in hashes.chunks(HASHES) {
+            let Ok(found) = within(self.modrinth().by_hashes(part)).await else {
+                break;
+            };
+            let (known, unknown): (Vec<&Sha512>, Vec<&Sha512>) =
+                part.iter().partition(|sha512| found.contains_key(sha512));
+            lost.retain(|(sha512, _)| !known.contains(&&Sha512(*sha512)));
+            // Each can be there under its address all the same.
+            let mut addresses = Vec::new();
+            for sha512 in unknown {
+                let urls = at_modrinth[&sha512.0].iter();
+                addresses.extend(urls.map(|url| (sha512.0, url.to_string())));
+            }
+            for one in addresses {
+                let is_gone = self.is_gone(&one.1).await;
+                silent = match is_gone {
+                    Ok(None) => silent + 1,
+                    _ => 0,
+                };
+                match is_gone {
+                    Ok(Some(true)) => _ = lost.insert(one),
+                    Ok(Some(false)) => _ = lost.remove(&one),
+                    // Nobody answers any more.
+                    Err(Error::Offline | Error::TooManyRequests | Error::HttpStatus(429)) => {
+                        break 'all;
+                    }
+                    Ok(None) if silent == SILENT => break 'all,
+                    // It says nothing of the others.
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }
+        if lost != before {
+            *lock(&listing.lost) = lost;
+            self.tell();
+        }
     }
 
     /// [`Self::for_friends`], and whether friends are not to have it yet: the
@@ -388,6 +537,7 @@ impl Contents {
             .collect();
 
         let mut gathered = Gathered::default();
+        let mut unsent = Vec::new();
         let config = &server.config;
         let loaders = fit(config.kind, config.loader, &config.game, Kind::Mod);
         let noted = Noted {
@@ -398,11 +548,11 @@ impl Contents {
         };
         for one in found {
             if let Some(entry) = of_server(&server, &noted, one) {
-                gathered.add(entry, false);
+                gathered.add_of_server(entry, &mut unsent);
             }
         }
         gathered.end_part();
-        let mut unsent = self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
+        unsent.extend(self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered));
         gathered.end_part();
         // A pack for another game or loader than the server has by now would keep
         // a friend's game from starting. It is kept for when that core is back,
@@ -412,26 +562,78 @@ impl Contents {
         let brings = players.filter(|_| !waits);
         let (for_players, only_in_pack) = of_players(brings);
         for entry in for_players {
-            gathered.add(entry, false);
+            gathered.add_of_server(entry, &mut unsent);
         }
 
         let modpack = for_friends.and_then(|note| self.modpack(id, listing, note));
-        if for_friends.is_some_and(|note| lacks_pack(note, modpack.is_some())) {
+        if let Some(note) = for_friends.filter(|note| lacks_pack(note, modpack.is_some())) {
             gathered.missing.one(false);
+            let title = shown_text(&note.name);
+            let too_large = players.is_some_and(|players| players.size > MAX_SIZE);
+            unsent.push(Unsent {
+                of: OfWhat::Modpack,
+                place: Place::Mod,
+                name: title.clone(),
+                title,
+                sha512: players.and_then(|it| it.sha512).map_or([0; 64], |it| it.0),
+                why: match too_large {
+                    true => NotSent::TooLarge,
+                    false => NotSent::Gone,
+                },
+            });
         }
+        // Also what both sides need that is not sent by itself.
+        let both = brings.into_iter();
+        let both = both.flat_map(|note| &note.players.needed_by_both);
+        let unlisted = both.filter(|sha512| {
+            let mut listed = gathered.entries.iter();
+            !listed.any(|one| one.file.sha512 == sha512.0)
+        });
+        let unlisted = unlisted.count();
+        let needs_pack = unlisted > 0 || only_in_pack.iter().any(|file| !file.optional);
+        // What the pack's own file brings, too, where it is sent.
+        let in_pack: HashSet<[u8; 64]> = brings
+            .filter(|_| modpack.is_some())
+            .into_iter()
+            .flat_map(|note| &note.players.files)
+            .filter(|file| listed_for_players(file).is_some())
+            .map(|file| file.sha512.0)
+            .collect();
+        // And what of it also who has the pack already gets.
+        let mods_of_pack: HashSet<[u8; 64]> = brings
+            .filter(|_| modpack.is_some())
+            .into_iter()
+            .flat_map(|note| &note.players.files)
+            .filter(|file| still_laid(&file.at).is_some())
+            .map(|file| file.sha512.0)
+            .collect();
+        let comes_with_pack = |file: &mcsm_link::File| {
+            file.place == Place::Mod && mods_of_pack.contains(&file.sha512)
+        };
+        let in_both: HashSet<[u8; 64]> = brings
+            .into_iter()
+            .flat_map(|note| &note.players.needed_by_both)
+            .map(|sha512| sha512.0)
+            .collect();
         // Without the pack's own file nobody brings what only it has.
         if modpack.is_none() {
-            for must in only_in_pack {
-                gathered.missing.one(must);
+            for file in &only_in_pack {
+                gathered.missing.one(!file.optional);
+                // One of another folder has no list of its own: that the pack is not
+                // sent says it.
+                let Some((place, name)) = placed(&file.at) else {
+                    continue;
+                };
+                unsent.push(Unsent {
+                    of: OfWhat::Server,
+                    place,
+                    name: name.to_string(),
+                    title: shown_text(name),
+                    sha512: file.sha512.0,
+                    why: NotSent::PackGone,
+                });
             }
-            // Also what both sides need that is not sent by itself.
-            let both = brings.into_iter();
-            for sha512 in both.flat_map(|note| &note.players.needed_by_both) {
-                let mut listed = gathered.entries.iter();
-                if !listed.any(|one| one.file.sha512 == sha512.0) {
-                    gathered.missing.one(true);
-                }
-            }
+            (0..unlisted).for_each(|_| gathered.missing.one(true));
         }
         let mut given = HashMap::new();
         let modpack = modpack.map(|(modpack, one)| {
@@ -440,6 +642,11 @@ impl Contents {
             }
             modpack
         });
+        // Said only of one that the friend has to download: any other is fetched with
+        // the rest.
+        let is_by_hand = modpack
+            .as_ref()
+            .is_some_and(|modpack| matches!(modpack.from, Source::Web { .. }));
 
         let mut pack = Pack {
             list: u64::MAX,
@@ -451,13 +658,48 @@ impl Contents {
             files: Vec::new(),
             left_out: usize::MAX,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
+        if let Some(modpack) = &mut pack.modpack {
+            modpack.must = is_by_hand && needs_pack;
+        }
         let Gathered {
-            entries,
-            mut missing,
-            ..
+            entries, missing, ..
         } = gathered;
-        let (fit, dropped) = fitting(&pack, entries, &mut missing);
+        // What the list says of itself is told by what is on it. Where that makes it too
+        // long there is one pass more, with all the room that it can take.
+        let mut is_last = false;
+        let (fit, dropped) = loop {
+            let mut sized = pack.clone();
+            if is_last {
+                sized.needed_out = usize::MAX;
+            }
+            let (fit, dropped) = fitting(&sized, entries.clone());
+            let mut missing = missing.clone();
+            let mut needs_pack = needs_pack;
+            for (file, _) in &dropped {
+                let of_pack = in_pack.contains(&file.sha512) || in_both.contains(&file.sha512);
+                needs_pack |= file.must && of_pack;
+                if !comes_with_pack(file) {
+                    missing.one(file.must);
+                }
+            }
+            if let Some(modpack) = &mut pack.modpack {
+                modpack.must = is_by_hand && needs_pack;
+            }
+            let mut whole = pack.clone();
+            whole.files = fit.iter().map(|one| one.file.clone()).collect();
+            whole.needed_out = missing.needed;
+            let length = serde_json::to_vec(&whole).map_or(usize::MAX, |it| it.len());
+            if is_last || length <= MAX_FRAME {
+                pack.left_out = missing.count;
+                pack.left_out_needed = missing.needed > 0;
+                pack.needed_out = missing.needed;
+                break (fit, dropped);
+            }
+            is_last = true;
+        };
         for entry in fit {
             if let Some(one) = entry.given {
                 given.insert(entry.file.sha512, one);
@@ -466,24 +708,69 @@ impl Contents {
         }
         // Also one that stood for the very file of the server, which is dropped.
         for (file, why) in dropped {
+            // Friends get it all the same.
+            if comes_with_pack(&file) {
+                continue;
+            }
             let is = |one: &&Added| one.place == file.place && one.sha512.0 == file.sha512;
+            let mut is_chosen = false;
             for added in chosen.own.iter().filter(is) {
-                unsent.retain(|one| (one.place, &one.name) != (added.place, &added.name));
+                is_chosen = true;
+                unsent.retain(|one| {
+                    let own = one.of == OfWhat::Own;
+                    !(own && (one.place, &one.name) == (added.place, &added.name))
+                });
+                unsent.push(Unsent::of_own(added, why));
+            }
+            if !is_chosen {
                 unsent.push(Unsent {
-                    place: added.place,
-                    name: added.name.clone(),
+                    of: OfWhat::Server,
+                    place: file.place,
+                    name: file.name,
+                    title: file.title,
                     sha512: file.sha512,
                     why,
                 });
             }
+        }
+        let lost = lock(&listing.lost).clone();
+        let is_lost = |from: &Source, sha512: &[u8; 64]| match from {
+            Source::Modrinth { url, .. } => lost.contains(&(*sha512, url.clone())),
+            _ => false,
+        };
+        let modpack = pack.modpack.iter();
+        for one in modpack.filter(|one| is_lost(&one.from, &one.sha512)) {
+            unsent.push(Unsent {
+                of: OfWhat::Modpack,
+                place: Place::Mod,
+                name: one.title.clone(),
+                title: one.title.clone(),
+                sha512: one.sha512,
+                why: NotSent::LeftModrinth,
+            });
+        }
+        let files = pack.files.iter();
+        for file in files.filter(|file| is_lost(&file.from, &file.sha512)) {
+            let is = |one: &&Added| {
+                (one.place, &one.name, one.sha512.0) == (file.place, &file.name, file.sha512)
+            };
+            unsent.push(match chosen.own.iter().find(is) {
+                Some(added) => Unsent::of_own(added, NotSent::LeftModrinth),
+                None => Unsent {
+                    of: OfWhat::Server,
+                    place: file.place,
+                    name: file.name.clone(),
+                    title: file.title.clone(),
+                    sha512: file.sha512,
+                    why: NotSent::LeftModrinth,
+                },
+            });
         }
 
         let mods = pack.files.iter().filter(|file| file.place == Place::Mod);
         let memory = chosen.defaults.memory_mb;
         let memory = memory.unwrap_or_else(|| recommended_memory(mods.count()));
         pack.memory_mb = memory.clamp(MEMORY.0, MEMORY.1);
-        pack.left_out = missing.count;
-        pack.left_out_needed = missing.needed;
         pack.list = 0;
         // Names, numbers and addresses: nothing of it fails to be written.
         let written = serde_json::to_vec(&pack).unwrap_or_default();
@@ -510,14 +797,7 @@ impl Contents {
     ) -> Vec<Unsent> {
         let mut unsent = Vec::new();
         for added in &chosen.own {
-            let mut left_out = |why| {
-                unsent.push(Unsent {
-                    place: added.place,
-                    name: added.name.clone(),
-                    sha512: added.sha512.0,
-                    why,
-                });
-            };
+            let mut left_out = |why| unsent.push(Unsent::of_own(added, why));
             let title = titled(&added.title, &added.name);
             let mut given = None;
             let class = match added.place {
@@ -618,6 +898,7 @@ impl Contents {
             number: numbered(note.number.as_deref()),
             size: players.size,
             sha512: sha512.0,
+            must: false,
             from,
         };
         (modpack.size <= MAX_SIZE && modpack.from.is_sendable()).then_some((modpack, given))
@@ -687,13 +968,8 @@ fn lacks_pack(note: &PackNote, given: bool) -> bool {
 }
 
 /// Those of `entries` that fit into `pack` as it is sent, those the game may
-/// not be without first; the rest is `missing`, and is given with why. In the
-/// order they are listed.
-fn fitting(
-    pack: &Pack,
-    mut entries: Vec<Entry>,
-    missing: &mut Missing,
-) -> (Vec<Entry>, Vec<(mcsm_link::File, NotSent)>) {
+/// not be without first; the rest is given with why. In the order they are listed.
+fn fitting(pack: &Pack, mut entries: Vec<Entry>) -> (Vec<Entry>, Vec<(mcsm_link::File, NotSent)>) {
     let listed = |one: &Entry| (order(one.file.place), folded_name(&one.file.name));
     entries.sort_by_cached_key(|one| (!one.file.must, listed(one)));
     let length = |value: serde_json::Result<Vec<u8>>| value.map_or(MAX_FRAME, |it| it.len());
@@ -709,7 +985,6 @@ fn fitting(
                 fit.push(entry);
             }
             false => {
-                missing.one(entry.file.must);
                 let why = match fit.len() < MAX_FILES {
                     true => NotSent::TooLarge,
                     false => NotSent::TooMany,
@@ -802,9 +1077,8 @@ fn of_server(server: &Server, noted: &Noted, one: Running) -> Option<Entry> {
 }
 
 /// What the modpack has for players that no server gets, as far as the list
-/// can name it, and of each file that only the pack's own file brings them,
-/// whether it must be there.
-fn of_players(players: Option<&PlayersNote>) -> (Vec<Entry>, Vec<bool>) {
+/// can name it, and the files that only the pack's own file brings them.
+fn of_players(players: Option<&PlayersNote>) -> (Vec<Entry>, Vec<&PlayersFile>) {
     let (mut entries, mut only_in_pack) = (Vec::new(), Vec::new());
     let Some(note) = players else {
         return (entries, only_in_pack);
@@ -816,21 +1090,31 @@ fn of_players(players: Option<&PlayersNote>) -> (Vec<Entry>, Vec<bool>) {
         }
         match listed_for_players(file) {
             Some(entry) => entries.push(entry),
-            None => only_in_pack.push(!file.optional),
+            None => only_in_pack.push(file),
         }
     }
     (entries, only_in_pack)
 }
 
+/// The folder of the list that a file of a pack is for, and its name there.
+fn placed(at: &str) -> Option<(Place, &str)> {
+    let (folder, name) = at.split_once('/')?;
+    let place = match folder {
+        "mods" => Place::Mod,
+        "resourcepacks" => Place::ResourcePack,
+        "shaderpacks" => Place::Shader,
+        _ => return None,
+    };
+    Some((place, name))
+}
+
 /// The entry of a file for players, if the list can name it: it has a folder of
 /// the list, and Modrinth, the only address a friend can be given.
 fn listed_for_players(file: &PlayersFile) -> Option<Entry> {
-    let (folder, name) = file.at.split_once('/')?;
-    let (place, ending) = match folder {
-        "mods" => (Place::Mod, ".jar"),
-        "resourcepacks" => (Place::ResourcePack, ".zip"),
-        "shaderpacks" => (Place::Shader, ".zip"),
-        _ => return None,
+    let (place, name) = placed(&file.at)?;
+    let ending = match place {
+        Place::Mod => ".jar",
+        Place::ResourcePack | Place::Shader => ".zip",
     };
     if !name.to_ascii_lowercase().ends_with(ending) {
         return None;
@@ -957,6 +1241,8 @@ mod tests {
             }],
             left_out: 0,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
         let mut asked = false;
 

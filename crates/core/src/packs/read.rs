@@ -508,6 +508,7 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
             url,
             sha512,
             size: file.file_size,
+            optional,
         };
         if gathered.downloads.insert(file.path, download).is_some() {
             return Err(Error::BadPack);
@@ -578,6 +579,7 @@ pub fn for_players(file: &Path) -> Result<ForPlayers> {
         let (server, client) = file
             .env
             .map_or((None, None), |env| (env.server, env.client));
+        let is_optional = client.as_deref() == Some("optional");
         let of_server = server.as_deref() != Some("unsupported");
         if client.as_deref() == Some("unsupported")
             || is_for_servers(&file.path)
@@ -598,6 +600,7 @@ pub fn for_players(file: &Path) -> Result<ForPlayers> {
             url,
             sha512,
             size: file.file_size,
+            optional: is_optional,
         };
         if downloads.insert(file.path, download).is_some() {
             return Err(Error::BadPack);

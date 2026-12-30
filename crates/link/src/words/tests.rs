@@ -77,6 +77,7 @@ fn pack() -> Pack {
             number: None,
             size: 10,
             sha512: [9; 64],
+            must: false,
             from: Source::Host,
         }),
         files: vec![
@@ -100,6 +101,8 @@ fn pack() -> Pack {
         ],
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 
@@ -1138,4 +1141,46 @@ fn a_manager_that_does_not_tell_who_is_let_in_is_still_read() {
     assert_eq!((told.servers[0].let_in, told.servers[0].max), (None, 0));
     let said = told_with("/servers/0/let_in", json!(true)).unwrap();
     assert_eq!(said.servers[0].let_in, Some(true));
+}
+
+#[test]
+fn how_many_needed_files_are_lacking_is_told_as_far_as_it_is_known() {
+    let mut sent = pack();
+    (sent.left_out, sent.left_out_needed, sent.needed_out) = (5, true, 3);
+    let read = |json: &Value| {
+        let read = read_pack(json).unwrap();
+        (read.needed_out, read.unread_out)
+    };
+    let mut json = json_of(sent.frame());
+    assert_eq!(read(&json), (3, 0));
+    // What only this program does not know is counted by itself.
+    json["files"][0]["place"] = json!("new");
+    json["modpack"]["from"] = json!({"at": "new"});
+    json["files"][1]["from"] = json!({"at": "new"});
+    assert_eq!(read(&json), (3, 2));
+
+    // More than are left out cannot be needed.
+    json["left_out"] = json!(2);
+    assert_eq!(read(&json).0, 2);
+    // A manager of before tells only that there are some.
+    json.as_object_mut().unwrap().remove("needed_out");
+    assert_eq!(read(&json).0, 0);
+    json["left_out"] = json!(1);
+    assert_eq!(read(&json).0, 1);
+    json["left_out_needed"] = json!(false);
+    assert_eq!(read(&json).0, 0);
+
+    // Nothing of it is sent where there is nothing to say, so that a list is
+    // the one it was before.
+    let json = json_of(pack().frame());
+    assert!(json.get("needed_out").is_none() && json.get("unread_out").is_none());
+    assert!(json["modpack"].get("must").is_none());
+}
+
+#[test]
+fn a_modpack_says_whether_the_game_may_be_without_it() {
+    let mut sent = pack();
+    sent.modpack.as_mut().unwrap().must = true;
+    let read = Pack::read(&body(sent.frame().unwrap())).unwrap();
+    assert!(read.modpack.unwrap().must);
 }

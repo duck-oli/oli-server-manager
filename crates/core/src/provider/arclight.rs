@@ -6,11 +6,10 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, entries,
-    file_name, fitting, get_json, https, mojang_java,
+    Build, Channel, GameVersion, InstallPlan, Listed, Method, Provider, bad_answer, checksum,
+    entries, file_name, get_json, https, mojang_java,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::model::ArclightLoader;
@@ -27,8 +26,7 @@ const MAX_PAGES: u32 = 10;
 struct Release {
     draft: bool,
     prerelease: bool,
-    /// `Asset`s.
-    assets: Vec<Value>,
+    assets: Listed<Asset>,
 }
 
 #[derive(Deserialize)]
@@ -72,15 +70,16 @@ fn numbers(game: &str) -> Vec<u32> {
 /// Every release, newest first.
 async fn releases(f: &dyn Fetch) -> Result<Vec<Release>> {
     // A page is full by what GitHub sent, broken entries included.
-    let mut releases: Vec<Value> = get_json(f, RELEASES).await?;
-    let mut full = releases.len() == PER_PAGE;
+    let mut releases: Listed<Release> = get_json(f, RELEASES).await?;
+    let mut full = releases.count == PER_PAGE;
     for page in 2..=MAX_PAGES {
         if !full {
             break;
         }
-        let next: Vec<Value> = get_json(f, &format!("{RELEASES}&page={page}")).await?;
-        full = next.len() == PER_PAGE;
-        releases.extend(next);
+        let next: Listed<Release> = get_json(f, &format!("{RELEASES}&page={page}")).await?;
+        full = next.count == PER_PAGE;
+        releases.count += next.count;
+        releases.fitting.extend(next.fitting);
     }
     entries(RELEASES, releases)
 }
@@ -111,7 +110,7 @@ impl Arclight {
             .filter(|release| !release.draft)
             .flat_map(|release| {
                 let prerelease = release.prerelease;
-                let assets = fitting::<Asset>(release.assets);
+                let assets = release.assets.fitting;
                 assets.into_iter().filter_map(move |asset| {
                     let (loader, game, build) = parse_name(&asset.name)?;
                     Some(Jar {

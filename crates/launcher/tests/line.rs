@@ -6,12 +6,12 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use mcsm_launcher::{
     account::{Out, Player},
     backend::{Manager, Reach, Server},
-    fit::{Ask, Plan, Web},
+    fit::{Ask, Lacks, Plan, Web},
     line::{Act, Big, Line, Mark, line},
     own::{At, Mine},
     shown::{
-        Bytes, Doing, Failed, Files, Hand, Id, Known, Login, Of, Playing, Shown, Stage, Step,
-        Update,
+        Bytes, Doing, Failed, Files, Hand, Id, Known, LeftOut, Login, Of, Playing, Shown, Stage,
+        Step, Update,
     },
 };
 use mcsm_link::{File, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who};
@@ -60,7 +60,7 @@ fn plan(ask: Ask) -> Plan {
         by_hand: Vec::new(),
         ask,
         from_host: Vec::new(),
-        lacking: false,
+        lacking: Lacks::Nothing,
         more: false,
         settled: false,
     }
@@ -107,6 +107,8 @@ fn pack() -> Pack {
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 
@@ -959,4 +961,101 @@ fn a_way_that_failed_is_told_where_the_server_is_on() {
         "서버 주인이 켜면 들어갈 수 있습니다"
     );
     assert!(failed().playing("oak").line().text.contains("게임 중"));
+}
+
+/// The files are there but for what is needed and does not come.
+fn lacks(lacks: Lacks) -> Put {
+    put().of(|of| {
+        of.files = files(Plan {
+            lacking: lacks,
+            ..plan(Ask::Nothing)
+        });
+    })
+}
+
+#[test]
+fn what_is_needed_and_does_not_come_is_told_and_playing_stays_possible() {
+    let text = "필요한 파일 3개를 받을 수 없습니다. 서버 주인에게 알려 주세요";
+    let three = || lacks(Lacks::Owner(Some(3)));
+    three().says(Big::Play, text, "", &[]);
+    assert_eq!(three().line().mark, Mark::Fail);
+    three().state(State::Off).says(Big::Dead, text, "", &[]);
+    // Not how many, where that is not known.
+    let some = "필요한 파일을 받을 수 없습니다. 서버 주인에게 알려 주세요";
+    lacks(Lacks::Owner(None)).says(Big::Play, some, "", &[]);
+    // Why the server did not let the game in; what broke otherwise comes first.
+    three()
+        .failed(Failed::ShutOut)
+        .says(Big::Play, text, "", &[]);
+    let crash = "게임이 오류로 끝났습니다. 서버 주인에게 기록을 보내 주세요";
+    let acts = ["기록 복사", "기록 보기"];
+    three()
+        .failed(Failed::Crash)
+        .says(Big::Play, crash, "", &acts);
+
+    // Before the first time, what is agreed to is told with it.
+    let first = |lacks| {
+        put().first().of(|of| {
+            of.files = files(Plan {
+                bytes: 170 * MB,
+                from_host: vec![[1; 64]],
+                lacking: lacks,
+                ..plan(Ask::First)
+            });
+        })
+    };
+    let aside = "1개는 서버 주인이 보냄, 모두 598 MB";
+    first(Lacks::Owner(Some(3))).says(GET, text, aside, &[]);
+    let update = "런처를 업데이트해야 합니다";
+    let new = first(Lacks::Newer).update(Update::New("0.4.0".into()));
+    new.says(GET, update, aside, &["업데이트"]);
+    // It is there in a moment.
+    let soon = first(Lacks::Newer).update(Update::Fetched("0.4.0".into()));
+    soon.says(Big::Dead, "곧 런처가 다시 켜집니다", "", &[]);
+}
+
+#[test]
+fn what_only_a_newer_launcher_reads_is_mended_by_the_update() {
+    let new = lacks(Lacks::Newer).update(Update::New("0.4.0".into()));
+    let text = "런처를 업데이트해야 합니다";
+    new.says(Big::Play, text, "", &["업데이트"]).main(false);
+}
+
+#[test]
+fn a_file_that_modrinth_has_no_more_is_named() {
+    let gone = |name: &str| put().failed(Failed::Gone(name.into(), 1));
+    let text = "sodium-0.8을 더 이상 받을 수 없습니다";
+    gone("sodium-0.8.jar").says(Big::Play, text, "모두 428 MB", &[]);
+    let line = gone("sodium-0.8.jar").line();
+    assert_eq!((line.mark, line.name), (Mark::Fail, "sodium-0.8".len()));
+    let text = "지도를 더 이상 받을 수 없습니다";
+    let first = gone("지도.jar")
+        .first()
+        .failed(Failed::Gone("지도.jar".into(), 1));
+    first.says(GET, text, "모두 598 MB", &[]);
+}
+
+#[test]
+fn what_the_game_goes_without_is_told_until_the_next_press() {
+    let left_out = |files: &[&str], list, told| {
+        put().of(|of| {
+            of.left_out = Some(LeftOut {
+                files: files.iter().map(|file| file.to_string()).collect(),
+                list,
+                told,
+            });
+        })
+    };
+    let one = left_out(&["지도.jar"], 1, false);
+    one.says(Big::Play, "지도를 더 이상 받을 수 없습니다", "", &[]);
+    assert_eq!(one.line().mark, Mark::None);
+    let text = "지도 외 2개를 더 이상 받을 수 없습니다";
+    left_out(&["지도.jar", "b.jar", "c.jar"], 1, false).says(Big::Play, text, "", &[]);
+    // It was told, or the server has another list by now.
+    for calm in [
+        left_out(&["지도.jar"], 1, true),
+        left_out(&["지도.jar"], 2, false),
+    ] {
+        calm.says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+    }
 }

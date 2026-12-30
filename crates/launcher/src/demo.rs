@@ -36,7 +36,7 @@ use crate::{
     app::{Find, Launcher, Page, ShowsMenu, ShowsOrder, Tab},
     backend::{Manager, Reach, Server},
     desk::{Desk, Moved, OnDisk, Seen},
-    fit::{Ask, Plan, Web},
+    fit::{Ask, Lacks, Plan, Web},
     hands::lock,
     line::{Act, Big, with},
     own::{At, Bad, Doubt, List, Mine, Project},
@@ -254,6 +254,8 @@ fn pack(files: Vec<File>, memory_mb: u32) -> Arc<Pack> {
         files,
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     })
 }
 
@@ -268,7 +270,7 @@ fn plan(ask: Ask, fetch: Vec<File>) -> Files {
             from_host: from_host.map(|file| file.sha512).collect(),
             settled: false,
             ask,
-            lacking: false,
+            lacking: Lacks::Nothing,
             more: false,
             fetch,
         }),
@@ -546,6 +548,13 @@ fn new_mod(shown: &mut Shown) {
     known.game_bytes = Some(0);
 }
 
+/// Something needed does not come.
+fn lacks(shown: &mut Shown, lacks: Lacks) {
+    if let Files::Known(known) = &mut of(shown).files {
+        Arc::make_mut(&mut known.plan).lacking = lacks;
+    }
+}
+
 fn failed(shown: &mut Shown, failed: Failed) {
     of(shown).failed = Some(failed);
 }
@@ -589,6 +598,10 @@ pub const VARIANTS: &[&str] = &[
     "foldertaken",
     "blocked",
     "badfiles",
+    "gone",
+    "lacking",
+    "lacking-first",
+    "lacking-update",
     "oldloader",
     "toolong",
     "gameopen",
@@ -753,6 +766,19 @@ fn of_variant(variant: &str) -> Shown {
         "foldertaken" => failed(it, Failed::FolderTaken),
         "blocked" => failed(it, Failed::Blocked),
         "badfiles" => failed(it, Failed::Files),
+        "gone" => {
+            not_fetched(it);
+            failed(it, Failed::Gone("sodium-0.8.2.jar".into(), 1));
+        }
+        "lacking" => lacks(it, Lacks::Owner(Some(3))),
+        "lacking-first" => {
+            not_fetched(it);
+            lacks(it, Lacks::Owner(Some(3)));
+        }
+        "lacking-update" => {
+            lacks(it, Lacks::Newer);
+            it.update = Update::New("1.1.0".into());
+        }
         "oldloader" => failed(it, Failed::LoaderTooOld),
         "toolong" => failed(it, Failed::TooLong),
         "gameopen" => failed(it, Failed::GameOpen),

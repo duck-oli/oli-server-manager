@@ -134,7 +134,8 @@ impl Fetch for FixtureFetch {
     }
 
     async fn post_json(&self, url: &str, _: &serde_json::Value) -> Result<Vec<u8>> {
-        Err(Error::Request(format!("unexpected POST to {url}")))
+        let answer = self.0.get(url).cloned();
+        answer.ok_or_else(|| Error::Request(format!("unexpected POST to {url}")))
     }
 }
 
@@ -1783,5 +1784,191 @@ async fn quilt_passes_over_an_installer_it_cannot_use() {
         let f = FixtureFetch::new().with(&format!("{QUILT}/installer"), &body);
         let p = quilt.plan(&f, "26.4.1", "0.30.2").await.unwrap();
         assert_eq!(p.artifact.url, usable, "{url} {hash}");
+    }
+}
+
+// Lists are read entry by entry, and say what they said when they were read as a whole.
+
+enum Ask {
+    Versions,
+    Builds(&'static str),
+    AllBuilds,
+    Plan(&'static str, &'static str),
+}
+
+impl Ask {
+    /// What comes of it, or which kind of error.
+    async fn of(&self, provider: &dyn Provider, url: &str, body: &str) -> String {
+        let f = FixtureFetch::new().with(url, body);
+        fn said<T: std::fmt::Debug>(result: Result<T>) -> String {
+            match result {
+                Ok(found) => format!("{found:?}"),
+                Err(Error::BadAnswer { .. }) => "a bad answer".into(),
+                Err(other) => format!("{other:?}"),
+            }
+        }
+        match self {
+            Ask::Versions => said(provider.versions(&f).await),
+            Ask::Builds(game) => said(provider.builds(&f, game).await),
+            Ask::AllBuilds => said(provider.all_builds(&f).await),
+            Ask::Plan(game, build) => said(provider.plan(&f, game, build).await),
+        }
+    }
+}
+
+const GRAPHQL: &str = "https://fill.papermc.io/graphql";
+const GRAPH: &str = r#"{"data":{"project":{"versions":{"nodes":[
+    {"key":"26.4.1","builds":{"nodes":[{"number":7,"channel":"STABLE"}]}}]}}}}"#;
+
+#[tokio::test]
+async fn lists_say_what_they_said_when_they_were_read_as_a_whole() {
+    let paper_builds = format!("{PAPER}/versions/26.4.1/builds");
+    let purpur_builds = format!("{PURPUR}/26.4.1?detailed=true");
+    let of = |list: &str, meta: &str| format!("{meta}/{list}");
+    use ServerKind::{Arclight, Fabric, NeoForge, Paper, Purpur, Quilt, Vanilla};
+    // Where the list is in the answer, and a member of its rows that is read.
+    let lists = [
+        (
+            Vanilla,
+            MANIFEST.to_string(),
+            "/versions",
+            "url",
+            Ask::Versions,
+        ),
+        (Paper, paper_builds, "", "channel", Ask::Builds("26.4.1")),
+        (
+            Paper,
+            GRAPHQL.into(),
+            "/data/project/versions/nodes",
+            "key",
+            Ask::AllBuilds,
+        ),
+        (
+            Paper,
+            GRAPHQL.into(),
+            "/data/project/versions/nodes/0/builds/nodes",
+            "number",
+            Ask::AllBuilds,
+        ),
+        (Purpur, PURPUR.into(), "/versions", "", Ask::Versions),
+        (
+            Purpur,
+            purpur_builds,
+            "/builds/all",
+            "result",
+            Ask::Builds("26.4.1"),
+        ),
+        (Arclight, ARCLIGHT.into(), "", "draft", Ask::Versions),
+        (
+            Arclight,
+            ARCLIGHT.into(),
+            "/0/assets",
+            "name",
+            Ask::Versions,
+        ),
+        (NeoForge, NEOFORGE.into(), "/versions", "", Ask::Versions),
+        (Fabric, of("game", FABRIC), "", "stable", Ask::Versions),
+        (
+            Fabric,
+            of("loader", FABRIC),
+            "",
+            "stable",
+            Ask::Builds("26.4.1"),
+        ),
+        (
+            Fabric,
+            of("installer", FABRIC),
+            "",
+            "url",
+            Ask::Plan("26.4.1", "0.20.1"),
+        ),
+        (Quilt, of("game", QUILT), "", "stable", Ask::Versions),
+        (
+            Quilt,
+            of("loader", QUILT),
+            "",
+            "version",
+            Ask::Builds("26.4.1"),
+        ),
+        (
+            Quilt,
+            of("installer", QUILT),
+            "",
+            "url",
+            Ask::Plan("26.4.1", "0.31.0-beta.9"),
+        ),
+    ];
+    for (kind, url, place, member, ask) in lists {
+        let loader = (kind == Arclight).then_some(ArclightLoader::NeoForge);
+        let provider = provider(kind, loader);
+        let mut answer: serde_json::Value = match FixtureFetch::new().0.get(&url) {
+            Some(answer) => serde_json::from_slice(answer).unwrap(),
+            None => serde_json::from_str(GRAPH).unwrap(),
+        };
+        let list = answer.pointer_mut(place).unwrap().take();
+        *answer.pointer_mut(place).unwrap() = "the list".into();
+        let whole = |rows: &[String]| {
+            let rows = format!("[{}]", rows.join(","));
+            answer.to_string().replace(r#""the list""#, &rows)
+        };
+        let rows: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.to_string())
+            .collect();
+        let good = &rows[0];
+        let ignored = |value: &str| match member {
+            // A row that is a text has no members: such a row stands beside it.
+            "" => format!(r#"{{"other":{value}}}"#),
+            _ => format!(r#"{{"other":{value},{}"#, &good[1..]),
+        };
+        let mut bodies = vec![
+            whole(&rows),
+            whole(&[]),
+            whole(&["5".into(), good.clone()]),
+            whole(&["5".into(), "[]".into()]),
+            whole(&[good.clone(), ignored("1"), ignored("[]")]),
+            whole(&[good.clone(), ignored(r#""\ud800""#)]),
+            whole(&[good.clone(), ignored(r#""\ud83d\ude00""#)]),
+            whole(&[good.clone(), ignored("1e999")]),
+            whole(&[good.clone(), ignored("01")]),
+            format!("{} x", whole(&rows)),
+            whole(&rows)[..whole(&rows).len() - 1].into(),
+        ];
+        for deep in 110..135 {
+            let nested = format!("{}{}", "[".repeat(deep), "]".repeat(deep));
+            bodies.push(whole(&[good.clone(), ignored(&nested)]));
+        }
+        if !member.is_empty() {
+            let twice_right_last = format!(r#"{{"{member}":[],{}"#, &good[1..]);
+            let twice_wrong_last = format!(r#"{},"{member}":[]}}"#, &good[..good.len() - 1]);
+            assert_eq!(
+                ask.of(
+                    &*provider,
+                    &url,
+                    &whole(std::slice::from_ref(&twice_right_last))
+                )
+                .await,
+                ask.of(&*provider, &url, &whole(std::slice::from_ref(good)))
+                    .await,
+                "{url}{place}: the last of two counts"
+            );
+            bodies.push(whole(&[good.clone(), twice_wrong_last]));
+            bodies.push(whole(&[good.clone(), twice_right_last]));
+        }
+        for body in bodies {
+            let said = ask.of(&*provider, &url, &body).await;
+            let before = match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(read) => ask.of(&*provider, &url, &read.to_string()).await,
+                Err(_) => "a bad answer".to_string(),
+            };
+            assert_eq!(
+                said,
+                before,
+                "{url}{place}: {}",
+                &body[body.len().saturating_sub(300)..]
+            );
+        }
     }
 }

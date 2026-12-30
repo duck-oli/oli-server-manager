@@ -29,6 +29,7 @@ use mcsm_ui::{
 use tokio::{
     runtime::Handle,
     sync::{
+        Notify,
         mpsc::{UnboundedReceiver, unbounded_channel},
         watch,
     },
@@ -55,8 +56,8 @@ use crate::{
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
-        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own,
-        Playing, Shown, Stage as HandStage, Step, Update,
+        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, LeftOut, Login, Notice,
+        Of, Own, Playing, Shown, Stage as HandStage, Step, Update,
     },
     start::Ended,
 };
@@ -77,9 +78,41 @@ const NO_WINDOW: Duration = Duration::from_secs(600);
 /// hands know it without asking Windows each time, and tell when it is another:
 /// this is for the case that they were not told.
 const NET: Duration = Duration::from_secs(5);
+/// One change of the net is told of in some parts, one right after the other. For how
+/// long is waited until it is taken as told.
+const SETTLES: Duration = Duration::from_millis(50);
 /// By how much the clock has gone on further than this PC was awake when it has
 /// slept in between.
 const SLEPT: Duration = Duration::from_secs(2);
+
+/// What has come and is still to be handled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Came {
+    net: bool,
+    wake: bool,
+}
+
+/// Whether something was told since this was asked last. It is asked and noted in one
+/// step: what is told a moment later is told again by the next.
+fn is_told(of: &mut watch::Receiver<u64>) -> bool {
+    of.borrow_and_update().has_changed()
+}
+
+/// Waits until what belongs to one change is there too, and takes it. What comes later
+/// is left for the next time.
+async fn settled(
+    mut came: Came,
+    net: &mut watch::Receiver<u64>,
+    wakes: &mut watch::Receiver<u64>,
+    settles: impl Future<Output = ()>,
+) -> Came {
+    if came.net || came.wake {
+        settles.await;
+        came.net |= is_told(net);
+        came.wake |= is_told(wakes);
+    }
+    came
+}
 
 /// Whether the PC has slept between two looks at `Hands::clocks`.
 fn slept(before: (Duration, Duration), now: (Duration, Duration)) -> bool {
@@ -162,6 +195,8 @@ struct Inner {
     asking: tokio::sync::Mutex<()>,
     /// The folder of downloads as it was walked through last, and when.
     walked: tokio::sync::Mutex<Option<(Instant, Arc<web_files::Listed>)>>,
+    /// Has it looked now whether this PC is on a net, as a manager went away.
+    look_at_net: Notify,
     /// Ends all that goes on by itself.
     stop: CancellationToken,
 }
@@ -349,6 +384,7 @@ impl Work {
             gone: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
             walked: tokio::sync::Mutex::default(),
+            look_at_net: Notify::new(),
             stop: CancellationToken::new(),
         });
         let mut list = inner.backend.managers();
@@ -362,28 +398,9 @@ impl Work {
                 inner.merge();
             }
         });
-        inner.goes_on(|inner| async move {
-            let mut clocks = inner.hands.clocks();
-            loop {
-                inner.look_at_the_net().await;
-                sleep(NET).await;
-                let now = inner.hands.clocks();
-                // What was dialled before is of no use, and the wait was set then.
-                if slept(clocks, now) {
-                    inner.backend.hurry(None);
-                    inner.ask_who();
-                }
-                clocks = now;
-            }
-        });
-        let mut net = inner.hands.net_changes();
-        inner.goes_on(|inner| async move {
-            while net.changed().await.is_ok() {
-                inner.look_at_the_net().await;
-                // A manager may be reached again, or by another way.
-                inner.backend.hurry(None);
-            }
-        });
+        // They hear from here on, before anything is asked to tell.
+        let (net, wakes) = (inner.hands.net_changes(), inner.hands.wakes());
+        inner.goes_on(|inner| async move { inner.follow_the_net(net, wakes).await });
         if let Some(updates) = inner.updates.clone() {
             inner.goes_on(|inner| async move { inner.watch_updates(&*updates).await });
         }
@@ -701,6 +718,13 @@ impl Inner {
                     }
                 }
                 let mut managers = managers.iter().filter(|one| one.host == id.host);
+                // Another list may be without the file.
+                let mut servers = managers.clone().flat_map(|one| &one.servers);
+                let card = servers.find(|one| one.id == id.server);
+                if let Some(card) = card.and_then(|one| one.card.as_ref()) {
+                    of.failed
+                        .take_if(|it| matches!(it, Failed::Gone(_, list) if *list != card.list));
+                }
                 if of.failed == Some(Failed::Away)
                     && managers.any(|one| matches!(one.reach, Reach::There { .. }))
                 {
@@ -738,7 +762,7 @@ impl Inner {
         self.welcome();
         self.follow_the_list();
         if managers.iter().any(|one| one.reach == Reach::Away) {
-            self.goes_on(|inner| async move { inner.look_at_the_net().await });
+            self.look_at_net.notify_one();
         }
     }
 
@@ -1081,15 +1105,56 @@ impl Inner {
         self.look_at(&open);
     }
 
-    async fn look_at_the_net(&self) {
+    /// Has each manager looked for at once when it may be reached again, or by another
+    /// way. Nothing else does that for the net, so that it is done once for all that
+    /// comes at the same time.
+    async fn follow_the_net(&self, mut net: watch::Receiver<u64>, mut wakes: watch::Receiver<u64>) {
+        let tells = self.hands.tells().await;
+        let mut clocks = self.hands.clocks();
+        let mut addresses = (!tells.addresses).then(|| self.hands.addresses());
+        self.look_at_the_net().await;
+        loop {
+            let mut came = tokio::select! {
+                Ok(()) = net.changed() => Came { net: true, wake: false },
+                Ok(()) = wakes.changed() => Came { net: false, wake: true },
+                () = sleep(NET), if !tells.of_all() => Came::default(),
+                () = self.look_at_net.notified() => Came::default(),
+            };
+            // What the pages say of it is said at once, also where nothing told that the
+            // net is back.
+            came.net |= self.look_at_the_net().await;
+            let settles = sleep(SETTLES);
+            let Came {
+                net: mut is_another,
+                wake: mut woke,
+            } = settled(came, &mut net, &mut wakes, settles).await;
+            if !tells.wakes {
+                let now = self.hands.clocks();
+                woke |= slept(clocks, now);
+                clocks = now;
+            }
+            if let Some(before) = &mut addresses {
+                let now = self.hands.addresses();
+                is_another |= std::mem::replace(before, now) != now;
+            }
+            // What was dialled before a sleep is of no use, and the wait was set then.
+            if is_another || woke {
+                self.look_at_the_net().await;
+                self.backend.hurry(None);
+            }
+            if woke {
+                self.ask_who();
+            }
+        }
+    }
+
+    /// Whether the net is back.
+    async fn look_at_the_net(&self) -> bool {
         let away = |shown: &Shown| shown.managers.iter().any(|one| one.reach == Reach::Away);
         let offline = away(&self.now()) && self.hands.offline().await;
         let was = self.now().offline;
         self.change(|shown| shown.offline = offline);
-        // Also where nothing told that the net is back.
-        if was && !offline {
-            self.backend.hurry(None);
-        }
+        was && !offline
     }
 
     async fn watch_updates(&self, updates: &dyn Updates) {
@@ -1316,6 +1381,9 @@ impl Inner {
             shown.of.values_mut().for_each(|of| of.sized = None);
             if let Some(of) = shown.of.get_mut(&then.id) {
                 of.failed = None;
+                if let Some(left_out) = &mut of.left_out {
+                    left_out.told = true;
+                }
             }
         });
         let before = state.task.take();
@@ -1434,6 +1502,10 @@ impl Inner {
                     or_stop(cancel, sleep(HELD_FOR)).await?;
                     continue;
                 }
+                Err(Stop::Failed(Failed::Gone(name, _))) => {
+                    let (.., pack) = &listed;
+                    return Err(Stop::Failed(Failed::Gone(name, pack.list)));
+                }
                 Err(stop) => return Err(stop),
             }
             anew += 1;
@@ -1519,9 +1591,8 @@ impl Inner {
         };
         let meter = Arc::new(Meter::new(plan.bytes, sizes));
         let comes = meter.bytes().total;
-        let fetches = comes > 0;
         // Before the first byte, and not by one file after another.
-        if fetches
+        if comes > 0
             && let Some(free) = or_stop(cancel, self.hands.free()).await?
             && free < comes
         {
@@ -1539,6 +1610,15 @@ impl Inner {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
                 of.there = Some(true);
+                let files: Vec<String> = fitted.gone.iter().map(|one| one.name.clone()).collect();
+                let before = of.left_out.take();
+                let told =
+                    before.is_some_and(|it| it.told && it.list == pack.list && it.files == files);
+                of.left_out = (!files.is_empty()).then_some(LeftOut {
+                    files,
+                    list: pack.list,
+                    told,
+                });
                 of.hand = None;
                 if let Files::Known(known) = &mut of.files {
                     let plan = Arc::make_mut(&mut known.plan);
@@ -1549,6 +1629,9 @@ impl Inner {
                 }
             }
         })?;
+        // Nothing came where all that was to come is gone.
+        let gone: u64 = fitted.gone.iter().map(|one| one.size).sum();
+        let fetches = comes > gone;
         // The server asks for a pack of which nothing could be laid.
         if fitted.pack_unread {
             return Err(Stop::Failed(Failed::Files));
@@ -1852,9 +1935,7 @@ impl Inner {
                             (Failed::Away, Some(Reach::There { .. })) => Failed::Way,
                             (failed, _) => failed,
                         };
-                        if let Some(of) = shown.of.get_mut(&id) {
-                            of.failed = Some(failed);
-                        }
+                        put_failure(shown, &id, failed);
                     }
                     _ => {}
                 }
@@ -2649,9 +2730,15 @@ impl Inner {
             }
             Err(_) => return self.tell("게임 폴더를 휴지통으로 보내지 못했습니다"),
         }
-        lock(&self.state).folder_looks.remove(id);
+        {
+            let mut state = lock(&self.state);
+            state.folder_looks.remove(id);
+            // What it finds was of the folder that is gone.
+            state.give_up_look(id);
+        }
         self.change(|shown| {
             if let Some(of) = shown.of.get_mut(id) {
+                of.left_out = None;
                 of.fitted = false;
                 of.there = Some(false);
                 of.files = Files::Unknown;
@@ -3421,6 +3508,18 @@ async fn or_stop<T>(cancel: &CancellationToken, work: impl Future<Output = T>) -
     done.ok_or(Stop::Cancelled)
 }
 
+/// Shows why the work for a server ended, unless that is of a list it has no more.
+fn put_failure(shown: &mut Shown, id: &Id, failed: Failed) {
+    let card = shown.find(id).and_then(|(_, server)| server.card.as_ref());
+    let is_over = match (&failed, card) {
+        (Failed::Gone(_, list), Some(card)) => *list != card.list,
+        _ => false,
+    };
+    if let Some(of) = shown.of.get_mut(id) {
+        of.failed = (!is_over).then_some(failed);
+    }
+}
+
 /// Why a list or a way to the server was not had.
 fn not_had(error: &NetError) -> Failed {
     match error {
@@ -3474,6 +3573,8 @@ fn why(error: &Error, bytes: Bytes) -> Stop {
         Error::Core(
             Core::Offline | Core::HttpStatus(_) | Core::TooManyRequests | Core::Request(_),
         ) => Failed::Broken(bytes),
+        // Of which list, the work knows.
+        Error::Gone(name) => Failed::Gone(name.clone(), 0),
         Error::GameOpen | Error::Core(Core::AlreadyRunning(_)) => Failed::GameOpen,
         Error::LoaderTooOld => Failed::LoaderTooOld,
         Error::LoaderDiffers(file) => Failed::Differs(file.clone()),
@@ -3563,5 +3664,124 @@ impl Meter {
             Duration::from_secs_f64((time.as_secs_f64() * rest).min(359_999.))
         });
         Bytes { done, total, left }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mcsm_link::State as Runs;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_is_told_while_it_settles_is_taken_and_what_comes_later_waits() {
+        let (nets, sleeps) = (watch::Sender::new(0), watch::Sender::new(0));
+        let (mut net, mut wakes) = (nets.subscribe(), sleeps.subscribe());
+        let tell = |of: &watch::Sender<u64>| of.send_modify(|count| *count += 1);
+        let of = |net, wake| Came { net, wake };
+        for (came, during, taken) in [
+            (of(true, false), of(false, true), of(true, true)),
+            (of(false, true), of(true, false), of(true, true)),
+            (of(true, false), of(true, false), of(true, false)),
+            (of(false, true), of(false, false), of(false, true)),
+        ] {
+            let settles = async {
+                if during.net {
+                    tell(&nets);
+                }
+                if during.wake {
+                    tell(&sleeps);
+                }
+            };
+            assert_eq!(settled(came, &mut net, &mut wakes, settles).await, taken);
+            assert!(!net.has_changed().unwrap() && !wakes.has_changed().unwrap());
+            tell(&sleeps);
+            assert!(wakes.has_changed().unwrap());
+            assert!(is_told(&mut wakes) && !is_told(&mut wakes));
+        }
+        // Where nothing came there is nothing to wait for.
+        tell(&sleeps);
+        let never = std::future::pending();
+        let none = settled(Came::default(), &mut net, &mut wakes, never).await;
+        assert_eq!(none, Came::default());
+        assert!(wakes.has_changed().unwrap(), "it is handled next");
+    }
+
+    /// Whatever the moment at which it is told: it is taken, or still to be seen.
+    #[test]
+    fn nothing_that_is_told_is_lost() {
+        const ROUNDS: u64 = 200_000;
+        let told = watch::Sender::new(0);
+        let mut hears = told.subscribe();
+        let (round, done) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for now in 1..=ROUNDS {
+                    while round.load(Ordering::SeqCst) < now {
+                        std::hint::spin_loop();
+                    }
+                    told.send_replace(now);
+                    done.store(now, Ordering::SeqCst);
+                }
+            });
+            let mut lost = 0;
+            for now in 1..=ROUNDS {
+                round.store(now, Ordering::SeqCst);
+                let mut taken = false;
+                while done.load(Ordering::SeqCst) < now {
+                    taken |= is_told(&mut hears);
+                }
+                lost += u64::from(!taken && !is_told(&mut hears));
+            }
+            assert_eq!(lost, 0);
+        });
+    }
+
+    #[test]
+    fn a_failure_of_a_list_that_is_no_more_is_not_shown() {
+        let id = Id {
+            host: [1; 32],
+            server: "lab".into(),
+        };
+        let card = ServerCard {
+            id: "lab".into(),
+            name: "lab".into(),
+            kind: mcsm_link::Kind::Fabric,
+            game: "26.4.1".into(),
+            loader: None,
+            state: Runs::On,
+            online: 0,
+            address: None,
+            ports: Vec::new(),
+            list: 2,
+            let_in: None,
+            max: 0,
+        };
+        let server = crate::backend::Server {
+            id: "lab".into(),
+            name: "lab".into(),
+            kind: card.kind,
+            game: card.game.clone(),
+            color: None,
+            card: Some(card),
+        };
+        let mut shown = Shown {
+            managers: vec![Manager {
+                host: id.host,
+                reach: Reach::There { relayed: false },
+                servers: vec![server],
+                told_for: None,
+                unsaved: false,
+            }],
+            ..Shown::default()
+        };
+        shown.of.insert(id.clone(), Of::default());
+        let gone = |list| Failed::Gone("a.jar".into(), list);
+        put_failure(&mut shown, &id, gone(1));
+        assert_eq!(shown.of[&id].failed, None);
+        put_failure(&mut shown, &id, gone(2));
+        assert_eq!(shown.of[&id].failed, Some(gone(2)));
     }
 }

@@ -14,7 +14,9 @@ use mcsm_core::plans::{
     AUTO_BACKUP, Days, LastRun, PlanStore, Power, RunResult, Schedule, Step, TimeOfDay, When,
 };
 use mcsm_core::run::{Problem, RunSnapshot, RunState, StartError};
-use mcsm_core::schedule::{Clock, Hands, Local, Running, Schedules, Told, WindowsClock, next};
+use mcsm_core::schedule::{
+    Ahead, Clock, Hands, Local, Running, Schedules, Told, WindowsClock, next,
+};
 use mcsm_core::store::{AppSettings, Store};
 use mcsm_core::{Error, Result};
 use tempfile::TempDir;
@@ -464,6 +466,20 @@ impl World {
         };
         settle().await;
         world
+    }
+
+    /// As when the app is started once more, which reads what the one before left.
+    fn start_app_anew(&mut self, file: &std::path::Path) {
+        self.work.abort();
+        let read = self.settings.clone();
+        self.schedules = Schedules::new(
+            self.plans.clone(),
+            self.hands.clone(),
+            self.clock.clone(),
+            Arc::new(move || read.lock().unwrap().clone()),
+        );
+        self.schedules.take_up(file);
+        self.work = tokio::spawn(self.schedules.clone().work());
     }
 
     /// Lists more servers, which are off.
@@ -1025,6 +1041,30 @@ async fn another_time_zone_counts_anew_but_repeats_nothing() {
     assert_eq!(next("done"), "2026-12-28 06:00:00");
 }
 
+/// An update that is about to begin goes by what was seen last, up to ten seconds ago.
+#[tokio::test(start_paused = true)]
+async fn what_was_seen_ahead_counts_only_by_the_clock_it_was_counted_by() {
+    let soon = Duration::from_secs(300);
+    let w = World::new().await;
+    w.put("a", at_six("backup", vec![Step::Backup]));
+    // Six o'clock is over, and it is due in a day.
+    w.go_to(6, 59, 50).await;
+    let ahead = w.schedules.ahead();
+    let due = |ahead: &Ahead| ahead.due["a"]["backup"];
+    assert!(w.schedules.is_by_this_clock(&ahead));
+    assert!(due(&ahead) > w.clock.now() + soon);
+    // In the next time zone it is due in ten seconds, before anything looks again.
+    *w.clock.zone.lock().unwrap() = Zone::Taipei;
+    assert!(!w.schedules.is_by_this_clock(&ahead));
+    assert!(w.schedules.due_within(soon));
+    let now = w.schedules.ahead();
+    assert!(due(&now) <= w.clock.now() + soon);
+    assert!(w.schedules.is_by_this_clock(&now));
+    // So does a clock that is set back.
+    *w.clock.now.lock().unwrap() -= Duration::from_secs(2 * 3600);
+    assert!(!w.schedules.is_by_this_clock(&now));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_backup_that_goes_on_after_a_stop_still_holds_up_a_restart() {
     let w = World::new().await;
@@ -1324,6 +1364,21 @@ async fn the_app_stays_for_a_schedule_that_may_do_something() {
     assert!(!w.schedules.keeps_app());
 }
 
+/// Who shows what is due goes by this, and does not look by a clock of its own.
+#[tokio::test(start_paused = true)]
+async fn it_is_told_when_what_is_due_may_be_another() {
+    let w = World::new().await;
+    settle().await;
+    let mut looked = w.schedules.looked();
+    looked.mark_unchanged();
+    w.put("a", at_six("x", vec![say("a")]));
+    settle().await;
+    assert!(looked.has_changed().unwrap(), "a schedule is new");
+    looked.mark_unchanged();
+    w.go_to(6, 0, 0).await;
+    assert!(looked.has_changed().unwrap(), "it was due");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_crash_is_answered_after_ten_seconds_and_three_times_at_most() {
     let w = World::new().await;
@@ -1480,6 +1535,167 @@ fn start_at_six() -> Schedule {
 
 fn restart_at_six() -> Schedule {
     at_six("r", vec![power(Power::Restart)])
+}
+
+/// However long that takes, and each once.
+#[tokio::test(start_paused = true)]
+async fn while_they_are_held_none_begins_and_what_was_due_does_after_it() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", every("e", 15));
+    w.hands.turn_on("b");
+    w.go_to(5, 58, 30).await;
+    w.calls();
+    let file = w.paths.state.join("held.json");
+    assert!(w.schedules.hold(&file).unwrap());
+    // It is there before anything is moved.
+    assert!(file.exists());
+    let refused = w.schedules.run_now("a", "s");
+    assert!(matches!(refused, Err(Error::SchedulesHeld)), "{refused:?}");
+    for (hour, minute) in [(5, 59), (6, 0), (6, 1), (6, 15), (6, 30), (6, 40)] {
+        w.go_to(hour, minute, 0).await;
+    }
+    assert_eq!(w.calls(), [""; 0]);
+
+    w.schedules.go_on();
+    assert!(!file.exists());
+    settle().await;
+    let mut calls = w.calls();
+    calls.sort_unstable();
+    assert_eq!(calls, ["backed up b", "backup b (이름 e)", "start a"]);
+    assert_eq!(w.result("a", "s"), Some(RunResult::Done));
+    // And then as ever.
+    w.go_to(6, 44, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.go_to(6, 45, 0).await;
+    assert_eq!(w.calls().len(), 2);
+}
+
+/// Once, however long the app was away, and also where the move was broken off.
+#[tokio::test(start_paused = true)]
+async fn what_was_due_begins_once_the_app_is_started_again() {
+    for away in [60, 3 * 3600, 5 * 24 * 3600] {
+        let mut w = World::new().await;
+        w.put("a", start_at_six());
+        settle().await;
+        let file = w.paths.state.join("held.json");
+        assert!(w.schedules.hold(&file).unwrap());
+        w.go_to(6, 10, 0).await;
+        w.work.abort();
+        *w.clock.now.lock().unwrap() += Duration::from_secs(away);
+
+        w.start_app_anew(&file);
+        settle().await;
+        assert_eq!(w.calls(), ["start a"], "{away}");
+        assert!(!file.exists());
+        // Not another time.
+        w.start_app_anew(&file);
+        settle().await;
+        assert_eq!(w.calls(), [""; 0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_due_of_plans_that_cannot_be_read_is_kept_for_them_alone() {
+    let mut w = World::new().await;
+    w.put("a", start_at_six());
+    let mut one = start_at_six();
+    one.id = "t".to_string();
+    w.put("b", one);
+    settle().await;
+    let file = w.paths.state.join("held.json");
+    assert!(w.schedules.hold(&file).unwrap());
+    w.go_to(6, 10, 0).await;
+    let plans = w.paths.state.join("plans").join("a.json");
+    let good = fs::read(&plans).unwrap();
+    fs::write(&plans, "{").unwrap();
+    // The one is not begun again by the start after the next.
+    for calls in [vec!["start b"], vec![]] {
+        w.plans = Arc::new(PlanStore::open(&w.paths));
+        w.start_app_anew(&file);
+        settle().await;
+        assert_eq!(w.calls(), calls);
+        assert!(file.exists());
+    }
+
+    fs::write(&plans, good).unwrap();
+    w.go_to(7, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert!(!file.exists());
+}
+
+/// What was owed from before a move does not go with the next one that fails.
+#[tokio::test(start_paused = true)]
+async fn a_move_that_fails_takes_back_only_that_they_were_held_for_it() {
+    let mut w = World::new().await;
+    w.put("a", start_at_six());
+    settle().await;
+    let file = w.paths.state.join("held.json");
+    assert!(w.schedules.hold(&file).unwrap());
+    let noted = fs::read(&file).unwrap();
+    w.go_to(6, 10, 0).await;
+    let plans = w.paths.state.join("plans").join("a.json");
+    let good = fs::read(&plans).unwrap();
+    fs::write(&plans, "{").unwrap();
+    w.plans = Arc::new(PlanStore::open(&w.paths));
+    w.start_app_anew(&file);
+    w.go_to(9, 0, 0).await;
+
+    assert!(w.schedules.hold(&file).unwrap());
+    w.go_to(9, 5, 0).await;
+    w.schedules.go_on();
+    // Only `a` owes something, and that from when it was held first.
+    let of_a = |bytes: &[u8]| {
+        let note: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        note["a"].clone()
+    };
+    let left = fs::read(&file).expect("what it owes is written down no more");
+    assert_eq!(of_a(&left), of_a(&noted));
+
+    // The app ends before they can be read: only the note tells the next one.
+    w.work.abort();
+    fs::write(&plans, good).unwrap();
+    *w.clock.now.lock().unwrap() += Duration::from_secs(3 * 3600);
+    w.plans = Arc::new(PlanStore::open(&w.paths));
+    w.start_app_anew(&file);
+    settle().await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert!(!file.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn they_are_not_held_where_that_cannot_be_written_down() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    settle().await;
+    let file = w.paths.state.join("held.json");
+    fs::create_dir(&file).unwrap();
+    assert!(w.schedules.hold(&file).is_err());
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn they_are_not_held_while_one_goes_on() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.running().len(), 1);
+    let file = w.paths.state.join("held.json");
+    let holds = || w.schedules.hold(&file).unwrap();
+    assert!(!holds());
+    w.let_go("start a").await;
+    assert!(holds());
+    w.schedules.go_on();
+
+    // Nor while a server that crashed waits for its start.
+    w.settings.lock().unwrap().restart_after_crash = true;
+    w.hands.crash("a");
+    settle().await;
+    assert!(w.schedules.is_reviving());
+    assert!(!holds());
+    assert!(!file.exists());
 }
 
 #[tokio::test(start_paused = true)]

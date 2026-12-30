@@ -24,9 +24,9 @@ use mcsm_launcher::{
     backend::{Added, Backend, Manager, Reach, Server},
     choices::Choices,
     desk::{Desk as _, Mark, Moved, OnDisk, Seen},
-    fit::{self, Ask, Plan},
+    fit::{self, Ask, Lacks, Plan},
     game::Offer,
-    hands::{self, Got, Hands, InList, Look, Runs, Set, Site, Wanted, Way},
+    hands::{self, Got, Hands, InList, Look, Runs, Set, Site, Tells, Wanted, Way},
     line::{Line, line},
     loaders::LoaderVersion,
     logs::{Ran, Why as Reason},
@@ -115,6 +115,8 @@ pub fn pack() -> Pack {
         files: Vec::new(),
         left_out: 0,
         left_out_needed: false,
+        needed_out: 0,
+        unread_out: 0,
     }
 }
 
@@ -126,7 +128,7 @@ pub fn plan(ask: Ask, bytes: u64, from_host: Vec<[u8; 64]>) -> Plan {
         by_hand: Vec::new(),
         ask,
         from_host,
-        lacking: false,
+        lacking: Lacks::Nothing,
         more: false,
         settled: false,
     }
@@ -257,6 +259,14 @@ pub struct Told {
     pub unseen: bool,
     /// What the clock tells, and for how long the PC was awake.
     pub clocks: (Duration, Duration),
+    /// How often that was asked.
+    pub clocks_asked: usize,
+    /// Tells that the PC is awake again.
+    pub wakes: watch::Sender<u64>,
+    /// What Windows tells of.
+    pub tells: Tells,
+    /// Another number where the PC has other addresses.
+    pub addresses: u64,
     pub kept: Option<Pack>,
     /// The server whose game runs before the launcher does.
     pub earlier: Option<String>,
@@ -264,6 +274,8 @@ pub struct Told {
     pub keeps: Vec<(String, u64)>,
     /// The modpack is none that is read.
     pub unread: bool,
+    /// What a fit goes without.
+    pub lost: Vec<fit::Lost>,
     /// A fit finds all as it is to be.
     pub same: bool,
     /// Something of the friend's was turned as the folder followed.
@@ -508,6 +520,7 @@ impl Hands for Fake {
         Ok(fit::Fitted {
             pack_unread: self.told(|told| told.unread),
             changed: !self.told(|told| told.same),
+            gone: self.told(|told| told.lost.clone()),
         })
     }
 
@@ -815,8 +828,23 @@ impl Hands for Fake {
         self.told(|told| told.net.subscribe())
     }
 
+    fn wakes(&self) -> watch::Receiver<u64> {
+        self.told(|told| told.wakes.subscribe())
+    }
+
+    async fn tells(&self) -> Tells {
+        self.told(|told| told.tells)
+    }
+
+    fn addresses(&self) -> u64 {
+        self.told(|told| told.addresses)
+    }
+
     fn clocks(&self) -> (Duration, Duration) {
-        self.told(|told| told.clocks)
+        self.told(|told| {
+            told.clocks_asked += 1;
+            told.clocks
+        })
     }
 
     fn browse(&self, address: &str) {

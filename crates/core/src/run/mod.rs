@@ -22,7 +22,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::join_all;
@@ -44,7 +44,7 @@ use crate::{CoreCtx, Error, Result};
 use ends::Ends;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
 pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port, named_port};
-use process::{Record, time, warn};
+use process::{GiveUp, Record, time, warn};
 use slot::{Claim, Has, Preparation, Shared, Slot};
 
 use args::fits_windows;
@@ -73,9 +73,8 @@ const KILL_LIMIT: Duration = Duration::from_secs(5);
 const LAST_TRY: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
-/// How often who waits for a server that was left looks whether that is still
-/// wanted.
-const LEFT_POLL: Duration = Duration::from_millis(500);
+/// How often what there was no thread for is looked at without one.
+const WITHOUT_THREAD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
@@ -210,7 +209,12 @@ pub struct Options {
     pub program_data: Option<PathBuf>,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
+    /// Runs what waits for a server that was left on a thread of its own, or says why
+    /// there is none.
+    pub on_thread: Arc<OnThread>,
 }
+
+pub type OnThread = dyn Fn(Box<dyn FnOnce() + Send>) -> io::Result<()> + Send + Sync;
 
 /// Moments at which something else can come between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +246,11 @@ impl Default for Options {
             free_disk: Arc::new(metrics::drive_free),
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
             on_step: Arc::new(|_| {}),
+            on_thread: Arc::new(|work| {
+                let name = "servers left".to_string();
+                std::thread::Builder::new().name(name).spawn(work)?;
+                Ok(())
+            }),
         }
     }
 }
@@ -256,9 +265,29 @@ pub struct Supervisor {
     /// The servers an earlier run of the app left that still run. `None` until that
     /// could be found out. Locked after `slots`, if both are.
     left: Mutex<Option<Vec<Record>>>,
+    me: Weak<Supervisor>,
+    on_thread: Arc<OnThread>,
+    /// Told when this is dropped, so that nobody waits for what was left any more.
+    give_up: Option<Arc<GiveUp>>,
+    /// Does without a thread what there was none for.
+    runtime: tokio::runtime::Handle,
+    undone: Mutex<Undone>,
+}
+
+/// What there was no thread for.
+#[derive(Default)]
+struct Undone {
+    /// Those that were left and nobody waits for.
+    unfollowed: Vec<Record>,
+    /// It is not known yet what was left, and nobody looks again.
+    unread: bool,
+    /// A task sees to this.
+    driven: bool,
 }
 
 impl Supervisor {
+    /// Only on tokio, or it panics: a task does what Windows has no thread for, and that
+    /// there is none for it would else show only then.
     pub fn new(ctx: CoreCtx) -> Arc<Supervisor> {
         Supervisor::with_options(ctx, Options::default())
     }
@@ -266,30 +295,56 @@ impl Supervisor {
     pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
         let store = ctx.store.clone();
         let ends = Ends::open(ctx.paths.state.join("not-ended.json"));
-        let supervisor = Arc::new(Supervisor {
+        let on_thread = options.on_thread.clone();
+        let give_up = GiveUp::new().inspect_err(|error| {
+            tracing::warn!(kind = %error.kind(), "cannot be told to give up what was left");
+        });
+        let supervisor = Arc::new_cyclic(|me| Supervisor {
             ctx,
             shared: Arc::new(Shared::new(store, ends, options)),
             slots: Mutex::default(),
             left: Mutex::default(),
+            me: me.clone(),
+            on_thread,
+            give_up: give_up.ok().map(Arc::new),
+            runtime: tokio::runtime::Handle::current(),
+            undone: Mutex::default(),
         });
         // Before anyone can ask for a server: a small file and a few processes.
-        if !supervisor.look_for_left() {
-            let later = Arc::downgrade(&supervisor);
-            in_background(move || {
-                loop {
-                    std::thread::sleep(LOOK_AGAIN);
-                    if later.upgrade().is_none_or(|later| later.look_for_left()) {
-                        break;
-                    }
-                }
-            });
-        }
+        supervisor.look_until_read();
         supervisor
+    }
+
+    /// Finds what was left running, and tries that again until it could be told.
+    fn look_until_read(&self) {
+        if self.look_for_left() {
+            return;
+        }
+        let later = self.me.clone();
+        let looks = self.in_background(move || {
+            loop {
+                std::thread::sleep(LOOK_AGAIN);
+                if later.upgrade().is_none_or(|later| later.look_for_left()) {
+                    break;
+                }
+            }
+        });
+        if !looks {
+            self.leave_undone(|undone| undone.unread = true);
+        }
+    }
+
+    /// Runs `work` on a thread of its own. `false` if there is none.
+    fn in_background(&self, work: impl FnOnce() + Send + 'static) -> bool {
+        let runs = (self.on_thread)(Box::new(work)).inspect_err(|error| {
+            tracing::warn!(kind = %error.kind(), "cannot follow the servers that were left");
+        });
+        runs.is_ok()
     }
 
     /// Finds the servers that were left running and follows them. `false` if that
     /// cannot be told now.
-    fn look_for_left(self: &Arc<Self>) -> bool {
+    fn look_for_left(&self) -> bool {
         let alive = match self.shared.records.alive() {
             Ok(alive) => alive,
             Err(error) => {
@@ -304,21 +359,75 @@ impl Supervisor {
         *self.left() = Some(alive.clone());
         drop(slots);
         for record in alive {
-            let supervisor = Arc::downgrade(self);
-            in_background(move || {
-                if record.outlasts(LEFT_POLL, || supervisor.strong_count() > 0) {
-                    return;
-                }
-                if let Some(supervisor) = supervisor.upgrade() {
-                    tracing::info!(server = %record.server_id, "a server that was left has ended");
-                    supervisor.left_ended(&record);
-                }
-            });
+            self.follow(record);
         }
         for (id, slot) in self.slots() {
             slot.set_left(self.first_state(&id));
         }
         true
+    }
+
+    /// Waits for the end of a server that was left, for as long as this is there.
+    fn follow(&self, record: Record) {
+        let (supervisor, give_up) = (self.me.clone(), self.give_up.clone());
+        let followed = record.clone();
+        let follows = self.in_background(move || {
+            if !followed.ends(give_up.as_deref(), || supervisor.strong_count() > 0) {
+                return;
+            }
+            if let Some(supervisor) = supervisor.upgrade() {
+                tracing::info!(server = %followed.server_id, "a server that was left has ended");
+                supervisor.left_ended(&followed);
+            }
+        });
+        if !follows {
+            self.leave_undone(|undone| undone.unfollowed.push(record));
+        }
+    }
+
+    fn undone(&self) -> MutexGuard<'_, Undone> {
+        self.undone.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes what there was no thread for. A task does it every few seconds, and has a
+    /// thread do it as soon as there is one.
+    fn leave_undone(&self, note: impl FnOnce(&mut Undone)) {
+        let mut undone = self.undone();
+        note(&mut undone);
+        if std::mem::replace(&mut undone.driven, true) {
+            return;
+        }
+        let supervisor = self.me.clone();
+        self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(WITHOUT_THREAD).await;
+                if supervisor.upgrade().is_none_or(|it| it.catch_up()) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Does what there was no thread for. `true` once nothing of it is left. It reads a
+    /// small file on a thread of tokio, as Windows has no other to give it to just then.
+    fn catch_up(&self) -> bool {
+        let (again, unread) = {
+            let mut undone = self.undone();
+            let unread = std::mem::take(&mut undone.unread);
+            (std::mem::take(&mut undone.unfollowed), unread)
+        };
+        if unread {
+            self.look_until_read();
+        }
+        for record in again {
+            match record.is_alive() {
+                true => self.follow(record),
+                false => self.left_ended(&record),
+            }
+        }
+        let mut undone = self.undone();
+        undone.driven = undone.unread || !undone.unfollowed.is_empty();
+        !undone.driven
     }
 
     /// Takes a server that was left and has ended out of the books.
@@ -1026,16 +1135,11 @@ fn close_log4j(server: &Server) -> Result<(), StartError> {
     })
 }
 
-/// Runs `work` on a thread of its own.
-fn in_background(work: impl FnOnce() + Send + 'static) {
-    let name = "servers left".to_string();
-    if let Err(error) = std::thread::Builder::new().name(name).spawn(work) {
-        tracing::warn!(kind = %error.kind(), "cannot follow the servers that were left");
-    }
-}
-
 impl Drop for Supervisor {
     fn drop(&mut self) {
+        if let Some(give_up) = &self.give_up {
+            give_up.tell();
+        }
         let slots = self.slots.get_mut();
         let slots = slots.unwrap_or_else(PoisonError::into_inner);
         meter::close(&self.shared, slots.values());

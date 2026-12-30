@@ -202,11 +202,39 @@ enum Busy {
     Fetched(Release),
 }
 
+/// For how many looks in a row nothing held the launcher, since one version was fetched.
+#[derive(Default)]
+struct Quiet {
+    of: Option<u64>,
+    looks: u32,
+}
+
+impl Quiet {
+    /// Whether it is long enough with this look. `fetched` is the number of what waits.
+    fn seen(&mut self, fetched: Option<u64>, held: bool) -> bool {
+        // What was quiet before another was fetched is no quiet for that one: a press
+        // has stopped the one before.
+        if self.of != fetched {
+            *self = Quiet {
+                of: fetched,
+                looks: 0,
+            };
+        }
+        self.looks = match held || fetched.is_none() {
+            true => 0,
+            false => self.looks + 1,
+        };
+        self.looks >= QUIET
+    }
+}
+
 #[derive(Default)]
 struct Known {
     busy: Busy,
     /// The number of the look that was begun last: an older one has no say any more.
     look: u64,
+    /// How often one was fetched.
+    fetched: u64,
     /// The newest there is, if it is newer than this one.
     found: Option<Release>,
     /// This one is here as the next one did not come up, which is still to be said.
@@ -285,7 +313,14 @@ impl Updater {
 
     /// Whether a new version is fetched and waits for the launcher to end.
     pub fn waits(&self) -> bool {
-        matches!(self.0.known().busy, Busy::Fetched(_))
+        self.fetched().is_some()
+    }
+
+    /// The number of what was fetched and waits: another each time, also for the same
+    /// version.
+    fn fetched(&self) -> Option<u64> {
+        let known = self.0.known();
+        matches!(known.busy, Busy::Fetched(_)).then_some(known.fetched)
     }
 
     /// The launcher ends now for the version that waits, with `page` in front.
@@ -475,6 +510,7 @@ impl Inner {
                 }
                 known.came_back = false;
                 known.busy = Busy::Fetched(release);
+                known.fetched += 1;
                 self.say(Update::Fetched(version));
             }
             Err(error) => {
@@ -497,8 +533,19 @@ impl Inner {
 }
 
 /// Rests until it is worth a look whether the launcher can end for a new version.
-/// `true` if that was the end of a game.
-async fn rest(shown: &mut watch::Receiver<Shown>, executor: &BackgroundExecutor) -> bool {
+/// `true` if what was seen before counts no more: a game is over, or the version has
+/// only now been fetched.
+async fn rest(
+    shown: &mut watch::Receiver<Shown>,
+    update: &mut watch::Receiver<Update>,
+    executor: &BackgroundExecutor,
+) -> bool {
+    // Without one there is nothing to look for, however long the launcher is open.
+    let waits = |update: &Update| matches!(update, Update::Fetched(_));
+    let waited = waits(&update.borrow());
+    if !waited && update.wait_for(waits).await.is_ok() {
+        return true;
+    }
     let game = shown.borrow().playing.is_some();
     // Beside a game the launcher is to cost nothing: its end is what is waited for.
     if game
@@ -540,22 +587,20 @@ pub fn attend(
     let fetched = updater.clone();
     launcher.ask_for_updates(move || fetched.waits());
     let mut shown = launcher.desk().shown();
+    let mut update = updater.state();
     cx.spawn(async move |this, cx| {
-        let mut quiet = 0;
+        let mut quiet = Quiet::default();
         loop {
-            // What was quiet before a game counts no more after it.
-            if rest(&mut shown, cx.background_executor()).await {
-                quiet = 0;
+            if rest(&mut shown, &mut update, cx.background_executor()).await {
+                quiet = Quiet::default();
             }
             let left = this.update(cx, |launcher, cx| {
                 launcher.cover(mcsm_ui::dialog_is_open(cx), cx);
-                let held = !updater.waits()
-                    || holds(&launcher.desk().shown().borrow())
+                let held = holds(&launcher.desk().shown().borrow())
                     || launcher.types()
                     || launcher.has_link()
                     || mcsm_ui::dialog_is_open(cx);
-                quiet = if held { 0 } else { quiet + 1 };
-                if quiet < QUIET {
+                if !quiet.seen(updater.fetched(), held) {
                     return false;
                 }
                 updater.leave(launcher.page());
@@ -648,15 +693,31 @@ mod tests {
     use super::*;
     use crate::{demo::Demo, desk::Desk as _, shown::Playing};
 
+    /// Given up and had again between two looks, so that none of them sees it.
+    #[test]
+    fn what_was_quiet_before_another_was_fetched_does_not_count_for_it() {
+        let mut quiet = Quiet::default();
+        for _ in 1..QUIET {
+            assert!(!quiet.seen(Some(1), false));
+        }
+        for _ in 1..QUIET {
+            assert!(!quiet.seen(Some(2), false), "of the one before");
+        }
+        assert!(quiet.seen(Some(2), false));
+        assert!(!quiet.seen(Some(2), true), "something holds it");
+        assert!(!quiet.seen(None, false), "nothing waits");
+    }
+
     #[gpui_kit::test]
     fn beside_a_game_nothing_wakes_until_it_is_over(cx: &mut TestAppContext) {
         let demo = Demo::new("home");
         demo.change(|shown| shown.playing = Some(Playing::default()));
         let mut shown = demo.shown();
+        let mut update = watch::Sender::new(Update::Fetched("9.0.0".into())).subscribe();
         let ended = Rc::new(Cell::new(None));
         let tell = ended.clone();
         cx.spawn(async move |cx| {
-            let was_game = rest(&mut shown, cx.background_executor()).await;
+            let was_game = rest(&mut shown, &mut update, cx.background_executor()).await;
             tell.set(Some(was_game));
         })
         .detach();
@@ -668,5 +729,33 @@ mod tests {
         demo.change(|shown| shown.playing = None);
         cx.run_until_parked();
         assert_eq!(ended.get(), Some(true));
+    }
+    #[gpui_kit::test]
+    fn without_a_version_that_waits_nothing_wakes(cx: &mut TestAppContext) {
+        let demo = Demo::new("home");
+        let mut shown = demo.shown();
+        let state = watch::Sender::new(Update::Newest);
+        let mut update = state.subscribe();
+        let rested = Rc::new(Cell::new(0));
+        let count = rested.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                rest(&mut shown, &mut update, cx.background_executor()).await;
+                count.set(count.get() + 1);
+            }
+        })
+        .detach();
+        for _ in 0..600 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert_eq!(rested.get(), 0, "it is woken for nothing");
+        // Seen at once, and looked at as often as ever from then on.
+        state.send_replace(Update::Fetched("9.0.0".into()));
+        cx.run_until_parked();
+        assert_eq!(rested.get(), 1);
+        cx.executor().advance_clock(SEE);
+        cx.run_until_parked();
+        assert_eq!(rested.get(), 2);
     }
 }

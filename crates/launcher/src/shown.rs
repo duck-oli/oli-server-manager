@@ -212,6 +212,8 @@ pub enum Failed {
     Broken(Bytes),
     /// How much room is lacking.
     Disk(Option<u64>),
+    /// Modrinth has the file of this name no more, which the list of this number has.
+    Gone(String, u64),
     /// Something is not what it should be. It can be tried again.
     Files,
     /// The game itself, its loader or its Java could not be made ready. It is nothing of
@@ -282,6 +284,7 @@ pub struct Of {
     pub pack: Option<Arc<Pack>>,
     pub files: Files,
     pub failed: Option<Failed>,
+    pub left_out: Option<LeftOut>,
     pub hand: Option<Hand>,
     /// Where its game is.
     pub folder: PathBuf,
@@ -295,6 +298,16 @@ pub struct Of {
     pub sized: Option<(Base, u64)>,
     /// How many times another folder is being looked at for its game just now.
     pub moves: usize,
+}
+
+/// What the game goes without, as Modrinth has it no more. Told until the next press, and
+/// not again for the same files of the same list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The names of the files, one at least.
+    pub files: Vec<String>,
+    pub list: u64,
+    pub told: bool,
 }
 
 /// Something that is told once.

@@ -72,17 +72,24 @@ impl Pack {
             // What the sender could not put on it.
             left_out: wire.left_out,
             left_out_needed: wire.left_out_needed,
+            needed_out: match (wire.left_out_needed, wire.left_out) {
+                (false, _) => 0,
+                // Which one it was needs no telling.
+                (true, 1) => 1,
+                (true, all) => wire.needed_out.min(all),
+            },
+            unread_out: 0,
         };
         if let Some(raw) = wire.modpack {
             match modpack(raw)? {
                 Some(modpack) => pack.modpack = Some(modpack),
-                None => pack.leave_out(true),
+                None => pack.leave_unread(true),
             }
         }
         for raw in wire.files.0 {
             match file(raw)? {
                 Some(file) => pack.files.push(file),
-                None => pack.leave_out(needed(raw)),
+                None => pack.leave_unread(needed(raw)),
             }
         }
         pack.check()?;
@@ -91,12 +98,21 @@ impl Pack {
         let all = std::mem::take(&mut pack.files);
         for file in all {
             if is_short_name(&file.name) {
+                // Its sender would have left it out itself.
+                let is_told = !pack.left_out_needed || pack.needed_out > 0;
                 pack.leave_out(file.must);
+                pack.needed_out += usize::from(file.must && is_told);
             } else {
                 pack.files.push(file);
             }
         }
         Ok(pack)
+    }
+
+    /// Leaves out what this program does not know.
+    fn leave_unread(&mut self, needed: bool) {
+        self.leave_out(needed);
+        self.unread_out += usize::from(needed);
     }
 
     fn leave_out(&mut self, needed: bool) {
@@ -309,6 +325,8 @@ struct WirePack<'a> {
     left_out: usize,
     #[serde(default)]
     left_out_needed: bool,
+    #[serde(default)]
+    needed_out: usize,
 }
 
 /// Where an entry is from, to be looked at before the rest of it.
@@ -327,6 +345,9 @@ fn modpack(raw: &RawValue) -> Result<Option<Modpack>> {
         size: u64,
         #[serde(deserialize_with = "hex::deserialize")]
         sha512: [u8; 64],
+        // A manager of before does not say it.
+        #[serde(default)]
+        must: bool,
     }
     let Some(from) = source(entry::<Origin>(raw)?.from)? else {
         return Ok(None);
@@ -337,6 +358,7 @@ fn modpack(raw: &RawValue) -> Result<Option<Modpack>> {
         number: parts.number.as_deref().and_then(seen),
         size: parts.size,
         sha512: parts.sha512,
+        must: parts.must,
         from,
     }))
 }

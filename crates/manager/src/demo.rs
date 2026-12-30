@@ -318,6 +318,8 @@ struct DemoSchedules {
     waiting_changes: VecDeque<oneshot::Sender<()>>,
     /// What is said of whether one is due soon and whether the app has to stay.
     due: bool,
+    /// The same when the schedules themselves are asked.
+    due_now: bool,
     keep_app: bool,
     /// Whether a server that crashed is still to be started again.
     reviving: bool,
@@ -1613,6 +1615,11 @@ impl DemoBackend {
     /// Whether a schedule is due soon.
     pub fn set_schedule_due(&self, due: bool) {
         self.lock().schedules.due = due;
+    }
+
+    /// What only the schedules themselves know yet, as after a change of the clock.
+    pub fn set_schedule_due_now(&self, due: bool) {
+        self.lock().schedules.due_now = due;
     }
 
     pub fn set_reviving(&self, reviving: bool) {
@@ -3402,6 +3409,11 @@ impl Backend for DemoBackend {
         self.lock().schedules.due
     }
 
+    fn schedule_due_now(&self, _: Duration) -> Fut<bool> {
+        let state = self.lock();
+        Box::pin(ready(state.schedules.due || state.schedules.due_now))
+    }
+
     fn is_reviving(&self) -> bool {
         self.lock().schedules.reviving
     }
@@ -4085,12 +4097,16 @@ impl Backend for DemoBackend {
         self.friends.cut_off()
     }
 
+    fn cut_off_by_new_link(&self) -> HashSet<Who> {
+        self.friends.cut_off()
+    }
+
     fn let_games_in(&self, may: bool) {
         self.friends.let_games_in(may);
     }
 
     fn asked(&self, id: &str) -> Fut<Vec<Unlisted>> {
-        ready(self.friends.asked(id))
+        self.friends.asked(id)
     }
 
     fn forget_asked(&self, id: &str, name: &str) -> Fut<Result<Option<WayBack>>> {

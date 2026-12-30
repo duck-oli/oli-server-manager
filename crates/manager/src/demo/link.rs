@@ -11,7 +11,8 @@ use mcsm_core::{
     Error, Result,
     content::Sha512,
     friends::{
-        Added, AddedFrom, AskFirst, Asked, Defaults, InTheWay, NotSent, Unsent, not_for_friends,
+        Added, AddedFrom, AskFirst, Asked, Defaults, InTheWay, NotSent, OfWhat, Unsent,
+        not_for_friends,
     },
     model::ServerKind,
     run::RunState,
@@ -45,6 +46,9 @@ struct Kept {
     /// How often the link was made anew.
     renewed: u8,
     asked: HashMap<String, Vec<Asked>>,
+    /// How often who came was read.
+    asked_reads: usize,
+    held_asked: Option<watch::Sender<bool>>,
     trouble: Option<Error>,
     servers: HashMap<String, DemoFriends>,
     /// What the next change of what is chosen answers with.
@@ -77,6 +81,8 @@ struct DemoFriends {
     next_start: HashSet<String>,
     /// The own files that are not sent, by name.
     unsent: HashMap<String, NotSent>,
+    /// What of the server itself friends do not get.
+    lacking: Vec<Unsent>,
 }
 
 /// A hash that is another for another name.
@@ -221,8 +227,14 @@ impl DemoLink {
         !self.kept().hidden
     }
 
-    pub(super) fn asked(&self, id: &str) -> Vec<Asked> {
-        self.kept().asked.get(id).cloned().unwrap_or_default()
+    pub(super) fn asked(&self, id: &str) -> Fut<Vec<Asked>> {
+        let mut kept = self.kept();
+        kept.asked_reads += 1;
+        let asked = kept.asked.get(id).cloned().unwrap_or_default();
+        past(
+            kept.held_asked.as_ref().map(watch::Sender::subscribe),
+            asked,
+        )
     }
 
     pub(super) fn forget(&self, id: &str, name: &str) -> Option<Asked> {
@@ -285,6 +297,22 @@ impl DemoBackend {
     /// Who came to the server and is not on its whitelist.
     pub fn set_asked(&self, id: &str, asked: Vec<Asked>) {
         self.friends.kept().asked.insert(id.to_string(), asked);
+    }
+
+    /// How often who came was read.
+    pub fn asked_reads(&self) -> usize {
+        self.friends.kept().asked_reads
+    }
+
+    /// From now on who came is not given until it is let go.
+    pub fn hold_asked(&self) {
+        self.friends.kept().held_asked = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_asked(&self) {
+        if let Some(gate) = self.friends.kept().held_asked.take() {
+            gate.send_replace(false);
+        }
     }
 
     /// The link that was made cannot be read.
@@ -399,6 +427,20 @@ impl DemoBackend {
         });
     }
 
+    /// Something of the server or its modpack that friends do not get.
+    pub fn add_friends_lacking(&self, id: &str, of: OfWhat, name: &str, title: &str, why: NotSent) {
+        self.friends.server(id, |server| {
+            server.lacking.push(Unsent {
+                of,
+                place: Place::Mod,
+                name: name.to_string(),
+                title: title.to_string(),
+                sha512: hash(name).0,
+                why,
+            });
+        });
+    }
+
     /// How often what friends get was asked for.
     pub fn friends_lists_read(&self) -> usize {
         self.friends.kept().listed
@@ -458,18 +500,22 @@ impl DemoBackend {
             )
         };
         let mut files = friends.server;
-        let mut unsent = Vec::new();
+        let mut unsent = friends.lacking;
         for added in friends.own {
             let there = files.iter().any(|file| file.sha512 == added.sha512.0);
             let why = friends.unsent.get(&added.name).copied();
             if let Some(why) = why.or(there.then_some(NotSent::OnServer)) {
                 unsent.push(Unsent {
+                    of: OfWhat::Own,
                     place: added.place,
                     name: added.name.clone(),
+                    title: added.title.clone(),
                     sha512: added.sha512.0,
                     why,
                 });
-                continue;
+                if !why.is_listed() {
+                    continue;
+                }
             }
             files.push(File {
                 place: added.place,
@@ -506,6 +552,8 @@ impl DemoBackend {
             files,
             left_out: 0,
             left_out_needed: false,
+            needed_out: 0,
+            unread_out: 0,
         };
         let sent = Sent {
             pack,

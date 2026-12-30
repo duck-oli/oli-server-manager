@@ -5,11 +5,12 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, dotted,
-    entries, file_name, fitting, get_json, get_list, https, is_url_segment, not_found,
+    Build, Channel, GameVersion, InstallPlan, Listed, Method, Provider, bad_answer, checksum,
+    dotted, entries, file_name, fitting, get_json, get_list, https, is_url_segment, not_found,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -111,19 +112,19 @@ struct GraphData {
 
 #[derive(Deserialize)]
 struct GraphProject {
-    versions: Nodes,
+    versions: Nodes<GraphVersion>,
 }
 
 #[derive(Deserialize)]
-struct Nodes {
-    nodes: Vec<Value>,
+#[serde(bound = "T: DeserializeOwned")]
+struct Nodes<T> {
+    nodes: Listed<T>,
 }
 
 #[derive(Deserialize)]
 struct GraphVersion {
     key: String,
-    /// `GraphBuild`s.
-    builds: Nodes,
+    builds: Nodes<GraphBuild>,
 }
 
 #[derive(Deserialize)]
@@ -192,11 +193,11 @@ impl Provider for Paper {
         let answer = f.post_json(GRAPHQL, &body).await?;
         let graph: Graph =
             serde_json::from_slice(&answer).map_err(|error| bad_answer(GRAPHQL, error))?;
-        let versions: Vec<GraphVersion> = entries(GRAPHQL, graph.data.project.versions.nodes)?;
+        let versions = entries(GRAPHQL, graph.data.project.versions.nodes)?;
         let mut all = HashMap::new();
         for version in versions {
-            let listed = version.builds.nodes.len();
-            let mut builds: Vec<GraphBuild> = fitting(version.builds.nodes);
+            let listed = version.builds.nodes.count;
+            let mut builds = version.builds.nodes.fitting;
             // Rows of which none fits say nothing, which is not the same as
             // there being no builds.
             if builds.is_empty() && listed > 0 {

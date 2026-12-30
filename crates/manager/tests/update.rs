@@ -234,6 +234,25 @@ fn a_server_that_runs_is_waited_for_and_never_stopped(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_server_an_earlier_run_left_is_waited_for_with_the_friends_on_it(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Left { since });
+    run.backend.set_playing(1);
+    cx.run_until_parked();
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    run.pass(cx, LONG);
+    assert!(!run.left());
+    assert!(run.has(cx, "서버가 모두 꺼지면 바꿉니다"));
+
+    run.backend.set_playing(0);
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.pass(cx, LONG);
+    assert!(run.left());
+}
+
+#[gpui_kit::test]
 fn what_the_user_is_at_is_waited_for(cx: &mut TestAppContext) {
     let run = launch(cx, with_update());
     run.click(cx, DOT);
@@ -312,6 +331,11 @@ fn an_update_waits_for_backups_and_schedules(cx: &mut TestAppContext) {
     assert!(run.has(cx, "예약이 끝나면 바꿉니다"));
 
     run.backend.set_schedule_due(false);
+    run.backend.set_schedule_due_now(true);
+    run.pass(cx, LONG);
+    assert!(!run.left(), "one is due by the clock as it is now");
+
+    run.backend.set_schedule_due_now(false);
     run.backend.set_reviving(true);
     run.pass(cx, LONG);
     assert!(!run.left(), "a server that crashed is started again soon");

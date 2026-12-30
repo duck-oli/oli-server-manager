@@ -36,6 +36,11 @@ impl Games {
         of.map(|(_, friend)| *friend).collect()
     }
 
+    /// The friends who have a connection to a game of any server open.
+    pub fn friends(&self) -> HashSet<Id> {
+        self.now().open.keys().map(|(_, friend)| *friend).collect()
+    }
+
     /// `None` if no more are let in.
     pub(crate) fn begin(self: &Arc<Self>, server: &str, friend: Id) -> Option<Game> {
         let mut now = self.now();
@@ -80,6 +85,7 @@ mod tests {
         let second = games.begin("a", [1; 32]).unwrap();
         let other = games.begin("b", [1; 32]).unwrap();
         assert_eq!((games.of("a").len(), games.of("b").len()), (1, 1));
+        assert_eq!(games.friends().len(), 1);
         drop(first);
         assert_eq!(games.of("a").len(), 1);
         drop((second, other));

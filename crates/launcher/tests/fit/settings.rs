@@ -648,6 +648,7 @@ async fn of_a_server_of_a_modpack_only_the_language_and_the_volumes_are_shared()
             number: None,
             size: modpack.size,
             sha512: modpack.sha512,
+            must: false,
             from: Source::Host,
         }),
         ..pack(Vec::new())

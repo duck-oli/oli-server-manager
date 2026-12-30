@@ -2783,9 +2783,15 @@ mod tests {
         assert!(matches!(stopped.map(drop), Err(Error::Cancelled)));
         std::thread::scope(|scope| {
             let exchanging = scope.spawn(|| store.reserve_exchange("a", || Ok(())).map(drop));
-            std::thread::sleep(Duration::from_millis(50));
-            // And whoever comes meanwhile is refused at once.
-            assert!(refused(store.reserve_write("a").map(drop)));
+            // And whoever comes meanwhile is refused at once, as soon as it waits.
+            let start = Instant::now();
+            while !refused(store.reserve_write("a").map(drop)) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "it does not begin"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             drop(writing);
             exchanging.join().unwrap().unwrap();
         });

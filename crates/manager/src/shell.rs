@@ -35,7 +35,6 @@ use crate::{
         AppModel, Content, EndAnswer, Instead, PackChange, Page, Question, ServerItem, WAITS,
         Wanted, one_address,
     },
-    backend::Who,
     downloads,
     eula::{self, eula_dialog},
     pages::{
@@ -492,9 +491,8 @@ impl Shell {
             }
             // With a dialog of its own, whose number follows who comes and goes.
             Question::NewLink => {
-                let friends = model.backend().friends();
-                let one = |ix| Who::Unnamed(String::new(), ix);
-                let friends = Rc::new(move || (0..*friends.borrow()).map(one).collect());
+                let backend = model.backend().clone();
+                let friends = Rc::new(move || backend.cut_off_by_new_link());
                 return new_link_dialog(friends, answer, window, cx);
             }
             // With the dialog of its own, whose yes only a press gives.
