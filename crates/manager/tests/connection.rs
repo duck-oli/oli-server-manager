@@ -2257,6 +2257,31 @@ fn one_connection_is_read_at_a_time_also_of_another_server(cx: &mut TestAppConte
     cx.run_until_parked();
     assert_eq!(reads(&run), before + 2, "it is read once the other is over");
     assert!(!run.has(cx, "연결을 확인하는 중"));
+
+    // One that hangs holds up the page of another server for a second, and a third waits.
+    run.backend.hold_reads();
+    let before = reads(&run);
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 1);
+    for (id, more) in [(OAK, 2), ("birch", 2)] {
+        run.model.update(cx, |model, cx| model.select(id, cx));
+        cx.run_until_parked();
+        run.model
+            .update(cx, |model, cx| model.open(Page::Connection, cx));
+        cx.run_until_parked();
+        let so_far = reads(&run);
+        cx.executor().advance_clock(Duration::from_millis(900));
+        cx.run_until_parked();
+        assert_eq!(reads(&run), so_far, "it is waited for");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(reads(&run), before + more);
+    }
+    run.backend.release_reads();
+    cx.run_until_parked();
+    assert_eq!(reads(&run), before + 3);
+    assert!(!run.has(cx, "연결을 확인하는 중"));
 }
 
 /// What waits for the reading that is under way does not begin once nobody sees it.

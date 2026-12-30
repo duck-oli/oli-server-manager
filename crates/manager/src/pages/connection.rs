@@ -43,6 +43,8 @@ pub const TITLE: &str = "연결";
 /// How often it is read anew while the page is in front: the server, Windows and
 /// the user can change what it shows.
 const EVERY: Duration = Duration::from_secs(10);
+/// How long one of a server that was chosen before is waited for.
+const PATIENCE: Duration = Duration::from_secs(1);
 const CANCELLED: &str = "허용을 취소했습니다";
 
 /// What changing in the model says that it is to be read anew.
@@ -59,6 +61,11 @@ pub struct ConnectionPage {
     reading: bool,
     /// Something changed while a reading was under way.
     again: bool,
+    /// How many are under way, with those of a server that was chosen before.
+    under_way: usize,
+    /// Runs out once one of another server was waited for long enough.
+    patience: Option<Task<()>>,
+    waited: bool,
     /// Whether the page is seen. Nothing is read for one that is not: it is read anew
     /// when it is.
     is_seen: bool,
@@ -101,6 +108,9 @@ impl ConnectionPage {
             asked: 0,
             reading: false,
             again: false,
+            under_way: 0,
+            patience: None,
+            waited: false,
             is_seen: false,
             ticking: None,
             seen: (0, None),
@@ -133,9 +143,12 @@ impl ConnectionPage {
         if other {
             self.server = server;
             self.read = None;
-            // One that goes on is waited for, and what it finds is of no use any more.
+            // What one that goes on finds is of no use any more.
             self.asked += 1;
+            self.reading = false;
             self.again = false;
+            self.patience = None;
+            self.waited = false;
             self.copied = None;
             self.scroll = ScrollHandle::new();
         }
@@ -182,24 +195,35 @@ impl ConnectionPage {
         let Some(server) = self.server.clone().filter(|_| self.is_seen) else {
             return;
         };
-        if self.reading {
+        // One of another server is waited for, but not for ever, and a third never begins.
+        let is_held = self.under_way > 0 && !self.waited;
+        if self.reading || is_held || self.under_way > 1 {
             self.again = true;
+            if !self.reading && is_held && self.patience.is_none() {
+                self.patience = Some(cx.spawn_in(window, async move |page, cx| {
+                    cx.background_executor().timer(PATIENCE).await;
+                    let _ = page.update_in(cx, |page, window, cx| {
+                        page.waited = true;
+                        page.load_again(window, cx);
+                    });
+                }));
+            }
             return;
         }
         self.reading = true;
+        self.under_way += 1;
         self.asked += 1;
         let asked = self.asked;
         let connection = self.model.read(cx).backend().connection(&server);
         cx.spawn_in(window, async move |page, cx| {
             let connection = connection.await;
             let _ = page.update_in(cx, |page, window, cx| {
-                page.reading = false;
+                page.under_way -= 1;
                 if page.asked != asked {
-                    if std::mem::take(&mut page.again) {
-                        page.load(window, cx);
-                    }
+                    page.load_again(window, cx);
                     return;
                 }
+                page.reading = false;
                 let before = page.connection().map(header_by);
                 page.read = Some(connection.map_err(|error| {
                     tracing::warn!(kind = kind_of(&error), "cannot read the connection");
@@ -212,14 +236,19 @@ impl ConnectionPage {
                     page.model
                         .update(cx, |model, cx| model.address_may_have_changed(cx));
                 }
-                if std::mem::take(&mut page.again) {
-                    page.load(window, cx);
-                }
+                page.load_again(window, cx);
                 page.show_demo(window, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Reads what could not be read yet, but not beside one of the same server.
+    fn load_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.reading && std::mem::take(&mut self.again) {
+            self.load(window, cx);
+        }
     }
 
     fn connection(&self) -> Option<&Connection> {
