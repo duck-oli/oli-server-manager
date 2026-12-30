@@ -53,6 +53,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// again. Virus scanners hold new programs open for a while.
 const RENAME_TRIES: u32 = 50;
 const RENAME_WAIT: Duration = Duration::from_millis(100);
+/// How often and how long the folder a Java was made in is tried to be removed.
+const REMOVE_TRIES: u32 = 10;
+const REMOVE_WAIT: Duration = Duration::from_millis(50);
 /// What the PC's own Java is set up with, which is not for ours.
 const FOREIGN: [&str; 4] = [
     "CLASSPATH",
@@ -169,6 +172,7 @@ pub struct JavaStore {
 
 impl JavaStore {
     pub fn new(paths: &Paths) -> JavaStore {
+        clear_leftovers(&paths.java, &paths.state);
         JavaStore {
             root: paths.java.clone(),
             state: paths.state.clone(),
@@ -1044,6 +1048,25 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
+/// Takes away the folders in which a Java was being made when the app ended or
+/// could not remove them. None of them is ever taken for a Java: one has its
+/// name only when it is whole.
+fn clear_leftovers(root: &Path, state: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_stage = name.to_string_lossy().ends_with(".tmp");
+        // The entry's own type: a link is no folder of ours.
+        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let dir = entry.path();
+        if is_stage && is_folder && refuse_server(state, &dir).is_ok() && remove(&dir).is_err() {
+            tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
+        }
+    }
+}
+
 /// Fails if a server is in the folder at `dir`, which is to be removed, or the
 /// backups of one: as for every folder of the app that goes with all in it.
 fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
@@ -1187,8 +1210,17 @@ impl Drop for Stage {
         if refuse_server(&self.state, &self.tmp).is_err() {
             return;
         }
-        // What stays is replaced the next time.
-        if remove(&self.tmp).is_err() {
+        // A file that a virus scanner looks at is let go in a moment. What stays
+        // then goes at the next start.
+        let mut removed = remove(&self.tmp);
+        for _ in 0..REMOVE_TRIES {
+            if removed.is_ok() {
+                break;
+            }
+            std::thread::sleep(REMOVE_WAIT);
+            removed = remove(&self.tmp);
+        }
+        if removed.is_err() {
             // The name only: the folders can hold the user's name.
             let name = self.tmp.file_name().unwrap_or_default();
             tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
@@ -1460,6 +1492,21 @@ mod tests {
         }
 
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    }
+
+    #[test]
+    fn what_a_broken_download_left_goes_at_the_next_start_and_is_no_java() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&home.path().join("home"), &home.path().join("local"));
+        old_java(&paths.java, "mojang-25-jre");
+        // As whole as a Java, and left where it was made.
+        old_java(&paths.java, "mojang-21-jre.tmp");
+
+        let store = JavaStore::new(&paths);
+
+        assert!(!paths.java.join("mojang-21-jre.tmp").exists());
+        assert!(java_exe(&paths.java.join("mojang-25-jre")).exists());
+        assert_eq!(store.find(JavaVendor::Mojang, 21, JavaNeed::Run), None);
     }
 
     #[tokio::test]
