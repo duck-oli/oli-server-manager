@@ -53,8 +53,8 @@ use crate::{
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
-        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, Login, Notice, Of, Own,
-        Playing, Shown, Stage as HandStage, Step, Update,
+        Base, Bytes, Consent, Doing, Failed, Files, Goto, Hand, Id, Known, LeftOut, Login, Notice,
+        Of, Own, Playing, Shown, Stage as HandStage, Step, Update,
     },
     start::Ended,
 };
@@ -1213,6 +1213,9 @@ impl Inner {
             shown.of.values_mut().for_each(|of| of.sized = None);
             if let Some(of) = shown.of.get_mut(&then.id) {
                 of.failed = None;
+                if let Some(left_out) = &mut of.left_out {
+                    left_out.told = true;
+                }
             }
         });
         let before = state.task.take();
@@ -1420,9 +1423,8 @@ impl Inner {
         };
         let meter = Arc::new(Meter::new(plan.bytes, sizes));
         let comes = meter.bytes().total;
-        let fetches = comes > 0;
         // Before the first byte, and not by one file after another.
-        if fetches
+        if comes > 0
             && let Some(free) = or_stop(cancel, self.hands.free()).await?
             && free < comes
         {
@@ -1438,6 +1440,15 @@ impl Inner {
         self.came(number, |shown| {
             if let Some(of) = shown.of.get_mut(id) {
                 of.fitted = true;
+                let files: Vec<String> = fitted.gone.iter().map(|one| one.name.clone()).collect();
+                let before = of.left_out.take();
+                let told =
+                    before.is_some_and(|it| it.told && it.list == pack.list && it.files == files);
+                of.left_out = (!files.is_empty()).then_some(LeftOut {
+                    files,
+                    list: pack.list,
+                    told,
+                });
                 of.hand = None;
                 if let Files::Known(known) = &mut of.files {
                     let plan = Arc::make_mut(&mut known.plan);
@@ -1448,6 +1459,9 @@ impl Inner {
                 }
             }
         })?;
+        // Nothing came where all that was to come is gone.
+        let gone: u64 = fitted.gone.iter().map(|one| one.size).sum();
+        let fetches = comes > gone;
         // The server asks for a pack of which nothing could be laid.
         if fitted.pack_unread {
             return Err(Stop::Failed(Failed::Files));

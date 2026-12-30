@@ -4148,3 +4148,35 @@ async fn a_file_that_is_gone_is_asked_for_again_by_a_press_or_another_list() {
     assert_ne!(world.line("lab").text, text);
     assert_eq!(count(&world, "fit lab"), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn what_the_game_goes_without_holds_nothing_up_and_is_told_once() {
+    let lost = fit::Lost {
+        name: "map.jar".into(),
+        sha512: [7; 64],
+        // All there is to come, with the 428 MB of the game.
+        size: 429 * MB,
+    };
+    let world = world_with(two(), |told| {
+        told.plans
+            .insert("lab".into(), plan(Ask::Nothing, MB, vec![]));
+        told.fitted = vec!["lab".into()];
+        told.gone = vec![lost];
+    })
+    .await;
+    world.work.look(&id("lab"));
+    world.rest().await;
+    let left_out = || world.now().of[&id("lab")].left_out.clone().unwrap();
+    world.plays("lab").await;
+    assert_eq!(left_out().files, ["map.jar"]);
+    assert!(!left_out().told);
+    // Nothing of it came.
+    assert!(world.now().fetched.is_empty());
+    world.ends(Ended::Fine).await;
+    assert_eq!(world.text("lab"), "map를 더 이상 받을 수 없습니다");
+
+    world.plays("lab").await;
+    world.ends(Ended::Fine).await;
+    assert!(left_out().told);
+    assert_eq!(world.text("lab"), "3 / 20");
+}

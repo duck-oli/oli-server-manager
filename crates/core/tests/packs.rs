@@ -165,6 +165,7 @@ fn a_pack_of_modrinth_tells_what_it_is_and_what_a_server_needs_of_it() {
             url: format!("{CDN}a.jar"),
             sha512: Sha512([1; 64]),
             size: 10,
+            optional: false,
         }
     );
     assert_eq!(pack.inside[0].size, 5);

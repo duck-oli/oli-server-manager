@@ -439,16 +439,24 @@ impl Looked {
     /// Each hash once.
     pub(super) fn fetches(&self, store: &Path) -> Vec<Fetch> {
         let files = self.lay.iter().map(|lay| &lay.file);
-        let files = files.map(|file| (&file.name, file.sha512, file.size, &file.from));
+        let files = files.map(|file| (&file.name, file.sha512, file.size, &file.from, file.must));
         let pack = self.pack.iter();
-        let pack = pack.map(|pack| (&pack.title, pack.sha512, pack.size, &pack.from));
-        let all = files.chain(pack).map(|(name, sha512, size, from)| Fetch {
-            name: name.clone(),
-            sha512: Sha512(sha512),
-            size,
-            part: store::part(store, &Sha512(sha512), size),
-            from: from.clone(),
-        });
+        let pack = pack.map(|pack| (&pack.title, pack.sha512, pack.size, &pack.from, true));
+        // One hash can be that of two files.
+        let needed: HashSet<[u8; 64]> = files
+            .clone()
+            .filter_map(|(_, sha512, .., must)| must.then_some(sha512))
+            .collect();
+        let all = files
+            .chain(pack)
+            .map(|(name, sha512, size, from, must)| Fetch {
+                name: name.clone(),
+                sha512: Sha512(sha512),
+                size,
+                part: store::part(store, &Sha512(sha512), size),
+                from: from.clone(),
+                must: must || needed.contains(&sha512),
+            });
         let mut seen = HashSet::new();
         all.filter(|one| !by_hand(&one.from) && !store::has(store, &one.sha512, one.size))
             .filter(|one| seen.insert(one.sha512))

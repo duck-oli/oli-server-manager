@@ -258,6 +258,8 @@ pub struct Told {
     pub keeps: Vec<(String, u64)>,
     /// The modpack is none that is read.
     pub unread: bool,
+    /// What a fit goes without.
+    pub gone: Vec<fit::Lost>,
     /// A fit finds all as it is to be.
     pub same: bool,
     /// Something of the friend's was turned as the folder followed.
@@ -493,6 +495,7 @@ impl Hands for Fake {
         Ok(fit::Fitted {
             pack_unread: self.told(|told| told.unread),
             changed: !self.told(|told| told.same),
+            gone: self.told(|told| told.gone.clone()),
         })
     }
 

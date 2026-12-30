@@ -363,6 +363,7 @@ impl At<'_> {
             .or_else(|| self.fetched())
             .or_else(|| self.elsewhere())
             .or_else(|| self.last_time())
+            .or_else(|| self.left_out())
             .or_else(|| self.lacking(self.can_play()))
             .unwrap_or_else(|| self.calm(self.can_play()))
     }
@@ -376,6 +377,24 @@ impl At<'_> {
 
     fn state(&self) -> Option<State> {
         self.server.card.as_ref().map(|card| card.state)
+    }
+
+    /// The game goes without a file. Said once, as nothing is to be done about it.
+    fn left_out(&self) -> Option<Line> {
+        let left_out = self.shown.of.get(self.id)?.left_out.as_ref()?;
+        let list = self.server.card.as_ref()?.list;
+        let first = left_out.files.first()?;
+        if left_out.told || left_out.list != list {
+            return None;
+        }
+        let text = match left_out.files.len() - 1 {
+            0 => gone(first),
+            more => format!(
+                "{} 외 {more}개를 더 이상 받을 수 없습니다",
+                shown_name(first)
+            ),
+        };
+        Some(Line::new(self.can_play(), text).named(shown_name(first)))
     }
 
     /// Something is needed and does not come. It may be tried all the same, as the

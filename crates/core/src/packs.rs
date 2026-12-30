@@ -82,6 +82,8 @@ pub struct PackFile {
     pub url: String,
     pub sha512: Sha512,
     pub size: u64,
+    /// Whether a player may be without it.
+    pub optional: bool,
 }
 
 /// A file in the zip of a pack.

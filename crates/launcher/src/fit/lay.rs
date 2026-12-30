@@ -26,7 +26,7 @@ use super::look::{Entry, Gone, Lay, Listing, Looked, Over, hash_of, look, mod_id
 use super::record::{
     self, Brought, BroughtMod, Coming, Ours, State, Turned, plain_folder, written,
 };
-use super::{Fetch, Game, OFF, failed, key, options, path_of, store};
+use super::{Fetch, Game, Lost, OFF, failed, key, options, path_of, store};
 use crate::Result;
 use crate::count::{Does, count};
 
@@ -59,6 +59,7 @@ struct PackMod {
     at: String,
     sha512: Sha512,
     size: u64,
+    optional: bool,
     /// Where Modrinth has it, for one that the pack does not hold itself.
     url: Option<String>,
 }
@@ -164,6 +165,7 @@ pub(super) fn own(
             at: mod_at(&one.at).unwrap_or(one.at),
             sha512,
             size,
+            optional: false,
             url: None,
         });
     }
@@ -233,6 +235,7 @@ fn read(game: &Game, wanted: &Wanted, modpack: &Modpack, new: bool) -> Result<(O
             at: mod_at(&one.at).unwrap_or(one.at),
             sha512: one.sha512,
             size: one.size,
+            optional: one.optional,
             url: Some(one.url),
         })
         .collect();
@@ -243,11 +246,24 @@ impl Own {
     /// What Modrinth is to give of it.
     pub(super) fn fetches(&self, store: &Path) -> Vec<Fetch> {
         let settings = self.downloads.iter();
-        let settings = settings.map(|one| (&one.at, one.sha512, one.size, Some(&one.url)));
+        let settings =
+            settings.map(|one| (&one.at, one.sha512, one.size, Some(&one.url), one.optional));
         let mods = self.mods.iter();
-        let mods = mods.map(|one| (&one.at, one.sha512, one.size, one.url.as_ref()));
+        let mods = mods.map(|one| {
+            (
+                &one.at,
+                one.sha512,
+                one.size,
+                one.url.as_ref(),
+                one.optional,
+            )
+        });
         let mut seen = HashSet::new();
-        let lacking = settings.chain(mods).filter_map(|(at, sha512, size, url)| {
+        let all = settings.chain(mods);
+        // One hash can be that of two files.
+        let needed = all.clone().filter(|(.., optional)| !optional);
+        let needed: HashSet<Sha512> = needed.map(|(_, sha512, ..)| sha512).collect();
+        let lacking = all.filter_map(|(at, sha512, size, url, _)| {
             let url = url?.clone();
             let lacks = !store::has(store, &sha512, size) && seen.insert(sha512);
             lacks.then(|| Fetch {
@@ -261,6 +277,7 @@ impl Own {
                     project: String::new(),
                     version: String::new(),
                 },
+                must: needed.contains(&sha512),
             })
         });
         lacking.collect()
@@ -548,6 +565,7 @@ pub(super) fn lay(
     wanted: &Wanted,
     own: Option<Own>,
     agreed: &[[u8; 64]],
+    lost: &[Lost],
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let root = &game.folder;
@@ -568,6 +586,15 @@ pub(super) fn lay(
         if !store::has(store, &sha512, lay.file.size) {
             // One the friend is to download, and the game can be without.
             if matches!(lay.file.from, Source::Web { .. }) {
+                continue;
+            }
+            // Gone from Modrinth. What the server had there before goes, too: it would
+            // be taken for the friend's.
+            if !lay.file.must && lost.iter().any(|one| one.sha512 == lay.file.sha512) {
+                if let Over::Ours(sha512) = lay.over {
+                    let there = lay.at;
+                    looked.gone.push(Gone { there, sha512 });
+                }
                 continue;
             }
             let file = lay.file.name.clone();

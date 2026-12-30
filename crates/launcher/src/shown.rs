@@ -252,6 +252,7 @@ pub struct Of {
     pub pack: Option<Arc<Pack>>,
     pub files: Files,
     pub failed: Option<Failed>,
+    pub left_out: Option<LeftOut>,
     pub hand: Option<Hand>,
     /// Where its game is.
     pub folder: PathBuf,
@@ -261,6 +262,16 @@ pub struct Of {
     pub adding: Option<String>,
     /// What a game takes beside the files of the server, and which one that is.
     pub sized: Option<(Base, u64)>,
+}
+
+/// What the game goes without, as Modrinth has it no more. Told until the next press, and
+/// not again for the same files of the same list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The names of the files, one at least.
+    pub files: Vec<String>,
+    pub list: u64,
+    pub told: bool,
 }
 
 /// Something that is told once.

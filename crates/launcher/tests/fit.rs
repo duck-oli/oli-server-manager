@@ -61,6 +61,8 @@ struct Fake {
     free: Mutex<Option<u64>>,
     /// The manager is gone after so many bytes of a file, once.
     breaks_after: Mutex<Option<usize>>,
+    /// Modrinth does not answer.
+    offline: AtomicBool,
     /// The manager sends nothing, and does not go either.
     stalls: AtomicBool,
     /// What Modrinth is asked for waits here, while this is set.
@@ -157,6 +159,9 @@ impl Outside for Fake {
         let hold = self.hold.lock().unwrap().clone();
         if let Some(hold) = hold {
             drop(hold.acquire().await.unwrap());
+        }
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(CoreError::Offline);
         }
         let bytes = self.web.lock().unwrap().get(&file.url).cloned();
         let bytes = bytes.ok_or(CoreError::HttpStatus(404))?;
@@ -2481,4 +2486,71 @@ async fn a_file_that_modrinth_has_no_more_is_told_by_its_name() {
         "{refused:?}"
     );
     assert!(world.files().is_empty());
+}
+
+/// A needed one holds the game up, and so does any that only fails for the moment.
+#[tokio::test]
+async fn a_file_that_the_game_may_be_without_is_left_out_once_modrinth_has_it_no_more() {
+    let world = World::new();
+    let gone = |name: &str| {
+        let from = Source::Modrinth {
+            url: format!("https://cdn.modrinth.com/data/proj/versions/new/{name}"),
+            project: "proj".to_string(),
+            version: "new".to_string(),
+        };
+        file(Place::Mod, name, name.as_bytes(), from)
+    };
+    let first = optional(world.modrinth(Place::Mod, "map.jar", b"the old map"));
+    let needed = world.modrinth(Place::Mod, "a.jar", b"mod a");
+    world.fit(&pack(vec![first, needed.clone()])).await.unwrap();
+
+    // The new version is gone by the time the friend comes, and the old one is not left
+    // in its place, as if it were the friend's.
+    let list = pack(vec![optional(gone("map.jar")), needed.clone()]);
+    let fitted = world.fit(&list).await.unwrap();
+    assert_eq!(fitted.gone.len(), 1);
+    assert_eq!(fitted.gone[0].name, "map.jar");
+    assert_eq!(names(&world.files()), ["mods/a.jar", "options.txt"]);
+    // It is asked for again by the next press, and nothing else is.
+    world.asked();
+    world.fit(&list).await.unwrap();
+    assert_eq!(world.asked().len(), 1);
+    // Nobody can say for the moment: that holds it up as it did.
+    world.fake.offline.store(true, Ordering::SeqCst);
+    let refused = world.fit(&list).await;
+    assert!(
+        matches!(refused, Err(Error::Core(CoreError::Offline))),
+        "{refused:?}"
+    );
+    world.fake.offline.store(false, Ordering::SeqCst);
+
+    let list = pack(vec![optional(gone("map.jar")), gone("b.jar"), needed]);
+    let refused = world.fit(&list).await;
+    assert!(
+        matches!(&refused, Err(Error::Gone(name)) if name == "b.jar"),
+        "{refused:?}"
+    );
+}
+
+/// The same for what the modpack's own file names.
+#[tokio::test]
+async fn what_a_player_may_be_without_of_a_pack_is_left_out_once_it_is_gone() {
+    for (client, laid) in [("optional", true), ("required", false)] {
+        let world = World::new();
+        let named = json!([{
+            "path": "mods/gone.jar",
+            "hashes": { "sha512": Sha512::digest(b"gone").iter().map(|b| format!("{b:02x}")).collect::<String>() },
+            "env": { "client": client, "server": "unsupported" },
+            "downloads": ["https://cdn.modrinth.com/data/proj/versions/ver/gone.jar"],
+            "fileSize": 4,
+        }]);
+        let bytes = mrpack(named, &[("overrides/config/a.toml", b"a")]);
+        let mut pack = pack(Vec::new());
+        pack.modpack = sent_pack(&world, &bytes);
+
+        let fitted = world.fit(&pack).await;
+
+        assert_eq!(fitted.is_ok(), laid, "{client}: {fitted:?}");
+        assert_eq!(world.files().contains_key("config/a.toml"), laid);
+    }
 }

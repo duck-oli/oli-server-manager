@@ -10,8 +10,8 @@ use mcsm_launcher::{
     line::{Act, Big, Line, Mark, line},
     own::{At, Mine},
     shown::{
-        Bytes, Doing, Failed, Files, Hand, Id, Known, Login, Of, Playing, Shown, Stage, Step,
-        Update,
+        Bytes, Doing, Failed, Files, Hand, Id, Known, LeftOut, Login, Of, Playing, Shown, Stage,
+        Step, Update,
     },
 };
 use mcsm_link::{File, Kind, Loader, LoaderKind, Pack, Place, ServerCard, Source, State, Who};
@@ -1033,4 +1033,29 @@ fn a_file_that_modrinth_has_no_more_is_named() {
         .first()
         .failed(Failed::Gone("지도.jar".into(), 1));
     first.says(GET, text, "모두 598 MB", &[]);
+}
+
+#[test]
+fn what_the_game_goes_without_is_told_until_the_next_press() {
+    let left_out = |files: &[&str], list, told| {
+        put().of(|of| {
+            of.left_out = Some(LeftOut {
+                files: files.iter().map(|file| file.to_string()).collect(),
+                list,
+                told,
+            });
+        })
+    };
+    let one = left_out(&["지도.jar"], 1, false);
+    one.says(Big::Play, "지도를 더 이상 받을 수 없습니다", "", &[]);
+    assert_eq!(one.line().mark, Mark::None);
+    let text = "지도 외 2개를 더 이상 받을 수 없습니다";
+    left_out(&["지도.jar", "b.jar", "c.jar"], 1, false).says(Big::Play, text, "", &[]);
+    // It was told, or the server has another list by now.
+    for calm in [
+        left_out(&["지도.jar"], 1, true),
+        left_out(&["지도.jar"], 2, false),
+    ] {
+        calm.says(Big::Play, "3 / 20", "Fabric 26.4.1", &[]);
+    }
 }
