@@ -1137,6 +1137,9 @@ mod tests {
         let meter = Meter::with_clock(Box::new(move || clock.moment()));
         let process = own_process();
         meter.is_read_every(millis(pace));
+        // The record is by the clock on the wall, which would begin a new line with a
+        // new minute.
+        meter.lock().record = Record::at_one_moment();
         meter.begin(&process, hands.dir.path(), settings(), Err(NoNet::Failed));
         (meter, process, hands)
     }
