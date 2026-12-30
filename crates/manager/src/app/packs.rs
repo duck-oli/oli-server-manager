@@ -4,14 +4,14 @@
 //! is yet to be made is in [`super::pack_form`].
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, MayStop, Work},
+    backup::{MayStop, Work},
     content::{
         ChangeId,
         modrinth::{Query, Sort, Version, What},
@@ -27,7 +27,7 @@ use crate::{
     backend::Fut,
     messages::{Notice, explain, kind_of},
     pages::{object, settings::unheld},
-    stops::{Origin, Refused},
+    stops::{Origin, Refused, is_answered},
 };
 
 /// A pack is asked about no more often than this, unless it became another.
@@ -144,8 +144,18 @@ pub(crate) struct KeptAt {
     pub(crate) name: String,
 }
 
+/// What came of asking whether what waits may go.
+pub(super) enum GivesUp {
+    Yes(Option<ChangeId>),
+    No,
+    /// The user is at something else by now.
+    NotAsked,
+}
+
 #[derive(Default)]
 pub(super) struct PackState {
+    /// Who waits for the answer to a [`Question::ContentGoes`], by its number.
+    goes: HashMap<u64, oneshot::Sender<bool>>,
     servers: HashMap<String, ServerPack>,
     kept_at: Option<KeptAt>,
     wanted: Option<AskPack>,
@@ -157,8 +167,6 @@ pub(super) struct PackState {
     newer_wanted: VecDeque<String>,
     /// They are being asked about.
     asking_newer: bool,
-    /// Failed restores that a question of a pack speaks for.
-    claimed: HashSet<u64>,
 }
 
 /// Whether something waits that is not what the user said may go.
@@ -717,10 +725,6 @@ impl AppModel {
                         if !of_waits && !model.is_of_another_run(&id, &error, leave.may_stop) {
                             return Some(error);
                         }
-                        if of_waits {
-                            // What the list of backups has of it is said by this.
-                            model.claim_failed_restores(&id, &before);
-                        }
                         let asked = (change.clone(), leave.clone());
                         model.refuse_pack(id.clone(), asked, (origin, error), waits, cx);
                         None
@@ -741,6 +745,58 @@ impl AppModel {
             });
         })
         .detach();
+    }
+
+    /// Asks whether what waits for the contents of `id` may go with a backup that
+    /// is put back or the core that comes back, as `label` says, and waits for the
+    /// answer: only where that was asked for, at `origin`.
+    pub(super) async fn asked_to_give_up(
+        this: &WeakEntity<Self>,
+        id: &str,
+        origin: &Origin,
+        label: &'static str,
+        cx: &mut AsyncApp,
+    ) -> GivesUp {
+        let waits = this.update(cx, |model, _| model.backend.content_waits(id));
+        let Ok(waits) = waits else {
+            return GivesUp::No;
+        };
+        let (count, change) = waits.await;
+        let answer = this.update(cx, |model, cx| {
+            if model.window.is_none() || model.page_in_front() != *origin {
+                return None;
+            }
+            let (says, said) = oneshot::channel();
+            model.packs.asked += 1;
+            let number = model.packs.asked;
+            model.packs.goes.insert(number, says);
+            let question = Question::ContentGoes {
+                number,
+                count,
+                label,
+            };
+            model.ask(question, cx);
+            Some(said)
+        });
+        match answer {
+            Ok(Some(said)) => match said.await {
+                Ok(true) => GivesUp::Yes(change),
+                _ => GivesUp::No,
+            },
+            Ok(None) => GivesUp::NotAsked,
+            Err(_) => GivesUp::No,
+        }
+    }
+
+    pub(super) fn answer_goes(&mut self, number: u64, yes: bool) {
+        if let Some(says) = self.packs.goes.remove(&number) {
+            let _ = says.send(yes);
+        }
+    }
+
+    /// Nobody is to answer any more.
+    pub(super) fn forget_goes(&mut self) {
+        self.packs.goes.clear();
     }
 
     /// Asks whether what waits may be given up.
@@ -830,29 +886,11 @@ impl AppModel {
                 job.server_id == id
                     && job.work == Work::Restore
                     && matches!(&job.state, JobState::Failed(error)
-                        if !matches!(**error, Error::AlreadyRunning(_) | Error::RunSince(_)))
+                        if !is_answered(error))
                     && !before.contains(&job.id)
             })
             .map(|job| job.id)
             .collect()
-    }
-
-    fn claim_failed_restores(&mut self, id: &str, before: &[u64]) {
-        let claimed = self.failed_restores(id, before);
-        self.packs.claimed.extend(claimed);
-    }
-
-    /// Whether what a failed job says is left to the screens of the pack: a way
-    /// back that found something waiting asks about it instead.
-    pub(super) fn pack_answers(&mut self, job: &BackupJob, error: &Error) -> bool {
-        let waits = job.work == Work::Restore && matches!(error, Error::ContentWaits(_));
-        waits
-            && (self.packs.claimed.remove(&job.id)
-                || self
-                    .packs
-                    .servers
-                    .get(&job.server_id)
-                    .is_some_and(|pack| pack.busy))
     }
 
     fn set_pack_busy(&mut self, id: &str, busy: bool, cx: &mut Context<Self>) {

@@ -3586,7 +3586,8 @@ impl Backend for DemoBackend {
         past(gate, undo)
     }
 
-    fn undo_core(&self, id: &str, agreed: CoreUndo, may_stop: MayStop) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, agreed: CoreUndo, leave: Leave) -> Fut<Result<()>> {
+        let may_stop = leave.may_stop;
         self.call(Call::UndoCore(id.to_string()));
         self.call(Call::CoreMayStop(id.to_string(), may_stop));
         let mut inner = self.lock();
@@ -3598,6 +3599,11 @@ impl Backend for DemoBackend {
         if another.is_some_and(|server| is_another_run(server, may_stop)) {
             return ready(Err(Error::RunSince(id.to_string())));
         }
+        drop(inner);
+        if let Err(error) = self.goes_with_files(id, &leave) {
+            return ready(Err(error));
+        }
+        let mut inner = self.lock();
         // Only what the user was told of.
         if inner.backups.undos.get(id) != Some(&agreed) {
             return ready(Err(Error::Changing(id.to_string())));
@@ -3967,8 +3973,9 @@ impl Backend for DemoBackend {
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: MayStop,
+        leave: Leave,
     ) -> Fut<Result<()>> {
+        let may_stop = leave.may_stop;
         let stops = self.stops(may_stop);
         let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what, stops);
         self.call(call);
@@ -3979,6 +3986,11 @@ impl Backend for DemoBackend {
             .any(|server| server.config.id == id && !server.state.borrow().state.is_off());
         if on && !stops {
             return self.held(ready(Err(Error::AlreadyRunning(id.to_string()))));
+        }
+        if what == What::Whole
+            && let Err(error) = self.goes_with_files(id, &leave)
+        {
+            return self.held(ready(Err(error)));
         }
         let (inner, id) = (self.inner.clone(), id.to_string());
         let done = self.held(self.backed(&id, |_, _| ()));

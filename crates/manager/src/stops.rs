@@ -78,6 +78,15 @@ impl AppModel {
     }
 }
 
+/// Whether a restore that fails with `error` is told, or asked about anew, by
+/// whoever asked for it, and not with the other backups.
+pub(crate) fn is_answered(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::AlreadyRunning(_) | Error::RunSince(_) | Error::ContentWaits(_)
+    )
+}
+
 /// The page that was in front as a yes was given, with its server.
 pub(crate) type Origin = (Page, Option<String>);
 

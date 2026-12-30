@@ -15,14 +15,15 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Cause, MayStop, Overview, Stage, Tab, What, Work},
+    backup::{BackupJob, Cause, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
+    packs::Leave,
 };
 use tokio::sync::watch;
 
-use super::{AppModel, Notification, Page, Question, Waited, Wanted, is_of_rights};
-use crate::stops::{Refused, to_its_end};
+use super::{AppModel, Notification, Page, Question, Waited, Wanted, is_of_rights, packs::GivesUp};
+use crate::stops::{Refused, is_answered, to_its_end};
 use crate::{
     backend::Fut,
     messages::{Notice, core_taken_back, explain, explain_open, kind_of, taken_back},
@@ -253,13 +254,8 @@ impl AppModel {
             if matches!(**error, Error::RestoreUnfinished(_)) {
                 self.restore_broke_off(&job.server_id, cx);
             }
-            // Asked about by the screens of the pack, in place of saying it.
-            if self.pack_answers(&job, error) {
-                continue;
-            }
-            // Told by [`AppModel::restore_backup`], which may ask anew instead.
-            let is_on = matches!(**error, Error::AlreadyRunning(_) | Error::RunSince(_));
-            if job.work == Work::Restore && is_on {
+            // Told by whoever asked for it, who may ask anew instead.
+            if job.work == Work::Restore && is_answered(error) {
                 continue;
             }
             // A backup that is owed, or never can be made as things are: the
@@ -745,17 +741,17 @@ impl AppModel {
     }
 
     /// Puts a backup back into the folder of its server, which is stopped for it
-    /// if `may_stop` says that the user agreed to that. The task gives what was
-    /// refused if the server turned out to be on without it, or with another
-    /// run: that is to ask anew. How it fails else is told, by this or with the
-    /// other backups.
+    /// if the user agreed to that with the `leave`. What waits for the next start
+    /// is asked about if it is in the way. The task gives what was refused if the
+    /// server turned out to be on without leave, or with another run: that is to
+    /// ask anew. How it fails else is told, by this or with the other backups.
     pub fn restore_backup(
         &mut self,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: MayStop,
+        leave: impl Into<Leave>,
         cx: &mut Context<Self>,
     ) -> Task<Option<Refused>> {
         if self.quitting() {
@@ -763,17 +759,46 @@ impl AppModel {
         }
         tracing::info!(server = %id, "a backup is to be put back");
         let origin = self.page_in_front();
-        let done = self.backend.restore_backup(id, tab, backup, what, may_stop);
-        cx.notify();
+        let mut leave = leave.into();
+        let backup = backup.to_string();
+        let ask =
+            move |model: &mut Self, id: &str, leave: Leave, cx: &mut Context<Self>| -> Fut<_> {
+                cx.notify();
+                model.backend.restore_backup(id, tab, &backup, what, leave)
+            };
+        let mut done = ask(self, id, leave.clone(), cx);
         let of = id.to_string();
         let work = cx.spawn(async move |this, cx| {
-            let Err(error @ (Error::RunSince(_) | Error::AlreadyRunning(_))) = done.await else {
-                return None;
+            let error = loop {
+                let error = match done.await {
+                    Err(error) if is_answered(&error) => error,
+                    _ => return None,
+                };
+                if !matches!(error, Error::ContentWaits(_)) {
+                    break error;
+                }
+                match Self::asked_to_give_up(&this, &of, &origin, "버리고 되살리기", cx).await
+                {
+                    GivesUp::Yes(change) => leave.gives_up = change,
+                    GivesUp::No => return None,
+                    GivesUp::NotAsked => {
+                        let _ = this.update(cx, |model, cx| {
+                            model.tell_restore_refused(&of, &error, cx);
+                        });
+                        return None;
+                    }
+                }
+                let again = this.update(cx, |model, cx| {
+                    (!model.quitting()).then(|| ask(model, &of, leave.clone(), cx))
+                });
+                done = again.ok().flatten()?;
             };
+            let may_stop = leave.may_stop;
             let refused = this.update(cx, |model, cx| {
                 let asks = model.is_of_another_run(&of, &error, may_stop);
                 let tell = move |model: &mut Self, cx: &mut Context<Self>| {
-                    model.tell_restore_refused(&of, cx);
+                    let error = Error::AlreadyRunning(of.clone());
+                    model.tell_restore_refused(&of, &error, cx);
                 };
                 let refused = model.refused(origin, tell, cx);
                 asks.then_some(refused)
@@ -783,12 +808,11 @@ impl AppModel {
         to_its_end(work, cx)
     }
 
-    /// A restore that left a server alone which is on, told as any other that
-    /// fails.
-    fn tell_restore_refused(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// A restore that left a server alone which is on, or for what waits, told as
+    /// any other that fails.
+    fn tell_restore_refused(&mut self, id: &str, error: &Error, cx: &mut Context<Self>) {
         let title = format!("{} 되살리지 못했습니다", self.quoted(id));
-        let notice = explain(&Error::AlreadyRunning(id.to_string()));
-        self.tell(Notification::BackupFailed, &title, vec![notice], cx);
+        self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
     }
 
     /// Shows a whole backup in Explorer.

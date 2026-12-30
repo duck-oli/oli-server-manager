@@ -2038,3 +2038,33 @@ fn the_core_is_found_in_the_settings_and_can_be_changed_there(cx: &mut TestAppCo
     run.press(cx, "enter");
     assert!(run.shows(cx, BACKUP_FIRST));
 }
+
+#[gpui_kit::test]
+fn what_waits_is_asked_about_before_the_core_comes_back(cx: &mut TestAppContext) {
+    let run = settings_of(cx, DemoBackend::changed_core_mockup());
+    let undos = |run: &Run| {
+        let calls = run.backend.calls();
+        let undo = Call::UndoCore(OAK.to_string());
+        calls.iter().filter(|call| **call == undo).count()
+    };
+    let refused = |cx: &mut TestAppContext| {
+        run.backend
+            .fail_next_backup(Error::ContentWaits(OAK.to_string()));
+        run.click(cx, UNDO);
+        run.answer(cx, "끄고 되돌리기");
+        assert!(
+            run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."),
+            "{:?}",
+            run.names(cx)
+        );
+    };
+    refused(cx);
+    run.answer(cx, "취소");
+    assert_eq!(undos(&run), 1);
+    assert!(run.has(cx, UNDO), "it can be taken back still");
+    refused(cx);
+    run.answer(cx, "버리고 되돌리기");
+    assert_eq!(undos(&run), 3);
+    assert!(run.shows(cx, "Vanilla 26.3으로 되돌렸습니다"));
+    assert!(run.told(cx).is_empty());
+}

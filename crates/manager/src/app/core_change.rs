@@ -12,10 +12,11 @@ use mcsm_core::{
     core_change::{CoreWish, Undo},
     jobs::JobState,
     model::ServerKind,
+    packs::Leave,
 };
 
-use super::{AppModel, Notification, Wanted};
-use crate::stops::{Refused, to_its_end};
+use super::{AppModel, Notification, Wanted, packs::GivesUp};
+use crate::stops::{Refused, is_answered, to_its_end};
 use crate::{
     backend::CoreSeen,
     messages::{explain, kind_of},
@@ -175,12 +176,13 @@ impl AppModel {
     }
 
     /// Changes the core of a server back, as the user agreed to with `undo`.
-    /// It `may_stop` the server if the button that was pressed said so.
+    /// It may stop the server if the button that was pressed said so, and asks
+    /// about what waits for the next start.
     pub(crate) fn undo_core(
         &mut self,
         id: &str,
         undo: Undo,
-        may_stop: MayStop,
+        leave: impl Into<Leave>,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
@@ -191,12 +193,50 @@ impl AppModel {
         // Those that failed before are told of already.
         let jobs = self.backend.backup_jobs();
         let before: Vec<u64> = jobs.borrow().iter().map(|job| job.id).collect();
-        let done = self.backend.undo_core(id, undo, may_stop);
-        self.cores.ops.insert(id.to_string(), CoreOp::Undo);
-        cx.notify();
+        let mut leave = leave.into();
+        let ask = move |model: &mut Self, id: &str, leave: Leave, cx: &mut Context<Self>| {
+            model.cores.ops.insert(id.to_string(), CoreOp::Undo);
+            cx.notify();
+            model.backend.undo_core(id, undo.clone(), leave)
+        };
+        let mut done = ask(self, id, leave.clone(), cx);
         let id = id.to_string();
         let work = cx.spawn(async move |this, cx| {
-            let done = done.await;
+            let done = loop {
+                let error = match done.await {
+                    Err(error @ Error::ContentWaits(_)) => error,
+                    done => break done,
+                };
+                // Nothing is done while that is asked.
+                let _ = this.update(cx, |model, cx| {
+                    model.cores.ops.remove(&id);
+                    cx.notify();
+                });
+                match Self::asked_to_give_up(&this, &id, &asked_at, "버리고 되돌리기", cx).await
+                {
+                    GivesUp::Yes(change) => leave.gives_up = change,
+                    GivesUp::No => return CoreDone::Failed,
+                    GivesUp::NotAsked => {
+                        let _ = this.update(cx, |model, cx| model.tell_not_undone(&id, &error, cx));
+                        return CoreDone::Failed;
+                    }
+                }
+                let again = this.update(cx, |model, cx| {
+                    if model.quitting() {
+                        return None;
+                    }
+                    if model.cores.ops.contains_key(&id) {
+                        model.tell_not_undone(&id, &Error::Changing(id.clone()), cx);
+                        return None;
+                    }
+                    Some(ask(model, &id, leave.clone(), cx))
+                });
+                match again {
+                    Ok(Some(again)) => done = again,
+                    _ => return CoreDone::Failed,
+                }
+            };
+            let may_stop = leave.may_stop;
             let ended = this.update(cx, |model, cx| {
                 model.cores.ops.remove(&id);
                 model.reload(cx);
@@ -205,12 +245,12 @@ impl AppModel {
                     return CoreDone::Changed;
                 };
                 // A job that failed is told of with the other backups, but not
-                // one that found the server on.
+                // one that is asked about instead.
                 let is_told = |job: &BackupJob| {
                     job.server_id == id
                         && job.work == Work::Restore
                         && matches!(&job.state, JobState::Failed(error)
-                            if !matches!(**error, Error::AlreadyRunning(_) | Error::RunSince(_)))
+                            if !is_answered(error))
                         && !before.contains(&job.id)
                 };
                 let told = model.backend.backup_jobs().borrow().iter().any(is_told);

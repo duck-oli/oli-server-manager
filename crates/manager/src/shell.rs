@@ -445,14 +445,18 @@ impl Shell {
                 )),
             ),
             // What it gives up is lost: Enter alone does not say yes.
-            Question::PackWaits { count, change, .. } => {
+            Question::PackWaits { count, .. } | Question::ContentGoes { count, .. } => {
                 let many = match count {
                     0 => String::new(),
                     count => format!(" {count}개"),
                 };
-                let label = match change {
-                    PackChange::Update(_) => "버리고 업데이트",
-                    PackChange::Undo(_) => "버리고 되돌리기",
+                let label = match question {
+                    Question::ContentGoes { label, .. } => label,
+                    Question::PackWaits {
+                        change: PackChange::Update(_),
+                        ..
+                    } => "버리고 업데이트",
+                    _ => "버리고 되돌리기",
                 };
                 let refused = answer.clone();
                 return dialog(format!("다음에 켤 때 바뀔 콘텐츠{many}가 있습니다."))

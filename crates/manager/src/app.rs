@@ -547,6 +547,13 @@ pub enum Question {
         change: PackChange,
         may_stop: MayStop,
     },
+    /// The same before a backup is put back or the core comes back: `label` says
+    /// which. Whoever asked waits for the answer under `number`.
+    ContentGoes {
+        number: u64,
+        count: usize,
+        label: &'static str,
+    },
 }
 
 /// What the app is up to beside running.
@@ -1649,6 +1656,7 @@ impl AppModel {
                     self.change_over_waiting(&id, change, leave, cx);
                 }
             }
+            Question::ContentGoes { number, .. } => self.answer_goes(number, yes),
             Question::PortsHeld { id, .. } => {
                 // A schedule can have started it while this was asked.
                 if yes && self.status_of(&id).is_some_and(|state| state.is_off()) {
@@ -1996,6 +2004,7 @@ impl AppModel {
     fn keep_overdue_only(&mut self) {
         self.questions
             .retain(|(_, question)| matches!(question, Question::Overdue(_)));
+        self.forget_goes();
     }
 
     fn stop_live(&mut self, cx: &mut Context<Self>) {

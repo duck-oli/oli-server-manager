@@ -839,15 +839,16 @@ pub trait Backend: 'static {
     fn keep_backup(&self, id: &str, backup: &str, kept: bool) -> Fut<Result<()>>;
     fn note_backup(&self, id: &str, backup: &str, note: String) -> Fut<Result<()>>;
     fn export_backup(&self, id: &str, backup: &str, to: PathBuf) -> Fut<Result<()>>;
-    /// Without `may_stop`, a server that is on is not stopped for it, and
-    /// [`Error::AlreadyRunning`] comes instead.
+    /// Without leave to stop it, a server that is on is not stopped for it, and
+    /// [`Error::AlreadyRunning`] comes instead; without leave to give up what waits
+    /// for the files that go, [`Error::ContentWaits`].
     fn restore_backup(
         &self,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: MayStop,
+        leave: Leave,
     ) -> Fut<Result<()>>;
     /// Which automatic backups would go with this plan, the oldest first.
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<Vec<Doomed>>>;
@@ -909,9 +910,9 @@ pub trait Backend: 'static {
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>>;
     /// Puts back the backup that was made before the core was changed last:
     /// `undo` is what `undo_of_core` told and the user agreed to. If that is
-    /// not what can be taken back any more it is `Error::Changing`. `may_stop`
+    /// not what can be taken back any more it is `Error::Changing`. The `leave`
     /// and a start that is owed for a crash are as with `restore_backup`.
-    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: MayStop) -> Fut<Result<()>>;
+    fn undo_core(&self, id: &str, undo: CoreUndo, leave: Leave) -> Fut<Result<()>>;
     /// How many cores are kept, and what they take in bytes.
     fn kept_cores(&self) -> Fut<(usize, u64)>;
     /// Removes the cores that are kept, but those in use right now.
@@ -3373,13 +3374,13 @@ impl Backend for CoreBackend {
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: MayStop,
+        leave: Leave,
     ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
         let joined = self.joined.clone();
         let restoring = Restoring::new(&joined, &id);
         self.with_backups(move |backups| async move {
-            let restored = backups.restore(&id, tab, &backup, what, may_stop).await;
+            let restored = backups.restore(&id, tab, &backup, what, leave).await;
             restoring.over(restored.is_ok());
             restored
         })
@@ -3530,11 +3531,11 @@ impl Backend for CoreBackend {
         Box::pin(async move { asked.await.ok().flatten() })
     }
 
-    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: MayStop) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, undo: CoreUndo, leave: Leave) -> Fut<Result<()>> {
         let id = id.to_string();
         let joined = self.joined.clone();
         self.with_backups(move |backups| async move {
-            let undoing = backups.undo_core(&id, &undo, may_stop);
+            let undoing = backups.undo_core(&id, &undo, leave);
             joined
                 .calling_off_start(&id, std::future::ready(()), undoing)
                 .await

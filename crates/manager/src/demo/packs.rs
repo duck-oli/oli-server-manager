@@ -852,6 +852,19 @@ impl DemoBackend {
 
     /// A restore that failed is on the list of backups, as the core has it.
     /// What the call answers says the same.
+    /// As the core with a backup that is put back: what waits goes if the user
+    /// said so, and else it is a job that failed.
+    pub(super) fn goes_with_files(&self, id: &str, leave: &Leave) -> Result<()> {
+        match self.give_up_with_pack(id, leave.gives_up.as_ref()) {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                drop_waiting(&self.inner, id);
+                Ok(())
+            }
+            Err(error) => Err(self.failed_restore(id, error)),
+        }
+    }
+
     fn failed_restore(&self, id: &str, error: Error) -> Error {
         let mut jobs = self.backup_jobs_now();
         let answer = match &error {

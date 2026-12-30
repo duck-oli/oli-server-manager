@@ -2641,3 +2641,59 @@ fn the_start_in_the_head_is_blue_while_that_of_the_page_waits(cx: &mut TestAppCo
     assert!(blue(&run, cx, "power"));
     run.backend.release_rights();
 }
+
+/// The core says that something waits for the files that go: the question of the
+/// pack is asked, and only its yes goes on.
+#[gpui_kit::test]
+fn what_waits_is_asked_about_before_a_restore(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let question = "다음에 켤 때 바뀔 콘텐츠가 있습니다.";
+    let refused = |cx: &mut TestAppContext| {
+        run.backend
+            .fail_next_backup(Error::ContentWaits(OAK.into()));
+        run.click(cx, "오늘 18:00, 되살리기");
+        run.answer(cx, "되살리기");
+        // As the core has it beside the answer.
+        run.backend.set_backup_jobs(vec![BackupJob {
+            id: 31,
+            server_id: OAK.into(),
+            work: Work::Restore,
+            stage: Stage::Waiting,
+            done: 0,
+            total: None,
+            state: JobState::Failed(Arc::new(Error::ContentWaits(OAK.into()))),
+        }]);
+        cx.run_until_parked();
+        assert!(run.shows(cx, question), "{:?}", run.names(cx));
+    };
+    refused(cx);
+    run.answer(cx, "취소");
+    assert_eq!(restores(&run).len(), 1);
+    refused(cx);
+    run.answer(cx, "버리고 되살리기");
+    assert_eq!(restores(&run).len(), 3);
+    assert!(!run.shows(cx, question));
+    assert!(!run.shows(cx, "되살리지 못했습니다"), "{:?}", run.names(cx));
+}
+
+/// Where the user is at something else by then it is only told.
+#[gpui_kit::test]
+fn what_waits_is_not_asked_about_over_another_page(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    run.click(cx, "오늘 18:00, 되살리기");
+    run.backend.hold_backup_answers();
+    run.backend
+        .fail_next_backup(Error::ContentWaits(OAK.into()));
+    run.answer(cx, "되살리기");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Users, cx))
+    });
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "되살리지 못했습니다"), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "버리고 되살리기"));
+    assert_eq!(restores(&run).len(), 1);
+}
