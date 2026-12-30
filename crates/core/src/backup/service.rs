@@ -21,7 +21,7 @@ use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
-use super::restore::{self, Asked, MayStop, TakenBack, What};
+use super::restore::{self, Asked, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, BackupInfo, Cause, Listing, Progress};
 use crate::config::{level_name, load};
@@ -30,6 +30,7 @@ use crate::files::{Recycle, RelPath, runs_elsewhere};
 use crate::install::pings;
 use crate::jobs::JobState;
 use crate::model::Server;
+use crate::packs::Leave;
 use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
 use crate::rights::{self, Use};
@@ -685,22 +686,27 @@ impl Backups {
     /// `may_stop` the server, one that is on when its turn comes is left on:
     /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
     /// stop one run, another one is left on too: that is [`Error::RunSince`].
+    ///
+    /// What waits for the next start was asked of the files there are. It goes with
+    /// them, also with worlds if data packs are of it, but only if the user said so
+    /// of that very change, see [`Leave`]: else nothing is changed, and it is
+    /// [`Error::ContentWaits`].
     pub async fn restore(
         self: &Arc<Self>,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
-        may_stop: impl Into<MayStop>,
+        leave: impl Into<Leave>,
     ) -> Result<()> {
-        let may_stop = may_stop.into();
+        let leave = leave.into();
         // The backup from before the last update of the modpack is the way
         // back of that: what is noted of the contents goes back with it.
         if (tab, what) == (Tab::Manual, What::Whole) {
             let (this, server) = (self.clone(), id.to_string());
             let undo = blocking(move || Ok(this.undo_of_pack(&server))).await?;
             if let Some(undo) = undo.filter(|undo| undo.reachable && undo.backup == backup) {
-                return self.undo_pack(id, &undo, may_stop).await;
+                return self.undo_pack(id, &undo, leave).await;
             }
         }
         let (server, backup) = (id.to_string(), backup.to_string());
@@ -716,7 +722,7 @@ impl Backups {
                     what,
                     of_core: None,
                 },
-                may_stop,
+                &leave,
             )?;
             this.supervisor.has_other_world(&server, is_bad);
             // What the backup said of the contents is noted before the turn

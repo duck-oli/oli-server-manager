@@ -836,12 +836,14 @@ impl Supervisor {
     }
 
     /// The folder of a server is about to be looked at to be exchanged: the last
-    /// try of its record is waited for, and nothing is written of it as long as
-    /// what this gives is there.
-    #[must_use]
-    pub(crate) fn settle_record(&self, id: &str) -> record::Settled {
+    /// try of its record is waited for. [`Error::InUse`] if a drive holds that
+    /// for longer: it would write into what comes.
+    pub(crate) fn settle_record(&self, id: &str) -> Result<()> {
         let record = self.slot(id).meter.record();
-        record.settle(Instant::now() + LAST_TRY)
+        match record.held_after(Instant::now() + LAST_TRY) {
+            Some(name) => Err(Error::InUse { name }),
+            None => Ok(()),
+        }
     }
 
     /// The folder of a server has been exchanged: the lines of its record that

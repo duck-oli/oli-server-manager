@@ -25,12 +25,14 @@ use mcsm_core::backup::service::{Options, Step};
 use mcsm_core::backup::{
     Auto, BackupInfo, Backups, Cause, EntryKind, MayStop, Stage, Tab, TakenBack, What, Work,
 };
+use mcsm_core::content::ChangeId;
 use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::core_change::{CanChange, Concern, CoreWish, Why};
 use mcsm_core::cores::{CoreFile, CoreKey, CoreList};
 use mcsm_core::http::{Artifact, Fetch, Hash};
 use mcsm_core::jobs::{JobState, JobView, Jobs};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+use mcsm_core::packs::Leave;
 use mcsm_core::provider::{Build, Channel, GameVersion, InstallPlan, Method, Provider};
 use mcsm_core::run::{RunState, StartError};
 use mcsm_core::{Error, Instead, Result};
@@ -1519,6 +1521,35 @@ async fn undoing_brings_back_the_core_and_the_world() {
     let listed = world.listed("a").await;
     let causes: Vec<&Cause> = listed.iter().map(|one| &one.cause).collect();
     assert_eq!(causes, [&Cause::BeforeRestore, &Cause::BeforeCoreChange]);
+}
+
+/// What waits was asked of the files that go with the core.
+#[tokio::test]
+async fn what_waits_goes_with_the_undo_of_a_core_only_if_that_was_said() {
+    let world = World::new();
+    let dir = world.add("a");
+    world.note("a", &[("server.jar", b"the old jar")]);
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let file = world.place.waits("a", "one", "plugin", "plugins/x.jar");
+    let undo = world.backups().undo_of_core("a").unwrap();
+    let new = fs::read(dir.join("server.jar")).unwrap();
+
+    let refused = world.backups().undo_core("a", &undo, true).await;
+    assert!(
+        matches!(&refused, Err(Error::ContentWaits(id)) if id == "a"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(dir.join("server.jar")).unwrap(), new);
+    assert!(file.is_file());
+
+    let leave = Leave {
+        may_stop: MayStop::Any,
+        gives_up: Some(ChangeId::stand_in("one")),
+    };
+    world.backups().undo_core("a", &undo, leave).await.unwrap();
+    assert_ne!(fs::read(dir.join("server.jar")).unwrap(), new);
+    assert!(!file.exists());
+    assert_eq!(world.place.ctx.contents.waiting("a"), 0);
 }
 
 #[tokio::test]

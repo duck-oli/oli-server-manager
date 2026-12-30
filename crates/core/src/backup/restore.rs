@@ -40,6 +40,7 @@ use crate::files::handles::{failed, hold, is_link};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
+use crate::packs::Leave;
 use crate::paths::{is_file_name, is_stored_name};
 use crate::run::record;
 use crate::run::{RunState, can_start_in};
@@ -120,7 +121,7 @@ pub(crate) fn restore(
     job: &Job,
     id: &str,
     asked: Asked,
-    may_stop: MayStop,
+    leave: &Leave,
 ) -> Result<()> {
     let Asked {
         tab, backup, what, ..
@@ -161,6 +162,19 @@ pub(crate) fn restore(
         }
     }
     drop(contents);
+    // Nor is it stopped if what waits for the next start was asked of the files
+    // that go, unless the user gave that up. Whoever takes an update of the
+    // modpack back has seen to that.
+    let contents = &this.ctx.contents;
+    let of_pack = asked.of_core.as_ref().is_some_and(|of_core| of_core.pack);
+    let (_unchanged, list_goes) = match of_pack {
+        true => (None, true),
+        false => {
+            let (alone, goes) =
+                contents.hold_for_restore(id, what == What::World, leave.gives_up.as_ref())?;
+            (Some(alone), goes)
+        }
+    };
     // All of the folder is another's once this is done, and so is what is
     // noted of its contents, which the backup holds. A change that is taken
     // back sees to that itself.
@@ -172,19 +186,18 @@ pub(crate) fn restore(
     if let Some(of_core) = &asked.of_core {
         (of_core.chosen)()?;
     }
-    let _kept = stopped(this, job, id, may_stop)?;
+    let _kept = stopped(this, job, id, leave.may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user: what is written then would be in neither
     // backup, or would keep this from being taken back.
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
-    // Nor is anything done with its contents: what was asked of them before
-    // was asked of other files. Whoever takes an update of the modpack back
-    // has seen to that.
-    let _unchanged = match asked.of_core.as_ref().is_some_and(|of_core| of_core.pack) {
-        true => None,
-        false => Some(this.ctx.contents.alone_for_exchange(id)?),
-    };
+    // Nor does the app, for a run that is over.
+    this.supervisor.settle_record(id)?;
+    // What was asked of its contents before was asked of other files.
+    if !of_pack {
+        contents.is_exchanged(id);
+    }
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
     let (_, kept) = recover_one(this, id).map_err(|error| {
@@ -199,20 +212,18 @@ pub(crate) fn restore(
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
     crate::core_change::settle_or_drop(this, id, whole)?;
-    let contents = &this.ctx.contents;
-    // With an update of the modpack goes what waits of the new pack: whoever
-    // takes that back has seen to it that it may.
-    let of_pack = asked.of_core.as_ref().is_some_and(|of_core| of_core.pack);
-    if of_pack {
-        contents.end_begun(this, id)?;
+    if list_goes && let Err(error) = contents.end_begun(this, id) {
+        // Only the way back of a modpack hangs on what is noted.
+        if of_pack {
+            return Err(error);
+        }
+        tracing::warn!(server = %id, kind = error.kind(), "what was done of a change of contents is not noted");
     }
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
         let begun = swap.new_folder(asked.purpose())?;
-        // Nothing writes into the folder while it is looked at.
-        let _settled = this.supervisor.settle_record(id);
         let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
         let prepared = prepared.and_then(|(units, files, held, carried)| {
             match &asked.of_core {
@@ -241,14 +252,14 @@ pub(crate) fn restore(
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
         };
-        // What waits of the pack goes with it.
-        let begun = match of_pack {
+        // What waits was asked of what goes.
+        let begun = match list_goes {
             true => begun.with_list(),
             false => begun,
         };
         let begun = begun.unless(|| job.last_look());
         let done = begun.run(units, files, &may_go, &on_step);
-        if of_pack {
+        if list_goes {
             contents.look_anew(id);
         }
         if done.is_ok() && asked.what == What::Whole {

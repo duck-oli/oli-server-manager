@@ -88,12 +88,13 @@ pub struct PackChanged {
     pub mods_off: Vec<String>,
 }
 
-/// What the user gives leave to with a change of the modpack.
+/// What the user gives leave to with a change of the modpack, a backup that is
+/// put back, or a change of the core that is taken back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leave {
     pub may_stop: MayStop,
     /// The change of the contents that waits for the next start and goes with
-    /// the pack there is, as [`Contents::waiting_as`] named it when that was
+    /// the files there are, as [`Contents::waiting_as`] named it when that was
     /// asked: if something else waits by then nothing is done, and it is
     /// [`Error::ContentWaits`]. It is given up right before the first file is
     /// moved, and waits again if the exchange fails.

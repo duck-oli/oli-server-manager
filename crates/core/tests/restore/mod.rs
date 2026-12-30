@@ -108,6 +108,21 @@ impl Place {
         self.paths.servers.join(id)
     }
 
+    /// What waits for the contents of a server, as the app writes it down: the
+    /// change `name`, which takes out what is at `at`. Where that is written.
+    pub fn waits(&self, id: &str, name: &str, kind: &str, at: &str) -> PathBuf {
+        let sha512 = "0".repeat(128);
+        let steps = format!(
+            r#"[{{"kind":"{kind}","title":"x","was":{{"path":"{at}","sha512":"{sha512}"}},"then":null}}]"#
+        );
+        let next = format!(r#"{{"schema":1,"change":"{name}","steps":{steps}}}"#);
+        let file = self.paths.state.join("content");
+        fs::create_dir_all(&file).unwrap();
+        let file = file.join(format!("{id}.next.json"));
+        fs::write(&file, next).unwrap();
+        file
+    }
+
     /// Where it is written down what is being put back for a server.
     pub fn record(&self, id: &str) -> PathBuf {
         self.paths

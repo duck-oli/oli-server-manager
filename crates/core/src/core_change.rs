@@ -432,21 +432,22 @@ impl Backups {
     /// for a copy that is being made of the server: that is
     /// [`Error::Changing`] too.
     /// Without `may_stop` a server that is on is not stopped for it, as with
-    /// a restore, and with leave to stop one run no other one is.
+    /// a restore, and with leave to stop one run no other one is. What waits
+    /// for the contents is asked about as there, too.
     pub async fn undo_core(
         self: &Arc<Self>,
         id: &str,
         undo: &Undo,
-        may_stop: impl Into<MayStop>,
+        leave: impl Into<Leave>,
     ) -> Result<()> {
-        let may_stop = may_stop.into();
+        let leave = leave.into();
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
         let (server, agreed) = (id.to_string(), undo.clone());
         self.run(id, Work::Restore, move |this, job| {
             let is_it = |note: &UndoNote| note.pack.is_none() && is_agreed(note, &agreed);
-            undone(this, job, &server, &is_it, &may_stop.into())
+            undone(this, job, &server, &is_it, &leave)
         })
         .await
     }
@@ -853,7 +854,7 @@ fn undone(
             chosen: &chosen,
         }),
     };
-    let done = restore(this, job, id, asked, leave.may_stop);
+    let done = restore(this, job, id, asked, leave);
     if done.is_ok() {
         // As after any whole backup that is put back: the world is the one
         // of before the change, whatever became of a run since.

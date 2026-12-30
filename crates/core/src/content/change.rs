@@ -725,19 +725,56 @@ impl Contents {
     /// other files and is not done. [`Error::Changing`] if they are still
     /// being changed after a while.
     pub(crate) fn alone_for_exchange(&self, id: &str) -> Result<Alone> {
+        let alone = self.alone_in_time(id)?;
+        self.is_exchanged(id);
+        Ok(alone)
+    }
+
+    /// Says that the folder is exchanged from now on, see
+    /// [`Self::alone_for_exchange`].
+    pub(crate) fn is_exchanged(&self, id: &str) {
+        self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn alone_in_time(&self, id: &str) -> Result<Alone> {
         let held = self.held(id);
         let end = std::time::Instant::now() + EXCHANGE_WAIT;
-        let alone = loop {
+        loop {
             match held.changing.clone().try_lock_owned() {
-                Ok(alone) => break alone,
+                Ok(alone) => return Ok(alone),
                 Err(_) if std::time::Instant::now() < end => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(_) => return Err(Error::Changing(id.to_string())),
             }
+        }
+    }
+
+    /// Keeps the contents of the server from being changed for a backup that is
+    /// put back, and tells whether what waits goes with that: it was asked of the
+    /// folder there is. If only worlds are put back that is so only if data packs
+    /// are of it. [`Error::ContentWaits`] unless it is the change `gives_up`, as
+    /// with [`Self::hold_for_exchange`]; what is done and only to be noted goes
+    /// unasked.
+    pub(crate) fn hold_for_restore(
+        &self,
+        id: &str,
+        only_worlds: bool,
+        gives_up: Option<&ChangeId>,
+    ) -> Result<(Alone, bool)> {
+        let alone = self.alone_in_time(id)?;
+        let next = self.read_next_anew(id, &self.held(id))?;
+        let is_of_it = |next: &Next| {
+            let waits = next.waits();
+            let steps = &waits.as_ref().unwrap_or(next).steps;
+            !only_worlds || steps.iter().any(|step| step.kind == Kind::DataPack)
         };
-        held.exchanged.fetch_add(1, Ordering::SeqCst);
-        Ok(alone)
+        match next.filter(is_of_it) {
+            Some(next) if next.waits().is_some() && gives_up != Some(next.shown_as()) => {
+                Err(Error::ContentWaits(id.to_string()))
+            }
+            next => Ok((alone, next.is_some())),
+        }
     }
 
     /// [`Self::alone_for_exchange`] for an exchange that is not done over
@@ -749,7 +786,7 @@ impl Contents {
     /// [`Begun::with_list`]: crate::exchange::Begun::with_list
     pub(crate) fn hold_for_exchange(&self, id: &str, gives_up: Option<&ChangeId>) -> Result<Alone> {
         let alone = self.refuse_waiting(id, gives_up)?;
-        self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
+        self.is_exchanged(id);
         Ok(alone)
     }
 

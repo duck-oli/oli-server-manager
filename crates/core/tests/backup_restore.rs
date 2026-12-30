@@ -21,8 +21,10 @@ use mcsm_core::backup::{
     Auto, BackupInfo, Backups, Cause, EntryKind, MayStop, Progress, Stage, Tab, What, Work,
     is_newer, world,
 };
+use mcsm_core::content::ChangeId;
 use mcsm_core::jobs::JobState;
 use mcsm_core::model::{LaunchSpec, Server, ServerConfig, ServerKind};
+use mcsm_core::packs::Leave;
 use mcsm_core::run::{RunState, StartError};
 use mcsm_core::store::Listed;
 use sha2::{Digest, Sha256};
@@ -2497,4 +2499,195 @@ async fn lines_that_waited_from_before_a_restore_of_the_whole_server_are_given_u
     tokio::time::sleep(Duration::from_millis(300)).await;
     let lines = lines();
     assert!(lines.iter().all(|line| !line.ends_with(",1")), "{lines:?}");
+}
+
+fn given_up(may_stop: impl Into<MayStop>, change: &str) -> Leave {
+    Leave {
+        may_stop: may_stop.into(),
+        gives_up: Some(ChangeId::stand_in(change)),
+    }
+}
+
+/// What waits was asked of the files that a whole backup takes the place of.
+#[tokio::test]
+async fn what_waits_goes_with_a_whole_restore_only_if_that_was_said() {
+    let world = World::new();
+    let dir = world.add_fake("a", "");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "mods/x.jar", b"x");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    world.run("a").await;
+    let file = world.place.waits("a", "one", "mod", "mods/x.jar");
+    let contents = &world.place.ctx.contents;
+    let restore = |leave: Leave| {
+        let backups = world.backups();
+        backups.restore("a", Tab::Manual, &backup.id, What::Whole, leave)
+    };
+
+    // Not said, or said of another: the server is not even stopped for it.
+    for leave in [true.into(), given_up(true, "before")] {
+        let refused = restore(leave).await;
+        assert!(
+            matches!(&refused, Err(Error::ContentWaits(id)) if id == "a"),
+            "{refused:?}"
+        );
+        assert!(matches!(world.state("a"), RunState::Running { .. }));
+        assert_eq!(contents.waiting("a"), 1);
+    }
+
+    // It waits on if the files cannot be exchanged.
+    let open = held(&dir.join("world/level.dat"));
+    assert!(restore(given_up(true, "one")).await.is_err());
+    assert_eq!(contents.waiting("a"), 1);
+    assert!(file.is_file());
+    drop(open);
+
+    restore(given_up(true, "one")).await.unwrap();
+    assert_eq!(contents.waiting_as("a"), (0, None));
+    assert!(!file.exists());
+    assert!(dir.join("mods/x.jar").is_file());
+    // Nothing waits: nothing is asked.
+    restore(false.into()).await.unwrap();
+}
+
+/// What is done and could not be noted yet waits for nobody.
+#[tokio::test]
+async fn what_is_only_to_be_noted_is_not_asked_about_before_a_restore() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let file = world.place.waits("a", "one", "mod", "mods/x.jar");
+    let next = fs::read_to_string(&file).unwrap();
+    let next = next.replace(r#""steps""#, r#""noting":{},"steps""#);
+    fs::write(&file, next).unwrap();
+    // The record cannot be written.
+    fs::create_dir_all(file.with_file_name("a.json")).unwrap();
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, false)
+        .await
+        .unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn a_world_that_goes_back_takes_only_what_waits_for_data_packs() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world/datapacks/x.zip", b"x");
+    let backup = world.auto("a").await;
+    let contents = &world.place.ctx.contents;
+    let restore = |leave: Leave| {
+        let backups = world.backups();
+        backups.restore("a", Tab::Auto, &backup.id, What::World, leave)
+    };
+
+    let file = world.place.waits("a", "one", "mod", "mods/x.jar");
+    restore(false.into()).await.unwrap();
+    assert_eq!(contents.waiting("a"), 1);
+    assert!(file.is_file());
+
+    world
+        .place
+        .waits("a", "two", "data_pack", "world/datapacks/x.zip");
+    let refused = restore(false.into()).await;
+    assert!(
+        matches!(refused, Err(Error::ContentWaits(_))),
+        "{refused:?}"
+    );
+    restore(given_up(false, "two")).await.unwrap();
+    assert!(!file.exists());
+    assert_eq!(contents.waiting("a"), 0);
+}
+
+/// Has whoever opens the file to write to it wait until this is let go of, as a
+/// drive does that does not answer.
+fn hangs(file: &Path) -> File {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+    use windows_sys::Win32::System::Ioctl::FSCTL_REQUEST_OPLOCK_LEVEL_1;
+    let mut options = OpenOptions::new();
+    let options = options.read(true).custom_flags(FILE_FLAG_OVERLAPPED);
+    let file = options.open(file).unwrap();
+    // It is written to until the file is closed, which ends the request.
+    let request: &'static mut OVERLAPPED = Box::leak(Box::default());
+    // SAFETY: the handle is open, and `request` is never freed.
+    let asked = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_REQUEST_OPLOCK_LEVEL_1,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            request,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(
+        (asked, error.raw_os_error()),
+        (0, Some(ERROR_IO_PENDING as i32))
+    );
+    file
+}
+
+/// The last line of a run that a drive holds would come into what is put back.
+#[tokio::test]
+async fn nothing_is_put_back_while_a_drive_holds_the_record_of_the_performance() {
+    let world = World::new();
+    let dir = world.add_fake("a", "");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let supervisor = &world.place.supervisor;
+    let run = async || {
+        world.run("a").await;
+        let mut overview = supervisor.overview("a");
+        let is_read = overview.wait_for(|now| !now.history.is_empty());
+        tokio::time::timeout(PATIENCE, is_read)
+            .await
+            .expect("it is not read")
+            .unwrap();
+        supervisor.stop("a").await.unwrap();
+    };
+    let record = || {
+        let files = fs::read_dir(dir.join("performance")).into_iter().flatten();
+        files.flatten().map(|file| file.path()).next()
+    };
+    run().await;
+    let start = Instant::now();
+    while record().is_none_or(|file| fs::read(file).unwrap().is_empty()) {
+        assert!(start.elapsed() < PATIENCE, "nothing is written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let file = record().unwrap();
+    let hanging = hangs(&file);
+    run().await;
+    write(&dir, "world/level.dat", b"played on");
+    let restore = || {
+        let backups = world.backups();
+        backups.restore("a", Tab::Manual, &backup.id, What::Whole, false)
+    };
+    // Whoever tries to exchange it all the same waits for the file, too.
+    let refused = tokio::time::timeout(PATIENCE, restore()).await;
+    let Ok(refused) = refused else {
+        drop(hanging);
+        panic!("it was begun");
+    };
+    let name = format!("performance/{}", file.file_name().unwrap().display());
+    assert!(
+        matches!(&refused, Err(Error::InUse { name: held }) if *held == name),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
+    assert!(!dir.join(SCRATCH).exists());
+    assert_eq!(world.listed("a", Tab::Manual).await.len(), 1);
+
+    drop(hanging);
+    restore().await.unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
 }

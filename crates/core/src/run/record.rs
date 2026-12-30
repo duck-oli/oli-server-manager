@@ -291,7 +291,7 @@ fn is_record_file(path: &Path) -> bool {
 
 /// Appends the line to the file at `path`, which is open for no longer than
 /// that. Tells whether the file was begun by it.
-fn append(path: &Path, line: &str, put: &PutNow) -> io::Result<bool> {
+fn append(path: &Path, line: &str, put: &Put) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(found) if !found.is_file() => return Err(ErrorKind::InvalidInput.into()),
         Ok(_) => {}
@@ -344,7 +344,7 @@ fn write_line(
     file: &mut File,
     is_new: bool,
     line: &str,
-    put: &PutNow,
+    put: &Put,
 ) -> io::Result<bool> {
     let head = head(file)?;
     if !is_new && !is_ours(path, &head) {
@@ -415,8 +415,6 @@ fn today(clock: &dyn Clock) -> i64 {
 
 /// How bytes get into a file.
 type Put = dyn Fn(&mut File, &[u8]) -> io::Result<()> + Send + Sync;
-/// `Put` for one line.
-type PutNow<'a> = dyn Fn(&mut File, &[u8]) -> io::Result<()> + 'a;
 
 /// What waits to be written into the folder of a server, shared by its meter and
 /// the thread that writes. The lock is never held while a drive is asked, so the
@@ -445,11 +443,6 @@ struct Waiting {
     news: bool,
     /// Whether the log has been told that lines wait.
     told: bool,
-    /// How often what waits was given up: a line from before that is not
-    /// written any more, also if a drive held it meanwhile.
-    given_up: u64,
-    /// The folder is being exchanged by so many: nothing is written.
-    settled: usize,
 }
 
 impl Waiting {
@@ -457,14 +450,9 @@ impl Waiting {
     /// given up.
     fn aim(&mut self, dir: &Path) {
         if self.dir != dir {
-            self.give_up();
+            self.lines.clear();
             self.dir = dir.to_path_buf();
         }
-    }
-
-    fn give_up(&mut self) {
-        self.lines.clear();
-        self.given_up += 1;
     }
 
     /// The oldest goes if a day of lines waits already, also one that is being
@@ -549,12 +537,9 @@ impl Queue {
             let Some((number, row)) = next.cloned() else {
                 break;
             };
-            if waiting.settled > 0 {
-                break;
-            }
-            let (dir, since) = (waiting.dir.clone(), waiting.given_up);
+            let dir = waiting.dir.clone();
             drop(waiting);
-            match self.put_row(&dir, &row, since) {
+            match self.put_row(&dir, &row) {
                 Ok(()) => {
                     let mut waiting = self.lock();
                     if let Some(at) = waiting.lines.iter().position(|(of, _)| *of == number) {
@@ -577,18 +562,7 @@ impl Queue {
         }
     }
 
-    /// Writes `row`, which was taken when what waits had been given up `since`
-    /// so often. If it is given up while a drive holds it, or the folder is
-    /// exchanged by now, it is taken away again as one that cannot be written.
-    fn put_row(&self, dir: &Path, row: &Row, since: u64) -> io::Result<()> {
-        let put = |file: &mut File, bytes: &[u8]| {
-            (self.put)(file, bytes)?;
-            let waiting = self.lock();
-            match waiting.settled == 0 && waiting.given_up == since {
-                true => Ok(()),
-                false => Err(ErrorKind::Interrupted.into()),
-            }
-        };
+    fn put_row(&self, dir: &Path, row: &Row) -> io::Result<()> {
         // Never the server folder itself: one that is gone stays gone.
         match fs::create_dir(dir.join(FOLDER)) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
@@ -596,7 +570,7 @@ impl Queue {
         }
         let name = format!("{}.csv", row.day);
         let path = folder_in(dir)?.join(&name);
-        if append(&path, &row.line, &put)?
+        if append(&path, &row.line, &*self.put)?
             && let Some(day) = day_of(&name)
         {
             prune(dir, &*self.clock, day);
@@ -614,6 +588,19 @@ impl Queue {
         !ended.unwrap_or_else(PoisonError::into_inner).0.writing
     }
 
+    /// Waits for the last try of a stopped server, until `until`. Gives the file
+    /// it writes if a drive holds that still.
+    pub(super) fn held_after(&self, until: Instant) -> Option<String> {
+        if self.wait_ended(until) {
+            return None;
+        }
+        let waiting = self.lock();
+        let next = waiting.lines.front();
+        Some(next.map_or(FOLDER.to_string(), |(_, row)| {
+            format!("{FOLDER}/{}.csv", row.day)
+        }))
+    }
+
     /// The server is about to leave the list, or its folder to go: the last try
     /// of a stopped one is waited for, and what waits then is given up. Of one
     /// that runs nothing is: that it goes is refused.
@@ -625,35 +612,17 @@ impl Queue {
         self.forget();
     }
 
-    /// The folder of the server is about to be looked at to be exchanged: the last
-    /// try is waited for, and one that a drive holds longer comes to nothing until
-    /// what this gives is let go of. What waits stays, unless it is given up.
-    pub(super) fn settle(self: &Arc<Self>, until: Instant) -> Settled {
-        self.wait_ended(until);
-        self.lock().settled += 1;
-        Settled(self.clone())
-    }
-
     /// What waits is given up: its server is gone, or its folder is not what it
     /// was.
     pub(super) fn forget(&self) {
         let mut waiting = self.lock();
-        waiting.give_up();
+        waiting.lines.clear();
         waiting.started = false;
     }
 
     #[cfg(test)]
     pub(super) fn waits(&self) -> usize {
         self.lock().lines.len()
-    }
-}
-
-/// While there is this nothing is written of the record, see [`Queue::settle`].
-pub(crate) struct Settled(Arc<Queue>);
-
-impl Drop for Settled {
-    fn drop(&mut self) {
-        self.0.lock().settled -= 1;
     }
 }
 
@@ -1535,9 +1504,9 @@ mod tests {
         assert_eq!(record.queue().waits(), 0);
     }
 
-    /// A record of a stopped server whose drive holds its last line until the
-    /// sender goes.
-    fn held(folder: &Folder) -> (Record, mpsc::Sender<()>) {
+    #[test]
+    fn a_line_that_a_drive_holds_is_told_to_who_waits_for_it() {
+        let folder = Folder::made();
         let (open, opened) = mpsc::channel::<()>();
         let (begins, begun) = mpsc::channel::<()>();
         let opened = Mutex::new(opened);
@@ -1551,32 +1520,12 @@ mod tests {
         record.read(usage(), secs(1.0), NetRead::Unknown, Some(3));
         record.end();
         begun.recv().unwrap();
-        (record, open)
-    }
-
-    #[test]
-    fn a_line_that_a_drive_held_is_not_written_once_it_is_given_up() {
-        let folder = Folder::made();
-        let (record, open) = held(&folder);
-        record.queue().give_up(Instant::now());
+        let held = record.queue().held_after(Instant::now());
+        assert_eq!(held, Some(format!("performance/{FILE}")));
         drop(open);
-        assert!(settles(&record), "a thread stays");
-        assert_eq!(folder.names(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_line_that_a_drive_held_waits_until_an_exchange_is_over() {
-        let folder = Folder::made();
-        let (mut record, open) = held(&folder);
-        let settled = record.queue().settle(Instant::now());
-        drop(open);
-        assert!(settles(&record), "a thread stays");
-        assert_eq!(folder.names(), Vec::<String>::new());
-        assert_eq!(record.queue().waits(), 1);
-        // The exchange did not come: the line goes with the next start.
-        drop(settled);
-        run(&mut record, &folder.server());
-        assert_eq!(folder.file(FILE), format!("{HEADER}{LINE}{LINE}"));
+        let held = record.queue().held_after(Instant::now() + MINUTE);
+        assert_eq!(held, None);
+        assert_eq!(folder.file(FILE), format!("{HEADER}{LINE}"));
     }
 
     #[test]
