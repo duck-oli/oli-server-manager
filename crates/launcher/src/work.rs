@@ -287,6 +287,15 @@ enum Done {
     Started,
 }
 
+/// What a manager said of being let in was of another player, and says nothing of who
+/// plays now.
+fn forget_let_in(manager: &mut Manager) {
+    let cards = manager.servers.iter_mut();
+    for card in cards.filter_map(|server| server.card.as_mut()) {
+        card.let_in = None;
+    }
+}
+
 impl Work {
     /// Within a tokio runtime, which all of it then runs on.
     pub fn open(
@@ -545,6 +554,9 @@ impl Inner {
             let before = bases(shown);
             shown.managers = managers.to_vec();
             for manager in &mut shown.managers {
+                if manager.told_for != shown.player {
+                    forget_let_in(manager);
+                }
                 let host = manager.host;
                 manager.servers.retain(|server| {
                     let id = Id {
@@ -1943,6 +1955,9 @@ impl Inner {
                 self.change(|shown| {
                     let text = format!("{} 로그인했습니다", to(&player.name));
                     notice(shown, text, true, None);
+                    if shown.player.as_ref() != Some(&player) {
+                        shown.managers.iter_mut().for_each(forget_let_in);
+                    }
                     shown.player = Some(player);
                     shown.login = Login::In;
                 });
@@ -2879,6 +2894,7 @@ impl Desk for Work {
             }
             inner.backend.tell_me(None);
             inner.change(|shown| {
+                shown.managers.iter_mut().for_each(forget_let_in);
                 shown.player = None;
                 shown.login = Login::Out(None);
             });

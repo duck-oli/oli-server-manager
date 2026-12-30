@@ -21,7 +21,7 @@ use tokio::{
     runtime::Handle,
     sync::watch,
     task::JoinHandle,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +41,9 @@ pub(crate) const KEY: &str = "key";
 const LEAVE: Duration = Duration::from_secs(2);
 /// Of that, what is left for the endpoint however long a watcher holds on.
 const LAST: Duration = Duration::from_millis(500);
+/// How long a manager has to tell anything new once another plays here, before it is
+/// asked anew.
+const SAME: Duration = Duration::from_secs(2);
 /// How long it is waited for what comes of a new link of a manager that is there. A second
 /// start waits for the answer.
 const TRIED: Duration = Duration::from_secs(4);
@@ -83,6 +86,8 @@ pub struct Manager {
     pub host: [u8; 32],
     pub reach: Reach,
     pub servers: Vec<Server>,
+    /// Who played here as it told that: what it says of being let in is of them.
+    pub told_for: Option<Player>,
     /// What it told last could not be saved.
     pub unsaved: bool,
 }
@@ -513,6 +518,7 @@ fn waiting(kept: &Kept) -> Manager {
         host: kept.invite.host,
         reach: Reach::Connecting,
         servers: kept.servers.iter().map(away).collect(),
+        told_for: None,
         unsaved: false,
     }
 }
@@ -568,8 +574,12 @@ async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: Cancella
     let friend = Arc::new(friend);
     inner.friends.lock().insert(host, Arc::downgrade(&friend));
     let mut me = inner.me.subscribe();
-    let who = me.borrow_and_update().clone();
+    let mut who = me.borrow_and_update().clone();
     say(&friend, who.as_ref());
+    // Who was said to play as the last list came.
+    let mut told_for = who.clone();
+    // When it is said again, once, that another plays.
+    let mut again = None;
     let mut state = friend.state();
     let mut told = friend.servers();
     let kept = inner.change(move |servers| {
@@ -620,16 +630,32 @@ async fn watch(inner: Arc<Inner>, host: [u8; 32], friend: Friend, stop: Cancella
                 host,
                 reach: now,
                 servers,
+                told_for: told_for.clone(),
                 unsaved,
             },
         );
         tokio::select! {
             () = stop.cancelled() => break,
             changed = state.changed() => if changed.is_err() { break },
-            changed = told.changed() => if changed.is_err() { break },
+            changed = told.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                (told_for, again) = (who.clone(), None);
+            }
             // The one who tells lives as long as this.
             _ = me.changed() => {
-                let who = me.borrow_and_update().clone();
+                let now = me.borrow_and_update().clone();
+                if now != who {
+                    again = Some(Instant::now() + SAME);
+                }
+                who = now;
+                say(&friend, who.as_ref());
+            }
+            // A manager that finds the same for them as for the one before tells it only
+            // when it is asked anew.
+            () = sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {
+                again = None;
                 say(&friend, who.as_ref());
             }
             () = &mut connecting, if !waited => waited = true,

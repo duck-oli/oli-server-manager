@@ -100,6 +100,7 @@ pub fn manager(host: u8, servers: Vec<Server>) -> Manager {
         host: [host; 32],
         reach: Reach::There { relayed: false },
         servers,
+        told_for: Some(player("oli_friend")),
         unsaved: false,
     }
 }

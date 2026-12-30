@@ -511,6 +511,49 @@ async fn the_managers_are_told_who_plays() {
     assert_eq!(world.managers.took(), ["me nobody"]);
 }
 
+/// What a manager said of one player is nothing it said of the next.
+#[tokio::test(start_paused = true)]
+async fn whether_one_is_let_in_is_not_known_of_another_player_until_it_is_told() {
+    let world = world_with(two(), |told| {
+        told.player = Some(player("oli_friend"));
+        told.signs = [Ok(player("oli_other"))].into();
+    })
+    .await;
+    let let_in = |let_in: bool| {
+        world.managers.change("lab", |server| {
+            server.card.as_mut().unwrap().let_in = Some(let_in)
+        });
+    };
+    let known = || {
+        let shown = world.work.shown().borrow().clone();
+        let (_, server) = shown.find(&id("lab")).unwrap();
+        server.card.as_ref().unwrap().let_in
+    };
+    let_in(false);
+    world.rest().await;
+    assert_eq!(known(), Some(false));
+
+    world.work.sign_out();
+    world.until(|shown| shown.login == Login::Out(None)).await;
+    assert_eq!(known(), None);
+    world.work.sign_in();
+    world.until(|shown| shown.login == Login::In).await;
+    assert_eq!(known(), None);
+    // Something else of the manager changes: that is still told for the one before.
+    world.managers.change("lab", |server| {
+        server.card.as_mut().unwrap().online = 9;
+    });
+    world.rest().await;
+    assert_eq!(known(), None);
+    assert!(!world.text("lab").contains("들여보내지 않았습니다"));
+
+    world.managers.list.send_modify(|list| {
+        list[0].told_for = Some(player("oli_other"));
+    });
+    world.rest().await;
+    assert_eq!(known(), Some(false));
+}
+
 /// What a manager tells by itself can be missed: it is asked anew whenever the friend
 /// may want to know, and nothing is pressed for that.
 #[tokio::test(start_paused = true)]

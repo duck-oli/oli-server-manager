@@ -319,6 +319,7 @@ fn ready() -> Shown {
             host: HOST,
             reach: Reach::There { relayed: false },
             servers,
+            told_for: None,
             unsaved: false,
         }],
         player: Some(Player {

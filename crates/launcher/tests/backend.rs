@@ -7,6 +7,7 @@ use std::{fs, sync::Arc, time::Duration};
 
 use common::*;
 use mcsm_launcher::{
+    account::Player,
     backend::{Added, Backend, Manager, Reach, Real},
     paths::Paths,
 };
@@ -88,6 +89,43 @@ async fn a_link_that_is_added_shows_the_servers_of_its_manager() {
     assert_eq!(names(&shown), ["모드 실험실", "참나무 마을"]);
     let card = shown[0].servers[0].card.as_ref().unwrap();
     assert_eq!((card.state, card.online), (State::On, 3));
+    real.close().await;
+}
+
+/// A manager that tells the next player the same tells it only when it is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_manager_tells_says_for_whom_it_is() {
+    let player = |name: &str, id: u128| Player {
+        name: name.into(),
+        id: uuid::Uuid::from_u128(id),
+    };
+    let (one, other) = (player("oli_friend", 1), player("oli_other", 2));
+    let world = world().await;
+    *world.door.white.lock().unwrap() = Some(Vec::new());
+    let real = world.launcher().await;
+    real.tell_me(Some(one.clone()));
+    real.add(world.invite()).await.unwrap();
+    let is_out = |list: &[Manager], of: &Player| {
+        let card = list[0].servers.first().and_then(|one| one.card.as_ref());
+        there(list)
+            && list[0].told_for.as_ref() == Some(of)
+            && card.is_some_and(|card| card.let_in == Some(false))
+    };
+    until(&real, |list| is_out(list, &one)).await;
+    let said = world.door.said.lock().unwrap().len();
+    // It hears of the other and says nothing.
+    *world.door.white.lock().unwrap() = None;
+    real.tell_me(Some(other.clone()));
+    timeout(LONG, async {
+        while world.door.said.lock().unwrap().len() == said {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(real.managers().borrow()[0].told_for, Some(one));
+    *world.door.white.lock().unwrap() = Some(Vec::new());
+    until(&real, |list| is_out(list, &other)).await;
     real.close().await;
 }
 
