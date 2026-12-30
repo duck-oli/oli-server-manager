@@ -611,6 +611,42 @@ async fn only_what_is_listed_is_sent() {
 }
 
 #[tokio::test]
+async fn who_waits_for_a_list_still_hears_of_the_servers() {
+    let door = TestDoor::with(vec![]);
+    let pack = Pack {
+        list: 3,
+        memory_mb: 4096,
+        jvm: vec![],
+        modpack: None,
+        files: vec![],
+        left_out: 0,
+        left_out_needed: false,
+    };
+    door.packs.lock().unwrap().insert("one".into(), pack);
+    door.not_yet.send_replace(true);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let mut servers = friend.servers();
+
+    let asked = friend.pack("one");
+    tokio::pin!(asked);
+    let early = timeout(Duration::from_millis(300), &mut asked).await;
+    assert!(early.is_err(), "the list is not to be had yet");
+    door.told
+        .send_replace(told(vec![card("one", vec![]), card("two", vec![])]));
+    let two = servers.wait_for(|told| told.as_ref().is_some_and(|told| told.servers.len() == 2));
+    let two = tokio::select! {
+        two = timeout(Duration::from_secs(5), two) => two.map(|_| ()),
+        _ = &mut asked => panic!("the list came"),
+    };
+    assert!(two.is_ok(), "what is told waits for the list");
+
+    door.not_yet.send_replace(false);
+    let list = timeout(LONG, asked).await.unwrap();
+    assert_eq!(list.unwrap().list, 3);
+}
+
+#[tokio::test]
 async fn the_servers_are_told_again_when_they_change() {
     let door = TestDoor::with(vec![]);
     let host = open(&door).await;

@@ -33,8 +33,13 @@ windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_Netwo
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+# What friends have at the other end, for how the two work together.
+mcsm-launcher = { path = "../launcher" }
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 # Stands for the service that tells the address of the home.
 wiremock.workspace = true
+zip.workspace = true

@@ -38,6 +38,12 @@ use tokio::{
 use uuid::Uuid;
 
 use super::Link;
+
+/// The launcher, with hands that only remember what was asked of them.
+#[allow(dead_code)]
+#[path = "../../../launcher/tests/work/fake.rs"]
+mod launcher;
+
 use crate::backend::{Backend as _, CoreBackend};
 
 /// Longer than anything here takes on a busy PC.
@@ -1232,4 +1238,218 @@ fn one_who_was_taken_off_those_who_came_is_put_back_as_the_way_back_says() {
     let back = back.unwrap().expect("there was one to take off");
     world.block(world.backend.undo_people("a", back)).unwrap();
     assert_eq!(world.asked("a"), ["Steve"]);
+}
+
+/// A manager with the server `lab`, which was made of a pack by an earlier version
+/// of the app, and what stands for Modrinth. The version of the pack names two games,
+/// so only its file says which it is for, and that comes so.
+fn with_an_old_pack(
+    file: impl FnOnce(wiremock::ResponseTemplate) -> wiremock::ResponseTemplate,
+) -> (World, wiremock::MockServer) {
+    use sha2::Digest as _;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let index = serde_json::json!({
+        "formatVersion": 1, "game": "minecraft", "versionId": "1.2", "name": "Cobble",
+        "files": [],
+        "dependencies": { "minecraft": "26.4.1", "fabric-loader": "0.17.2" },
+    });
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let plain = zip::write::SimpleFileOptions::default();
+    zip.start_file("modrinth.index.json", plain).unwrap();
+    zip.write_all(index.to_string().as_bytes()).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let digest = sha2::Sha512::digest(&bytes);
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    let runtime = Runtime::new().unwrap();
+    let modrinth = runtime.block_on(async {
+        let modrinth = MockServer::start().await;
+        let version = serde_json::json!({
+            "id": "VERSION", "project_id": "PROJECT", "version_number": "1.2",
+            "version_type": "release", "date_published": "2026-12-01T12:00:00Z",
+            "game_versions": ["1.21.11", "26.4.1"], "loaders": ["fabric"],
+            "dependencies": [],
+            "files": [{
+                "filename": "Cobble.mrpack", "primary": true,
+                "url": format!("{}{OLD_PACK}", modrinth.uri()),
+                "hashes": { "sha512": digest }, "size": bytes.len(),
+            }],
+        });
+        Mock::given(method("GET"))
+            .and(path("/v2/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json([version]))
+            .mount(&modrinth)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(OLD_PACK))
+            .respond_with(file(ResponseTemplate::new(200).set_body_bytes(bytes)))
+            .mount(&modrinth)
+            .await;
+        modrinth
+    });
+    let at = format!("{}/v2", modrinth.uri());
+    let world = World::started(tempfile::tempdir().unwrap(), |paths, runtime| {
+        CoreBackend::open_beside(paths, runtime, at)
+    });
+    let records = world.paths.state.join("content");
+    std::fs::create_dir_all(&records).unwrap();
+    let record = serde_json::json!({ "schema": 1, "files": {}, "pack": {
+        "project": "PROJECT", "slug": null, "name": "Cobble", "version": "VERSION",
+        "number": "1.2", "files": {},
+    } });
+    std::fs::write(records.join("lab.json"), record.to_string()).unwrap();
+    world.add("lab", "fabric", "");
+    (world, modrinth)
+}
+
+const OLD_PACK: &str = "/data/Cobble.mrpack";
+
+fn is_settled(world: &World) -> bool {
+    let record = world.paths.state.join("content").join("lab.json");
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    !record["pack"]["players"].is_null()
+}
+
+/// How often the file of the pack was asked for.
+fn fetched(world: &World, modrinth: &wiremock::MockServer) -> usize {
+    let requests = world.block(modrinth.received_requests()).unwrap();
+    let of_file = requests.iter().filter(|one| one.url.path() == OLD_PACK);
+    of_file.count()
+}
+
+/// A launcher that has the lists of this friend's manager, and the numbers of them.
+async fn launcher_of(friend: &Arc<Friend>) -> launcher::World {
+    let world = launcher::world().await;
+    world.fake.told(|told| told.manager = Some(friend.clone()));
+    let (managers, mut servers) = (world.managers.clone(), friend.servers());
+    tokio::spawn(async move {
+        loop {
+            let list = {
+                let told = servers.borrow_and_update();
+                let of_it = told.as_ref().and_then(|told| card(told, "lab"));
+                of_it.map(|card| card.list)
+            };
+            if let Some(list) = list {
+                managers.change("lab", |server| server.card.as_mut().unwrap().list = list);
+            }
+            if servers.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    world
+}
+
+#[test]
+fn play_waits_for_the_file_of_an_old_pack_and_goes_on_by_itself() {
+    let (world, _modrinth) = with_an_old_pack(|file| file.set_delay(Duration::from_secs(6)));
+    let invite = world.invite();
+    let friend = Arc::new(world.join(2, &invite));
+    world.told(&friend, |told| {
+        card(told, "lab").is_some_and(|it| it.list > 0)
+    });
+
+    world.block(async {
+        let launcher = launcher_of(&friend).await;
+        launcher.rest().await;
+        launcher.press("lab");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        assert!(!is_settled(&world), "the test is too slow for this");
+        let started = || launcher.fake.calls().iter().any(|it| it.starts_with("go "));
+        assert!(!started(), "it starts without the pack");
+        assert_eq!(launcher.text("lab"), "바뀐 파일이 있는지 확인하는 중");
+
+        launcher.called("go oli_friend").await;
+        assert!(is_settled(&world));
+        let taken = launcher.fake.told(|told| told.keeps.last().unwrap().1);
+        let told = friend.servers();
+        let now = card(told.borrow().as_ref().unwrap(), "lab").unwrap().list;
+        assert_eq!(taken, now, "it is the list with the pack");
+    });
+}
+
+/// Nobody waits for what does not come: the pack is left out then, as ever.
+#[test]
+fn play_goes_on_where_the_file_of_an_old_pack_cannot_be_had() {
+    let (world, _modrinth) = with_an_old_pack(|_| wiremock::ResponseTemplate::new(404));
+    let invite = world.invite();
+    let friend = Arc::new(world.join(2, &invite));
+    world.told(&friend, |told| {
+        card(told, "lab").is_some_and(|it| it.list > 0)
+    });
+
+    world.block(async {
+        let launcher = launcher_of(&friend).await;
+        launcher.rest().await;
+        launcher.press("lab");
+        launcher.called("go oli_friend").await;
+    });
+    let pack = world.block(friend.pack("lab")).unwrap();
+    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+}
+
+/// Before a friend asks, but not while a server starts.
+#[test]
+fn the_file_of_an_old_pack_is_had_before_a_friend_asks() {
+    let (world, modrinth) = with_an_old_pack(|file| file);
+    let since = SystemTime::now();
+    let is = |state| RunSnapshot {
+        state,
+        ..RunSnapshot::STOPPED
+    };
+    let states = watch::Sender::new(is(RunState::Starting { since }));
+    world.backend.stand_in("lab", states.subscribe());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(fetched(&world, &modrinth), 0, "no friend can come yet");
+
+    let invite = world.invite();
+    let friend = world.join(2, &invite);
+    world.told(&friend, |told| {
+        card(told, "lab").is_some_and(|it| it.list > 0)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fetched(&world, &modrinth), 0, "a server starts");
+
+    states.send_replace(is(RunState::Stopped));
+    until("the file is had", || is_settled(&world));
+    assert_eq!(fetched(&world, &modrinth), 1);
+}
+
+/// They wait from when the file was first asked for, whoever asks since then.
+#[test]
+fn a_friend_does_not_wait_longer_than_that_for_the_file_of_an_old_pack() {
+    let (world, modrinth) = with_an_old_pack(|file| file.set_delay(Duration::from_secs(25)));
+    let invite = world.invite();
+    until("the file is asked for", || fetched(&world, &modrinth) == 1);
+    let began = Instant::now();
+    let friend = world.join(2, &invite);
+    let mut refused = 0;
+    let pack = loop {
+        match world.block(friend.pack("lab")) {
+            Err(NetError::NotThere) => refused += 1,
+            pack => break pack.unwrap(),
+        }
+    };
+
+    let waited = began.elapsed();
+    assert!(refused > 1, "each is answered in time");
+    assert!(
+        waited < super::PACK_COMES + Duration::from_secs(4),
+        "{waited:?}"
+    );
+    assert!(
+        waited > super::PACK_COMES - Duration::from_secs(4),
+        "{waited:?}"
+    );
+    assert_eq!((pack.left_out, is_settled(&world)), (1, false));
+    // And whoever comes after that does not wait at all.
+    let later = world.join(3, &invite);
+    let began = Instant::now();
+    assert!(world.block(later.pack("lab")).is_ok());
+    assert!(began.elapsed() < super::HOLD, "{:?}", began.elapsed());
 }

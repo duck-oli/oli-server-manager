@@ -24,7 +24,7 @@ use crate::{
     autostart, installed,
     lan::{join_address, lan_ip},
     link::{
-        Link, Moves, Processes, States,
+        Busy, Link, Moves, Processes, States,
         chosen::{self, Choices, Put, Sent},
     },
     messages::{Notice, explain},
@@ -1562,8 +1562,20 @@ impl CoreBackend {
             let joined = joined.clone();
             Arc::new(move |id: &str| joined.backups.moves_files(id))
         };
+        let busy: Busy = {
+            let joined = joined.clone();
+            Arc::new(move || {
+                let starts = |id: &str| {
+                    let state = joined.state_of(id);
+                    let starts = matches!(state.borrow().state, RunState::Starting { .. });
+                    starts
+                };
+                let ids = joined.ctx.store.ids();
+                ids.iter().any(|id| starts(id) || joined.backups.busy(id))
+            })
+        };
         let (on, at) = (supervisor.clone(), runtime.clone());
-        let link = Link::new(ctx.clone(), on, states, processes, moves, at);
+        let link = Link::new(ctx.clone(), on, states, processes, moves, busy, at);
         let (opening, ready) = (link.clone(), joined.clone());
         // Once the folders are whole, as for the servers. Before the release
         // nobody comes, also by a link that was left.
@@ -1749,6 +1761,19 @@ impl CoreBackend {
         options: backup::service::Options,
     ) -> Result<CoreBackend> {
         Ok(CoreBackend::with(ctx_of(paths)?, runtime, options, true))
+    }
+
+    /// The same, with this service in the place of Modrinth.
+    #[cfg(test)]
+    pub(crate) fn open_beside(
+        paths: &Paths,
+        runtime: Handle,
+        modrinth: String,
+    ) -> Result<CoreBackend> {
+        let mut ctx = ctx_of(paths)?;
+        let modrinth = Modrinth::at(ctx.http.clone(), modrinth);
+        ctx.contents = Contents::new(paths, ctx.store.clone(), ctx.http.clone(), modrinth);
+        Ok(CoreBackend::new(ctx, runtime))
     }
 
     /// Runs `work` on the folder of a server. What `writes` is not run on one

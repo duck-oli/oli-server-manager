@@ -86,6 +86,10 @@ pub trait Door: Send + Sync {
     /// `number` is larger for each that is said on a connection, and they can
     /// come out of order.
     fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>);
+    /// Waits for what the list of the server still lacks, for less than a friend waits
+    /// for an answer. It is asked before each list, and nothing of the friend's waits
+    /// with it. Dropped if they do not wait any more.
+    async fn ready(&self, _id: &str) {}
     /// `None` if there is no such server, or its list cannot be made.
     async fn pack(&self, id: &str) -> Option<Pack>;
     /// Only a file that is on a list and `Source::Host`, and the id of the
@@ -784,6 +788,11 @@ impl Guest {
     }
 
     async fn pack(&self, mut stream: Stream, id: &str) -> NetResult<()> {
+        let stopped = stream.send.stopped();
+        tokio::select! {
+            () = self.house.door.ready(id) => {}
+            _ = stopped => return Err(NetError::NotThere),
+        }
         let _one = self.long.acquire().await;
         let pack = self.house.door.pack(id).await.ok_or(NetError::NotThere)?;
         send(&mut stream, &pack.frame()?).await?;

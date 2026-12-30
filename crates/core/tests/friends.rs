@@ -121,7 +121,7 @@ impl World {
 }
 
 async fn pack_of(contents: &Arc<Contents>) -> Pack {
-    let pack = contents.for_friends(ID).await.unwrap();
+    let (pack, _) = contents.for_a_friend(ID).await.unwrap();
     let frame = pack.frame().unwrap();
     let read = Pack::read(&frame[4..]).unwrap();
     // Nothing the other side does not take, and what was left out here is told.
@@ -1905,6 +1905,47 @@ async fn a_list_does_not_wait_for_the_file_of_an_old_pack() {
     assert_eq!(file_asked(&world).await, 1);
 }
 
+/// As long as the file is on its way for the first time a game may need what is in
+/// it, if the server is one its version names. Nothing is fetched for the manager's
+/// own screens.
+#[tokio::test]
+async fn a_list_says_for_how_long_the_file_of_an_old_pack_is_on_its_way() {
+    for (kind, game, may_need) in [
+        (ServerKind::Fabric, "1.21.11", true),
+        (ServerKind::Quilt, "26.4.1", true),
+        (ServerKind::Fabric, "1.20.1", false),
+        (ServerKind::Forge, "26.4.1", false),
+        (ServerKind::Paper, "26.4.1", false),
+    ] {
+        let (world, _) = with_an_unclear_pack(kind, game, 1).await;
+        let slow = ResponseTemplate::new(404).set_delay(Duration::from_secs(1));
+        gives_the_file(&world, slow).await;
+        let contents = &world.contents;
+
+        contents.for_friends(ID).await.unwrap();
+        contents.for_friends_told(ID).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(file_asked(&world).await, 0, "{kind:?} {game}");
+
+        let mut changed = contents.changed();
+        changed.borrow_and_update();
+        let comes = contents.for_a_friend(ID).await.unwrap().1;
+        assert_eq!(comes.is_some(), may_need, "{kind:?} {game}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Some(since) = comes {
+            // Who asks later does not begin the time anew.
+            let later = contents.for_a_friend(ID).await.unwrap().1.unwrap();
+            assert!(later >= since + Duration::from_millis(300), "{later:?}");
+        }
+
+        // It failed, which is told: nobody waits any more.
+        let told = tokio::time::timeout(PATIENCE, changed.changed()).await;
+        told.unwrap().unwrap();
+        let (pack, comes) = contents.for_a_friend(ID).await.unwrap();
+        assert_eq!((pack.left_out, comes), (1, None), "{kind:?} {game}");
+    }
+}
+
 /// Two servers of one pack fetch its file once, and one of another pack waits for
 /// neither of them.
 #[tokio::test]
@@ -1974,7 +2015,7 @@ async fn the_file_of_an_old_pack_is_fetched_once_and_waits_for_no_other() {
 
     let mut changed = world.contents.changed();
     for (id, _) in servers {
-        assert_eq!(world.contents.for_friends(id).await.unwrap().left_out, 1);
+        assert_eq!(world.contents.for_a_friend(id).await.unwrap().0.left_out, 1);
     }
     let told = changed.wait_for(|_| is_noted("c"));
     tokio::time::timeout(PATIENCE, told).await.unwrap().unwrap();
@@ -1988,7 +2029,7 @@ async fn the_file_of_an_old_pack_is_fetched_once_and_waits_for_no_other() {
 
 #[tokio::test]
 async fn the_file_of_an_old_pack_that_failed_is_asked_for_again_later() {
-    let (world, bytes) = with_an_unclear_pack(ServerKind::Fabric, "1.21.11", 2).await;
+    let (world, bytes) = with_an_unclear_pack(ServerKind::Fabric, "1.21.11", 1).await;
     let fails = Mock::given(method("GET"))
         .and(path(PACK_NOTED))
         .respond_with(ResponseTemplate::new(404))

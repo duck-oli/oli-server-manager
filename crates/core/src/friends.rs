@@ -21,7 +21,7 @@ use tempfile::NamedTempFile;
 
 pub use choose::{AskFirst, loaders_for, not_for_friends};
 pub use link::{Asked, Keys, Noted, Waited};
-pub(crate) use pack::Listing;
+pub(crate) use pack::{Listing, loader_kind};
 pub use pack::{NotSent, Unsent, calls_server_only, options_not_sent, recommended_memory};
 pub use way::{InTheWay, in_the_way};
 

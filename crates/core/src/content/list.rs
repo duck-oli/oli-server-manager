@@ -28,7 +28,8 @@ use super::{
 use crate::config::world;
 use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
-use crate::model::{Server, ServerKind};
+use crate::friends::loader_kind;
+use crate::model::{Server, ServerConfig, ServerKind};
 use crate::packs::{self, PackNote, PlayersNote, Source};
 use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
@@ -79,6 +80,9 @@ pub(crate) struct Mods {
     /// Those that are on.
     pub(crate) found: Vec<Running>,
     pub(crate) record: Record,
+    /// For how long the file of an old modpack has been on its way that may be for
+    /// the server as it is now.
+    pub(crate) pack_comes: Option<Duration>,
 }
 
 /// A mod that is on, with all that is known of it.
@@ -416,7 +420,8 @@ impl Contents {
     /// Asks about the file of the modpack of a server that was noted without
     /// the side of the players: where Modrinth has it is all that can be had of
     /// that side by now. What is answered is noted, and not asked again.
-    async fn ask_pack(&self, id: &str, held: &Arc<Held>) -> Result<()> {
+    /// The pack's own file is downloaded for it only if it `fetches`.
+    async fn ask_pack(&self, id: &str, held: &Arc<Held>, fetches: bool) -> Result<()> {
         let noted = {
             let mut memory = lock(&held.memory);
             if memory.waits(&Wait::Pack) {
@@ -435,8 +440,12 @@ impl Contents {
         let (Some(project), Some(version)) = (&note.project, &note.version) else {
             return Ok(());
         };
-        let found = within(self.modrinth.by_ids(std::slice::from_ref(version))).await?;
         let of_it = |one: &&Version| one.id == *version && one.project == *project;
+        let unclear = lock(&held.memory).unclear_pack.clone();
+        let found = match unclear.filter(|one| of_it(&one)) {
+            Some(version) => vec![version],
+            None => within(self.modrinth.by_ids(std::slice::from_ref(version))).await?,
+        };
         let version = found.iter().find(of_it);
         let file = version.and_then(|version| Some((version, version.main_file()?)));
         // The note stays as it is until that is told.
@@ -452,7 +461,15 @@ impl Contents {
         }
         // Then the pack's own file says it. Nobody waits for that download: the
         // list is without the pack until then. While it goes on it is not asked for.
-        lock(&held.memory).hold_off([Wait::Pack], UNKNOWN_FOR);
+        {
+            let mut memory = lock(&held.memory);
+            memory.unclear_pack = Some(version.clone());
+            if !fetches {
+                return Ok(());
+            }
+            memory.hold_off([Wait::Pack], UNKNOWN_FOR);
+            memory.pack_comes = (!memory.pack_failed).then(Instant::now);
+        }
         // Always there: this is a method of it.
         let contents = self.me.upgrade().expect("the contents are held");
         let (id, version, file) = (id.to_string(), version.clone(), file.clone());
@@ -471,7 +488,15 @@ impl Contents {
                     UNUSABLE_FOR
                 }
             };
-            lock(&contents.held(&id).memory).hold_off([Wait::Pack], wait);
+            {
+                let held = contents.held(&id);
+                let mut memory = lock(&held.memory);
+                memory.hold_off([Wait::Pack], wait);
+                memory.pack_comes = None;
+                memory.pack_failed = true;
+            }
+            // Who waits for the list has it without the pack.
+            contents.tell();
         });
         Ok(())
     }
@@ -514,6 +539,7 @@ impl Contents {
         {
             let mut memory = lock(&held.memory);
             memory.waits.remove(&Wait::Pack);
+            memory.pack_comes = None;
             let record = self.record(id, &mut memory);
             let note = record.pack.as_ref().filter(|pack| *pack == noted);
             let Some(Ok(mut note)) = note.cloned().map(serde_json::from_value::<PackNote>) else {
@@ -533,7 +559,9 @@ impl Contents {
     ///
     /// Fails while what is noted of the contents cannot be read, or is not that of
     /// the folder yet: [`Error::PackUnsettled`].
-    pub(crate) async fn mods_now(&self, id: &str) -> Result<Mods> {
+    ///
+    /// The file of an old modpack is had only if it `fetches`.
+    pub(crate) async fn mods_now(&self, id: &str, fetches: bool) -> Result<Mods> {
         let held = self.held(id);
         let since = held.exchanged.load(Ordering::SeqCst);
         let turn = held.asking.lock().await;
@@ -543,7 +571,7 @@ impl Contents {
             let asked: Result<()> = async {
                 self.ask_all(id, &held, &look).await?;
                 self.ask_addresses(id, &held, &look).await?;
-                self.ask_pack(id, &held).await
+                self.ask_pack(id, &held, fetches).await
             }
             .await;
             // A list is made for every friend who asks: what failed is not
@@ -577,8 +605,17 @@ impl Contents {
         if crate::core_change::pack_pends(self, id) {
             return Err(Error::PackUnsettled(id.to_string()));
         }
+        // Before the record is read: one that has the pack by then waits for nothing.
+        let pack_comes = {
+            let memory = lock(&held.memory);
+            let version = memory.unclear_pack.as_ref();
+            let fits = version.is_some_and(|version| may_be_for(version, &server.config));
+            memory.pack_comes.filter(|_| fits)
+        };
         // It says what is never sent from this PC, so nothing stands in for it.
         let record = self.record_read(id)?;
+        let is_told = |pack: &Value| pack.get("players").is_some_and(|told| !told.is_null());
+        let pack_comes = pack_comes.filter(|_| !record.pack.as_ref().is_some_and(is_told));
         let mut found = Vec::new();
         for entry in entries.into_iter().flat_map(|(_, entries)| entries) {
             if !entry.on {
@@ -609,6 +646,7 @@ impl Contents {
             server,
             found,
             record,
+            pack_comes: pack_comes.map(|since| since.elapsed()),
         })
     }
 
@@ -1489,20 +1527,32 @@ pub async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     answered.unwrap_or(Err(Error::Offline))
 }
 
+/// The kinds of server a version of a modpack names.
+fn kinds_of(version: &Version) -> impl Iterator<Item = ServerKind> {
+    let loaders = version.loaders.iter();
+    loaders.filter_map(|loader| match loader.as_str() {
+        "fabric" => Some(ServerKind::Fabric),
+        "quilt" => Some(ServerKind::Quilt),
+        "forge" => Some(ServerKind::Forge),
+        "neoforge" => Some(ServerKind::NeoForge),
+        "minecraft" => Some(ServerKind::Vanilla),
+        _ => None,
+    })
+}
+
+/// Whether a version of a modpack names the game and the mod loader of the server:
+/// one without a loader needs nothing of a pack.
+fn may_be_for(version: &Version, config: &ServerConfig) -> bool {
+    let of_server = loader_kind(config.kind, config.loader);
+    of_server.is_some()
+        && version.games.contains(&config.game)
+        && kinds_of(version).any(|kind| loader_kind(kind, None) == of_server)
+}
+
 /// The game and the kind of server a version of a modpack is for, if it names no
 /// more than one of each.
 fn only_for(version: &Version) -> Option<(&str, ServerKind)> {
-    let mut kinds = version
-        .loaders
-        .iter()
-        .filter_map(|loader| match loader.as_str() {
-            "fabric" => Some(ServerKind::Fabric),
-            "quilt" => Some(ServerKind::Quilt),
-            "forge" => Some(ServerKind::Forge),
-            "neoforge" => Some(ServerKind::NeoForge),
-            "minecraft" => Some(ServerKind::Vanilla),
-            _ => None,
-        });
+    let mut kinds = kinds_of(version);
     match (&version.games[..], kinds.next(), kinds.next()) {
         ([game], Some(kind), None) => Some((game, kind)),
         _ => None,

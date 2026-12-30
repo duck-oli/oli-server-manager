@@ -90,6 +90,8 @@ pub struct TestDoor {
     /// Whether the server is hidden by now, for whoever has a file of it.
     pub hidden: AtomicBool,
     pub packs: Mutex<HashMap<String, Pack>>,
+    /// Whether the lists are not to be had yet.
+    pub not_yet: watch::Sender<bool>,
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
     pub kept: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
@@ -116,6 +118,7 @@ impl TestDoor {
             asked: Mutex::default(),
             hidden: AtomicBool::new(false),
             packs: Mutex::default(),
+            not_yet: watch::Sender::new(false),
             files: Mutex::default(),
             reach: Mutex::default(),
             kept: Mutex::default(),
@@ -175,6 +178,11 @@ impl Door for TestDoor {
 
     async fn shows(&self, _: &str) -> bool {
         !self.hidden.load(Ordering::SeqCst)
+    }
+
+    async fn ready(&self, _: &str) {
+        let mut not_yet = self.not_yet.subscribe();
+        not_yet.wait_for(|not_yet| !not_yet).await.unwrap();
     }
 
     async fn pack(&self, id: &str) -> Option<Pack> {

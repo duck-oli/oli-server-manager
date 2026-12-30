@@ -5096,9 +5096,11 @@ dependencies = [
  "async-trait",
  "gpui-kit",
  "mcsm-core",
+ "mcsm-launcher",
  "mcsm-link",
  "mcsm-ui",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -5107,6 +5109,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "wiremock",
+ "zip",
 ]
 
 [[package]]

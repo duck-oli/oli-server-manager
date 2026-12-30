@@ -31,7 +31,7 @@ use tokio::{
     runtime::Handle,
     sync::{Notify, watch},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
 
@@ -52,6 +52,14 @@ const BETWEEN: Duration = Duration::from_millis(200);
 const LISTS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The same while nobody is on.
 const IDLE_LISTS: Duration = Duration::from_secs(60);
+/// For how long after it was begun friends wait for the file of an old modpack whose
+/// list may lack something that their game needs. A launcher shows by itself that it
+/// looks for files, and asks ten times: together that is a little longer than this,
+/// so that it is given a list before it gives up.
+const PACK_COMES: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 * 60 });
+/// How long one request for a list waits for that. A launcher gives an answer half a
+/// minute.
+const HOLD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 25 });
 /// Above so many, those whom nothing is told any more are forgotten.
 const GUESTS: usize = 128;
 /// How long the leave of the friends is waited for.
@@ -71,6 +79,10 @@ pub(crate) type Processes = Arc<dyn Fn(&str, Option<u64>) -> Option<ProcessId> +
 ///
 /// [`Backups::moves_files`]: mcsm_core::backup::Backups::moves_files
 pub(crate) type Moves = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Whether a server is being started or worked on, which a download that nobody
+/// waits for would slow down.
+pub(crate) type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// How long an opening waits to be told who has a port.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -111,6 +123,7 @@ struct Core {
     states: States,
     processes: Processes,
     moves: Moves,
+    busy: Busy,
     runtime: Handle,
     /// The one place that Windows is asked about ports through.
     asking: Arc<Asking<Holders>>,
@@ -243,6 +256,7 @@ impl Link {
         states: States,
         processes: Processes,
         moves: Moves,
+        busy: Busy,
         runtime: Handle,
     ) -> Arc<Link> {
         Arc::new(Link {
@@ -252,6 +266,7 @@ impl Link {
                 states,
                 processes,
                 moves,
+                busy,
                 runtime,
                 asking: Default::default(),
                 #[cfg(test)]
@@ -575,7 +590,8 @@ async fn tell(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
 }
 
 /// Keeps the numbers of the lists of what friends need. A list that cannot be
-/// made now, as while a backup is put back, is made later.
+/// made now, as while a backup is put back, is made later. The file of an old modpack
+/// is had with it, so that it is there before a friend asks.
 async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
     let mut content = door.core.ctx.contents.changed();
     loop {
@@ -585,7 +601,8 @@ async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
             ids.collect()
         };
         for id in ids {
-            door.list(&id).await;
+            let fetches = !(door.core.busy)();
+            door.list(&id, fetches).await;
         }
         let wait = if *count.borrow() > 0 {
             LISTS
@@ -911,10 +928,15 @@ impl ServerDoor {
         shown.await.unwrap_or(false)
     }
 
-    /// Makes the list of what a friend needs of a server, and notes its number.
-    async fn list(&self, id: &str) -> Option<Pack> {
-        let made = self.core.ctx.contents.for_friends(id).await;
-        let pack = made
+    /// Makes the list of what a friend needs of a server, and notes its number. With
+    /// it, for how long something has been on its way that it may lack.
+    async fn list(&self, id: &str, fetches: bool) -> Option<(Pack, Option<Duration>)> {
+        let contents = &self.core.ctx.contents;
+        let made = match fetches {
+            true => contents.for_a_friend(id).await,
+            false => contents.for_friends(id).await.map(|pack| (pack, None)),
+        };
+        let (pack, comes) = made
             .inspect_err(|error| {
                 tracing::debug!(kind = error.kind(), "a list cannot be made now");
             })
@@ -929,7 +951,7 @@ impl ServerDoor {
                 guest.told.send_modify(|_| {});
             }
         }
-        Some(pack)
+        Some((pack, comes.filter(|since| *since < PACK_COMES)))
     }
 }
 
@@ -975,18 +997,40 @@ impl Door for ServerDoor {
         self.changed.notify_one();
     }
 
+    async fn ready(&self, id: &str) {
+        let until = Instant::now() + HOLD;
+        let mut content = self.core.ctx.contents.changed();
+        while self.shown(id).await {
+            // What changes from here on is of a later list.
+            content.borrow_and_update();
+            let Some((_, Some(since))) = self.list(id, true).await else {
+                return;
+            };
+            let until = until.min(Instant::now() + PACK_COMES.saturating_sub(since));
+            if !matches!(timeout_at(until, content.changed()).await, Ok(Ok(()))) {
+                return;
+            }
+        }
+    }
+
     async fn pack(&self, id: &str) -> Option<Pack> {
         if !self.shown(id).await {
             return None;
         }
-        let pack = self.list(id).await;
+        let made = self.list(id, true).await;
         #[cfg(test)]
         if let Some(hook) = locked(&self.core.listed).take() {
             hook();
         }
-        if pack.is_none() {
-            locked(&self.seen).refused.insert(id.to_string());
-        }
+        let pack = match made {
+            // The launcher asks again by itself.
+            Some((_, Some(_))) => return None,
+            Some((pack, None)) => Some(pack),
+            None => {
+                locked(&self.seen).refused.insert(id.to_string());
+                None
+            }
+        };
         // Making it takes a while: not of a server that was hidden meanwhile.
         self.shown(id).await.then_some(pack).flatten()
     }

@@ -512,6 +512,13 @@ struct Memory {
     /// What gave nothing usable when Modrinth was asked, and until when it is
     /// not asked about again.
     waits: HashMap<Wait, Instant>,
+    /// The version of the modpack, where only the pack's own file says what it is
+    /// for.
+    unclear_pack: Option<Version>,
+    /// Since when that file is on its way, for the first time: once that failed,
+    /// nobody waits for it again.
+    pack_comes: Option<Instant>,
+    pack_failed: bool,
 }
 
 /// Something that is asked of Modrinth about one file or project.
