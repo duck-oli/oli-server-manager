@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Stage, Work},
+    backup::{BackupJob, MayStop, Stage, Work},
     core_change::{CanChange, Concern, CoreWish, Undo, Why},
     jobs::JobState,
     model::{ArclightLoader, ServerKind},
@@ -597,7 +597,7 @@ fn a_running_server_whose_players_are_not_known_is_asked_about(cx: &mut TestAppC
 fn may_stop(run: &Run) -> Vec<bool> {
     let calls = run.backend.calls().into_iter();
     let said = calls.filter_map(|call| match call {
-        Call::CoreMayStop(_, may_stop) => Some(may_stop),
+        Call::CoreMayStop(_, may_stop) => Some(may_stop != MayStop::No),
         _ => None,
     });
     said.collect()
@@ -1345,12 +1345,16 @@ fn the_menu_of_a_running_server_asks_what_the_settings_ask(cx: &mut TestAppConte
     run.right_click(cx, "home-row-oak");
     run.click_id(cx, ENTRY);
     run.answer(cx, "끄고 바꾸기");
-    assert!(run.has(cx, "서버를 끄고 바꿀까요?"), "{:?}", run.names(cx));
+    assert!(
+        run.has(cx, "'참나무 마을'을 끄고 바꿀까요?"),
+        "{:?}",
+        run.names(cx)
+    );
     assert!(run.changes().is_empty());
     run.answer(cx, "끄고 바꾸기");
 
     assert_eq!(run.changes().len(), 1);
-    assert!(run.shows(cx, "Paper 26.4.1로 바꿨습니다"));
+    assert!(run.shows(cx, "'참나무 마을'의 코어를 Paper 26.4.1로 바꿨습니다"));
     assert_eq!(run.page(cx), Page::Home);
 }
 
@@ -1479,6 +1483,228 @@ fn a_change_from_the_menu_is_asked_about_anew_only_over_the_same_page(cx: &mut T
         let told: &[&str] = if leaves { &[NOT_CHANGED] } else { &[] };
         assert_eq!(run.told(cx), told);
     }
+}
+
+#[gpui_kit::test]
+fn from_the_menu_all_that_is_asked_names_the_server_that_was_clicked(cx: &mut TestAppContext) {
+    // Another server is in front than the one whose menu is opened.
+    let demo = DemoBackend::core_mockup();
+    let since = SystemTime::now();
+    demo.set_state("build", RunState::Running { since });
+    demo.set_core_answers(|_| CanChange::Yes {
+        concerns: Vec::new(),
+        may_exceed: true,
+        seen: CoreSeen::stand_in(0),
+    });
+    let run = settings_of(cx, demo);
+    run.right_click(cx, "server-build");
+    run.click_id(cx, ENTRY);
+    assert!(
+        run.has(cx, "'건축 서버'의 코어 바꾸기"),
+        "{:?}",
+        run.names(cx)
+    );
+    run.click(cx, "Purpur");
+    run.answer(cx, "끄고 바꾸기");
+    assert!(
+        run.has(cx, "'건축 서버'의 코어를 그래도 바꿀까요?"),
+        "{:?}",
+        run.names(cx)
+    );
+    run.answer(cx, "끄고 바꾸기");
+    assert!(
+        run.has(cx, "'건축 서버'를 끄고 바꿀까요?"),
+        "{:?}",
+        run.names(cx)
+    );
+    run.answer(cx, "끄고 바꾸기");
+    assert!(
+        run.shows(cx, "'건축 서버'의 코어를 Purpur 26.4.1로 바꿨습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+    let calls = run.backend.calls().into_iter();
+    let of: Vec<String> = calls
+        .filter_map(|call| match call {
+            Call::CanChangeCore(id, _) | Call::ChangeCore(id, ..) | Call::CoreMayStop(id, _) => {
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !of.is_empty() && of.iter().all(|id| id == "build"),
+        "{of:?}"
+    );
+    assert_eq!(run.changes().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_run_that_was_not_shown_is_not_stopped_but_asked_about(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_overview(OAK, Default::default());
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.click(cx, "Purpur");
+    run.backend.hold_core_change();
+    run.answer(cx, "끄고 바꾸기");
+    // While the core is got the server ends and is started again.
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    run.backend.set_overview(OAK, Default::default());
+    cx.run_until_parked();
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    assert!(run.has(cx, "코어 바꾸기"), "{:?}", run.names(cx));
+    assert!(
+        run.shows(cx, "Paper 26.4.1, 빌드 93"),
+        "nothing was changed"
+    );
+    assert!(run.told(cx).is_empty());
+
+    // The answer to this is of the run there is now.
+    run.answer(cx, "끄고 바꾸기");
+    assert!(run.shows(cx, "Purpur 26.4.1로 바꿨습니다"));
+    let runs: Vec<MayStop> = (run.backend.calls().into_iter())
+        .filter_map(|call| match call {
+            Call::CoreMayStop(_, may_stop) => Some(may_stop),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(
+        runs[..],
+        [MayStop::Run(first), MayStop::Run(then)] if first != then
+    ));
+}
+
+#[gpui_kit::test]
+fn a_draft_that_was_begun_meanwhile_is_asked_about_before_the_window_opens_anew(
+    cx: &mut TestAppContext,
+) {
+    for from_files in [false, true] {
+        for goes_on in [false, true] {
+            let run = stopped(cx);
+            run.backend.hold_core_change();
+            run.backend.outdate_core_answers();
+            let asked = if from_files {
+                run.click(cx, "파일");
+                run.right_click(cx, "server-oak");
+                run.click_id(cx, ENTRY);
+                "저장하지 않은 내용이 있습니다"
+            } else {
+                run.click(cx, CHANGE);
+                "저장하지 않은 항목이 1개 있습니다. 저장할까요?"
+            };
+            // What was answered is of the server before.
+            run.backend.outdate_core_answers();
+            run.answer(cx, "바꾸기");
+            if from_files {
+                run.click(cx, "server.properties");
+                run.click(cx, "파일 내용");
+            } else {
+                run.click(cx, "JVM 옵션");
+            }
+            run.step(cx, |window, cx| window.input("-Xss1M", cx));
+            run.backend.release_core_change();
+            cx.run_until_parked();
+            assert!(run.shows(cx, asked), "{from_files}: {:?}", run.names(cx));
+            assert!(!run.shows(cx, BACKUP_FIRST));
+
+            run.answer(
+                cx,
+                if goes_on {
+                    "버리기"
+                } else {
+                    "계속 고치기"
+                },
+            );
+            assert_eq!(run.shows(cx, BACKUP_FIRST), goes_on, "{from_files}");
+            assert!(run.told(cx).is_empty(), "{from_files} {goes_on}");
+            assert_eq!(run.changes().len(), 1);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_draft_of_another_server_is_not_asked_about(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_state("build", RunState::Stopped);
+    let run = settings_of(cx, demo);
+    run.right_click(cx, "server-build");
+    run.click_id(cx, ENTRY);
+    run.click(cx, "Purpur");
+    run.backend.hold_core_change();
+    run.backend.outdate_core_answers();
+    run.answer(cx, "바꾸기");
+    run.click(cx, "JVM 옵션");
+    run.step(cx, |window, cx| window.input("-Xss1M", cx));
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "저장하지 않은 항목이 1개 있습니다. 저장할까요?"));
+    assert!(
+        run.has(cx, "'건축 서버'의 코어 바꾸기"),
+        "{:?}",
+        run.names(cx)
+    );
+}
+
+#[gpui_kit::test]
+fn the_button_waits_until_it_is_known_whether_the_server_is_of_a_pack(cx: &mut TestAppContext) {
+    let demo = DemoBackend::pack_mockup();
+    demo.set_state("cobble", RunState::Stopped);
+    demo.hold_pack_about();
+    let run = launch(cx, demo);
+    run.right_click(cx, "server-cobble");
+    run.click_id(cx, ENTRY);
+    run.click(cx, "Purpur");
+    assert!(run.answer_off(cx, "바꾸기"));
+    run.backend.release_pack_about();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "모드팩과 맞지 않을 수 있습니다."));
+    assert!(!run.answer_off(cx, "바꾸기"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_stops_at_the_core_among_what_was_found(cx: &mut TestAppContext) {
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = settings_of(cx, demo);
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(1100.), px(420.)));
+    cx.run_until_parked();
+    run.click(cx, "설정 찾기");
+    // Entries of files are found with it.
+    run.step(cx, |window, cx| window.input("기", cx));
+    run.tab_to(cx, UNDO);
+    run.press(cx, "tab");
+    assert!(run.focused(cx, CHANGE));
+
+    // Down the list until the core is long out of sight, and back.
+    for _ in 0..12 {
+        run.press(cx, "tab");
+        assert!(!run.focused(cx, CHANGE));
+    }
+    assert!(!run.has(cx, CHANGE), "it is out of sight");
+    for _ in 0..12 {
+        run.press(cx, "shift-tab");
+    }
+    assert!(run.focused(cx, CHANGE), "{:?}", run.names(cx));
+    let (top, line) = run.step(cx, |window, _| {
+        let card = window.find("settings-card").bounds();
+        (card.top(), window.find_by_label(CHANGE).bounds())
+    });
+    assert!(line.top() >= top, "it is brought into view");
+    run.press(cx, "shift-tab");
+    assert!(run.focused(cx, UNDO));
+
+    // What cannot be pressed is no place to stop at.
+    run.backend.set_state(OAK, RunState::Unknown);
+    cx.run_until_parked();
+    run.press(cx, "tab");
+    run.press(cx, "tab");
+    assert!(!run.focused(cx, CHANGE));
 }
 
 #[gpui_kit::test]

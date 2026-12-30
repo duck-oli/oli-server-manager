@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Work},
+    backup::{BackupJob, MayStop, Work},
     core_change::{CoreWish, Undo},
     jobs::JobState,
     model::ServerKind,
@@ -92,7 +92,7 @@ impl AppModel {
         &mut self,
         id: &str,
         (wish, seen): (CoreWish, CoreSeen),
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
@@ -121,7 +121,8 @@ impl AppModel {
                 // It was on when the button was pressed, which said that it
                 // is stopped, and is off now: whatever ended the change came
                 // after the stop, and that is told with it.
-                let stopped = may_stop && model.status_of(&id).is_some_and(|now| now.is_off());
+                let stopped =
+                    may_stop != MayStop::No && model.status_of(&id).is_some_and(|now| now.is_off());
                 match error {
                     Error::Cancelled => {}
                     Error::Changing(_) if in_front && !stopped => {
@@ -170,7 +171,7 @@ impl AppModel {
         &mut self,
         id: &str,
         undo: Undo,
-        may_stop: bool,
+        may_stop: MayStop,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {

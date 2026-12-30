@@ -30,7 +30,7 @@ use crate::backup::restore::{
 };
 use crate::backup::service::{Job, blocking, whole_bytes};
 use crate::backup::world::{path_of, resolved};
-use crate::backup::{Backups, Cause, Stage, Tab, What, Work, is_newer};
+use crate::backup::{Backups, Cause, MayStop, Stage, Tab, What, Work, is_newer};
 use crate::config::{level_name, load, world_path};
 use crate::content::{Contents, Record};
 use crate::cores::{CoreFile, CoreKey, CoreList};
@@ -300,14 +300,16 @@ impl Backups {
     ///
     /// The server can be started while the core is made ready. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
-    /// that is [`Error::AlreadyRunning`], and nothing is changed.
+    /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
+    /// stop one run, another one is left on too: that is [`Error::Changing`].
     pub async fn change_core(
         self: &Arc<Self>,
         id: &str,
         wish: CoreWish,
         seen: Seen,
-        may_stop: bool,
+        may_stop: impl Into<MayStop>,
     ) -> Result<()> {
+        let may_stop = may_stop.into();
         let (this, server, wanted) = (self.clone(), id.to_string(), wish.clone());
         // Before anything is asked of the publisher.
         let looked = blocking(move || this.look_at_change(&server, &wanted));
@@ -428,8 +430,14 @@ impl Backups {
     /// for a copy that is being made of the server: that is
     /// [`Error::Changing`] too.
     /// Without `may_stop` a server that is on is not stopped for it, as with
-    /// a restore.
-    pub async fn undo_core(self: &Arc<Self>, id: &str, undo: &Undo, may_stop: bool) -> Result<()> {
+    /// a restore, and with leave to stop one run no other one is.
+    pub async fn undo_core(
+        self: &Arc<Self>,
+        id: &str,
+        undo: &Undo,
+        may_stop: impl Into<MayStop>,
+    ) -> Result<()> {
+        let may_stop = may_stop.into();
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
@@ -729,7 +737,7 @@ fn changed(
     id: &str,
     had: Had,
     (wish, seen): (&CoreWish, &Seen),
-    may_stop: bool,
+    may_stop: MayStop,
 ) -> Result<()> {
     let Had { folder, ready } = had;
     let state = &this.ctx.paths.state;
@@ -796,7 +804,7 @@ fn undone(
     job: &Job,
     id: &str,
     is_agreed: &dyn Fn(&UndoNote) -> bool,
-    may_stop: bool,
+    may_stop: MayStop,
 ) -> Result<()> {
     let state = &this.ctx.paths.state;
     // Not by a note that may be of the change before the last, nor by a way
@@ -862,7 +870,7 @@ pub(crate) fn pack_undone(
     job: &Job,
     id: &str,
     (backup, at): (&str, SystemTime),
-    may_stop: bool,
+    may_stop: MayStop,
 ) -> Result<()> {
     let is_it = |note: &UndoNote| {
         note.pack.is_some() && (note.backup.as_str(), note.at) == (backup, millis(at))

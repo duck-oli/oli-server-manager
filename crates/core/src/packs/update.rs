@@ -336,7 +336,7 @@ impl Backups {
         blocking(move || this.ctx.contents.refuse_waiting(&server).map(drop)).await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
-            pack_undone(this, job, &server, (&backup, at), may_stop)
+            pack_undone(this, job, &server, (&backup, at), may_stop.into())
         })
         .await
     }
@@ -1037,7 +1037,7 @@ fn updated(
     })?;
     drop(contents.refuse_waiting(id)?);
     job.check()?;
-    let _kept = stopped(this, job, id, may_stop)?;
+    let _kept = stopped(this, job, id, may_stop.into())?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user, and nothing is asked of its contents.

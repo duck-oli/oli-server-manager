@@ -40,8 +40,8 @@ use mcsm_core::friends::{Added, AskFirst, Asked as Unlisted, Defaults, Friends, 
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
-        self, Auto, BackupJob, Backups, Cause, Tab, TakenBack, What, full::FullMade, keep::Doomed,
-        place::BadPlace,
+        self, Auto, BackupJob, Backups, Cause, MayStop, Tab, TakenBack, What, full::FullMade,
+        keep::Doomed, place::BadPlace,
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
@@ -893,7 +893,8 @@ pub trait Backend: 'static {
     ///
     /// The server can be started while the new core is got. Without
     /// `may_stop`, one that is on when the change comes to it is not stopped,
-    /// and [`Error::AlreadyRunning`] comes instead. Once the core is there, a
+    /// and [`Error::AlreadyRunning`] comes instead. With leave to stop one run,
+    /// another one is `Error::Changing`. Once the core is there, a
     /// start that is owed for a crash waits, and is given up if the core is
     /// changed: a changed server is not started by itself.
     fn change_core(
@@ -901,7 +902,7 @@ pub trait Backend: 'static {
         id: &str,
         wish: CoreWish,
         seen: CoreSeen,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<()>>;
     /// The core the server had before its last change, while that can be
     /// taken back.
@@ -910,7 +911,7 @@ pub trait Backend: 'static {
     /// `undo` is what `undo_of_core` told and the user agreed to. If that is
     /// not what can be taken back any more it is `Error::Changing`. `may_stop`
     /// and a start that is owed for a crash are as with `restore_backup`.
-    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: bool) -> Fut<Result<()>>;
+    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: MayStop) -> Fut<Result<()>>;
     /// How many cores are kept, and what they take in bytes.
     fn kept_cores(&self) -> Fut<(usize, u64)>;
     /// Removes the cores that are kept, but those in use right now.
@@ -3512,7 +3513,7 @@ impl Backend for CoreBackend {
         id: &str,
         wish: CoreWish,
         seen: CoreSeen,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<()>> {
         let id = id.to_string();
         let joined = self.joined.clone();
@@ -3535,7 +3536,7 @@ impl Backend for CoreBackend {
         Box::pin(async move { asked.await.ok().flatten() })
     }
 
-    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: bool) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: MayStop) -> Fut<Result<()>> {
         let id = id.to_string();
         let joined = self.joined.clone();
         self.with_backups(move |backups| async move {

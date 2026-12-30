@@ -42,7 +42,7 @@ mod search;
 mod side;
 
 pub(crate) use self::core::{
-    JAVA, OLDER, WOULD_EXCEED, not_changeable, open_core, unheld, warning,
+    JAVA, OLDER, WOULD_EXCEED, not_changeable, open_named_core, unheld, warning,
 };
 pub use copy::{CopyDemo, show_copy_demo};
 

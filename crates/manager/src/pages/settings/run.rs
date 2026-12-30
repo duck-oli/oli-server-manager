@@ -67,6 +67,13 @@ fn wrong_options(config: &ServerConfig, options: &str) -> Option<&'static str> {
         .then_some("@로 적은 파일은 서버 폴더 안에 있어야 합니다")
 }
 
+/// The buttons of the line of the core.
+pub(super) struct CoreStops {
+    pub(super) undo: FocusHandle,
+    pub(super) change: FocusHandle,
+    pub(super) cancel: FocusHandle,
+}
+
 pub(super) struct RunTab {
     /// What the user changed of `server.json`.
     name: Option<String>,
@@ -89,6 +96,7 @@ pub(super) struct RunTab {
     pub(super) asked: u64,
     pub(super) java_wrong: Option<String>,
     rows: [FocusHandle; ROWS],
+    core_stops: CoreStops,
     pub(super) java_focus: FocusHandle,
     memory_focus: FocusHandle,
     scroll: ScrollHandle,
@@ -141,6 +149,11 @@ impl RunTab {
             asked: 0,
             java_wrong: None,
             rows: std::array::from_fn(|_| cx.focus_handle()),
+            core_stops: CoreStops {
+                undo: cx.focus_handle(),
+                change: cx.focus_handle(),
+                cancel: cx.focus_handle(),
+            },
             java_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             memory_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -171,6 +184,10 @@ impl RunTab {
     /// The line of the core.
     pub(super) fn core_row(&self) -> &FocusHandle {
         &self.rows[CORE_ROW]
+    }
+
+    pub(super) fn core_stops(&self) -> &CoreStops {
+        &self.core_stops
     }
 
     pub(super) fn show_java(&mut self) {

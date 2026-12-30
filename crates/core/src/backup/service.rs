@@ -695,7 +695,7 @@ impl Backups {
                     what,
                     of_core: None,
                 },
-                may_stop,
+                may_stop.into(),
             )?;
             this.supervisor.has_other_world(&server, is_bad);
             // What the backup said of the contents is noted before the turn

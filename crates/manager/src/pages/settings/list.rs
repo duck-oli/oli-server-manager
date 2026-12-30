@@ -491,6 +491,7 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) -> Vec<FocusHandle> {
         let (path, key) = match self.list.items.get(at).cloned() {
+            Some(Item::Core) => return self.core_stops(cx),
             Some(Item::Entry { path, key }) => (path, key),
             Some(Item::Elsewhere { path, key }) => {
                 return vec![self.list.control(&path, &key, cx).main.clone()];
@@ -529,6 +530,9 @@ impl SettingsPage {
     /// does what it always does.
     fn step_field(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let at = (0..self.list.items.len()).find(|&at| {
+            if self.list.items[at] == Item::Core {
+                return self.run.core_row().contains_focused(window, cx);
+            }
             self.list.items[at].entry().is_some_and(|(path, key)| {
                 self.list
                     .controls

@@ -2950,7 +2950,10 @@ fn finding_is_left_when_the_core_has_no_tab_of_what_was_looked_for(cx: &mut Test
         game: "26.4.1".to_string(),
         build: None,
     };
-    drop(run.backend.change_core(OAK, wish, Seen::stand_in(0), false));
+    drop(
+        run.backend
+            .change_core(OAK, wish, Seen::stand_in(0), false.into()),
+    );
     cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
     cx.run_until_parked();
 
@@ -3064,7 +3067,10 @@ fn a_change_of_the_core_gives_up_what_is_looked_at(cx: &mut TestAppContext) {
         game: "26.4.1".to_string(),
         build: None,
     };
-    drop(run.backend.change_core(OAK, wish, Seen::stand_in(0), false));
+    drop(
+        run.backend
+            .change_core(OAK, wish, Seen::stand_in(0), false.into()),
+    );
     cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
     cx.run_until_parked();
     assert!(!run.shows(cx, "파일을 확인하는 중"));

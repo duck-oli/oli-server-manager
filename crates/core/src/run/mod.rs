@@ -574,6 +574,12 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stops the run `run` of a server, if that is on, and waits until it has
+    /// ended. `false`, with nothing touched, if another one is on or about to be.
+    pub(crate) async fn stop_run(&self, id: &str, run: u64) -> bool {
+        self.slot(id).stop_of(Some(run)).await
+    }
+
     /// Stops the run `of` of a server for whoever starts it again, and gives
     /// whether too little memory was accepted for it. `None`, with nothing
     /// touched, if there is nothing to start again: see `Slot::stop_to_restart`,

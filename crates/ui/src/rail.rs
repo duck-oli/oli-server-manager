@@ -254,7 +254,18 @@ impl RenderOnce for ServerTile {
                     .relative()
                     .size(size::SERVER_TILE)
                     .child(button)
-                    .children(self.dot.map(|dot| dot_on_ring(dot, behind))),
+                    .children(self.dot.map(|dot| {
+                        let kind = match dot {
+                            Dot::Run => "run",
+                            Dot::Wait => "wait",
+                            Dot::Fail => "fail",
+                            Dot::Off => "off",
+                            Dot::New => "new",
+                        };
+                        dot_on_ring(dot, behind)
+                            .id(SharedString::from(format!("{}-dot-{kind}", self.id)))
+                            .test_support()
+                    })),
             )
     }
 }

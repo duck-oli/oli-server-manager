@@ -25,7 +25,7 @@ pub mod world;
 
 pub use keep::Doomed;
 pub use pieces::PieceId;
-pub use restore::{TakenBack, What, is_newer};
+pub use restore::{MayStop, TakenBack, What, is_newer};
 pub use service::{BackupJob, Backups, Overview, Stage, Tab, Work};
 
 /// Why a backup was made.

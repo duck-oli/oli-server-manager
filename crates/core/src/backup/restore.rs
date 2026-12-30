@@ -96,6 +96,23 @@ pub fn is_newer(backup_game: &str, now_game: &str, catalog: &Catalog) -> bool {
     matches!((place(backup_game), place(now_game)), (Some(backup), Some(now)) if backup < now)
 }
 
+/// Whether a server that is on may be stopped for a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MayStop {
+    No,
+    /// Whichever run it has when its turn comes.
+    Any,
+    /// Only this run, which the user was shown: with another one the job is
+    /// [`Error::Changing`], and nothing is stopped.
+    Run(u64),
+}
+
+impl From<bool> for MayStop {
+    fn from(may: bool) -> MayStop {
+        if may { MayStop::Any } else { MayStop::No }
+    }
+}
+
 /// Puts a backup back, see [`Backups::restore`]. The caller has the turn of the
 /// server and that of copying.
 pub(crate) fn restore(
@@ -103,7 +120,7 @@ pub(crate) fn restore(
     job: &Job,
     id: &str,
     asked: Asked,
-    may_stop: bool,
+    may_stop: MayStop,
 ) -> Result<()> {
     let Asked {
         tab, backup, what, ..
@@ -356,12 +373,12 @@ pub(crate) fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
 }
 
 /// Stops the server if it runs and `may_stop` says that it may be, and keeps it
-/// from being started.
+/// from being started. With leave for one run only, another is [`Error::Changing`].
 pub(crate) fn stopped<'a>(
     this: &'a Backups,
     job: &Job,
     id: &str,
-    may_stop: bool,
+    may_stop: MayStop,
 ) -> Result<Changing<'a>> {
     for _ in 0..STOPS {
         job.check()?;
@@ -378,8 +395,15 @@ pub(crate) fn stopped<'a>(
             }
             _ => {}
         }
-        if !may_stop {
+        if may_stop == MayStop::No {
             break;
+        }
+        // Another run than the user was shown is not stopped.
+        let another = || Error::Changing(id.to_string());
+        if let MayStop::Run(may) = may_stop
+            && now.run.is_some_and(|run| run != may)
+        {
+            return Err(another());
         }
         job.stage(Stage::Stopping);
         let run = now
@@ -389,7 +413,17 @@ pub(crate) fn stopped<'a>(
         if let Some(run) = run {
             job.stops(this.stops_for_itself(id, run));
         }
-        let stop = job.cancel.run_until_cancelled(this.supervisor.stop(id));
+        let stop = async {
+            match may_stop {
+                // It can have changed since it was looked at.
+                MayStop::Run(run) => match this.supervisor.stop_run(id, run).await {
+                    true => Ok(()),
+                    false => Err(another()),
+                },
+                _ => this.supervisor.stop(id).await,
+            }
+        };
+        let stop = job.cancel.run_until_cancelled(stop);
         let stop = tokio::runtime::Handle::current().block_on(stop);
         stop.ok_or(Error::Cancelled)??;
         std::thread::sleep(POLL);

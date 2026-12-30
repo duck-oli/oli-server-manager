@@ -249,8 +249,33 @@ fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
                 name_beside(model, of, asked.at, window, cx);
             }
         },
-        Act::Copy => ask_then(asked, settings::open_copy, window, cx),
-        Act::Core => ask_then(asked, settings::open_core, window, cx),
+        Act::Copy => {
+            let (of, to) = (model.clone(), asked.id.clone());
+            ask_about(
+                model,
+                id,
+                &asked.ask_first,
+                window,
+                cx,
+                move |window, cx| {
+                    settings::open_copy(&of, &to, window, cx);
+                },
+            );
+        }
+        Act::Core => {
+            let (of, to) = (model.clone(), asked.id.clone());
+            let ask_first = asked.ask_first.clone();
+            ask_about(
+                model,
+                id,
+                &asked.ask_first,
+                window,
+                cx,
+                move |window, cx| {
+                    settings::open_named_core(&of, &to, ask_first, window, cx);
+                },
+            );
+        }
         Act::Explorer => model.update(cx, |model, cx| {
             model.open_place(id, Place::Folder(RelPath::root()), cx);
         }),
@@ -333,7 +358,8 @@ pub fn group_menu(
                 model.change_layout(LayoutChange::Ungroup { group: id.clone() }, cx);
             });
         },
-    );
+    )
+    .description("서버는 그대로 남습니다");
     context_menu(format!("{name} 메뉴"))
         .entry(change_name)
         .entry(ungroup)
@@ -608,23 +634,23 @@ impl Render for NameField {
 
 // Deleting
 
-/// Opens the window for copying the server or for changing its core, once what is
-/// not saved about it has been asked about: the copy is of what is saved, and
-/// the files can be others after the change.
-fn ask_then(
-    asked: &Asked,
-    open: fn(&Entity<AppModel>, &str, &mut Window, &mut App),
+/// Does `then` once what is not saved about the server `id` has been asked
+/// about: a copy is of what is saved, and the files can be others after a change
+/// of the core. If the user goes on editing it is not done.
+pub(crate) fn ask_about(
+    model: &Entity<AppModel>,
+    id: &str,
+    ask_first: &AskFirst,
     window: &mut Window,
     cx: &mut App,
+    then: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
-    let (model, id) = (&asked.model, asked.id.as_str());
     let read = model.read(cx);
     // Only the page about this server holds what would be lost.
     let shown = read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id);
-    let (model, id) = (model.clone(), id.to_string());
-    let then: Left = settings::once(move |window, cx| open(&model, &id, window, cx));
+    let then: Left = settings::once(then);
     if shown {
-        (asked.ask_first)(then, window, cx);
+        ask_first(then, window, cx);
     } else {
         then(true, window, cx);
     }
@@ -639,16 +665,10 @@ pub(crate) fn ask_delete(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let read = model.read(cx);
-    // Only the page about this server holds what would be lost.
-    let shown = read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id);
-    let (model, id) = (model.clone(), id.to_string());
-    let then: Left = settings::once(move |window, cx| delete_window(&model, id, window, cx));
-    if shown {
-        ask_first(then, window, cx);
-    } else {
-        then(true, window, cx);
-    }
+    let (of, to) = (model.clone(), id.to_string());
+    ask_about(model, id, &ask_first, window, cx, move |window, cx| {
+        delete_window(&of, to, window, cx);
+    });
 }
 
 /// Each answer is the last one, so it takes a press made after a look.

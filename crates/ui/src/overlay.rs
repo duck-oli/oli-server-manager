@@ -738,6 +738,7 @@ pub struct MenuEntry {
     label: SharedString,
     icon: IconName,
     danger: bool,
+    description: Option<SharedString>,
     reason: Option<SharedString>,
     live: Option<Reason>,
     on_use: PlainHandler,
@@ -756,6 +757,7 @@ pub fn menu_entry(
         label: label.into(),
         icon,
         danger: false,
+        description: None,
         reason: None,
         live: None,
         on_use: Rc::new(on_use),
@@ -766,6 +768,13 @@ impl MenuEntry {
     /// For what takes something away.
     pub fn danger(mut self) -> Self {
         self.danger = true;
+        self
+    }
+
+    /// What the label does not say, read aloud and not shown. While there is a
+    /// [`Self::reason`] that is read instead.
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
         self
     }
 
@@ -1147,6 +1156,7 @@ fn menu_item(
                 this.cursor_pointer().hover(|style| style.bg(color::OVER))
             }
         })
+        .when_some(entry.description, |this, said| this.aria_description(said))
         .when_some(reason, |this, reason| {
             let shown = reason.clone();
             this.aria_description(reason)

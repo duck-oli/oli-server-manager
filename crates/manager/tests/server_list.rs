@@ -2201,6 +2201,44 @@ fn a_closed_folder_shows_no_state(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_open_folder_shows_the_state_at_each_of_its_servers(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[("g", "지난 시즌", true, &["a", "b", "c"])]));
+    let dots = |cx: &mut TestAppContext| {
+        ["a", "b", "c"].map(|id| {
+            let of = ["run", "wait", "fail", "off"];
+            of.into_iter()
+                .filter(|kind| run.has_id(cx, &format!("server-{id}-dot-{kind}")))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(dots(cx), [["off"], ["off"], ["off"]]);
+    run.set_state(cx, "a", running_for(3));
+    let since = SystemTime::now();
+    run.set_state(cx, "b", RunState::Starting { since });
+    let crashed = RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    run.set_state(cx, "c", crashed);
+    assert_eq!(dots(cx), [["run"], ["wait"], ["fail"]]);
+}
+
+#[gpui_kit::test]
+fn removing_a_folder_says_to_a_screen_reader_that_the_servers_stay(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[("g", "지난 시즌", false, &["a", "b"])]));
+    run.step(cx, |window, cx| window.right_click("folder-g", cx));
+    let (said, off) = run.step(cx, |window, _| {
+        let entry = window.find("menu-ungroup");
+        let said = entry.description().unwrap_or_default().to_string();
+        (said, entry.disabled() == Some(true))
+    });
+    assert_eq!(said, "서버는 그대로 남습니다");
+    assert!(!off);
+    run.click_id(cx, "menu-ungroup");
+    assert_eq!(run.shape(cx), "a b");
+}
+
+#[gpui_kit::test]
 fn the_mark_is_on_the_folder_that_hides_the_chosen_server(cx: &mut TestAppContext) {
     let backend = rowed(&[alone("a"), ("g", "지난 시즌", false, &["b", "c"])]);
     let run = launch(cx, backend);

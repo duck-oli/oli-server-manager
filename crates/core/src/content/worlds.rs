@@ -438,7 +438,7 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
     if to_lose {
         this.ask_for_backup_folder(id)?;
     }
-    let _stopped = stopped(this, job, id, may_stop)?;
+    let _stopped = stopped(this, job, id, may_stop.into())?;
     let _kept = this.ctx.store.reserve_change(id)?;
     job.stage(Stage::Waiting);
     // The backup is to hold the world that ran, or else the one the settings

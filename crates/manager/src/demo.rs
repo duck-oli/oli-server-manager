@@ -19,7 +19,9 @@ use std::{
 use mcsm_core::friends::{Added, AskFirst, Asked as Unlisted, Defaults};
 use mcsm_core::{
     Error, Result,
-    backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade, keep::Doomed},
+    backup::{
+        self, Auto, BackupInfo, BackupJob, Cause, MayStop, Tab, What, full::FullMade, keep::Doomed,
+    },
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     content::{
@@ -187,7 +189,7 @@ pub enum Call {
     UndoCore(String),
     /// Whether the change or the undo that was asked just before may stop
     /// the server.
-    CoreMayStop(String, bool),
+    CoreMayStop(String, MayStop),
     EmptyCores,
     // Copies, by the server that is copied.
     Copy(String),
@@ -646,6 +648,11 @@ fn ready<T: Send + 'static>(value: T) -> Fut<T> {
 }
 
 /// `value`, once `gate` says `false` if there is one.
+/// Whether a server is on with another run than the one that may be stopped.
+fn is_another_run(server: &DemoServer, may_stop: MayStop) -> bool {
+    matches!((may_stop, server.run), (MayStop::Run(may), Some(run)) if may != run)
+}
+
 fn past<T: Send + 'static>(gate: Option<watch::Receiver<bool>>, value: T) -> Fut<T> {
     Box::pin(async move {
         if let Some(mut gate) = gate {
@@ -3473,7 +3480,7 @@ impl Backend for DemoBackend {
         id: &str,
         wish: CoreWish,
         seen: CoreSeen,
-        may_stop: bool,
+        may_stop: MayStop,
     ) -> Fut<Result<()>> {
         self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
         self.call(Call::CoreMayStop(id.to_string(), may_stop));
@@ -3490,27 +3497,39 @@ impl Backend for DemoBackend {
         if seen != CoreSeen::stand_in(inner.backups.core_changes) {
             return past(gate, Err(Error::Changing(id.to_string())));
         }
-        inner.backups.core_changes += 1;
-        let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
-            return ready(Err(Error::UnknownServer(id.to_string())));
+        drop(inner);
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        // Once the core is there it is looked at what the server is by then.
+        let change = move || {
+            let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
+                return Err(Error::UnknownServer(id));
+            };
+            if is_another_run(server, may_stop) {
+                return Err(Error::Changing(id));
+            }
+            let undo = CoreUndo {
+                kind: server.config.kind,
+                loader: server.config.loader,
+                game: server.config.game.clone(),
+                backup: "before the change".to_string(),
+                at: SystemTime::now(),
+                reachable: true,
+            };
+            server.config.kind = wish.kind;
+            server.config.loader = wish.loader;
+            server.config.game = wish.game;
+            if let Some(build) = wish.build {
+                server.config.build = build;
+            }
+            inner.backups.core_changes += 1;
+            inner.backups.undos.insert(id, undo);
+            Ok(())
         };
-        let undo = CoreUndo {
-            kind: server.config.kind,
-            loader: server.config.loader,
-            game: server.config.game.clone(),
-            backup: "before the change".to_string(),
-            at: SystemTime::now(),
-            reachable: true,
-        };
-        server.config.kind = wish.kind;
-        server.config.loader = wish.loader;
-        server.config.game = wish.game;
-        if let Some(build) = wish.build {
-            server.config.build = build;
+        match gate {
+            Some(gate) => content::later(Some(gate), change),
+            None => ready(change()),
         }
-        inner.backups.undos.insert(id.to_string(), undo);
-        let gate = inner.backups.held_core_change.as_ref();
-        past(gate.map(watch::Sender::subscribe), Ok(()))
     }
 
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
@@ -3524,13 +3543,17 @@ impl Backend for DemoBackend {
         past(gate, undo)
     }
 
-    fn undo_core(&self, id: &str, agreed: CoreUndo, may_stop: bool) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, agreed: CoreUndo, may_stop: MayStop) -> Fut<Result<()>> {
         self.call(Call::UndoCore(id.to_string()));
         self.call(Call::CoreMayStop(id.to_string(), may_stop));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             let held = inner.backups.held_core_change.as_ref();
             return past(held.map(watch::Sender::subscribe), Err(error));
+        }
+        let another = inner.servers.iter().find(|one| one.config.id == id);
+        if another.is_some_and(|server| is_another_run(server, may_stop)) {
+            return ready(Err(Error::Changing(id.to_string())));
         }
         // Only what the user was told of.
         if inner.backups.undos.get(id) != Some(&agreed) {

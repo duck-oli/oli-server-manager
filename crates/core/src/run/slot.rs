@@ -331,8 +331,16 @@ impl Slot {
     /// Tells the server to stop, or gives up starting it, and waits until it has
     /// ended.
     pub(super) async fn stop(&self) {
+        self.stop_of(None).await;
+    }
+
+    /// [`Self::stop`] for the run `of` alone, if one is named. `false`, with
+    /// nothing touched, if another one is there or about to be.
+    pub(super) async fn stop_of(&self, of: Option<u64>) -> bool {
         let over = match &mut *self.lock() {
-            Phase::Idle => return,
+            Phase::Idle => return true,
+            Phase::Preparing { .. } if of.is_some() => return false,
+            Phase::Live(live) if of.is_some_and(|of| of != live.run) => return false,
             Phase::Preparing { cancel, over } => {
                 cancel.cancel();
                 over.clone()
@@ -347,6 +355,7 @@ impl Slot {
             }
         };
         over.cancelled().await;
+        true
     }
 
     /// [`Self::stop`] for whoever starts the run `of` again, which may be over

@@ -23,7 +23,7 @@ use flate2::write::GzEncoder;
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::backup::service::{Options, Step};
 use mcsm_core::backup::{
-    Auto, BackupInfo, Backups, Cause, EntryKind, Stage, Tab, TakenBack, What, Work,
+    Auto, BackupInfo, Backups, Cause, EntryKind, MayStop, Stage, Tab, TakenBack, What, Work,
 };
 use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::core_change::{CanChange, Concern, CoreWish, Why};
@@ -2240,6 +2240,66 @@ async fn a_server_is_started_while_the_core_is_fetched_and_stopped_only_if_that_
     );
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     backups.undo_core("a", &undo, true).await.unwrap();
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn only_the_run_that_was_shown_is_stopped_for_another_core() {
+    let world = World::new();
+    world.add_fake("a");
+    let backups = world.backups().clone();
+    let state = world.place.supervisor.state("a");
+    let run_now = || state.borrow().run;
+    let seen_now = async || {
+        let purpur = wish(ServerKind::Purpur);
+        match backups.can_change_core("a", &purpur).await {
+            CanChange::Yes { seen, .. } => seen,
+            no => panic!("{no:?}"),
+        }
+    };
+
+    // The user was asked about this run. While the core is got it ends and
+    // the server is started again, with whoever is on it then.
+    world.run("a").await;
+    let shown = MayStop::Run(run_now().unwrap());
+    let seen = seen_now().await;
+    *world.offer.0.lock().unwrap() = Mode::Hangs;
+    let changes = backups.clone();
+    let changing = tokio::spawn(async move {
+        let purpur = wish(ServerKind::Purpur);
+        changes.change_core("a", purpur, seen, shown).await
+    });
+    world.until_stage(Stage::Fetching).await;
+    world.place.supervisor.stop("a").await.unwrap();
+    world.run("a").await;
+    let later = run_now();
+    *world.offer.0.lock().unwrap() = Mode::Answers;
+    let refused = changing.await.unwrap();
+    assert!(
+        matches!(&refused, Err(Error::Changing(id)) if id == "a"),
+        "{refused:?}"
+    );
+    assert!(matches!(world.state("a"), RunState::Running { .. }));
+    assert_eq!(run_now(), later, "it goes on as it was");
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+
+    // Asked about that one it is stopped.
+    let seen = seen_now().await;
+    let shown = MayStop::Run(later.unwrap());
+    let purpur = wish(ServerKind::Purpur);
+    backups.change_core("a", purpur, seen, shown).await.unwrap();
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+
+    // The way back asks the same.
+    let undo = backups.undo_of_core("a").unwrap();
+    world.run("a").await;
+    let refused = backups.undo_core("a", &undo, shown).await;
+    assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
+    assert!(matches!(world.state("a"), RunState::Running { .. }));
+    let shown = MayStop::Run(run_now().unwrap());
+    backups.undo_core("a", &undo, shown).await.unwrap();
     assert_eq!(world.state("a"), RunState::Stopped);
     assert_eq!(world.config("a").kind, ServerKind::Paper);
 }
