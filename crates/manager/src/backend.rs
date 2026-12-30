@@ -2805,17 +2805,10 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || {
             // The app is started again after it, which would stop a server that one
             // has started. What is due meanwhile begins then.
-            if !schedules.hold() {
+            if !schedules.hold(&state.join(HELD_FILE))? {
                 return Err(Error::ScheduleGoesOn);
             }
-            moves().inspect_err(|_| schedules.go_on())?;
-            if let Err(error) = schedules.note_held(&state.join(HELD_FILE)) {
-                tracing::warn!(
-                    kind = error.kind(),
-                    "cannot note what is due after the start"
-                );
-            }
-            Ok(())
+            moves().inspect_err(|_| schedules.go_on())
         })
     }
 
@@ -3546,16 +3539,10 @@ impl Backend for CoreBackend {
     }
 
     fn cut_off_by_new_link(&self) -> HashSet<Who> {
-        let mut friends = HashSet::new();
-        for id in self.ctx.store.ids() {
-            let of = self.link.games().of(&id);
-            // A connection alone is no player: never more than are there.
-            let state = self.joined.state_of(&id).borrow().state.clone();
-            let told = self.joined.players_told(&id).filter(|_| state.is_ours());
-            let there = told.map_or(of.len(), |players| players.online as usize);
-            friends.extend(of.into_iter().take(there));
-        }
-        friends.into_iter().map(|one| self.who_is(one)).collect()
+        // By their launchers, whatever the servers say of their players: it is the
+        // connections that are cut.
+        let friends = self.link.games().friends().into_iter();
+        friends.map(Who::Friend).collect()
     }
 
     fn let_games_in(&self, may: bool) {
@@ -8226,6 +8213,10 @@ mod tests {
         let paths = backend.ctx.paths.clone();
         drop(backend);
         let _next = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
-        assert!(!note.exists());
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while note.exists() {
+            assert!(std::time::Instant::now() < until, "it is taken up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

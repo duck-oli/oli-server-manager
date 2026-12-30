@@ -416,7 +416,8 @@ fn who_plays_on_a_server_of_this_run_is_told_by_the_server() {
     says("a", on(&[], 0));
     let _asks = playing.connect().unwrap();
     let by_new_link = || world.backend.cut_off_by_new_link().len();
-    assert_eq!((world.cut_off(), by_new_link()), (0, 0), "it only asks");
+    // Whether it plays or only asks: the connection is cut by a new link.
+    assert_eq!((world.cut_off(), by_new_link()), (0, 1), "it only asks");
     says("a", on(&["Steve"], 1));
     assert_eq!(world.cut_off(), 1, "one who came through the app");
     says("a", on(&["Steve", "Alex"], 2));

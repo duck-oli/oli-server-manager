@@ -410,7 +410,7 @@ impl DemoBackend {
                 place: Place::Mod,
                 name: name.to_string(),
                 title: title.to_string(),
-                sha512: [0; 64],
+                sha512: hash(name).0,
                 why,
             });
         });

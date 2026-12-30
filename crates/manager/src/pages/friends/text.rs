@@ -150,11 +150,17 @@ impl Row {
 
 /// Why a file that was chosen is not on the list.
 fn why_not(sent: &Sent, one: &Added) -> Option<NotSent> {
-    not_sent(sent, OfWhat::Own, one.place, &one.name)
+    let is = |other: &&Unsent| {
+        (other.of, other.place, &other.name) == (OfWhat::Own, one.place, &one.name)
+            && other.sha512 == one.sha512.0
+    };
+    sent.unsent.iter().find(is).map(|other| other.why)
 }
 
-fn not_sent(sent: &Sent, of: OfWhat, place: Place, name: &str) -> Option<NotSent> {
-    let is = |one: &&Unsent| one.of == of && one.place == place && one.name == name;
+/// The same of one that comes with the server and is on the list. Another of its name can
+/// be one that is not.
+fn listed_and_lost(sent: &Sent, of: OfWhat, sha512: [u8; 64]) -> Option<NotSent> {
+    let is = |one: &&Unsent| one.of == of && one.sha512 == sha512 && one.why.is_listed();
     sent.unsent.iter().find(is).map(|one| one.why)
 }
 
@@ -177,7 +183,7 @@ pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, V
     let modpack = modpack.map(|pack| {
         let title = &pack.title;
         Row {
-            unsent: not_sent(sent, OfWhat::Modpack, place, title),
+            unsent: listed_and_lost(sent, OfWhat::Modpack, pack.sha512),
             ..Row::server(title, title, &pack.number, &pack.from, false)
         }
     });
@@ -186,7 +192,7 @@ pub(super) fn rows(choices: &Choices, sent: &Sent, place: Place) -> (Vec<Row>, V
     let files = files.map(|file| {
         let next = place == Place::Mod && sent.next_start.contains(&file.name.to_lowercase());
         Row {
-            unsent: not_sent(sent, OfWhat::Server, place, &file.name),
+            unsent: listed_and_lost(sent, OfWhat::Server, file.sha512),
             ..Row::server(&file.title, &file.name, &file.number, &file.from, next)
         }
     });

@@ -1765,9 +1765,7 @@ impl Inner {
                             (Failed::Away, Some(Reach::There { .. })) => Failed::Way,
                             (failed, _) => failed,
                         };
-                        if let Some(of) = shown.of.get_mut(&id) {
-                            of.failed = Some(failed);
-                        }
+                        put_failure(shown, &id, failed);
                     }
                     _ => {}
                 }
@@ -3164,6 +3162,18 @@ async fn or_stop<T>(cancel: &CancellationToken, work: impl Future<Output = T>) -
     done.ok_or(Stop::Cancelled)
 }
 
+/// Shows why the work for a server ended, unless that is of a list it has no more.
+fn put_failure(shown: &mut Shown, id: &Id, failed: Failed) {
+    let card = shown.find(id).and_then(|(_, server)| server.card.as_ref());
+    let is_over = match (&failed, card) {
+        (Failed::Gone(_, list), Some(card)) => *list != card.list,
+        _ => false,
+    };
+    if let Some(of) = shown.of.get_mut(id) {
+        of.failed = (!is_over).then_some(failed);
+    }
+}
+
 /// Why a list or a way to the server was not had.
 fn not_had(error: &NetError) -> Failed {
     match error {
@@ -3308,5 +3318,58 @@ impl Meter {
             Duration::from_secs_f64((time.as_secs_f64() * rest).min(359_999.))
         });
         Bytes { done, total, left }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mcsm_link::State as Runs;
+
+    use super::*;
+
+    #[test]
+    fn a_failure_of_a_list_that_is_no_more_is_not_shown() {
+        let id = Id {
+            host: [1; 32],
+            server: "lab".into(),
+        };
+        let card = ServerCard {
+            id: "lab".into(),
+            name: "lab".into(),
+            kind: mcsm_link::Kind::Fabric,
+            game: "26.4.1".into(),
+            loader: None,
+            state: Runs::On,
+            online: 0,
+            address: None,
+            ports: Vec::new(),
+            list: 2,
+            let_in: None,
+            max: 0,
+        };
+        let server = crate::backend::Server {
+            id: "lab".into(),
+            name: "lab".into(),
+            kind: card.kind,
+            game: card.game.clone(),
+            color: None,
+            card: Some(card),
+        };
+        let mut shown = Shown {
+            managers: vec![Manager {
+                host: id.host,
+                reach: Reach::There { relayed: false },
+                servers: vec![server],
+                told_for: None,
+                unsaved: false,
+            }],
+            ..Shown::default()
+        };
+        shown.of.insert(id.clone(), Of::default());
+        let gone = |list| Failed::Gone("a.jar".into(), list);
+        put_failure(&mut shown, &id, gone(1));
+        assert_eq!(shown.of[&id].failed, None);
+        put_failure(&mut shown, &id, gone(2));
+        assert_eq!(shown.of[&id].failed, Some(gone(2)));
     }
 }

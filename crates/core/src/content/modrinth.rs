@@ -23,7 +23,7 @@ use crate::provider::{bad_answer, is_url_segment};
 use crate::schedule::Local;
 use crate::{Error, Result};
 
-const API: &str = "https://api.modrinth.com/v2";
+pub(crate) const API: &str = "https://api.modrinth.com/v2";
 /// The host files and images are downloaded from.
 const CDN: &str = mcsm_link::MODRINTH_FILES;
 /// What `/tag/loader` listed on 2026-12-28. A search names the loaders of a

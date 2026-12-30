@@ -46,6 +46,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How much is written to a file in one piece, if so much is there.
 const AT_ONCE: usize = 256 * 1024;
+/// What an answer of somebody on the way counts as.
+const BAD_GATEWAY: u16 = 502;
 /// How often a request may be sent on to another address.
 const MAX_REDIRECTS: usize = 10;
 /// The longest answer that is read into memory. The longest list there is has a few
@@ -401,7 +403,10 @@ impl Http {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let response = request.send().await.map_err(|error| {
+        let (client, request) = request.build_split();
+        let request = request.map_err(request_error)?;
+        let asked = request.url().clone();
+        let response = client.execute(request).await.map_err(|error| {
             let refused = self.refused.as_ref();
             if refused.is_some_and(|refused| refused.load(Ordering::Acquire)) {
                 Error::BadAddress
@@ -409,11 +414,17 @@ impl Http {
                 request_error(error)
             }
         })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus(status.as_u16()));
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            return Ok(response);
         }
-        Ok(response)
+        // Another host that was sent on to cannot say what Modrinth has.
+        Err(
+            match matches!(status, 404 | 410) && !is_for_it(&asked, response.url()) {
+                true => Error::HttpStatus(BAD_GATEWAY),
+                false => Error::HttpStatus(status),
+            },
+        )
     }
 
     /// A small answer. One of more than `max` bytes is refused, without reading on.
@@ -489,6 +500,21 @@ pub(crate) fn may_follow(previous: &[Url], next: &Url) -> bool {
         .is_some_and(|first| first.scheme() == "https");
     let unnamed = next.username().is_empty() && next.password().is_none();
     unnamed && previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
+}
+
+/// Whether an answer from `answered` is one of who was asked. Only of Modrinth's files is
+/// it said that they are gone, so only there it matters who says so.
+fn is_for_it(asked: &Url, answered: &Url) -> bool {
+    let [files, api] =
+        [mcsm_link::MODRINTH_FILES, crate::content::modrinth::API].map(|url| Url::parse(url).ok());
+    let is = |one: &Option<Url>, other: &Url| {
+        one.as_ref()
+            .is_some_and(|one| one.host_str() == other.host_str())
+    };
+    asked.host_str() == answered.host_str()
+        || !is(&files, asked)
+        || is(&files, answered)
+        || is(&api, answered)
 }
 
 /// What is kept of a download from one attempt to the next.
@@ -860,6 +886,20 @@ mod tests {
         ] {
             assert!(!follows(next), "{next}");
         }
+    }
+
+    #[test]
+    fn only_modrinth_says_that_a_file_of_theirs_is_gone() {
+        let says = |asked: &str, answered: &str| {
+            is_for_it(&asked.parse().unwrap(), &answered.parse().unwrap())
+        };
+        let file = "https://cdn.modrinth.com/data/a";
+        assert!(says(file, file));
+        assert!(says(file, "https://api.modrinth.com/a"));
+        assert!(!says(file, "https://login.hotel.example/a"));
+        assert!(!says(file, "https://cdn.modrinth.com.example/a"));
+        // Others are taken at their word, as before.
+        assert!(says("https://a.net", "https://b.net"));
     }
 
     #[test]

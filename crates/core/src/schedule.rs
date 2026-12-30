@@ -11,13 +11,12 @@ mod when;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -134,8 +133,11 @@ pub struct Schedules {
 struct Inner {
     /// Since when none is begun, see [`Schedules::hold`].
     held: Option<SystemTime>,
-    /// What became due since then is still to begin, however late that is.
-    owed: Option<SystemTime>,
+    /// Since when what became due is still to begin, however late that is, of the
+    /// servers that are not known yet: from the app before this one.
+    owed: Owed,
+    /// Where that is on the disk, and as it stands there.
+    note: Option<(PathBuf, Owed)>,
     servers: BTreeMap<String, Known>,
     /// Which state of the store the plans are from.
     read: u64,
@@ -150,12 +152,8 @@ struct Inner {
     sleeps: u64,
 }
 
-/// That none was begun for a while, as it is on the disk.
-#[derive(Serialize, Deserialize)]
-struct HeldNote {
-    since: SystemTime,
-    until: SystemTime,
-}
+/// By server, since when what became due there has not begun as none was to begin.
+type Owed = BTreeMap<String, SystemTime>;
 
 /// What is known of a listed server.
 #[derive(Default)]
@@ -164,6 +162,10 @@ struct Known {
     schedules: Vec<Planned>,
     /// The kind of error if they cannot be read now. Nothing is begun then.
     unread: Option<String>,
+    /// They were read once.
+    is_read: bool,
+    /// What became due since then begins once they can be read, however late.
+    owes: Option<SystemTime>,
     lane: Arc<Lane>,
     /// Cancelled when it is no longer listed.
     gone: CancellationToken,
@@ -243,7 +245,8 @@ impl Schedules {
         Arc::new(Schedules {
             inner: Mutex::new(Inner {
                 held: None,
-                owed: None,
+                owed: Owed::new(),
+                note: None,
                 servers: BTreeMap::new(),
                 read: *plans.changed().borrow(),
                 active: Vec::new(),
@@ -308,6 +311,10 @@ impl Schedules {
     /// on already or was deleted meanwhile.
     pub fn run_now(&self, id: &str, schedule: &str) -> Result<()> {
         let mut inner = self.refreshed();
+        // It would wait, and be gone with the app that is started again.
+        if inner.held.is_some() {
+            return Err(Error::SchedulesHeld);
+        }
         let now = inner.seen;
         let Inner {
             servers, active, ..
@@ -317,7 +324,8 @@ impl Schedules {
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
         if known.unread.is_some() {
             // For the error itself, but they may be readable by now.
-            known.adopt(self.plans.get(id)?, active, id, now, &*self.clock);
+            let since = known.owes.filter(|_| !known.is_read).unwrap_or(now);
+            known.adopt(self.plans.get(id)?, active, id, since, &*self.clock);
         }
         let Some(planned) = known.find(schedule) else {
             return Ok(());
@@ -352,55 +360,80 @@ impl Schedules {
         self.told.subscribe()
     }
 
-    /// Has none begin until [`Self::go_on`]. `false`, with nothing done, while one
-    /// goes on or is about to begin, or a server that crashed is to be started.
-    pub fn hold(&self) -> bool {
+    /// Has none begin until [`Self::go_on`], or until the app is started again: that
+    /// they are held is in `file` before they are, and nothing is done if it cannot be
+    /// written. `false`, with nothing done, while one goes on or is about to begin, or a
+    /// server that crashed is to be started.
+    pub fn hold(&self, file: &Path) -> Result<bool> {
         let mut inner = self.refreshed();
         let now = inner.seen;
         let is_due = |one: &Planned| one.due.is_some_and(|due| due <= now);
         if !inner.active.is_empty() || inner.planned().any(is_due) || self.is_reviving() {
-            return false;
+            return Ok(false);
         }
+        let servers = inner.servers.iter();
+        // One that could not be read owes from before.
+        let owed: Owed = servers
+            .map(|(id, known)| (id.clone(), known.owes.unwrap_or(now)))
+            .collect();
+        write_json(file, &owed)?;
+        inner.note = Some((file.to_path_buf(), owed));
         inner.held.get_or_insert(now);
-        true
+        Ok(true)
     }
 
     /// What became due since [`Self::hold`] begins now, once.
     pub fn go_on(&self) {
         let mut inner = self.lock();
-        inner.owed = inner.held.take().or(inner.owed);
+        if let Some(held) = inner.held.take() {
+            for known in inner.servers.values_mut() {
+                known.owes.get_or_insert(held);
+            }
+        }
+        if let Some((file, _)) = inner.note.take() {
+            remove_note(&file);
+        }
         drop(inner);
         self.woken.notify_one();
     }
 
-    /// Writes down that they are held, for an app that is started again at once.
-    pub fn note_held(&self, file: &Path) -> Result<()> {
-        let since = self.lock().held;
-        let Some(since) = since else {
-            return Ok(());
+    /// To be called before [`Self::work`]: what became due since they were held by the
+    /// app before this one begins, once and however long that was. It stays in `file`
+    /// for each server until then, as its plans may not be readable now.
+    pub fn take_up(&self, file: &Path) {
+        let owed = match read_json::<Owed>(file) {
+            Ok(None) => return,
+            Ok(Some(owed)) => owed,
+            Err(error) => {
+                tracing::warn!(kind = error.kind(), "cannot read what is still due");
+                return;
+            }
         };
-        let until = self.clock.now();
-        write_json(file, &HeldNote { since, until })
+        let mut inner = self.lock();
+        inner.owed.clone_from(&owed);
+        inner.note = Some((file.to_path_buf(), owed));
     }
 
-    /// To be called before [`Self::work`]: what became due since they were held by the
-    /// app before this one, as [`Self::note_held`] wrote it, begins with the others.
-    /// Not where that app was not started again at once: then it was missed.
-    pub fn take_up(&self, file: &Path) {
-        let note = read_json::<HeldNote>(file);
-        // For this start alone.
-        if let Err(error) = std::fs::remove_file(file) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(kind = %error.kind(), "cannot remove the note of what is due");
-            }
-            return;
-        }
-        let Ok(Some(note)) = note else {
+    /// Writes down what is still owed, if that is less than it was.
+    fn settle_note(&self, inner: &mut Inner) {
+        let servers = inner.servers.iter();
+        let owed: Owed = servers
+            .filter_map(|(id, known)| Some((id.clone(), known.owes?)))
+            .collect();
+        let Some((file, noted)) = &mut inner.note else {
             return;
         };
-        let away = self.clock.now().duration_since(note.until);
-        if note.since <= note.until && away.is_ok_and(|away| away < LATE) {
-            self.lock().owed = Some(note.since);
+        if owed.is_empty() {
+            remove_note(file);
+            inner.note = None;
+            return;
+        }
+        if *noted == owed {
+            return;
+        }
+        match write_json(file, &owed) {
+            Ok(()) => *noted = owed,
+            Err(error) => tracing::warn!(kind = error.kind(), "cannot note what is still due"),
         }
     }
 
@@ -438,13 +471,14 @@ impl Schedules {
         }
         let now = inner.seen;
         let late = now - LATE;
-        let from = inner.owed.take().map_or(late, |owed| owed.min(late));
         let mut due = Vec::new();
         let mut missed = Vec::new();
         for (id, known) in &mut inner.servers {
             if known.unread.is_some() {
                 continue;
             }
+            // Of a clock that was wrong nothing is taken.
+            let from = known.owes.take().map_or(late, |owes| owes.min(late));
             for planned in &mut known.schedules {
                 let Some(first) = planned.due.filter(|at| *at <= now) else {
                     continue;
@@ -465,6 +499,7 @@ impl Schedules {
         for (id, schedule) in due {
             runs.extend(self.begin(&mut inner, &id, schedule, asked));
         }
+        self.settle_note(&mut inner);
         missed.retain(|(id, schedule, _)| !inner.active.iter().any(|one| one.is(id, schedule)));
         self.publish(&inner);
         drop(inner);
@@ -564,8 +599,7 @@ impl Schedules {
         // Before the plans are read: what is written after that is read next time.
         let written = *self.plans.changed().borrow();
         let is_changed = std::mem::replace(&mut inner.read, written) != written;
-        // What the app before this one still owes is due from then on.
-        let owed = inner.owed.unwrap_or(now);
+        let owed = std::mem::take(&mut inner.owed);
         let Inner {
             servers, active, ..
         } = &mut *inner;
@@ -579,7 +613,15 @@ impl Schedules {
         });
         for id in listed {
             let (known, is_new) = match servers.entry(id.clone()) {
-                Entry::Vacant(place) => (place.insert(Known::default()), true),
+                Entry::Vacant(place) => {
+                    // From before the clock was set back it is nothing to go by.
+                    let owes = owed.get(&id).copied().filter(|since| *since <= now);
+                    let known = Known {
+                        owes,
+                        ..Known::default()
+                    };
+                    (place.insert(known), true)
+                }
                 Entry::Occupied(place) => (place.into_mut(), false),
             };
             if !(is_new || is_changed || known.unread.is_some()) {
@@ -587,7 +629,8 @@ impl Schedules {
             }
             match self.plans.get(&id) {
                 Ok(plans) => {
-                    let since = if is_new { owed } else { now };
+                    let owes = known.owes.filter(|_| !known.is_read);
+                    let since = owes.unwrap_or(now);
                     known.adopt(plans, active, &id, since, &*self.clock);
                 }
                 Err(error) => {
@@ -764,6 +807,7 @@ impl Known {
         clock: &dyn Clock,
     ) {
         self.unread = None;
+        self.is_read = true;
         let schedules: Vec<_> = plans
             .schedules
             .into_iter()
@@ -793,6 +837,14 @@ impl Known {
                     }
             })
         });
+    }
+}
+
+fn remove_note(file: &Path) {
+    if let Err(error) = std::fs::remove_file(file)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(kind = %error.kind(), "cannot remove the note of what is due");
     }
 }
 

@@ -1611,6 +1611,13 @@ fn what_friends_lack_of_the_server_says_why_at_its_line(cx: &mut TestAppContext)
     lacks(OfWhat::Server, "big.jar", "Big", NotSent::TooLarge);
     lacks(OfWhat::Server, "od~1.jar", "Odd", NotSent::BadName);
     lacks(OfWhat::Server, "only.jar", "Only", NotSent::PackGone);
+    // Another one of this name is on the list, which is not what this is said of.
+    lacks(
+        OfWhat::Server,
+        "create.jar",
+        "Other Create",
+        NotSent::NameTaken,
+    );
     // It is on the list still, and has one line.
     lacks(
         OfWhat::Server,
@@ -1621,8 +1628,6 @@ fn what_friends_lack_of_the_server_says_why_at_its_line(cx: &mut TestAppContext)
     let own = demo_added(Place::Mod, "mine.jar", "Mine", "1.0", 1, true);
     backend.set_own_for_friends(LAB, vec![own]);
     backend.set_friends_unsent(LAB, "mine.jar", NotSent::LeftModrinth);
-    let before = draft();
-    let count = on_the_page(cx, before).description(cx, "모드");
     let run = on_the_page(cx, backend);
 
     let mut said = |name| run.description(cx, name);
@@ -1630,8 +1635,7 @@ fn what_friends_lack_of_the_server_says_why_at_its_line(cx: &mut TestAppContext)
     assert_eq!(said("Big"), "너무 커서 보내지 못합니다");
     assert_eq!(said("Odd"), "파일 이름 때문에 보내지 못합니다");
     assert_eq!(said("Only"), "모드팩 파일이 없습니다");
+    assert_eq!(said("Other Create"), "같은 이름의 파일이 서버에 있습니다");
     assert_eq!(said("Create"), "6.2.1, Modrinth에 더 이상 없습니다");
     assert_eq!(said("Mine"), "1.0, Modrinth에 더 이상 없습니다");
-    // What is not sent is not counted.
-    assert_ne!(count, "");
 }

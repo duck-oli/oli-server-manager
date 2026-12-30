@@ -86,8 +86,11 @@ pub(crate) struct Listing {
     /// The copies of the app's own that were seen to be what they were hashed
     /// as, with their size and time of writing then.
     checked: Mutex<HashMap<PathBuf, (u64, i64)>>,
-    /// The files of the last list that Modrinth was seen to have no more.
-    lost: Mutex<HashSet<[u8; 64]>>,
+    /// What Modrinth was seen to have no more, by the hash, and the address it was asked
+    /// for at.
+    lost: Mutex<HashMap<[u8; 64], String>>,
+    /// Held while that is looked at.
+    looking: tokio::sync::Mutex<()>,
     /// The list that was last looked through for them, and until when that holds.
     looked: Mutex<Option<(u64, Instant)>>,
 }
@@ -154,6 +157,7 @@ fn reached<T>(root: &Path, at: &str, open: impl FnOnce(&Path) -> Option<T>) -> O
 }
 
 /// One file of a list, with what is needed to tell it from the others.
+#[derive(Clone)]
 struct Entry {
     file: mcsm_link::File,
     /// Where this PC has it, if it sends it.
@@ -163,7 +167,7 @@ struct Entry {
 }
 
 /// What is not on a list, though it was to be.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Missing {
     count: usize,
     /// How much of it the game may not be without.
@@ -353,10 +357,12 @@ impl Contents {
         if !Friends::at(self.state()).shown(id) {
             return;
         }
+        let listing = self.listing(id);
+        // One look at a time, and each with the list as it is by then.
+        let _turn = listing.looking.lock().await;
         let Ok(pack) = self.for_friends(id).await else {
             return;
         };
-        let listing = self.listing(id);
         {
             let mut looked = lock(&listing.looked);
             if looked.is_some_and(|(list, until)| list == pack.list && Instant::now() < until) {
@@ -374,26 +380,30 @@ impl Contents {
             })
             .collect();
         let before = lock(&listing.lost).clone();
-        let mut lost: HashSet<[u8; 64]> = before
-            .iter()
-            .filter(|sha512| at_modrinth.contains_key(*sha512))
-            .copied()
-            .collect();
+        // Of another address nothing is known.
+        let mut lost = before.clone();
+        lost.retain(|sha512, url| at_modrinth.get(sha512) == Some(&url.as_str()));
         let hashes: Vec<Sha512> = at_modrinth.keys().map(|sha512| Sha512(*sha512)).collect();
         'all: for part in hashes.chunks(HASHES) {
             let Ok(found) = within(self.modrinth().by_hashes(part)).await else {
                 break;
             };
             for sha512 in part {
+                let url = at_modrinth[&sha512.0];
                 let is_gone = match found.contains_key(sha512) {
                     true => Ok(false),
                     // It can be there under its address all the same.
-                    false => self.is_gone(at_modrinth[&sha512.0]).await,
+                    false => self.is_gone(url).await,
                 };
                 match is_gone {
-                    Ok(true) => _ = lost.insert(sha512.0),
+                    Ok(true) => _ = lost.insert(sha512.0, url.to_string()),
                     Ok(false) => _ = lost.remove(&sha512.0),
-                    Err(_) => break 'all,
+                    // Nobody answers any more.
+                    Err(Error::Offline | Error::TooManyRequests | Error::HttpStatus(429)) => {
+                        break 'all;
+                    }
+                    // It says nothing of the others.
+                    Err(_) => {}
                 }
             }
         }
@@ -564,6 +574,19 @@ impl Contents {
         });
         let unlisted = unlisted.count();
         let needs_pack = unlisted > 0 || only_in_pack.iter().any(|file| !file.optional);
+        // What the pack's own file brings, too, where it is sent.
+        let in_pack: HashSet<[u8; 64]> = brings
+            .filter(|_| modpack.is_some())
+            .into_iter()
+            .flat_map(|note| &note.players.files)
+            .filter(|file| listed_for_players(file).is_some())
+            .map(|file| file.sha512.0)
+            .collect();
+        let in_both: HashSet<[u8; 64]> = brings
+            .into_iter()
+            .flat_map(|note| &note.players.needed_by_both)
+            .map(|sha512| sha512.0)
+            .collect();
         // Without the pack's own file nobody brings what only it has.
         if modpack.is_none() {
             for file in &only_in_pack {
@@ -589,14 +612,13 @@ impl Contents {
             if let Some(one) = one {
                 given.insert(modpack.sha512, one);
             }
-            // Said only of one that the friend has to download: any other is
-            // fetched with the rest.
-            let is_by_hand = matches!(modpack.from, Source::Web { .. });
-            Modpack {
-                must: is_by_hand && needs_pack,
-                ..modpack
-            }
+            modpack
         });
+        // Said only of one that the friend has to download: any other is fetched with
+        // the rest.
+        let is_by_hand = modpack
+            .as_ref()
+            .is_some_and(|modpack| matches!(modpack.from, Source::Web { .. }));
 
         let mut pack = Pack {
             list: u64::MAX,
@@ -608,16 +630,48 @@ impl Contents {
             files: Vec::new(),
             left_out: usize::MAX,
             left_out_needed: false,
-            // As long as they get, for how much room is left.
-            needed_out: usize::MAX,
+            needed_out: 0,
             unread_out: 0,
         };
+        if let Some(modpack) = &mut pack.modpack {
+            modpack.must = is_by_hand && needs_pack;
+        }
         let Gathered {
-            entries,
-            mut missing,
-            ..
+            entries, missing, ..
         } = gathered;
-        let (fit, dropped) = fitting(&pack, entries, &mut missing);
+        // What the list says of itself is told by what is on it. Where that makes it too
+        // long there is one pass more, with all the room that it can take.
+        let mut is_last = false;
+        let (fit, dropped) = loop {
+            let mut sized = pack.clone();
+            if is_last {
+                sized.needed_out = usize::MAX;
+            }
+            let (fit, dropped) = fitting(&sized, entries.clone());
+            let mut missing = missing.clone();
+            let mut needs_pack = needs_pack;
+            for (file, _) in &dropped {
+                let of_pack = in_pack.contains(&file.sha512);
+                needs_pack |= file.must && (of_pack || in_both.contains(&file.sha512));
+                if !of_pack {
+                    missing.one(file.must);
+                }
+            }
+            if let Some(modpack) = &mut pack.modpack {
+                modpack.must = is_by_hand && needs_pack;
+            }
+            let mut whole = pack.clone();
+            whole.files = fit.iter().map(|one| one.file.clone()).collect();
+            whole.needed_out = missing.needed;
+            let length = serde_json::to_vec(&whole).map_or(usize::MAX, |it| it.len());
+            if is_last || length <= MAX_FRAME {
+                pack.left_out = missing.count;
+                pack.left_out_needed = missing.needed > 0;
+                pack.needed_out = missing.needed;
+                break (fit, dropped);
+            }
+            is_last = true;
+        };
         for entry in fit {
             if let Some(one) = entry.given {
                 given.insert(entry.file.sha512, one);
@@ -626,6 +680,10 @@ impl Contents {
         }
         // Also one that stood for the very file of the server, which is dropped.
         for (file, why) in dropped {
+            // Friends get it all the same.
+            if in_pack.contains(&file.sha512) {
+                continue;
+            }
             let is = |one: &&Added| one.place == file.place && one.sha512.0 == file.sha512;
             let mut is_chosen = false;
             for added in chosen.own.iter().filter(is) {
@@ -648,8 +706,9 @@ impl Contents {
             }
         }
         let lost = lock(&listing.lost).clone();
-        let is_lost = |from: &Source, sha512| {
-            matches!(from, Source::Modrinth { .. }) && lost.contains(sha512)
+        let is_lost = |from: &Source, sha512| match from {
+            Source::Modrinth { url, .. } => lost.get(sha512) == Some(url),
+            _ => false,
         };
         let modpack = pack.modpack.iter();
         for one in modpack.filter(|one| is_lost(&one.from, &one.sha512)) {
@@ -684,9 +743,6 @@ impl Contents {
         let memory = chosen.defaults.memory_mb;
         let memory = memory.unwrap_or_else(|| recommended_memory(mods.count()));
         pack.memory_mb = memory.clamp(MEMORY.0, MEMORY.1);
-        pack.left_out = missing.count;
-        pack.left_out_needed = missing.needed > 0;
-        pack.needed_out = missing.needed;
         pack.list = 0;
         // Names, numbers and addresses: nothing of it fails to be written.
         let written = serde_json::to_vec(&pack).unwrap_or_default();
@@ -884,13 +940,8 @@ fn lacks_pack(note: &PackNote, given: bool) -> bool {
 }
 
 /// Those of `entries` that fit into `pack` as it is sent, those the game may
-/// not be without first; the rest is `missing`, and is given with why. In the
-/// order they are listed.
-fn fitting(
-    pack: &Pack,
-    mut entries: Vec<Entry>,
-    missing: &mut Missing,
-) -> (Vec<Entry>, Vec<(mcsm_link::File, NotSent)>) {
+/// not be without first; the rest is given with why. In the order they are listed.
+fn fitting(pack: &Pack, mut entries: Vec<Entry>) -> (Vec<Entry>, Vec<(mcsm_link::File, NotSent)>) {
     let listed = |one: &Entry| (order(one.file.place), folded_name(&one.file.name));
     entries.sort_by_cached_key(|one| (!one.file.must, listed(one)));
     let length = |value: serde_json::Result<Vec<u8>>| value.map_or(MAX_FRAME, |it| it.len());
@@ -906,7 +957,6 @@ fn fitting(
                 fit.push(entry);
             }
             false => {
-                missing.one(entry.file.must);
                 let why = match fit.len() < MAX_FILES {
                     true => NotSent::TooLarge,
                     false => NotSent::TooMany,

@@ -318,16 +318,22 @@ async fn a_list_that_is_kept_is_only_that_of_its_manager() {
     let next = Pack { list: 8, ..pack };
     world.hands.keep_pack(&world.id, &next);
     assert_eq!(world.hands.kept_pack(&world.id).await, Some(next.clone()));
-    // One this launcher does not know all of is asked for again by the next.
-    let unread = Pack {
-        left_out: 1,
-        left_out_needed: true,
-        unread_out: 1,
-        ..next.clone()
+    // One that another version has read, or one of before that did not say so, is asked
+    // for again: it may have passed over what this one knows.
+    let bytes = fs::read(&file).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let [whose, version, list] = text.splitn(3, '\n').collect::<Vec<_>>()[..] else {
+        panic!("{text}");
     };
-    world.hands.keep_pack(&world.id, &unread);
-    let kept = world.hands.kept_pack(&world.id).await.unwrap();
-    assert_eq!((kept.list, kept.files), (0, next.files.clone()));
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    let anew = Pack { list: 0, ..next };
+    for other in [
+        format!("{whose}\n{list}"),
+        format!("{whose}\n0.9.0\n{list}"),
+    ] {
+        fs::write(&file, other).unwrap();
+        assert_eq!(world.hands.kept_pack(&world.id).await, Some(anew.clone()));
+    }
     // Its number begins alike, and so its file has the same name.
     let mut other = world.id.clone();
     other.host[31] ^= 1;

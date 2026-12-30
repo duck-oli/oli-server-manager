@@ -119,6 +119,9 @@ pub enum Error {
     /// A schedule goes on, or a server that crashed is about to be started.
     #[error("a schedule goes on")]
     ScheduleGoesOn,
+    /// None begins while a folder of the app is moved.
+    #[error("the schedules are held")]
+    SchedulesHeld,
     /// The publisher has no such game version.
     #[error("no such game version: {0}")]
     UnknownVersion(String),
@@ -475,6 +478,7 @@ impl Error {
             Error::DiskFull { .. } => "disk full",
             Error::Cancelled => "cancelled",
             Error::ScheduleGoesOn => "schedule_goes_on",
+            Error::SchedulesHeld => "schedules_held",
             Error::UnknownVersion(_) => "unknown version",
             Error::UnknownBuild { .. } => "unknown build",
             Error::NoBuild(_) => "no build",

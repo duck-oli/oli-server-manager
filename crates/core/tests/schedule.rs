@@ -1505,13 +1505,19 @@ async fn while_they_are_held_none_begins_and_what_was_due_does_after_it() {
     w.hands.turn_on("b");
     w.go_to(5, 58, 30).await;
     w.calls();
-    assert!(w.schedules.hold());
+    let file = w.paths.state.join("held.json");
+    assert!(w.schedules.hold(&file).unwrap());
+    // It is there before anything is moved.
+    assert!(file.exists());
+    let refused = w.schedules.run_now("a", "s");
+    assert!(matches!(refused, Err(Error::SchedulesHeld)), "{refused:?}");
     for (hour, minute) in [(5, 59), (6, 0), (6, 1), (6, 15), (6, 30), (6, 40)] {
         w.go_to(hour, minute, 0).await;
     }
     assert_eq!(w.calls(), [""; 0]);
 
     w.schedules.go_on();
+    assert!(!file.exists());
     settle().await;
     let mut calls = w.calls();
     calls.sort_unstable();
@@ -1524,23 +1530,22 @@ async fn while_they_are_held_none_begins_and_what_was_due_does_after_it() {
     assert_eq!(w.calls().len(), 2);
 }
 
-/// The app that is started again knows of it, and only that one.
+/// Once, however long the app was away, and also where the move was broken off.
 #[tokio::test(start_paused = true)]
 async fn what_was_due_begins_once_the_app_is_started_again() {
-    for (away, begins) in [(60, true), (3600, false)] {
+    for away in [60, 3 * 3600, 5 * 24 * 3600] {
         let mut w = World::new().await;
         w.put("a", start_at_six());
         settle().await;
-        assert!(w.schedules.hold());
-        w.go_to(6, 10, 0).await;
         let file = w.paths.state.join("held.json");
-        w.schedules.note_held(&file).unwrap();
+        assert!(w.schedules.hold(&file).unwrap());
+        w.go_to(6, 10, 0).await;
         w.work.abort();
         *w.clock.now.lock().unwrap() += Duration::from_secs(away);
 
         w.start_app_anew(&file);
         settle().await;
-        assert_eq!(!w.calls().is_empty(), begins, "{away}");
+        assert_eq!(w.calls(), ["start a"], "{away}");
         assert!(!file.exists());
         // Not another time.
         w.start_app_anew(&file);
@@ -1550,15 +1555,58 @@ async fn what_was_due_begins_once_the_app_is_started_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_is_due_of_plans_that_cannot_be_read_is_kept_for_them_alone() {
+    let mut w = World::new().await;
+    w.put("a", start_at_six());
+    let mut one = start_at_six();
+    one.id = "t".to_string();
+    w.put("b", one);
+    settle().await;
+    let file = w.paths.state.join("held.json");
+    assert!(w.schedules.hold(&file).unwrap());
+    w.go_to(6, 10, 0).await;
+    let plans = w.paths.state.join("plans").join("a.json");
+    let good = fs::read(&plans).unwrap();
+    fs::write(&plans, "{").unwrap();
+    // The one is not begun again by the start after the next.
+    for calls in [vec!["start b"], vec![]] {
+        w.plans = Arc::new(PlanStore::open(&w.paths));
+        w.start_app_anew(&file);
+        settle().await;
+        assert_eq!(w.calls(), calls);
+        assert!(file.exists());
+    }
+
+    fs::write(&plans, good).unwrap();
+    w.go_to(7, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert!(!file.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn they_are_not_held_where_that_cannot_be_written_down() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    settle().await;
+    let file = w.paths.state.join("held.json");
+    fs::create_dir(&file).unwrap();
+    assert!(w.schedules.hold(&file).is_err());
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn they_are_not_held_while_one_goes_on() {
     let w = World::new().await;
     w.put("a", start_at_six());
     w.hold("start a");
     w.go_to(6, 0, 0).await;
     assert_eq!(w.running().len(), 1);
-    assert!(!w.schedules.hold());
+    let file = w.paths.state.join("held.json");
+    let holds = || w.schedules.hold(&file).unwrap();
+    assert!(!holds());
     w.let_go("start a").await;
-    assert!(w.schedules.hold());
+    assert!(holds());
     w.schedules.go_on();
 
     // Nor while a server that crashed waits for its start.
@@ -1566,7 +1614,8 @@ async fn they_are_not_held_while_one_goes_on() {
     w.hands.crash("a");
     settle().await;
     assert!(w.schedules.is_reviving());
-    assert!(!w.schedules.hold());
+    assert!(!holds());
+    assert!(!file.exists());
 }
 
 #[tokio::test(start_paused = true)]

@@ -413,6 +413,19 @@ fn whose(id: &Id) -> String {
     format!("{host} {}\n", id.server)
 }
 
+/// The second line of a list that is kept: the version of the launcher that has read it.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What is below the first line of a list that is kept: the version, which is not there
+/// where a launcher of before 1.1.0 wrote it, and the list.
+pub(crate) fn kept_list(below: &[u8]) -> (Option<&str>, &[u8]) {
+    let end = below.iter().position(|byte| *byte == b'\n');
+    match end.filter(|_| !below.starts_with(b"{")) {
+        Some(end) => (std::str::from_utf8(&below[..end]).ok(), &below[end + 1..]),
+        None => (None, below),
+    }
+}
+
 /// Whether one of two folders is the other or in it, however they are written. Waits for
 /// the disk.
 pub fn overlap(one: &Path, other: &Path) -> bool {
@@ -572,16 +585,10 @@ impl Hands for Real {
 
     fn keep_pack(&self, id: &Id, pack: &Pack) {
         let keep = || {
-            // What this launcher does not know may be known by the next one, which
-            // then asks for the list again: no server's list has this number.
-            let anew = (pack.unread_out > 0).then(|| Pack {
-                list: 0,
-                ..pack.clone()
-            });
-            let frame = anew.as_ref().unwrap_or(pack).frame().ok()?;
+            let frame = pack.frame().ok()?;
             let file = self.kept(id)?;
             std::fs::create_dir_all(file.parent()?).ok()?;
-            let mut bytes = whose(id).into_bytes();
+            let mut bytes = format!("{}{VERSION}\n", whose(id)).into_bytes();
             // Without the four bytes that say how long it is.
             bytes.extend_from_slice(frame.get(4..)?);
             if read_up_to(&file, bytes.len() as u64).is_ok_and(|kept| kept == bytes) {
@@ -598,9 +605,16 @@ impl Hands for Real {
         let file = self.kept(id)?;
         let whose = whose(id);
         let read = move || {
-            let most = (MAX_FRAME + whose.len()) as u64;
+            let most = (MAX_FRAME + whose.len() + VERSION.len() + 1) as u64;
             let bytes = read_up_to(&file, most).ok()?;
-            Pack::read(bytes.strip_prefix(whose.as_bytes())?).ok()
+            let (read_by, list) = kept_list(bytes.strip_prefix(whose.as_bytes())?);
+            let list = Pack::read(list).ok()?;
+            // Another version may have passed over what this one knows. No list of a
+            // server has this number, so that it is asked for anew.
+            Some(match read_by == Some(VERSION) {
+                true => list,
+                false => Pack { list: 0, ..list },
+            })
         };
         blocking(read).await?
     }
