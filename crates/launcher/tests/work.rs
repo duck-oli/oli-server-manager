@@ -1947,8 +1947,9 @@ async fn what_comes_with_one_change_of_the_net_has_the_managers_looked_for_once(
 /// Windows can fail to tell of one of them while it tells of the others.
 #[tokio::test(start_paused = true)]
 async fn what_windows_does_not_tell_of_is_looked_for() {
+    type Change = fn(&mut Told);
     let second = Duration::from_secs(1);
-    let missing: [(Tells, fn(&mut Told)); 3] = [
+    let missing: [(Tells, Change); 3] = [
         (
             Tells {
                 level: false,
