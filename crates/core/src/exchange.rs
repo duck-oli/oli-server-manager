@@ -1427,22 +1427,34 @@ pub(crate) fn is_open(state: &Path, id: &str) -> bool {
 /// Whether an exchange is open for the server `id` that is not of the folder `dir`,
 /// by what `.mcsm-restore` says there: the folder is a copy then, and what is kept
 /// is for the one that is away. Of a record that is broken nobody knows which
-/// exchange it is of. An error if it cannot be read just now.
+/// exchange it is of. An error if it cannot be told just now. The record is read once,
+/// so that nothing that holds it later on makes it look broken.
 pub(crate) fn is_of_another(state: &Path, id: &str, dir: &Path) -> Result<bool> {
-    let Some(file) = record_file(state, id).filter(|_| is_open(state, id)) else {
+    let Some(file) = record_file(state, id) else {
         return Ok(false);
     };
-    if let Err(error) = read_up_to(&file, MAX_RECORD) {
-        let error = failed(&file, error);
-        if matches!(error, Error::InUse { .. }) || is_unread(&error) {
-            return Err(error);
+    let record = match read_up_to(&file, MAX_RECORD) {
+        Ok(bytes) => Record::of(&bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            let error = failed(&file, error);
+            if matches!(error, Error::InUse { .. }) || is_unread(&error) {
+                return Err(error);
+            }
+            None
         }
+    };
+    // As `is_open` takes one that says done.
+    if record.as_ref().is_some_and(|record| record.done) {
+        return match done_flushed(&file, Duration::ZERO) {
+            Err(error) if is_there(&file).unwrap_or(true) => Err(error),
+            _ => Ok(false),
+        };
     }
     let (is_scratch, _, mark) = look(&dir.join(RESTORE_DIR))?;
-    Ok(match read_record(&file, id) {
-        Ok(None) => false,
-        Ok(Some(record)) => mark != Some(record.id),
-        Err(_) => !is_scratch,
+    Ok(match record {
+        Some(record) => mark != Some(record.id),
+        None => !is_scratch,
     })
 }
 
@@ -1490,6 +1502,8 @@ fn standing(file: &Path, id: &str, root: &Path) -> Standing {
 /// which exchange it says it is of. Only "not found" says that something is
 /// absent: any other failure is one.
 fn look(scratch: &Path) -> Result<(bool, bool, Option<String>)> {
+    #[cfg(test)]
+    tests::AT_LOOK.take().into_iter().for_each(|then| then());
     let found = match std::fs::symlink_metadata(scratch) {
         Ok(found) => found,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((false, false, None)),
@@ -2437,11 +2451,17 @@ mod tests {
     use std::cell::Cell;
     use std::os::windows::fs::OpenOptionsExt;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::rc::Rc;
 
     use tempfile::TempDir;
 
     use super::*;
     use crate::store::at_save::{self, At};
+
+    thread_local! {
+        /// Done once, when it is looked what `.mcsm-restore` says.
+        pub(super) static AT_LOOK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
 
     /// The folder of a server `a` with two files in it, and where the app keeps
     /// its records.
@@ -4422,6 +4442,7 @@ mod tests {
             record.kept.push("a.txt".to_string());
             std::fs::write(&file, record.to_bytes(&file).unwrap()).unwrap();
             assert!(is_open(&place.state, "a"));
+            assert!(is_of_another(&place.state, "a", &place.root).is_err());
             at_save::NO_FLUSH.set(None);
             assert!(!is_open(&place.state, "a"));
             at_save::NO_FLUSH.set(Some("a.json"));
@@ -4445,6 +4466,16 @@ mod tests {
         std::fs::create_dir(&scratch).unwrap();
         std::fs::write(scratch.join(MARK), Uuid::new_v4().to_string()).unwrap();
         assert!(is_of_another(&other), "it is of another exchange");
+        // Something holds the record once it was read.
+        let file = place.state.join(RECORDS).join("a.json");
+        let held = Rc::new(Cell::new(None));
+        let (of, holds) = (file.clone(), held.clone());
+        AT_LOOK.set(Some(Box::new(move || {
+            let alone = OpenOptions::new().read(true).share_mode(0).open(of);
+            holds.set(Some(alone.unwrap()));
+        })));
+        assert!(is_of_another(&other), "it was read");
+        assert!(held.take().is_some());
         place.swap().recover(|| Ok(()), &|_| {}).unwrap();
         assert!(!is_of_another(&other), "it is over");
     }
