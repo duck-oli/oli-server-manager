@@ -18,7 +18,6 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -243,10 +242,11 @@ impl JavaStore {
         if !aside.is_dir() || refuse_server(&self.state, &aside).is_err() {
             return;
         }
-        // Held, so that no exchange begins meanwhile. One that is under way
-        // moves them itself.
-        let running = lock(&self.downloads.0);
-        if running.contains_key(name) || target.exists() {
+        // So that no exchange begins meanwhile. One that is under way moves them itself.
+        let Turn::Lead(_lead) = self.downloads.join(name) else {
+            return;
+        };
+        if target.exists() {
             return;
         }
         if let Err(error) = std::fs::rename(&aside, &target) {
@@ -1399,13 +1399,15 @@ impl Stage {
             return Err(self.busy());
         }
         // From here on nobody else may begin before this has ended.
-        if !self.lead.stay() {
-            return Err(Error::Cancelled);
-        }
+        let staying = self.lead.stay().ok_or(Error::Cancelled)?;
         // A task of its own: once the old one is out of the way, this goes on to
         // its end also when whoever asked for it gives up.
         let target = self.target.clone();
-        tokio::spawn(self.take_place())
+        let exchange = async move {
+            let _staying = staying;
+            self.take_place().await
+        };
+        tokio::spawn(exchange)
             .await
             .map_err(|error| file_error(&target, io::Error::other(error)))?
     }
@@ -1441,8 +1443,10 @@ impl Stage {
                 return Err(Error::Cancelled);
             }
             // Not once the next one has begun, which would find this one in its way.
-            let rename = || std::fs::rename(&self.home, &self.target);
-            match self.lead.if_leading(rename).ok_or(Error::Cancelled)? {
+            let staying = self.lead.stay().ok_or(Error::Cancelled)?;
+            let renamed = std::fs::rename(&self.home, &self.target);
+            drop(staying);
+            match renamed {
                 Err(error)
                     if error.kind() == io::ErrorKind::PermissionDenied && tries < RENAME_TRIES =>
                 {
@@ -1539,7 +1543,7 @@ impl Downloads {
             running: self.0.clone(),
             folder: folder.to_string(),
             state,
-            stays: AtomicBool::new(false),
+            stays: Mutex::default(),
         })
     }
 }
@@ -1549,33 +1553,59 @@ struct Lead {
     running: Running,
     folder: String,
     state: watch::Sender<State>,
-    /// It is not let go of any more, as the installed Java is being exchanged.
-    stays: AtomicBool,
+    stays: Mutex<Stays>,
+}
+
+/// Whether a download can be let go of.
+#[derive(Debug, Default)]
+struct Stays {
+    /// How many things are being done with the name that nobody may come between.
+    count: u32,
+    /// It was let go of meanwhile, which is done after them.
+    is_left: bool,
+}
+
+/// Dropped, also by an error or a panic, when the name is as it is to be.
+struct Staying(Arc<Lead>);
+
+impl Drop for Staying {
+    fn drop(&mut self) {
+        let mut stays = lock(&self.0.stays);
+        stays.count -= 1;
+        let goes = stays.count == 0 && stays.is_left;
+        drop(stays);
+        if goes {
+            self.0.let_go();
+        }
+    }
 }
 
 impl Lead {
-    /// Does `work` if no one else can have started on the folder, nor can meanwhile.
-    fn if_leading<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+    /// Whether `running` still has this one for the folder.
+    fn leads(&self, running: &HashMap<String, watch::Receiver<State>>) -> bool {
         let mine = self.state.subscribe();
+        let there = running.get(&self.folder);
+        there.is_some_and(|state| state.same_channel(&mine))
+    }
+
+    /// Keeps others from starting on the folder until what is given is dropped. `None` if
+    /// one could have. No lock is held meanwhile: a drive can take long.
+    fn stay(self: &Arc<Self>) -> Option<Staying> {
         let running = lock(&self.running);
-        let state = running.get(&self.folder)?;
-        state.same_channel(&mine).then(work)
+        if !self.leads(&running) {
+            return None;
+        }
+        lock(&self.stays).count += 1;
+        Some(Staying(self.clone()))
     }
 
-    /// Keeps others from starting until this is dropped. `false` if one could have.
-    fn stay(&self) -> bool {
-        self.if_leading(|| self.stays.store(true, Ordering::SeqCst))
-            .is_some()
-    }
-
-    /// Lets another one start though this one has not ended yet, unless it is to stay.
+    /// Lets another one start though this one has not ended yet, or as soon as it does
+    /// not have to stay any more.
     fn let_go(&self) {
-        let mine = self.state.subscribe();
         let mut running = lock(&self.running);
-        let leads = running
-            .get(&self.folder)
-            .is_some_and(|state| state.same_channel(&mine));
-        if leads && !self.stays.load(Ordering::SeqCst) {
+        let mut stays = lock(&self.stays);
+        stays.is_left = true;
+        if stays.count == 0 && self.leads(&running) {
             running.remove(&self.folder);
             self.state.send_modify(|state| state.is_left = true);
         }
@@ -1595,12 +1625,8 @@ impl Lead {
     }
 
     fn leave(&self) {
-        let mine = self.state.subscribe();
         let mut running = lock(&self.running);
-        if running
-            .get(&self.folder)
-            .is_some_and(|state| state.same_channel(&mine))
-        {
+        if self.leads(&running) {
             running.remove(&self.folder);
         }
     }
@@ -2030,9 +2056,18 @@ mod tests {
             // Nor does the first take the place of the next with it.
             drop(first);
             assert!(lead("java").is_none());
-            assert!(next.stay());
+            // Meanwhile nobody waits: neither who lets go nor who wants another one.
+            let staying = next.stay().unwrap();
             next.let_go();
             assert!(lead("java").is_none());
+            assert!(lead("another").is_some());
+            // Also when that ends with a panic.
+            let ended = std::thread::spawn(move || {
+                let _staying = staying;
+                panic!("as is to be");
+            });
+            assert!(ended.join().is_err());
+            assert!(lead("java").is_some());
         }
     }
 
