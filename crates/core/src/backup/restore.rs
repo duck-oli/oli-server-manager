@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::auto::from_ticks;
+use super::auto::to_ticks;
+use super::full::Marked;
 use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
@@ -33,10 +34,10 @@ use crate::core_change::{Move, Verdict, Why, world_moves};
 use crate::error::Instead;
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
-    in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole, recorded, spot,
-    unwritten,
+    again_while, in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole,
+    recorded, spot, unwritten,
 };
-use crate::files::handles::{failed, hold, is_link};
+use crate::files::handles::{Marks, failed, hold, is_link, marks_of_any, stamp_for_rename};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
@@ -241,7 +242,8 @@ pub(crate) fn restore(
             }
         };
         // Nothing goes that is not as the backup of just now has it.
-        let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
+        let limit = this.options.held_limit;
+        let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held, limit);
         let on_step = |step| match step {
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
@@ -551,13 +553,24 @@ enum Kept {
 }
 
 /// What the backup that was just made holds of the folder, by its place: of a file
-/// its size and when it was written, of a folder nothing.
-pub(crate) type Held = HashMap<String, Option<(u64, SystemTime)>>;
+/// its marks, as far as they are known, of a folder nothing.
+pub(crate) type Held = HashMap<String, Option<Marks>>;
 
-pub(crate) fn held_in(contents: &dyn Contents) -> Held {
-    let held = contents.entries().iter().map(|entry| {
+/// `marked` is what is known of the files beside `contents`, which may not say it.
+pub(crate) fn held_in(contents: &dyn Contents, marked: &Marked) -> Held {
+    let held = contents.entries().iter().enumerate().map(|(at, entry)| {
         let file = match entry.kind {
-            EntryKind::File { size, modified } => Some((size, modified)),
+            EntryKind::File { size, modified } => {
+                let read = marked.get(&entry.path);
+                let noted = read.map(|read| (read.number, read.changed));
+                let (number, changed) = noted.unwrap_or_else(|| contents.noted(at));
+                Some(Marks {
+                    size,
+                    modified: to_ticks(modified),
+                    number,
+                    changed,
+                })
+            }
             EntryKind::Dir => None,
         };
         (entry.path.clone(), file)
@@ -565,14 +578,39 @@ pub(crate) fn held_in(contents: &dyn Contents) -> Held {
     held.collect()
 }
 
+/// Which marks of a file count beside its size and its time.
+#[derive(Clone, Copy)]
+struct Counts {
+    number: bool,
+    changed: bool,
+}
+
+/// Whether a file that is as `now` tells is what the backup `held`. Where the drive of
+/// one of them says that it does not know all marks, its size and its time have to do.
+fn is_held(held: Marks, now: Marks, counts: Counts) -> bool {
+    let knows = |marks: Marks| marks.number != 0 && marks.changed != 0;
+    (held.size, held.modified) == (now.size, now.modified)
+        && (!knows(held)
+            || !knows(now)
+            || (!counts.number || held.number == now.number)
+                && (!counts.changed || held.changed == now.changed))
+}
+
 /// Fails unless all that is at the place `at`, which is about to go, is what the
-/// backup holds of it: nothing new, nothing gone, and every file of the size and
-/// the time it has there. Only the lock of the game, which says nothing and is
+/// backup holds of it: nothing new, nothing gone, and every file with the marks it
+/// has there. Only the lock of the game, which says nothing and is
 /// right beside the `level.dat` of a world, may go without being in it. It is
 /// looked at in `from`: the folder of the server `root`, or where it was put
-/// aside.
-pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
+/// aside. What cannot be looked at is tried again until `limit`.
+pub(crate) fn unchanged(
+    from: &Path,
+    root: &Path,
+    at: &str,
+    held: &Held,
+    limit: Duration,
+) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
+    let is_aside = from != root;
     let (root, place) = (from, path_of(from, at));
     let found = match std::fs::symlink_metadata(&place) {
         Ok(found) => found,
@@ -597,12 +635,30 @@ pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Resu
     if let Some(other) = walked.links.first().or(walked.gone.first()) {
         return Err(changed(other));
     }
-    for (path, seen) in &walked.files {
-        let kept = held.get(path).copied().flatten();
-        // A folder can have a file as it was before: then the file itself is asked.
-        let asked = || std::fs::metadata(path_of(root, path)).ok();
-        let asked = || asked().and_then(|now| Some((now.len(), now.modified().ok()?)));
-        if kept != Some((seen.size, from_ticks(seen.modified))) && kept != asked() {
+    // Some volumes give another number to what is moved.
+    let keeps_number = match is_aside {
+        true => again_while(|_| true, limit, || stamp_for_rename(&place))?.1,
+        false => true,
+    };
+    for (path, _) in &walked.files {
+        // A folder can have a file as it was before, so the file itself is asked.
+        let file = path_of(root, path);
+        // That it cannot be told now says nothing of the drive.
+        let now = again_while(
+            |_| true,
+            limit,
+            || match marks_of_any(&file) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                now => now.map_err(|error| failed(&file, error)),
+            },
+        )?;
+        let kept = held.get(path).copied().flatten().zip(now);
+        let counts = Counts {
+            number: keeps_number,
+            // The moving is a change of what is moved, and not of what is in that.
+            changed: !(is_aside && path == at),
+        };
+        if !kept.is_some_and(|(kept, now)| is_held(kept, now, counts)) {
             return Err(changed(path));
         }
     }
@@ -672,8 +728,9 @@ fn prepared(
         check_config(config, &server.dir, new)?;
     }
     let whole = || {
-        let made = this.whole_now(job, id, Cause::BeforeRestore, "")?;
-        Ok((Kept::All, held_in(&*home.full_contents(&made.info.id)?)))
+        let (made, marked) = this.whole_now(job, id, Cause::BeforeRestore, "")?;
+        let contents = home.full_contents(&made.info.id)?;
+        Ok((Kept::All, held_in(&*contents, &marked)))
     };
     let (kept, held, going) = match asked.what {
         What::Whole => {
@@ -690,7 +747,7 @@ fn prepared(
                         let contents = home.auto_contents(&made.id)?;
                         (
                             Kept::Worlds(contents.worlds().to_vec()),
-                            held_in(&*contents),
+                            held_in(&*contents, &Marked::new()),
                         )
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
@@ -709,7 +766,7 @@ fn prepared(
     }
     // What goes is deleted in the end: all of it has to be in that backup as it is.
     for unit in units.iter().filter(|unit| unit.was_there) {
-        unchanged(root, root, &unit.at, &held)?;
+        unchanged(root, root, &unit.at, &held, this.options.held_limit)?;
     }
     let files = match asked.what {
         What::World => level_named(root, &coming.level_name, &server.config.game)?,
@@ -1247,6 +1304,8 @@ fn exchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::handles::marks_at;
+    use crate::files::handles::testing::{fail_marks, number_anew};
 
     #[test]
     fn what_was_unpacked_is_moved_as_patiently_as_all_else() {
@@ -1280,9 +1339,158 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_that_does_not_know_all_marks_has_size_and_time_compared() {
+        let marks = |modified, number, changed| Marks {
+            size: 1,
+            modified,
+            number,
+            changed,
+        };
+        let held = marks(1, 2, 3);
+        let counts = |number, changed| Counts { number, changed };
+        let all = counts(true, true);
+        assert!(is_held(held, held, all));
+        assert!(!is_held(held, marks(1, 2, 4), all) && !is_held(held, marks(1, 4, 3), all));
+        // Moved itself: only the time of the last change is another then.
+        let moved = counts(true, false);
+        assert!(is_held(held, marks(1, 2, 4), moved) && !is_held(held, marks(1, 4, 3), moved));
+        for unknown in [marks(1, 0, 0), marks(1, 4, 0), marks(1, 0, 4)] {
+            assert!(is_held(held, unknown, all) && is_held(unknown, held, all));
+        }
+        assert!(!is_held(held, marks(2, 0, 0), all) && !is_held(marks(2, 0, 0), held, all));
+    }
+
+    /// The file `a.dat` in the folder, and its marks.
+    fn one_file(root: &Path) -> (std::path::PathBuf, Marks) {
+        let file = root.join("a.dat");
+        std::fs::write(&file, "one").unwrap();
+        let marks = marks_at(&file).unwrap().unwrap();
+        (file, marks)
+    }
+
+    fn holding(marks: Marks) -> Held {
+        Held::from([("a.dat".to_string(), Some(marks))])
+    }
+
+    /// That something cannot be asked says nothing of the drive.
+    #[test]
+    fn marks_that_cannot_be_asked_now_are_asked_again_and_then_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (file, marks) = one_file(root);
+        // Another file, as far as is known, but with the same size and time.
+        let other = holding(Marks {
+            number: marks.number + 1,
+            ..marks
+        });
+        let held = holding(marks);
+        let limit = Duration::from_secs(5);
+        let look = |held: &Held, limit| unchanged(root, root, "a.dat", held, limit);
+        for code in [32, 5, 1117, 23] {
+            fail_marks(&file, code, 2);
+            look(&held, limit).unwrap();
+            fail_marks(&file, code, 1);
+            assert!(matches!(look(&other, limit), Err(Error::ChangedOnDisk(_))));
+            fail_marks(&file, code, 1);
+            let failed = look(&held, Duration::ZERO);
+            let is_told = match &failed {
+                Err(Error::InUse { .. }) => code == 32,
+                Err(Error::Io { source, .. }) => source.raw_os_error() == Some(code),
+                _ => false,
+            };
+            assert!(is_told, "{code}: {failed:?}");
+        }
+        look(&held, Duration::ZERO).unwrap();
+        // It went between two looks.
+        fail_marks(&file, 2, 1);
+        let gone = look(&held, Duration::ZERO);
+        assert!(matches!(gone, Err(Error::ChangedOnDisk(_))), "{gone:?}");
+    }
+
+    /// Whatever a link leads to, and also if that has the size and the time.
+    #[test]
+    fn a_link_or_a_folder_in_the_place_of_a_file_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("server");
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let place = root.join("a.dat");
+        let of = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            holding(Marks {
+                size: meta.len(),
+                modified: meta.last_write_time(),
+                number: 1,
+                changed: 1,
+            })
+        };
+        let look = |held: &Held| unchanged(&root, &root, "a.dat", held, Duration::ZERO);
+        std::fs::create_dir(&place).unwrap();
+        let folder = look(&of(&place));
+        assert!(matches!(folder, Err(Error::ChangedOnDisk(_))), "{folder:?}");
+        std::fs::remove_dir(&place).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&place, &target])
+            .output();
+        assert!(made.unwrap().status.success());
+        let link = look(&of(&target));
+        assert!(matches!(link, Err(Error::ChangedOnDisk(_))), "{link:?}");
+        std::fs::remove_dir(&place).unwrap();
+        // Not everybody may make a link to a file.
+        let file = target.join("file");
+        std::fs::write(&file, "").unwrap();
+        if std::os::windows::fs::symlink_file(&file, &place).is_ok() {
+            let itself = std::fs::symlink_metadata(&place).unwrap();
+            let unknown = holding(Marks {
+                size: itself.len(),
+                modified: itself.last_write_time(),
+                number: 0,
+                changed: 0,
+            });
+            let link = look(&unknown);
+            assert!(matches!(link, Err(Error::ChangedOnDisk(_))), "{link:?}");
+        }
+    }
+
+    /// As the exchange itself knows by what it can tell a thing that it moved.
+    #[test]
+    fn the_number_of_a_moved_file_counts_only_where_it_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, old) = (dir.path().join("server"), dir.path().join("old"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let (file, marks) = one_file(&old);
+        let numbered = holding(Marks {
+            number: marks.number + 1,
+            ..marks
+        });
+        let look = |held: &Held| unchanged(&old, &root, "a.dat", held, Duration::ZERO);
+        let is_changed = |looked: Result<()>| matches!(looked, Err(Error::ChangedOnDisk(_)));
+        assert!(is_changed(look(&numbered)));
+        number_anew(&file);
+        look(&numbered).unwrap();
+        // Its size and its time count wherever it is.
+        let written = holding(Marks {
+            modified: marks.modified + 1,
+            ..marks
+        });
+        assert!(is_changed(look(&written)));
+        // Where it was, all of them do.
+        let there = unchanged(&old, &old, "a.dat", &numbered, Duration::ZERO);
+        assert!(is_changed(there));
+    }
+
+    #[test]
     fn a_lock_beside_a_folder_named_like_a_level_is_not_the_games() {
-        let file = Some((1, SystemTime::UNIX_EPOCH));
-        let held = |level: Option<(u64, SystemTime)>| {
+        let file = Some(Marks {
+            size: 1,
+            modified: 0,
+            number: 0,
+            changed: 0,
+        });
+        let held = |level: Option<Marks>| {
             Held::from([("a".to_string(), None), ("a/Level.dat".to_string(), level)])
         };
         assert!(is_game_lock("a/session.lock", &held(file)));

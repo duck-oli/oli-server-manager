@@ -326,13 +326,17 @@ mod tests {
     fn each_day_has_its_file_and_only_two_weeks_stay() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("logs");
-        let today = local_day(SystemTime::now());
+        let now = SystemTime::now();
+        let today = local_day(now);
         let mut log = Files {
             dir: dir.clone(),
             open: None,
         };
         log.write_on(today, b"one\n").unwrap();
         log.write_on(today, b"two\n").unwrap();
+        // Also if the day went over just now.
+        let written = OpenOptions::new().append(true).open(dir.join(NAME));
+        written.unwrap().set_modified(now).unwrap();
         // The next day: what was written today is put aside.
         log.write_on(today + 1, b"three\n").unwrap();
         let aside = dir.join(format!("app-{}.log", date(today)));

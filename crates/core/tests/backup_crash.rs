@@ -1,6 +1,8 @@
 //! The program ends at a bad moment of a backup or of deleting one. This very
 //! program, started again as a child, is the one that ends.
 
+// Not all of it is for this test.
+#[allow(dead_code)]
 mod backup;
 
 use std::fs;

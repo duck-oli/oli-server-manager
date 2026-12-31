@@ -32,8 +32,8 @@ use crate::backup::moment::{Moment, reached};
 use crate::backup::world::path_of;
 use crate::files::RESTORE_DIR;
 use crate::files::handles::{
-    Identity, Stamp, erase, failed, hold, is_link, locate, long_name, move_new, open_plain,
-    open_to_delete, remove as remove_held, stamp_for_rename, stamp_of,
+    Identity, erase, failed, hold, is_link, locate, long_name, move_new, open_plain,
+    open_to_delete, remove as remove_held, stamp_for_rename, stamp_of, thing,
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
@@ -1683,22 +1683,12 @@ pub fn spot(folder: &Path, at: &str) -> Result<Spot> {
 }
 
 /// Which file or folder is at `path`, by what moving it within its drive leaves
-/// alone. On NTFS that is its number, which is not given again as it was. When it
-/// was made is not: a file that gets a name which another gave up just before
-/// gets the time of that one with it. Elsewhere what is moved gets another
-/// number, so there a file is known by its size and when it was last written,
-/// and a folder by when it was made.
+/// alone: see [`thing`].
 ///
 /// If the volume does not say which of the two it is, that is an error: taken
 /// for the other kind, the same thing would be another one the next time.
 fn thing_at(path: &Path) -> Result<Identity> {
-    let (Stamp { id, file }, keeps_id) = stamp_for_rename(path)?;
-    let (volume, number, made) = id;
-    Ok(match file {
-        _ if keeps_id => (volume, number, 0),
-        Some((size, written)) => (volume, size, written),
-        None => (volume, 0, made),
-    })
+    Ok(thing(stamp_for_rename(path)?))
 }
 
 /// What the file or folder at `path` holds, in few letters: each file in it by
@@ -1757,11 +1747,20 @@ fn is_held(error: &Error) -> bool {
 
 /// Tries `work` again for a while as long as something holds what it is about:
 /// virus scanners do that with what has just appeared.
-pub(crate) fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn patiently<T>(limit: Duration, work: impl FnMut() -> Result<T>) -> Result<T> {
+    again_while(is_held, limit, work)
+}
+
+/// Tries `work` again for a while as long as its error is one that `can_pass`.
+pub(crate) fn again_while<T>(
+    can_pass: impl Fn(&Error) -> bool,
+    limit: Duration,
+    mut work: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let end = Instant::now() + limit;
     loop {
         match work() {
-            Err(error) if is_held(&error) && Instant::now() < end => {
+            Err(error) if can_pass(&error) && Instant::now() < end => {
                 std::thread::sleep(HELD_POLL);
             }
             done => return done,

@@ -3,23 +3,31 @@
 mod backup;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::Error;
-use mcsm_core::backup::auto::Made;
+use mcsm_core::backup::auto::{Known, Made};
 use mcsm_core::backup::keep::{Weighed, over_limit, too_old};
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::backup::place::{BadPlace, Home};
 use mcsm_core::backup::{Cause, PieceId, Progress, world};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
+    UnmapViewOfFile,
+};
 
 use backup::{
-    HOUR, PIECE, World, all_of, assert_holds, day, noise, piece_files, set_modified, used_pieces,
+    HOUR, PIECE, World, all_of, assert_holds, day, noise, piece_files, set_modified, set_times,
+    unnoticed, used_pieces,
 };
 
 fn junction(link: &Path, to: &Path) {
@@ -487,21 +495,239 @@ fn a_change_that_no_time_tells_is_found_by_the_weekly_look() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
     world.write("world/level.dat", b"old");
-    let time = fs::metadata(world.path("world/level.dat"))
-        .unwrap()
-        .modified()
-        .unwrap();
+    let level = world.path("world/level.dat");
     let home = world.home();
-    let first = world.now(&["world"]);
     world.back_up(&home, day(0));
-    fs::write(world.path("world/level.dat"), b"new").unwrap();
-    set_modified(&world.path("world/level.dat"), time);
+    unnoticed(&level, || fs::write(&level, b"new").unwrap());
 
-    // This is what makes a backup short: a file with its old time is not read.
-    let soon = world.back_up(&home, day(6)).info.id;
-    assert_holds(&home, &soon, &first);
+    // Nobody can tell it before that without reading all.
+    world.back_up(&home, day(6));
     let later = world.back_up(&home, day(7)).info.id;
     assert_holds(&home, &later, &world.now(&["world"]));
+}
+
+#[test]
+fn a_change_is_found_whatever_was_done_to_the_time_of_the_file() {
+    let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let written = |level: &Path| {
+        let old = time(level);
+        fs::write(level, b"new").unwrap();
+        set_modified(level, old);
+    };
+    // The other file says itself that nothing was done to it for as long.
+    let replaced = |level: &Path| {
+        let (old, other) = (time(level), level.with_file_name("level.dat_new"));
+        fs::write(&other, b"new").unwrap();
+        fs::rename(&other, level).unwrap();
+        set_times(level, old, old);
+    };
+    // Each alone tells it: that it is longer, and that it was written at another time.
+    let longer = |level: &Path| unnoticed(level, || fs::write(level, b"longer").unwrap());
+    let later = |level: &Path| {
+        let old = time(level);
+        fs::write(level, b"new").unwrap();
+        set_times(level, old - HOUR, old);
+    };
+    // A map in a world is of no kind that the game writes.
+    for name in ["level.dat", "mods/map.bin"] {
+        for change in [&written as &dyn Fn(&Path), &replaced, &longer, &later] {
+            let dir = tempfile::tempdir().unwrap();
+            let world = World::at(dir.path());
+            world.write("world/level.dat", b"level");
+            let at = format!("world/{name}");
+            world.write(&at, b"old");
+            let home = world.home();
+            world.back_up(&home, day(0));
+            change(&world.path(&at));
+            let next = world.back_up(&home, day(0) + HOUR).info.id;
+            assert_holds(&home, &next, &world.now(&["world"]));
+        }
+    }
+}
+
+/// Lists of earlier versions say nothing of the number of a file and of when anything
+/// of it changed, and drives that have none give none.
+#[test]
+fn a_file_is_read_again_where_the_last_list_does_not_tell_enough() {
+    let without = [r#","number":"#, r#","changed":"#];
+    for mark in without {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"old");
+        let level = world.path("world/level.dat");
+        let home = world.home();
+        let first = world.back_up(&home, day(0)).info.id;
+        let list = list_file(&home, &first);
+        let text = fs::read_to_string(&list).unwrap();
+        // The last of them is that of the file.
+        if let Some(from) = text.rfind(mark) {
+            let end = text[from + 1..].find([',', '}']).unwrap();
+            forge(&list, &text[from..from + 1 + end], "");
+        }
+        unnoticed(&level, || fs::write(&level, b"new").unwrap());
+        let next = world.back_up(&home, day(0) + HOUR).info.id;
+        assert_holds(&home, &next, &world.now(&["world"]));
+        // That one says all of it.
+        let text = fs::read_to_string(list_file(&home, &next)).unwrap();
+        assert!(without.iter().all(|mark| text.contains(mark)));
+    }
+}
+
+/// The number of a file is one of its drive: on another, another file may have it.
+#[test]
+fn a_world_that_is_on_another_drive_now_is_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"old");
+    let level = world.path("world/level.dat");
+    let home = world.home();
+    let first = world.back_up(&home, day(0)).info.id;
+    let list = list_file(&home, &first);
+    let text = fs::read_to_string(&list).unwrap();
+    let mark = r#""drive":"#;
+    if let Some(from) = text.find(mark) {
+        let from = from + mark.len();
+        let end = from + text[from..].find([',', '}']).unwrap();
+        let other = text[from..end].parse::<u32>().unwrap() ^ 1;
+        let old = format!("{mark}{}", &text[from..end]);
+        forge(&list, &old, &format!("{mark}{other}"));
+    }
+    unnoticed(&level, || fs::write(&level, b"new").unwrap());
+    let next = world.back_up(&home, day(0) + HOUR).info.id;
+    assert_holds(&home, &next, &world.now(&["world"]));
+    // That one is of this drive.
+    let of = |text: &str| {
+        let from = text.find(mark).unwrap();
+        text[from..].split(',').next().unwrap().to_string()
+    };
+    let now = fs::read_to_string(list_file(&home, &next)).unwrap();
+    assert_eq!(of(&now), of(&text));
+}
+
+/// Writes `bytes` at the start of the file through a map of it, as databases do.
+fn write_mapped(path: &Path, bytes: &[u8]) {
+    let mut options = OpenOptions::new();
+    let file = options.read(true).write(true).open(path).unwrap();
+    assert!(bytes.len() as u64 <= file.metadata().unwrap().len());
+    // SAFETY: the file stays open, and nothing else is done with the map than to
+    // write what is in it by its length.
+    unsafe {
+        let map = CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        assert!(!map.is_null());
+        let view = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+        assert!(!view.Value.is_null());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.Value.cast(), bytes.len());
+        assert_ne!(FlushViewOfFile(view.Value, 0), 0);
+        assert_ne!(UnmapViewOfFile(view), 0);
+        CloseHandle(map);
+    }
+}
+
+/// Changes the byte at `at` of the file through a map of it.
+fn change_mapped(path: &Path, at: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes.truncate(at + 1);
+    bytes[at] ^= 1;
+    write_mapped(path, &bytes);
+}
+
+/// Windows notes no such write. In a region the first 8 KB change with every chunk; of
+/// what is not of the game all is read, or its first and last 64 KB if it is large or
+/// of a length that no map has.
+#[test]
+fn what_is_written_through_a_map_is_in_the_next_backup() {
+    const LARGE: usize = (64 << 20) + 4096;
+    let odd = 50 * 4096 + 7;
+    for (path, size, changed) in [
+        ("world/a_mod/data.mdb", 50 * 4096, 25 * 4096),
+        ("world/data/economy.dat", 50 * 4096, 25 * 4096),
+        ("world/playerdata/economy.dat", odd, 60_000),
+        ("world/region/r.0.0.mca", 50 * 4096, 5000),
+        ("world/region/r.0.0.mca", 50 * 4096, 3),
+        ("world/DIM-1/region/c.0.0.mcc", 50 * 4096, 0),
+        ("world/a_mod/data.db", odd, 60_000),
+        ("world/a_mod/data.db", odd, odd - 60_000),
+        ("world/a_mod/data.db", LARGE, 9),
+        ("world/a_mod/data.db", LARGE, LARGE - 9),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"level");
+        world.write(path, &noise(1, size));
+        let home = world.home();
+        world.back_up(&home, day(0));
+        change_mapped(&world.path(path), changed);
+        let next = world.back_up(&home, day(0) + HOUR).info.id;
+        assert_holds(&home, &next, &world.now(&["world"]));
+    }
+}
+
+/// One that was read already is written to while another is.
+#[test]
+fn what_is_written_through_a_map_while_another_file_is_read_is_in_the_backup() {
+    for (path, size) in [
+        ("world/a_mod/data.db", 50 * 4096 + 7),
+        ("world/region/r.0.0.mca", 50 * 4096),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"level");
+        world.write(path, &noise(1, size));
+        world.write("world/region/r.9.9.mca", &noise(2, 80 * PIECE));
+        let home = world.home();
+        let written = AtomicU64::new(0);
+        let on = |done: u64, _: u64| {
+            if done > 60 * PIECE as u64 && written.fetch_add(1, Ordering::Relaxed) == 0 {
+                change_mapped(&world.path(path), 100);
+            }
+        };
+        let made = world.back_up_with(&home, day(0), &on, &CancellationToken::new());
+        assert!(written.into_inner() > 0);
+        assert_holds(&home, &made.unwrap().info.id, &world.now(&["world"]));
+    }
+}
+
+/// What touches none of these is not told by anything but reading all.
+#[test]
+fn what_is_written_through_a_map_elsewhere_is_in_a_backup_after_a_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    world.write("world/region/r.0.0.mca", &noise(1, 50 * 4096));
+    let home = world.home();
+    world.back_up(&home, day(0));
+    change_mapped(&world.path("world/region/r.0.0.mca"), 25 * 4096);
+    world.back_up(&home, day(6));
+    let last = world.back_up(&home, day(7)).info.id;
+    assert_holds(&home, &last, &world.now(&["world"]));
+}
+
+/// While the last part of a region is read, a chunk is written in the first.
+#[test]
+fn what_is_written_through_a_map_while_a_file_is_read_is_in_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    let path = "world/region/r.0.0.mca";
+    world.write(path, &noise(1, 40 * PIECE));
+    let home = world.home();
+    let written = AtomicU64::new(0);
+    let on = |done: u64, _: u64| {
+        if done > 20 * PIECE as u64 && written.fetch_add(1, Ordering::Relaxed) == 0 {
+            change_mapped(&world.path(path), 2 * PIECE);
+            change_mapped(&world.path(path), 100);
+        }
+    };
+    let made = world.back_up_with(&home, day(0), &on, &CancellationToken::new());
+    assert!(written.into_inner() > 0);
+    assert_holds(&home, &made.unwrap().info.id, &world.now(&["world"]));
 }
 
 #[test]
@@ -511,14 +737,25 @@ fn a_file_written_just_before_is_read_again_next_time() {
     let level = world.path("world/level.dat");
     world.write("world/level.dat", b"old");
     let now = SystemTime::now();
-    set_modified(&level, now);
+    set_times(&level, day(0), now);
     let home = world.home();
     world.back_up(&home, day(0));
-    // Written again so soon that the file got no later time by it.
+    // Written again so soon that the file got no later times by it.
     fs::write(&level, b"new").unwrap();
-    set_modified(&level, now);
+    set_times(&level, day(0), now);
     let second = world.back_up(&home, day(0) + HOUR).info.id;
     assert_holds(&home, &second, &world.now(&["world"]));
+
+    // So it is also if the next one is made when that is a while ago.
+    let soon = SystemTime::now() - Duration::from_secs(3);
+    fs::write(&level, b"odd").unwrap();
+    set_times(&level, day(0), soon);
+    world.back_up(&home, day(0) + 2 * HOUR);
+    fs::write(&level, b"end").unwrap();
+    set_times(&level, day(0), soon);
+    std::thread::sleep(Duration::from_millis(1500));
+    let last = world.back_up(&home, day(0) + 3 * HOUR).info.id;
+    assert_holds(&home, &last, &world.now(&["world"]));
 }
 
 #[test]
@@ -641,6 +878,27 @@ fn a_file_in_use_is_read_unless_it_is_kept_from_all() {
     let failed = world.try_back_up(&home, day(1));
     assert!(matches!(failed, Err(Error::InUse { name }) if name == "level.dat"));
     assert_eq!(home.auto_listing().unwrap().backups.len(), 1);
+}
+
+#[test]
+fn a_file_from_later_than_now_is_read_whatever_its_time_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    // Of this one nothing but the marks is asked.
+    let path = "world/playerdata/5afb4b3e-8e0c-4d0e-9a53-0c5f2a7b9d11.dat";
+    let file = world.path(path);
+    world.write("world/level.dat", b"level");
+    world.write(path, b"old");
+    let time = SystemTime::now() + 24 * HOUR;
+    set_times(&file, time, time);
+    let home = world.home();
+    let id = world.back_up(&home, day(0)).info.id;
+    // As if the clock had been right then and was put back since.
+    forge(&list_file(&home, &id), ",\"recent\":true", "");
+    fs::write(&file, b"new").unwrap();
+    set_times(&file, time, time);
+    let id = world.back_up(&home, day(1)).info.id;
+    assert_holds(&home, &id, &world.now(&["world"]));
 }
 
 #[test]
@@ -1188,6 +1446,8 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         number: None,
         kept,
         clean: true,
+        looked: true,
+        damaged: false,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -1309,6 +1569,7 @@ fn shared_pieces(world: &World, home: &Home, seed: u64) -> Vec<String> {
         ids.push(made.unwrap().info.id);
     }
     home.keep_auto(&ids[3], true).unwrap();
+    assert_eq!(home.look_at_all().unwrap(), 0);
     ids
 }
 
@@ -1359,6 +1620,8 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
         number: Some(newest.number.unwrap() + 1),
         kept: false,
         clean: true,
+        looked: true,
+        damaged: false,
         pieces: newest.pieces.clone(),
     });
     let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
@@ -1472,6 +1735,266 @@ fn how_long_two_gigabytes_take() {
     println!("swept: {:.2?}", start.elapsed());
 }
 
+/// Damages a piece that only the last backup uses, or its list.
+#[test]
+fn one_that_was_not_read_back_neither_goes_nor_lets_another_go() {
+    for what in ["piece", "no piece", "list", "nothing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        world.write("world/level.dat", &noise(1, PIECE));
+        let first = world.back_up(&home, day(0)).info.id;
+        let second = world.back_up(&home, day(1)).info.id;
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let before = piece_files(&home);
+        world.write("world/level.dat", &noise(2, PIECE));
+        let third = world.back_up(&home, day(2)).info.id;
+        let now = piece_files(&home);
+        let new = now.iter().find(|(name, _)| !before.contains_key(*name));
+        let new = new.unwrap().1.clone();
+
+        let of = |all: Vec<Weighed>| {
+            let old = too_old(&all, day(400), 14);
+            assert_eq!(old, over_limit(&all, 0, 0), "{what}");
+            old
+        };
+        let weigh = || of(home.weigh().unwrap().unwrap());
+        assert_eq!(weigh(), std::slice::from_ref(&first), "{what}");
+        // What only that one takes counts as little, however it is counted.
+        let taken = fs::read(before.values().next().unwrap()).unwrap().len() as u64;
+        let weight = home.weight(&HashSet::new(), None).unwrap().unwrap();
+        assert_eq!(weight.bytes, taken);
+        let known = home.weight_known(&mut Known::default());
+        assert_eq!(known.unwrap().unwrap(), weight);
+        let list = list_file(&home, &third);
+        let whole = fs::read(&list).unwrap();
+        match what {
+            "piece" => fs::write(&new, b"\0another").unwrap(),
+            "no piece" => fs::remove_file(&new).unwrap(),
+            "list" => fs::write(&list, &whole[..whole.len() - 1]).unwrap(),
+            _ => {}
+        }
+        if what == "nothing" {
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert_eq!(weigh(), [first, second]);
+            // That is known of this very list.
+            forge(&list, "26.4.1", "26.4.2");
+            assert_eq!(weigh().len(), 1);
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert_eq!(weigh().len(), 2);
+            continue;
+        }
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        // In doubt nothing goes, however full it is.
+        assert!(home.weigh().unwrap().is_none());
+        assert!(home.weight(&HashSet::new(), None).unwrap().is_none());
+        let known = home.weight_known(&mut Known::default());
+        assert!(known.unwrap().is_none());
+        fs::write(home.dir().join("auto/pieces/no list has this"), b"").unwrap();
+        assert_eq!(home.sweep().unwrap(), 0);
+
+        // Another one ends that. Of a damaged list nothing is left.
+        let last = world.back_up(&home, day(3)).info.id;
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        home.sweep().unwrap();
+        assert_eq!(list.exists(), what != "list");
+        let mut expected = vec![first, second];
+        expected.extend((what != "list").then_some(third));
+        assert_eq!(weigh(), expected, "{what}");
+        assert_holds(&home, &last, &world.now(&["world"]));
+    }
+}
+
+/// Writes what no backup has into the world, and backs it up.
+fn back_up_new(world: &World, home: &Home, seed: u64, at: SystemTime) -> String {
+    world.write("world/level.dat", &noise(seed, PIECE));
+    world.back_up(home, at).info.id
+}
+
+/// Whatever the clock says, only one that was made after a damaged list was found ends
+/// the doubt, and any one that was does.
+#[test]
+fn no_clock_tells_that_a_backup_came_after_a_damaged_one() {
+    for (good, damaged, next) in [(5, 1, 0), (5, 1, 9), (1, 5, 0), (1, 5, 9)] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        let good = back_up_new(&world, &home, 1, day(good));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let before = piece_files(&home);
+        let damaged = back_up_new(&world, &home, 2, day(damaged));
+        let list = list_file(&home, &damaged);
+        fs::write(&list, "{").unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        let there = piece_files(&home);
+        assert!(there.len() > before.len());
+        assert_eq!(home.sweep().unwrap(), 0);
+        assert_eq!((piece_files(&home), list.exists()), (there, true));
+
+        let next = back_up_new(&world, &home, 3, day(next));
+        // Not before it was read back.
+        assert_eq!(home.sweep().unwrap(), 0);
+        assert!(list.exists());
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        assert!(home.sweep().unwrap() > 0);
+        let left = home.auto_listing().unwrap();
+        let left: HashSet<String> = left.backups.into_iter().map(|one| one.id).collect();
+        assert_eq!(left, [good, next].into());
+        assert!(!list.exists());
+    }
+}
+
+/// The good one is asked for when something is to go, not when it was found good.
+#[test]
+fn a_good_one_that_is_gone_or_damaged_by_then_ends_no_doubt() {
+    for is_deleted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        back_up_new(&world, &home, 1, day(0));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let damaged = back_up_new(&world, &home, 2, day(1));
+        let list = list_file(&home, &damaged);
+        fs::write(&list, "{").unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        let good = back_up_new(&world, &home, 3, day(2));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        match is_deleted {
+            true => home.delete_auto(&good).unwrap(),
+            false => forge(&list_file(&home, &good), "26.4.1", "26.4.2"),
+        }
+        let there = piece_files(&home);
+        assert_eq!(home.sweep().unwrap(), 0);
+        assert_eq!((piece_files(&home), list.exists()), (there, true));
+    }
+}
+
+/// What was chosen to go before that was known stays all the same.
+#[test]
+fn nothing_that_was_chosen_goes_once_something_is_in_doubt_or_unreadable() {
+    for what in ["doubt", "unreadable", "nothing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        let old = back_up_new(&world, &home, 1, day(0));
+        back_up_new(&world, &home, 2, day(1));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        if what == "unreadable" {
+            // Of a version that this one does not know: it is no damaged one.
+            fs::write(home.dir().join("auto/lists/what is it"), "").unwrap();
+        }
+        if what == "doubt" {
+            let before = piece_files(&home);
+            back_up_new(&world, &home, 3, day(2));
+            let there = piece_files(&home);
+            let new = there.iter().find(|(name, _)| !before.contains_key(*name));
+            fs::write(new.unwrap().1, b"\0another").unwrap();
+            assert_eq!(home.look_at_all().unwrap(), 1);
+            // As if one were whole still.
+            let last = back_up_new(&world, &home, 4, day(3));
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert!(list_file(&home, &last).exists());
+        }
+        let mut known = Known::default();
+        let all = home.weigh_readable_known(&mut known).unwrap();
+        assert!(too_old(&all, day(400), 14).contains(&old));
+        let gone = home.delete_auto_known(&mut known, &old);
+        assert_eq!(gone.is_ok(), what == "nothing", "{what}: {gone:?}");
+        assert_eq!(list_file(&home, &old).exists(), what != "nothing");
+    }
+}
+
+/// One piece that all have in common is damaged: the history is not lost for that.
+#[test]
+fn a_piece_that_many_share_takes_none_of_them_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"level");
+    world.write("world/region/r.0.0.mca", &noise(9, PIECE));
+    let shared = world.back_up(&home, day(0)).info.id;
+    let piece = piece_files(&home).into_values();
+    let piece = piece.max_by_key(|path| fs::metadata(path).unwrap().len());
+    let mut all = vec![shared];
+    all.extend((1..5).map(|number| back_up_new(&world, &home, number, day(number))));
+    assert_eq!(home.look_at_all().unwrap(), 0);
+    let mut holds = Vec::new();
+    for id in &all {
+        holds.push(all_of(&mut *home.auto_contents(id).unwrap()).unwrap());
+    }
+    fs::write(piece.unwrap(), b"\0another").unwrap();
+    // In the next run of the app, which knows nothing of any.
+    drop(home);
+    let home = world.home();
+    let last = back_up_new(&world, &home, 7, day(6));
+    assert_eq!(home.look_at_all().unwrap(), 1);
+    let next = back_up_new(&world, &home, 8, day(7));
+    assert_eq!(home.look_at_all().unwrap(), 0);
+    home.sweep().unwrap();
+    assert_eq!(home.auto_listing().unwrap().backups.len(), 7);
+    for (id, expected) in all.iter().zip(&holds) {
+        assert_holds(&home, id, expected);
+    }
+    // None of them is a reason that another goes, but each may go for the good one.
+    let weighed = home.weigh().unwrap().unwrap();
+    all.push(last);
+    assert_eq!(over_limit(&weighed, 0, 0), all);
+    let without: Vec<Weighed> = weighed.into_iter().filter(|one| one.id != next).collect();
+    assert!(over_limit(&without, 0, 0).is_empty() && too_old(&without, day(400), 1).is_empty());
+}
+
+#[test]
+fn a_damaged_one_that_is_deleted_by_hand_is_in_doubt_no_more() {
+    for by_hand in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        back_up_new(&world, &home, 1, day(0));
+        let before = piece_files(&home);
+        let damaged = back_up_new(&world, &home, 2, day(1));
+        let there = piece_files(&home);
+        let new = there.iter().find(|(name, _)| !before.contains_key(*name));
+        fs::write(new.unwrap().1, b"\0another").unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        match by_hand {
+            true => home.delete_auto(&damaged).unwrap(),
+            // Nobody knows why.
+            false => fs::remove_file(list_file(&home, &damaged)).unwrap(),
+        }
+        home.sweep().unwrap();
+        let expected = if by_hand { before } else { there };
+        assert_eq!(piece_files(&home), expected);
+    }
+}
+
+/// What one that was not read back yet has in common with an older one stays with that.
+#[test]
+fn deleting_an_older_one_frees_nothing_that_one_not_read_back_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    let make = |seed, number| {
+        world.write("world/level.dat", &noise(seed, PIECE));
+        world.back_up(&home, day(number)).info.id
+    };
+    let first = make(1, 0);
+    make(2, 1);
+    assert_eq!(home.look_at_all().unwrap(), 0);
+    let weigh = || {
+        let weight = home.weight(&HashSet::new(), None).unwrap().unwrap();
+        let known = home.weight_known(&mut Known::default());
+        assert_eq!(known.unwrap().unwrap(), weight);
+        let [one] = &weight.may_go[..] else {
+            panic!("{weight:?}");
+        };
+        assert_eq!(one.id, first);
+        one.frees
+    };
+    assert!(weigh() > PIECE as u64);
+    make(1, 2);
+    assert_eq!(weigh(), 0);
+}
+
 /// The world as it was before a backup was put back is only in the last one
 /// from before a restore: it stays however old it is, like the newest.
 #[test]
@@ -1495,6 +2018,9 @@ fn the_last_one_from_before_a_restore_is_never_too_old() {
     let last_before = make(Cause::BeforeRestore, day(2));
     let newest = make(Cause::Manual, day(40));
 
+    // None of them is a reason that another goes before it was looked at.
+    assert!(too_old(&home.weigh_readable().unwrap(), day(41), 7).is_empty());
+    assert_eq!(home.look_at_all().unwrap(), 0);
     let old = too_old(&home.weigh_readable().unwrap(), day(41), 7);
     assert_eq!(old, [first, before]);
     let weighed = home.weigh_readable().unwrap();

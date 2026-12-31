@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,6 +51,8 @@ struct World {
     hook: Arc<Mutex<Option<Hook>>>,
     /// What the drive of the backups has left.
     free: Arc<Mutex<Option<u64>>>,
+    /// Whether what gets its name in the backups cannot be put on the disk.
+    unsettled: Arc<AtomicBool>,
     servers: Mutex<Vec<PathBuf>>,
     dir: TempDir,
 }
@@ -60,11 +63,17 @@ impl World {
         let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
         let free = Arc::new(Mutex::new(Some(1 << 40)));
         let (hooked, told) = (hook.clone(), free.clone());
+        let unsettled = Arc::new(AtomicBool::new(false));
+        let fails = unsettled.clone();
         let backups = dir.path().join("home/MinecraftServers/_backups");
         let place = Place::open(dir.path(), |options: &mut Options| {
             options.free_disk = Arc::new(move |dir| match dir.starts_with(&backups) {
                 true => *told.lock().unwrap(),
                 false => Some(1 << 40),
+            });
+            options.settle_auto = Arc::new(move |file| match fails.load(Ordering::SeqCst) {
+                true => Err(std::io::Error::other("it is not on the disk")),
+                false => file.sync_all(),
             });
             options.on_step = Arc::new(move |step| {
                 // Not kept locked: it can wait, or panic.
@@ -79,6 +88,7 @@ impl World {
             place,
             hook,
             free,
+            unsettled,
             servers: Mutex::default(),
             dir,
         }
@@ -141,7 +151,11 @@ impl World {
 
     async fn auto(&self, id: &str) -> BackupInfo {
         match self.backups().auto(id, Cause::Manual).await.unwrap() {
-            Auto::Made(info) => info,
+            Auto::Made(info) => {
+                // It has the folder for itself until then.
+                self.backups().all_looked_at().await;
+                info
+            }
             Auto::Nobody => panic!("nobody was there"),
         }
     }
@@ -825,6 +839,112 @@ async fn a_region_written_late_survives() {
         let now = without(&all_in(&dir), &["world_nether/region"]);
         assert_same(&now, &before);
         assert!(!world.place.record("a").exists());
+    }
+}
+
+/// Some programs put the time of a file back, and the size is often the same.
+#[tokio::test]
+async fn what_was_written_late_survives_whatever_its_time_says() {
+    let (nether, notes) = ("world_nether/level.dat", "notes.txt");
+    for (what, late, nth, path) in [
+        (What::World, Step::Copied, 1, nether),
+        (What::World, Step::Swapping, 2, nether),
+        (What::World, Step::Moving, 2, nether),
+        (What::Whole, Step::Copied, 1, nether),
+        (What::Whole, Step::Copied, 1, notes),
+    ] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, nether, b"nether");
+        write(&dir, notes, b"notes");
+        let (tab, backup) = match what {
+            What::World => (Tab::Auto, world.auto("a").await.id),
+            What::Whole => {
+                let made = world.backups().manual("a", "").await.unwrap();
+                (Tab::Manual, made.info.id)
+            }
+        };
+        for path in ["world/level.dat", nether, notes] {
+            write(&dir, path, b"played on");
+        }
+
+        let (file, mut seen) = (dir.join(path), 0);
+        world.on_step(move |step| {
+            seen += usize::from(step == late);
+            if step == late && seen == nth {
+                let time = fs::metadata(&file).unwrap().modified().unwrap();
+                fs::write(&file, b"late edit").unwrap();
+                let file = fs::File::options().write(true).open(&file).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        });
+        let backups = world.backups();
+        let failed = backups.restore("a", tab, &backup, what, true).await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{what:?} {late:?} {path}: {failed:?}"
+        );
+        assert_eq!(fs::read(dir.join(path)).unwrap(), b"late edit");
+        assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
+    }
+}
+
+#[tokio::test]
+async fn nothing_goes_for_a_restore_if_the_zip_before_it_may_not_be_on_the_disk() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.backups().manual("a", "").await.unwrap().info.id;
+    write(&dir, "world/level.dat", b"played on");
+    let before = all_in(&dir);
+    world.unsettled.store(true, Ordering::SeqCst);
+    let backups = world.backups();
+    let done = backups.restore("a", Tab::Manual, &backup, What::Whole, true);
+    let done = done.await;
+    assert!(matches!(done, Err(Error::BackupUnsettled(_))), "{done:?}");
+    assert_same(&all_in(&dir), &before);
+}
+
+/// The world that is there goes by a restore, so what is told of its backup is not
+/// taken on trust.
+#[tokio::test]
+async fn nothing_goes_for_a_restore_until_the_backup_of_it_was_read_back() {
+    for times in [1, 2] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        let backup = world.auto("a").await.id;
+        world.backups().all_looked_at().await;
+        write(&dir, "world/level.dat", b"played on");
+        let before = all_in(&dir);
+        let pieces = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+        let pieces = pieces.join("auto/pieces");
+        let there = all_in(&pieces);
+        let mut done = 0;
+        world.on_step(move |step| {
+            if step == Step::Copied && done < times {
+                done += 1;
+                let now = all_in(&pieces);
+                let new = now.iter().find(|(name, bytes)| {
+                    bytes.is_some() && !there.get(*name).is_some_and(Option::is_some)
+                });
+                fs::write(pieces.join(new.unwrap().0), b"\0another").unwrap();
+            }
+        });
+        let backups = world.backups();
+        let done = backups.restore("a", Tab::Auto, &backup, What::World, true);
+        let done = done.await;
+        if times == 1 {
+            // It is made once more.
+            done.unwrap();
+            assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+            let made = world.listed("a", Tab::Auto).await;
+            assert_eq!(made.len(), 3, "{made:?}");
+            continue;
+        }
+        assert!(matches!(done, Err(Error::BackupDamaged(_))), "{done:?}");
+        assert_same(&all_in(&dir), &before);
     }
 }
 

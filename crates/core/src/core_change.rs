@@ -1236,10 +1236,10 @@ fn exchanged(
     let moves = this.moves_for(server, ready.list.key.kind, true)?;
     can_start(server, &ready.launch)?;
     let home = this.home(id)?;
-    let made = this.whole_now(job, id, Cause::BeforeCoreChange, "")?;
+    let (made, marked) = this.whole_now(job, id, Cause::BeforeCoreChange, "")?;
     let (held, mark) = {
         let contents = home.full_contents(&made.info.id)?;
-        (held_in(&*contents), mark_of(&*contents))
+        (held_in(&*contents, &marked), mark_of(&*contents))
     };
     // The way back is this very backup: it has to hold what starts the server.
     way_back(server, Some(&held))?;
@@ -1270,7 +1270,7 @@ fn exchanged(
         // What goes is deleted in the end: all of it has to be in that backup
         // as it is.
         for unit in plan.units.iter().filter(|unit| unit.was_there) {
-            unchanged(&root, &root, &unit.at, &held)?;
+            unchanged(&root, &root, &unit.at, &held, this.options.held_limit)?;
         }
         let file = rewritten(server, &root, ready)?;
         // Since it was stopped another program may have started it, which
@@ -1292,7 +1292,7 @@ fn exchanged(
         }
     };
     // Nothing goes that is not as the backup of just now has it.
-    let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
+    let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held, this.options.held_limit);
     let on_step = |step| match step {
         SwapStep::Tidying => job.stage(Stage::Tidying),
         step => told(this, step),

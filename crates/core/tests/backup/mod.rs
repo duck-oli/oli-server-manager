@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,6 +14,10 @@ use mcsm_core::backup::place::Home;
 use mcsm_core::backup::{Cause, Contents, EntryKind, Progress, world};
 use mcsm_core::model::{JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    GetFileInformationByHandleEx, SetFileInformationByHandle,
+};
 
 pub const PIECE: usize = 262_144;
 pub const HOUR: Duration = Duration::from_secs(3600);
@@ -59,7 +65,8 @@ impl World {
         self.server.dir.join(at)
     }
 
-    /// Writes a file with a time that is long past and no other file has.
+    /// Writes a file with a time that is long past and no other file has, and as if
+    /// nothing of it had changed since then.
     pub fn write(&self, at: &str, bytes: &[u8]) {
         static WRITTEN: AtomicU64 = AtomicU64::new(0);
         let path = self.path(at);
@@ -67,7 +74,7 @@ impl World {
         fs::write(&path, bytes).unwrap();
         let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
         let time = UNIX_EPOCH + Duration::new(1_700_000_000 + number, 123_456_700);
-        set_modified(&path, time);
+        set_times(&path, time, time);
     }
 
     pub fn home(&self) -> Home {
@@ -114,6 +121,54 @@ impl World {
         }
         found
     }
+}
+
+/// Has the file say that it was written at `modified` and that nothing of it changed
+/// after `changed`, which no program does that only writes to it.
+pub fn set_times(path: &Path, modified: SystemTime, changed: SystemTime) {
+    let ticks = |time: SystemTime| {
+        let since = time.duration_since(UNIX_EPOCH).unwrap();
+        (since.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+    };
+    let mut info = basic_info(path);
+    info.LastWriteTime = ticks(modified);
+    info.ChangeTime = ticks(changed);
+    set_basic_info(path, &info);
+}
+
+/// Does `change` to the file and has it say that nothing was done to it.
+pub fn unnoticed(path: &Path, change: impl FnOnce()) {
+    let before = basic_info(path);
+    change();
+    set_basic_info(path, &before);
+}
+
+fn opened_for(path: &Path, access: u32) -> fs::File {
+    let mut options = fs::OpenOptions::new();
+    options.access_mode(access).open(path).unwrap()
+}
+
+fn basic_info(path: &Path) -> FILE_BASIC_INFO {
+    let file = opened_for(path, FILE_READ_ATTRIBUTES);
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let size = size_of::<FILE_BASIC_INFO>() as u32;
+    let to = (&raw mut info).cast();
+    // SAFETY: the handle is open, and `info` has the size that is given.
+    let done =
+        unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, to, size) };
+    assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+    info
+}
+
+fn set_basic_info(path: &Path, info: &FILE_BASIC_INFO) {
+    let file = opened_for(path, FILE_WRITE_ATTRIBUTES);
+    let size = size_of::<FILE_BASIC_INFO>() as u32;
+    let from = (&raw const *info).cast();
+    // SAFETY: the handle is open, and `info` has the size that is given.
+    let done =
+        unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileBasicInfo, from, size) };
+    assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
 }
 
 pub fn set_modified(path: &Path, time: SystemTime) {

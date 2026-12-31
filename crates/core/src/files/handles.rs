@@ -9,18 +9,26 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileIdType,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW,
-    GetVolumeInformationByHandleW, GetVolumePathNameW, MoveFileExW, OpenFileById, VOLUME_NAME_DOS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileIdType, GetFileAttributesExW, GetFileExInfoStandard,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetLongPathNameW, GetVolumeInformationByHandleW, GetVolumePathNameW, MoveFileExW, OpenFileById,
+    VOLUME_NAME_DOS, WIN32_FILE_ATTRIBUTE_DATA,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
 use super::text::MAX_TEXT_BYTES;
+use crate::backup::auto::from_ticks;
 use crate::http::{handle, long_path};
 use crate::{Error, Result};
 
@@ -37,6 +45,25 @@ pub(crate) struct Stamp {
     /// Of a file, its size and when it was last written. `None` for a folder,
     /// whose contents come and go.
     pub(crate) file: Option<(u64, u64)>,
+}
+
+/// What tells whether a file was changed since it was looked at.
+///
+/// Its size and the time it was last written are not enough: whoever writes to it
+/// can put the time back, and another file can take its place with both the same.
+/// So there is its number too, and when Windows last saw anything of it change,
+/// which it notes by itself: at every write through a handle, and when the file is
+/// renamed or gets a second name. What it never notes there is a write through a map
+/// of the file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Marks {
+    pub(crate) size: u64,
+    /// As Windows counts, like `changed`.
+    pub(crate) modified: u64,
+    /// 0 on a drive that gives none.
+    pub(crate) number: u64,
+    /// 0 on a drive that does not note it.
+    pub(crate) changed: u64,
 }
 
 /// What `copy` made: every entry by its path below the copy, the copy itself
@@ -374,6 +401,169 @@ pub(crate) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
     })
 }
 
+/// When what is at `path` was written last, asked of itself and not of the folder it is
+/// in. Nothing is opened for it, as a folder can hold thousands.
+pub(super) fn written_at(path: &Path) -> Option<SystemTime> {
+    let path = path.as_os_str().encode_wide();
+    let path: Vec<u16> = path.chain([0]).collect();
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let to = (&raw mut data).cast();
+    // SAFETY: the path ends in a zero, and `data` outlives the call, which fills it.
+    let done = unsafe { GetFileAttributesExW(path.as_ptr(), GetFileExInfoStandard, to) };
+    let written = data.ftLastWriteTime;
+    let ticks = u64::from(written.dwHighDateTime) << 32 | u64::from(written.dwLowDateTime);
+    (done != 0).then(|| from_ticks(ticks))
+}
+
+/// The marks of the file that `file` is a handle on. `None` for a folder.
+pub(crate) fn marks_of(file: &File) -> std::io::Result<Option<Marks>> {
+    let stamp = stamp_of(file)?;
+    let Some((size, modified)) = stamp.file else {
+        return Ok(None);
+    };
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the call, which fills `info`, whose size is
+    // given.
+    let told = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    let changed = match told {
+        0 => match std::io::Error::last_os_error() {
+            error if is_not_known(&error) => 0,
+            error => return Err(error),
+        },
+        _ => u64::try_from(info.ChangeTime).unwrap_or(0),
+    };
+    Ok(Some(Marks {
+        size,
+        modified,
+        number: stamp.id.1,
+        changed,
+    }))
+}
+
+/// Whether a drive says that it does not know what it was asked for, and not that this
+/// failed: `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_PARAMETER`,
+/// `ERROR_CALL_NOT_IMPLEMENTED` or `ERROR_INVALID_LEVEL`.
+fn is_not_known(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1 | 50 | 87 | 120 | 124))
+}
+
+/// [`marks_at`], also of a file that OneDrive has. `None` for a folder and for a link,
+/// which is not followed.
+pub(crate) fn marks_of_any(path: &Path) -> std::io::Result<Option<Marks>> {
+    if let Some(marks) = marks_at(path)? {
+        return Ok(Some(marks));
+    }
+    let file = open_attributes(path)?;
+    match file.metadata()?.file_type().is_symlink() {
+        true => Ok(None),
+        false => marks_of(&file),
+    }
+}
+
+/// The marks of the file at `path` now, asked of the file itself without opening it
+/// to read. `None` for what is no plain file: a folder, a link, or what is somewhere
+/// else, as a file of OneDrive may be.
+///
+/// It finds out nothing about whoever has the file for themselves.
+pub(crate) fn marks_at(path: &Path) -> std::io::Result<Option<Marks>> {
+    #[cfg(test)]
+    if let Some(error) = testing::fails(path) {
+        return Err(error);
+    }
+    if let Some(by_name) = by_name()
+        && let Some(marks) = marks_by_name(by_name, path)
+    {
+        return Ok(marks);
+    }
+    marks_through(path)
+}
+
+/// [`marks_at`] through a handle.
+fn marks_through(path: &Path) -> std::io::Result<Option<Marks>> {
+    let file = open_attributes(path)?;
+    if is_link(&file.metadata()?) {
+        return Ok(None);
+    }
+    marks_of(&file)
+}
+
+/// What Windows tells of a file by its name, `FILE_STAT_BASIC_INFORMATION`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ByName {
+    number: i64,
+    made: i64,
+    read: i64,
+    modified: i64,
+    changed: i64,
+    allocated: i64,
+    size: i64,
+    attributes: u32,
+    tag: u32,
+    names: u32,
+    device: u32,
+    device_kind: u32,
+    reserved: u32,
+    volume: i64,
+    long_number: [u8; 16],
+}
+
+type AskByName = unsafe extern "system" fn(*const u16, i32, *mut ByName, u32) -> i32;
+
+/// `GetFileInformationByName`, which asks about a file without opening it and takes a
+/// quarter of the time. Not every Windows has it, so it is looked for.
+fn by_name() -> Option<AskByName> {
+    static FOUND: OnceLock<Option<AskByName>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let set = windows_sys::w!("api-ms-win-core-file-l2-1-4.dll");
+        // SAFETY: the name ends in a zero, and only the folder of Windows is looked in.
+        // It is never unloaded, so what is found in it stays.
+        let found = unsafe {
+            let set = LoadLibraryExW(set, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if set.is_null() {
+                return None;
+            }
+            GetProcAddress(set, windows_sys::s!("GetFileInformationByName"))
+        }?;
+        // SAFETY: the function of this name is declared so.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, AskByName>(found)
+        })
+    })
+}
+
+/// `None` if Windows does not say it this way: then a handle tells it, or why not.
+fn marks_by_name(ask: AskByName, path: &Path) -> Option<Option<Marks>> {
+    /// `FileStatBasicByNameInfo`.
+    const BASIC: i32 = 3;
+    let name = wide(&long_path(path).ok()?);
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut info: ByName = unsafe { std::mem::zeroed() };
+    // SAFETY: the name ends in a zero, and the size of `info`, which is filled, is given.
+    let told = unsafe { ask(name.as_ptr(), BASIC, &mut info, size_of::<ByName>() as u32) };
+    if told == 0 {
+        return None;
+    }
+    if info.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Some(None);
+    }
+    Some(Some(Marks {
+        size: u64::try_from(info.size).ok()?,
+        modified: u64::try_from(info.modified).ok()?,
+        number: info.number as u64,
+        changed: u64::try_from(info.changed).unwrap_or(0),
+    }))
+}
+
 /// Whether what `file` is a handle on is at `path`, a resolved one, itself:
 /// `false` if it is only reached from there through a link. While the handle is
 /// open, no real folder on such a path can be renamed or become a link.
@@ -457,8 +647,32 @@ pub(crate) fn keeps_id_on_rename(path: &Path) -> bool {
 /// error, and not one that gives another number: whoever compares two answers
 /// has to get them the same way.
 pub(crate) fn stamp_for_rename(path: &Path) -> Result<(Stamp, bool)> {
+    #[cfg(test)]
+    if testing::numbers_anew(path) {
+        return Ok((stamp(path)?, false));
+    }
     let asked = open_attributes(path).and_then(|file| Ok((stamp_of(&file)?, keeps_id(&file)?)));
     asked.map_err(|error| failed(path, error))
+}
+
+/// Which file or folder has this stamp, by what moving it within its drive leaves
+/// alone. On NTFS, which `keeps_id`, that is its number, which is not given again as it
+/// was. When it was made is not: a file that gets a name which another gave up just
+/// before gets the time of that one with it. Elsewhere what is moved gets another
+/// number, so there a file is known by its size and when it was last written, and a
+/// folder by when it was made.
+pub(crate) fn thing((Stamp { id, file }, keeps_id): (Stamp, bool)) -> Identity {
+    let (volume, number, made) = id;
+    match file {
+        _ if keeps_id => (volume, number, 0),
+        Some((size, written)) => (volume, size, written),
+        None => (volume, 0, made),
+    }
+}
+
+/// [`thing`] of what `file` is a handle on.
+pub(crate) fn thing_of(file: &File) -> std::io::Result<Identity> {
+    Ok(thing((stamp_of(file)?, keeps_id(file)?)))
 }
 
 fn keeps_id(file: &File) -> std::io::Result<bool> {
@@ -512,6 +726,10 @@ pub(crate) fn stamp(path: &Path) -> Result<Stamp> {
 }
 
 pub(crate) fn identity(path: &Path) -> Result<Identity> {
+    #[cfg(test)]
+    if let Some(error) = testing::fails(path) {
+        return Err(failed(path, error));
+    }
     open_attributes(path)
         .and_then(|file| id_of(&file))
         .map_err(|error| failed(path, error))
@@ -765,6 +983,43 @@ pub(crate) fn remove(file: File, path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// What asking for the marks of what is at a path fails with, and how often.
+    static FAILS: Mutex<Vec<(PathBuf, i32, usize)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn fail_marks(path: &Path, code: i32, times: usize) {
+        FAILS
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), code, times));
+    }
+
+    /// The files and folders on a volume that numbers anew what is moved.
+    static NUMBERS_ANEW: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn number_anew(path: &Path) {
+        NUMBERS_ANEW.lock().unwrap().push(path.to_path_buf());
+    }
+
+    pub(super) fn numbers_anew(path: &Path) -> bool {
+        NUMBERS_ANEW.lock().unwrap().iter().any(|of| of == path)
+    }
+
+    pub(crate) fn fails(path: &Path) -> Option<std::io::Error> {
+        let mut fails = FAILS.lock().unwrap();
+        let (_, code, left) = fails
+            .iter_mut()
+            .find(|(of, _, left)| of == path && *left > 0)?;
+        *left -= 1;
+        Some(std::io::Error::from_raw_os_error(*code))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -776,5 +1031,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(stamp_for_rename(dir.path()).is_ok());
         assert!(stamp_for_rename(&dir.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn a_thing_is_known_by_what_moving_it_leaves() {
+        let stamp = |number, file| Stamp {
+            id: (1, number, 3),
+            file,
+        };
+        let file = Some((4, 5));
+        assert!(thing((stamp(2, file), true)) != thing((stamp(9, file), true)));
+        assert!(thing((stamp(2, file), true)) == thing((stamp(2, Some((6, 5))), true)));
+        assert!(thing((stamp(2, file), false)) == thing((stamp(9, file), false)));
+        assert!(thing((stamp(2, file), false)) != thing((stamp(2, Some((6, 5))), false)));
+        assert!(thing((stamp(2, None), false)) == thing((stamp(9, None), false)));
+    }
+
+    #[test]
+    fn only_a_drive_that_says_so_does_not_know_a_mark() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(
+            [1, 50, 87, 120, 124]
+                .into_iter()
+                .all(|code| is_not_known(&error(code)))
+        );
+        assert!(
+            ![5, 21, 23, 32, 59, 1117]
+                .into_iter()
+                .any(|code| is_not_known(&error(code)))
+        );
+    }
+
+    #[test]
+    fn a_file_has_the_same_marks_by_its_name_and_through_a_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("안녕.dat");
+        std::fs::write(&path, b"one").unwrap();
+        let by_name = |path: &Path| by_name().map(|ask| marks_by_name(ask, path));
+        let one = marks_through(&path).unwrap().unwrap();
+        assert!(one.size == 3 && one.number != 0 && one.changed != 0);
+        assert!(by_name(&path).is_none_or(|told| told == Some(Some(one))));
+        assert_eq!(marks_at(&path).unwrap(), Some(one));
+
+        // What a handle that stays open writes is told at once.
+        let mut open = OpenOptions::new().append(true).open(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::io::Write::write_all(&mut open, b"two").unwrap();
+        let two = marks_through(&path).unwrap().unwrap();
+        assert!(two.size == 6 && two.changed > one.changed && two.number == one.number);
+        assert_eq!(marks_at(&path).unwrap(), Some(two));
+        assert_eq!(marks_of_any(&path).unwrap(), Some(two));
+
+        // Neither has any of a folder, and what is not there is told as that.
+        assert_eq!(marks_at(dir.path()).unwrap(), None);
+        assert_eq!(marks_through(dir.path()).unwrap(), None);
+        assert_eq!(marks_of_any(dir.path()).unwrap(), None);
+        let gone = marks_at(&dir.path().join("gone")).unwrap_err();
+        assert_eq!(gone.kind(), ErrorKind::NotFound);
     }
 }

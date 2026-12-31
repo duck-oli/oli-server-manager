@@ -12,21 +12,29 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use tempfile::NamedTempFile;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{Known, Newest, ToMove, is_mark, list_to_move, locked};
-use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old};
+use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked};
+use super::full::{self, FullMade, Marked, in_background, part_in};
+use super::keep::{Doomed, Weight, next_after, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
+use super::look::{Found as Looked, Looks, Notes, Seen, Unlooked, Way};
+use super::past;
+use super::pieces::{
+    self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_named, remove_seen, unwritten,
+};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
-use super::world::{self, Worlds, path_of, resolved, walk};
+use super::room::{Room, SPARE};
+use super::world::{self, Worlds, resolved, walk};
 use super::{Auto, BackupInfo, Cause, Chosen, Listing, Progress};
 use crate::config::{level_name, load};
-use crate::files::handles::{Identity, id_of, identity};
+use crate::exchange::patiently;
+use crate::files::handles::{Identity, id_of, identity, move_new, thing_of};
 use crate::files::{Recycle, RelPath, runs_elsewhere};
+use crate::http::long_path;
 use crate::install::pings;
 use crate::jobs::JobState;
 use crate::model::Server;
@@ -35,7 +43,7 @@ use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
 use crate::rights::{self, Use};
 use crate::run::{FreeDisk, RunState, Supervisor};
-use crate::store::{Changing, NewFolders, persist, write_atomic};
+use crate::store::{Changing, NewFolders, stage, write_atomic};
 use crate::{CoreCtx, Error, Result, exchange, metrics};
 
 /// How long a server may take to save its world, and to get to where it can.
@@ -43,8 +51,6 @@ const SAVED_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// How long a server that does not read its console is given to take `save-on`.
 const RESUME_LIMIT: Duration = Duration::from_secs(10);
 const GIGABYTE: u64 = 1 << 30;
-/// What is to stay free beside the backup.
-const SPARE: u64 = 256 * 1024 * 1024;
 /// How often a backup begins anew because the server ended meanwhile.
 const TRIES: u32 = 5;
 /// How often the watchers hear how far a job is.
@@ -129,7 +135,7 @@ impl Overview {
     }
 }
 
-/// Puts the list of an automatic backup on the disk.
+/// Puts the list of an automatic backup on the disk, or a zip once it has its name.
 type SettleAuto = dyn Fn(&File) -> io::Result<()> + Send + Sync;
 
 /// What tests replace.
@@ -141,6 +147,11 @@ pub struct Options {
     pub gigabyte: u64,
     pub free_disk: Arc<FreeDisk>,
     pub settle_auto: Arc<SettleAuto>,
+    /// After how long backups that could not be read are looked at again, one time after
+    /// the other.
+    pub look_after: Vec<Duration>,
+    /// After how long a drive that said that it cannot read something is asked again.
+    pub once_more: Duration,
     /// How long a backup that is put back waits for what something else holds.
     pub held_limit: Duration,
     /// How long a copy of a server waits for its turn.
@@ -179,6 +190,10 @@ impl Default for Options {
             gigabyte: GIGABYTE,
             free_disk: Arc::new(metrics::drive_free),
             settle_auto: Arc::new(File::sync_all),
+            look_after: [1, 5, 30]
+                .map(|after| Duration::from_secs(after * 60))
+                .to_vec(),
+            once_more: Duration::from_secs(60),
             held_limit: HELD_LIMIT,
             turn_limit: TURN_LIMIT,
             bin: None,
@@ -194,8 +209,23 @@ struct Desk {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// Its backup folder, which can be open only once, while someone uses it.
     home: Mutex<Weak<Home>>,
+    /// What is known in this run of the app of the automatic backups in its folder, and
+    /// which folder that is.
+    noted: Mutex<Option<(Identity, Arc<Mutex<Notes>>)>>,
     /// The folder that was tidied of what an earlier run of the app left.
     swept: Mutex<Option<PathBuf>>,
+}
+
+impl Desk {
+    /// Gives `home` what is known of its folder. Of another folder nothing is.
+    fn remember(&self, home: &mut Home) {
+        let folder = identity(home.dir()).ok();
+        let mut noted = locked(&self.noted);
+        match &*noted {
+            Some((of, notes)) if Some(*of) == folder => home.notes = notes.clone(),
+            _ => *noted = folder.map(|folder| (folder, home.notes.clone())),
+        }
+    }
 }
 
 pub struct Backups {
@@ -210,6 +240,7 @@ pub struct Backups {
     /// Held while what is over the limit of all servers is deleted.
     tidying: Mutex<()>,
     marks: Marks,
+    pub(super) looks: Looks,
     board: Arc<Board>,
     own_stops: Arc<OwnStops>,
     /// The servers that the last change of their core stopped.
@@ -233,6 +264,7 @@ impl Backups {
     ) -> Arc<Backups> {
         Arc::new(Backups {
             marks: Marks::open(&ctx.paths),
+            looks: Looks::default(),
             ctx,
             supervisor,
             options,
@@ -376,22 +408,22 @@ impl Backups {
         }
     }
 
-    /// Makes an automatic backup, of a running server as of one that is off, and
-    /// then deletes those that are too old or too many.
+    /// Makes an automatic backup, of a running server as of one that is off. Behind
+    /// this it is looked at once more, and then those go that are too old or too many.
     ///
     /// Letting go of this while it waits for its turn gives it up. Later it changes
     /// nothing, as with all that is asked for here.
     ///
-    /// After one that was made, what the backups of all servers take over their
-    /// limit goes too, if there is one.
+    /// What the backups of all servers take over their limit goes then too, if there
+    /// is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
         self.auto_of(id, cause, true).await
     }
 
     async fn auto_of(self: &Arc<Self>, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let server = id.to_string();
-        // Otherwise the one that is put back could be among those that go.
-        let tidies_all = cause != Cause::BeforeRestore;
+        // One of the older ones is about to be put back then, so none may go now.
+        let tidies = cause != Cause::BeforeRestore;
         let made = self
             .run(id, Work::Auto, move |this, job| {
                 job.made_for(cause.clone());
@@ -402,8 +434,8 @@ impl Backups {
                 Ok(made)
             })
             .await?;
-        if tidies_all && matches!(made, Auto::Made(_)) {
-            self.tidy_all().await;
+        if tidies && (matches!(made, Auto::Made(_)) || self.is_to_look_again(id)) {
+            self.look_behind(id);
         }
         Ok(made)
     }
@@ -440,7 +472,8 @@ impl Backups {
     pub async fn manual(self: &Arc<Self>, id: &str, note: &str) -> Result<FullMade> {
         let (server, note) = (id.to_string(), note.to_string());
         self.run(id, Work::Manual, move |this, job| {
-            this.whole_now(job, &server, Cause::Manual, &note)
+            let made = this.whole_now(job, &server, Cause::Manual, &note)?;
+            Ok(made.0)
         })
         .await
     }
@@ -509,11 +542,7 @@ impl Backups {
     pub async fn delete(self: &Arc<Self>, id: &str, tab: Tab, backup: &str) -> Result<()> {
         let backup = backup.to_string();
         self.edit(id, move |home| match tab {
-            Tab::Auto => {
-                home.delete_auto(&backup)?;
-                sweep(home);
-                Ok(())
-            }
+            Tab::Auto => home.delete_for_user(&backup),
             Tab::Manual => home.delete_full(&backup),
         })
         .await
@@ -572,25 +601,20 @@ impl Backups {
                 return Ok(Vec::new());
             };
             let home = this.open(&id, &dir)?;
+            let mut known = home.know()?;
+            if home.is_in_doubt() || known.misses_some() {
+                return Ok(Vec::new());
+            }
             let now = SystemTime::now();
-            let mut all = home.weigh_readable()?;
-            let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
+            let mut all = home.weigh_readable_known(&mut known)?;
+            let Some(next) = next_after(&all, now) else {
                 return Ok(Vec::new());
             };
-            let clean = newest.clean;
-            all.push(Weighed {
-                id: String::new(),
-                at: now,
-                number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
-                kept: false,
-                clean,
-                pieces: Vec::new(),
-            });
+            all.push(next);
             let old: HashSet<String> = match plan.keep_days {
                 Some(days) => too_old(&all, now, days).into_iter().collect(),
                 None => HashSet::new(),
             };
-            // While a list cannot be read only the age counts, as in `tidy`.
             let too_much = match this.limit_of(&plan) {
                 Some(limit) => match home.weight(&old, Some(now))? {
                     Some(weight) => weight.over(beside_pieces(&home)?, limit),
@@ -668,7 +692,9 @@ impl Backups {
         self.run(id, Work::Move, move |this, job| {
             this.change_folder(job, &server, &plan, &to, take_along)
         })
-        .await
+        .await?;
+        self.look_behind(id);
+        Ok(())
     }
 
     /// Puts a backup back into the folder of the server: its worlds in the place of
@@ -896,6 +922,23 @@ impl Backups {
         self.auto_of_world(job, id, cause, clean, None)
     }
 
+    /// An automatic backup because one that is there is in doubt, for what the one
+    /// made last was made.
+    pub(super) fn auto_for_doubt(&self, job: &Job, id: &str) -> Result<Auto> {
+        let newest = self.home(id)?.newest()?;
+        let (cause, clean) = newest.map_or((Cause::Manual, true), |newest| newest.made_for());
+        job.made_for(cause.clone());
+        self.auto_with(job, id, cause, (clean, None))
+    }
+
+    /// Shows that the automatic backup of `cause` failed, though it was told as made.
+    pub(super) fn tell_failed(&self, id: &str, cause: &Cause, error: &Error) {
+        let job = Job::begin(&self.board, id, Work::Auto);
+        job.made_for(cause.clone());
+        job.end(Some(error));
+        self.has_changed();
+    }
+
     /// [`Backups::auto_now`] of the world `ran` that a server was started with,
     /// which the settings need not name any more once it is stopped.
     pub(crate) fn auto_of_world(
@@ -906,6 +949,16 @@ impl Backups {
         clean: bool,
         ran: Option<&str>,
     ) -> Result<Auto> {
+        self.auto_with(job, id, cause, (clean, ran))
+    }
+
+    fn auto_with(
+        &self,
+        job: &Job,
+        id: &str,
+        cause: Cause,
+        (clean, ran): (bool, Option<&str>),
+    ) -> Result<Auto> {
         let home = self.home(id)?;
         // The newest backup there is, for both that ask for it: read once, where
         // the first of them asked before, and only that one of all the lists.
@@ -913,8 +966,10 @@ impl Backups {
             Cause::Every { .. } => Some(home.newest()?),
             _ => None,
         };
+        // While one is in doubt there may be none that is whole.
         if let Some(newest) = &newest
             && self.is_nobody_new(id, newest.as_ref())
+            && !home.needs_another()?
         {
             return Ok(Auto::Nobody);
         }
@@ -930,38 +985,58 @@ impl Backups {
                 Some(newest) => newest,
                 None => home.newest()?,
             };
-            self.check_room(home.dir(), changed_bytes(newest.as_ref(), server, &worlds)?)
+            let changed = changed_bytes(newest.as_ref(), &home, server, &worlds)?;
+            self.check_room(home.dir(), changed)
         })?;
-        let made = self.copy(
-            job,
-            id,
-            &Copying {
-                reads_back: false,
-                ran,
-                take: &|server, worlds, running, at, p| {
-                    let is_bad = self.supervisor.ended_badly(id);
-                    home.back_up_with(
-                        server,
-                        worlds,
-                        (cause.clone(), running || clean && !is_bad),
-                        at,
-                        p,
-                        &*self.options.settle_auto,
-                    )
-                },
-                discard: &|made| home.delete_auto(&made.info.id),
-            },
-        )?;
-        self.supervisor.mark_backup(id, false);
-        // Whatever it stopped the server for: it is backed up by this.
-        if matches!(
+        // What is on the server is about to go then, so this may be all that is left
+        // of it.
+        let is_relied_on = matches!(
             cause,
             Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld | Cause::BeforePack
-        ) {
+        );
+        // It is waited for, so what is looked at behind rests.
+        let _first = is_relied_on.then(|| self.looks.first());
+        let room = self.room_at(home.dir());
+        let make = || {
+            self.copy(
+                job,
+                id,
+                &Copying {
+                    reads_back: false,
+                    ran,
+                    take: &|server, worlds, running, at, p| {
+                        let is_bad = self.supervisor.ended_badly(id);
+                        home.back_up_with(
+                            server,
+                            worlds,
+                            (cause.clone(), running || clean && !is_bad),
+                            &room,
+                            at,
+                            p,
+                            &*self.options.settle_auto,
+                        )
+                    },
+                    discard: &|made| home.delete_auto(&made.info.id),
+                },
+            )
+        };
+        let mut made = make()?;
+        // What is damaged of it is in doubt then, so the second one takes nothing over
+        // that the drive does not have.
+        if is_relied_on && !self.is_whole(job, &home, &made.info.id)? {
+            made = make()?;
+            if !self.is_whole(job, &home, &made.info.id)? {
+                return Err(Error::BackupDamaged(made.info.id));
+            }
+        }
+        self.supervisor.mark_backup(id, false);
+        // Whatever it stopped the server for: it is backed up by this.
+        if is_relied_on {
             job.has_backup();
         }
-        // Otherwise the one that is put back could be among those that go.
-        if cause != Cause::BeforeRestore {
+        // Otherwise the one that is put back could be among those that go. The others
+        // are looked at first, behind this.
+        if is_relied_on && cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
             if let Err(error) = self.tidy(id, &home) {
                 tracing::warn!(server = %id, kind = kind(&error), "cannot tidy the backups");
@@ -970,14 +1045,43 @@ impl Backups {
         Ok(Auto::Made(made.info))
     }
 
-    /// Makes a whole backup now, like `auto_now`.
+    /// What the drive of the backup folder `dir` has for a backup.
+    fn room_at<'a>(&'a self, dir: &'a Path) -> Room<'a> {
+        Room::of(|| (self.options.free_disk)(dir), metrics::drive_unit(dir))
+    }
+
+    /// Reads all of this backup back from the drive. Tells whether it is what was made.
+    fn is_whole(&self, job: &Job, home: &Home, id: &str) -> Result<bool> {
+        job.stage(Stage::Checking);
+        let on = |done, total| {
+            job.show(done, total, false);
+        };
+        let way = Way {
+            threads: THREADS,
+            cancel: &job.cancel,
+            on: &on,
+            once_more: self.options.once_more,
+            behind: None,
+        };
+        let (one, mut seen) = (Unlooked::just_made(id), Seen::default());
+        loop {
+            match home.look_at(&one, &mut seen, &way)? {
+                Looked::Whole => return Ok(true),
+                Looked::Gone | Looked::Damaged => return Ok(false),
+                Looked::Again => {}
+                Looked::Doubtful => way.rest()?,
+            }
+        }
+    }
+
+    /// Makes a whole backup now, like `auto_now`, and tells the marks of what it read.
     pub(crate) fn whole_now(
         &self,
         job: &Job,
         id: &str,
         cause: Cause,
         note: &str,
-    ) -> Result<FullMade> {
+    ) -> Result<(FullMade, Marked)> {
         let home = self.home(id)?;
         let bytes = self.ctx.store.with_server(id, whole_bytes)?;
         self.check_room(home.dir(), bytes)?;
@@ -985,6 +1089,9 @@ impl Backups {
         // back with the backup. Not while something of the folder is still
         // to be noted: then nobody knows that it is of these files.
         let pends = crate::core_change::pends(&self.ctx, id);
+        // Somebody waits for it, so what is looked at behind rests.
+        let _first = self.looks.first();
+        let room = self.room_at(home.dir());
         let carried = (!pends).then(|| self.ctx.contents.carried(id)).flatten();
         let made = self.copy(
             job,
@@ -994,9 +1101,21 @@ impl Backups {
                 ran: None,
                 take: &|server, worlds, running, at, p| {
                     let carried = carried.as_deref();
-                    home.back_up_whole(server, worlds, running, cause.clone(), note, at, carried, p)
+                    let settle = &*self.options.settle_auto;
+                    home.back_up_whole_with(
+                        server,
+                        worlds,
+                        running,
+                        cause.clone(),
+                        note,
+                        at,
+                        carried,
+                        p,
+                        settle,
+                        &room,
+                    )
                 },
-                discard: &|made: &FullMade| home.delete_full(&made.info.id),
+                discard: &|(made, _): &(FullMade, Marked)| home.delete_full(&made.info.id),
             },
         )?;
         self.supervisor.mark_backup(id, true);
@@ -1224,12 +1343,15 @@ impl Backups {
     /// Deletes what the plan, as it is now, does not keep.
     ///
     /// The lists are read once to decide by, by the first step that asks, and
-    /// that is handed on. Nothing is deleted by it alone: a list that is to go
-    /// is looked at once more itself, and before pieces go all lists are read
-    /// afresh. A tidying that removes nothing reads no more: see [`Known`].
-    fn tidy(&self, id: &str, home: &Home) -> Result<()> {
+    /// that is handed on. Nothing is deleted by it alone: a list goes only while all
+    /// are the ones that were read, and before pieces go all lists are read afresh. A tidying that removes nothing reads no more: see [`Known`].
+    pub(super) fn tidy(&self, id: &str, home: &Home) -> Result<()> {
         let plan = self.ctx.plans.get(id)?.backup;
         let mut known = Known::default();
+        if home.settle()? {
+            // Only what is of no backup goes.
+            return home.sweep_known(&mut known).map(drop);
+        }
         // One that cannot be deleted does not keep the others.
         let delete = |ids: Vec<String>, known: &mut Known| {
             for backup in ids {
@@ -1296,20 +1418,22 @@ impl Backups {
     pub(crate) fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
         place::check_used(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
         let desk = self.desk(id);
-        let mut kept = locked(&desk.home);
-        if let Some(home) = kept.upgrade()
-            && home.dir() == dir
-        {
-            return Ok(home);
-        }
         let end = Instant::now() + HOME_LIMIT;
         loop {
+            if let Some(home) = locked(&desk.home).upgrade()
+                && home.dir() == dir
+            {
+                return Ok(home);
+            }
+            // The drive can take long, and somebody else may want to know the folder.
             match Home::open(dir, id) {
-                // Whoever had it last may be just closing it.
+                // Whoever had it last may be just closing it, or has just opened it.
                 Err(Error::InUse { .. }) if Instant::now() < end => std::thread::sleep(POLL),
                 opened => {
-                    let home = Arc::new(opened?);
-                    *kept = Arc::downgrade(&home);
+                    let mut home = opened?;
+                    desk.remember(&mut home);
+                    let home = Arc::new(home);
+                    *locked(&desk.home) = Arc::downgrade(&home);
                     return Ok(home);
                 }
             }
@@ -1392,6 +1516,8 @@ impl Backups {
         })?;
         let home = new.home.take().expect("it is taken only here");
         *kept = Arc::downgrade(&home);
+        let folder = identity(home.dir()).ok();
+        *locked(&desk.noted) = folder.map(|folder| (folder, home.notes.clone()));
         Ok(home)
     }
 
@@ -1437,6 +1563,7 @@ impl Backups {
             self.move_in(id, plan, new)?;
             return Ok(());
         };
+        self.stop_looking(id);
         // What no backup uses need not go along.
         sweep(&from);
         // The folders of both places stay what they are until all is moved.
@@ -1553,7 +1680,7 @@ impl Backups {
     }
 
     /// Changes something about the backups there are, once it is the server's turn.
-    async fn edit(
+    pub(super) async fn edit(
         self: &Arc<Self>,
         id: &str,
         change: impl FnOnce(&Home) -> Result<()> + Send + 'static,
@@ -1587,6 +1714,7 @@ impl Backups {
             let Some(limit) = this.total_limit(Some(limit_gb)) else {
                 return Ok(Vec::new());
             };
+            // Each as if its newest will be found whole, as it is before one goes.
             let (all, others) = this.counted_all();
             let gone = over_all(&all, others.values().sum(), limit);
             let mut doomed: Vec<Doomed> = gone
@@ -1610,7 +1738,10 @@ impl Backups {
         let mut all = Vec::new();
         let mut others = HashMap::new();
         for id in self.ctx.store.ids() {
-            if let Some((weight, other)) = self.counted(&id, |_, weight, other| (weight, other)) {
+            let counted = self.counted(&id, |home, other| {
+                Some((self.weight_of(home, true)?, other))
+            });
+            if let Some((weight, other)) = counted {
                 all.push((id.clone(), weight));
                 others.insert(id, other);
             }
@@ -1645,32 +1776,40 @@ impl Backups {
     ///
     /// One at a time: the next one waits here, and then counts anew what this one
     /// left. Otherwise both would delete for what only one of them saw.
-    pub(crate) async fn tidy_all(self: &Arc<Self>) {
+    ///
+    /// Of a server whose newest backup was not found whole in this run of the app nothing
+    /// goes. If something of it is to, that one is read first, behind this, unless only the
+    /// lists are looked at: not if it `reads`.
+    pub(crate) async fn tidy_all(self: &Arc<Self>, reads: bool) {
         let this = self.clone();
         let tidied = blocking(move || {
             let _one = locked(&this.tidying);
             // As the settings have it whenever it is asked for.
             let limit = || this.total_limit(this.ctx.store.settings().backups_limit_gb);
-            if this.over_total_limit(&limit) > 0 {
+            let (gone, unread) = this.over_total_limit(&limit);
+            if gone > 0 {
                 this.has_changed();
             }
-            Ok(())
+            Ok(unread)
         });
-        if tidied.await.is_err() {
-            tracing::warn!("the tidying of the backups of all servers broke off");
+        match tidied.await {
+            Ok(unread) if reads => unread.iter().for_each(|id| self.look_for_limit(id)),
+            Ok(_) => {}
+            Err(_) => tracing::warn!("the tidying of the backups of all servers broke off"),
         }
     }
 
     /// Deletes the automatic backups that are over the limit of all servers,
-    /// and tells how many are gone.
+    /// and tells how many are gone, and of which servers none could go before their
+    /// newest was read.
     ///
     /// One server is looked at after the other, each under its turn, so that never
     /// two turns are held. `limit` gives the limit as it is now, in bytes, and is
     /// asked again before each backup that goes: once there is none, nothing more
     /// does, and once it is another, nothing more of what was over the one before.
-    fn over_total_limit(&self, limit: &dyn Fn() -> Option<u64>) -> usize {
+    fn over_total_limit(&self, limit: &dyn Fn() -> Option<u64>) -> (usize, Vec<String>) {
         let Some(first) = limit() else {
-            return 0;
+            return (0, Vec::new());
         };
         let (mut all, mut others) = self.counted_all();
         let too_much = over_all(&all, others.values().sum(), first);
@@ -1680,7 +1819,7 @@ impl Backups {
                 servers.push(server);
             }
         }
-        let mut gone = 0;
+        let (mut gone, mut unread) = (0, Vec::new());
         for server in servers {
             // The user may have taken it away or raised it meanwhile.
             let Some(planned) = limit() else {
@@ -1688,7 +1827,17 @@ impl Backups {
             };
             // Looked at again, now that nothing else changes it: what was seen
             // before may be gone, be kept or be its newest by now.
-            let deleted = self.counted(server, |home, weight, other| {
+            let was = all.iter().find(|(id, _)| id == server);
+            let was = was.map(|(_, weight)| weight.clone());
+            let deleted = self.counted(server, |home, other| {
+                let mut known = home.know().ok()?;
+                let weight = unless_later(home.weight_known(&mut known).ok()??);
+                if !known.is_newest_read(home) {
+                    unread.push(server.clone());
+                }
+                if home.proof().is_none() {
+                    return Some((0, was));
+                }
                 all.retain(|(id, _)| id != server);
                 all.push((server.clone(), weight.clone()));
                 others.insert(server.clone(), other);
@@ -1703,7 +1852,7 @@ impl Backups {
                         break;
                     }
                     // One that cannot be deleted does not keep the others.
-                    match home.delete_auto(&backup) {
+                    match home.delete_auto_known(&mut known, &backup) {
                         Ok(()) => deleted += 1,
                         Err(error) => {
                             tracing::warn!(server = %server, kind = kind(&error), "cannot delete a backup");
@@ -1711,11 +1860,11 @@ impl Backups {
                     }
                 }
                 if deleted == 0 {
-                    return (deleted, Some(weight));
+                    return Some((deleted, Some(weight)));
                 }
                 sweep(home);
                 // What is left of it counts for the servers that follow.
-                (deleted, self.weight_of(home))
+                Some((deleted, self.weight_of(home, false)))
             });
             all.retain(|(id, _)| id != server);
             match deleted {
@@ -1733,17 +1882,15 @@ impl Backups {
                 }
             }
         }
-        gone
+        (gone, unread)
     }
 
-    /// Gives `then` the backup folder of a server, its automatic backups as the
-    /// limit of all servers weighs them and what it takes beside their pieces,
-    /// all under its turn. Those of a server that has one from later than now all
-    /// count as kept. `None` of a server that is neither counted nor touched:
+    /// Gives `then` the backup folder of a server and what it takes beside the pieces
+    /// of its automatic backups, under its turn. `None` of a server that is neither counted nor touched:
     /// its turn cannot be had at once, it has no backups, its folder is away, not
     /// all of its lists can be read, or a backup is put back into its folder,
     /// wherever that is now, and what was there may be only in these.
-    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Weight, u64) -> T) -> Option<T> {
+    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, u64) -> Option<T>) -> Option<T> {
         let desk = self.desk(id);
         let _turn = desk.turn.try_lock().ok()?;
         let server = self.ctx.store.dir(id)?;
@@ -1754,26 +1901,27 @@ impl Backups {
         }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;
         let home = self.open(id, &dir).ok()?;
-        let weight = self.weight_of(&home)?;
         let other = beside_pieces(&home).ok()?;
-        Some(then(&home, weight, other))
+        then(&home, other)
     }
 
-    /// The automatic backups of a server as the limit of all servers weighs
-    /// them. `None` while not all of its lists can be read.
-    fn weight_of(&self, home: &Home) -> Option<Weight> {
-        let mut weight = home.weight(&HashSet::new(), None).ok()??;
-        // One from later than now says that the clock was set back. Then their
-        // dates tell neither which is the newest nor which was made before the
-        // last restore, so all are counted and none of them goes.
-        if weight
-            .latest
-            .is_some_and(|latest| latest > SystemTime::now())
-        {
-            weight.may_go.clear();
-        }
-        Some(weight)
+    /// The automatic backups of a server as the limit of all servers weighs them,
+    /// `as_if` the newest were found whole. `None` while not all of its lists can be read.
+    fn weight_of(&self, home: &Home, as_if: bool) -> Option<Weight> {
+        let weight = home.weight_as(&HashSet::new(), None, as_if).ok()??;
+        Some(unless_later(weight))
     }
+}
+
+/// One from later than now says that the clock was set back. Then their dates tell
+/// neither which is the newest nor which was made before the last restore, so all are
+/// counted and none of them goes.
+fn unless_later(mut weight: Weight) -> Weight {
+    let now = SystemTime::now();
+    if weight.latest.is_some_and(|latest| latest > now) {
+        weight.may_go.clear();
+    }
+    weight
 }
 
 /// A server that is read for a copy of it, until this is dropped.
@@ -1870,22 +2018,18 @@ fn pieces_of(dir: &Path) -> PathBuf {
 
 /// The size of the files of the worlds that are not as they were at the last
 /// backup, which is `newest`.
-fn changed_bytes(newest: Option<&Newest>, server: &Server, worlds: &Worlds) -> Result<u64> {
-    let known: HashMap<&str, (u64, SystemTime)> =
-        newest.and_then(Newest::files).unwrap_or_default();
+fn changed_bytes(
+    newest: Option<&Newest>,
+    home: &Home,
+    server: &Server,
+    worlds: &Worlds,
+) -> Result<u64> {
+    let there = pieces::look(&pieces_of(home.dir()))?.pieces.into_iter();
+    let there = there.filter(|piece| piece.bytes > 1);
+    let there: HashSet<PieceId> = there.map(|piece| piece.id).collect();
     let root = resolved(&server.dir)?;
     let files = walk(&root, &worlds.folders)?.files;
-    let sizes = files.iter().map(|(path, size)| {
-        // Asked of the file itself: its folder can have an old size and time of it.
-        let now = std::fs::metadata(path_of(&root, path))
-            .and_then(|meta| Ok((meta.len(), meta.modified()?)));
-        match now {
-            Ok(now) if known.get(path.as_str()) == Some(&now) => 0,
-            Ok((size, _)) => size,
-            Err(_) => size.size,
-        }
-    });
-    Ok(sizes.sum())
+    Ok(Newest::changed(newest, &root, &files, &there))
 }
 
 /// The size of all files of a server.
@@ -1907,7 +2051,7 @@ struct NewHome {
     home: Option<Arc<Home>>,
     had_record: bool,
     /// What was put there.
-    files: Vec<PathBuf>,
+    files: Vec<(PathBuf, Identity)>,
     /// The folders that were made in it, held so that they stay the plain
     /// folders they are while files are put there or taken back. Let go before
     /// the empty ones are removed.
@@ -1934,17 +2078,51 @@ impl NewHome {
     }
 }
 
+impl NewHome {
+    /// Writes a file where none is: one that is there is [`Error::Exists`] and stays.
+    fn put(&mut self, target: &Path, bytes: &[u8]) -> Result<()> {
+        let staged = stage(target, bytes).map_err(|error| match error {
+            Error::Io { path, source } => unwritten(&path, source),
+            error => error,
+        })?;
+        self.publish(staged, target)
+    }
+
+    /// Gives a file that was written its name, unless another has it.
+    fn publish(&mut self, staged: NamedTempFile, target: &Path) -> Result<()> {
+        let failed = |error| unwritten(target, error);
+        let to = long_path(target).map_err(failed)?;
+        // Only this very file goes again if the move fails, and not what another puts in
+        // its place. So it is asked who it is before it has its name.
+        let file = staged.as_file().try_clone().map_err(failed)?;
+        #[cfg(test)]
+        if let Some(error) = crate::files::handles::testing::fails(target) {
+            return Err(failed(error));
+        }
+        let known = thing_of(&file).map_err(failed)?;
+        let staged = staged.into_temp_path();
+        patiently(HELD_LIMIT, || move_new(&staged, &to))?;
+        self.files.push((target.to_path_buf(), known));
+        // Until here it was open, so that nothing else could get its number.
+        drop(file);
+        #[cfg(test)]
+        tests::published(target);
+        Ok(())
+    }
+}
+
 impl Drop for NewHome {
     fn drop(&mut self) {
         let Some(home) = self.home.take() else {
             return;
         };
-        for file in &self.files {
-            let _ = std::fs::remove_file(file);
-        }
+        let mut are_gone = true;
+        let files = std::mem::take(&mut self.files).into_iter();
+        remove_named(files, |_, gone| are_gone &= gone);
         // It holds its record.
         drop(home);
-        if !self.had_record {
+        // Without that what is left would be nobody's, and in the way of the next move.
+        if !self.had_record && are_gone {
             let _ = std::fs::remove_file(self.dir.join(RECORD));
         }
     }
@@ -1960,6 +2138,8 @@ struct Parts {
     lists: Vec<ToMove>,
     /// Which file each of them was when it was copied: only that one is removed.
     seen: HashMap<PathBuf, Identity>,
+    /// The pieces that are bad in both folders, of which none was copied.
+    bad: HashSet<PieceId>,
 }
 
 impl Parts {
@@ -1970,6 +2150,7 @@ impl Parts {
             pieces: pieces::look_to_move(&pieces_of(home.dir()))?.pieces,
             zips: home.full_to_move()?,
             seen: HashMap::new(),
+            bad: HashSet::new(),
         })
     }
 
@@ -1983,7 +2164,7 @@ impl Parts {
     /// Copies all of it. The lists come last: one that is there has its pieces.
     fn copy(&mut self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
         let to = new.dir.clone();
-        let mut seen = HashMap::new();
+        let (mut seen, mut bad) = (HashMap::new(), HashSet::new());
         let total = 2 * self.bytes();
         let mut done = 0;
         let mut count = |bytes: u64| {
@@ -1997,15 +2178,23 @@ impl Parts {
             let folder = pieces_of(&to).join(&name[..2]);
             let target = folder.join(&name);
             // From when they were here before.
-            let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
+            let is_whole = pieces::read(&pieces_of(&to), piece.id)?.is_some();
             let unread = |error| unwritten(&piece.path, error);
             let file = File::open(&piece.path).map_err(unread)?;
             seen.insert(piece.path.clone(), id_of(&file).map_err(unread)?);
-            if !is_there {
+            if !is_whole {
                 // No more than a piece is, whatever has its name.
                 let bytes = pieces::read_open(file, pieces::PIECE as u64 + 1).map_err(unread)?;
                 new.make_folder(&folder)?;
-                self.put(&target, &bytes, new)?;
+                // One that is bad there may be of a backup that stays there: it is mended
+                // by this, and not taken away again. One that is bad here mends nothing.
+                match new.put(&target, &bytes) {
+                    Err(Error::Exists { .. }) if pieces::is_sound(&bytes, piece.id) => {
+                        write_atomic(&target, &bytes)?;
+                    }
+                    Err(Error::Exists { .. }) => _ = bad.insert(piece.id),
+                    put => put?,
+                }
             }
             count(piece.bytes);
         }
@@ -2038,8 +2227,7 @@ impl Parts {
             part.as_file()
                 .sync_all()
                 .map_err(|error| unwritten(&target, error))?;
-            persist(part, &target).map_err(|error| unwritten(&target, error))?;
-            new.files.push(target);
+            new.publish(part, &target)?;
         }
         // The marks before the lists they are for.
         let marks = self.lists.iter().filter(|list| list.is_mark);
@@ -2058,29 +2246,24 @@ impl Parts {
                         return Err(Error::Exists { name });
                     }
                     true => {}
-                    false => self.put(&target, b"", new)?,
+                    false => new.put(&target, b"")?,
                 }
             } else if !is_there(&target) {
                 // No more than a list is, and only what is one, whatever has
                 // become of the file since it was looked at.
-                let bytes = list_to_move(source, &list.name)?;
-                self.put(&target, &bytes, new)?;
+                let bytes = match list.is_damaged {
+                    true => pieces::read_within(source, super::auto::MAX_LIST)
+                        .map_err(|error| unwritten(source, error))?,
+                    false => list_to_move(source, &list.name)?,
+                };
+                new.put(&target, &bytes)?;
             } else if !is_same_file(source, &target)? {
                 let name = list.name.clone();
                 return Err(Error::Exists { name });
             }
             count(list.bytes);
         }
-        self.seen = seen;
-        Ok(())
-    }
-
-    fn put(&self, target: &Path, bytes: &[u8], new: &mut NewHome) -> Result<()> {
-        write_atomic(target, bytes).map_err(|error| match error {
-            Error::Io { path, source } => unwritten(&path, source),
-            error => error,
-        })?;
-        new.files.push(target.to_path_buf());
+        (self.seen, self.bad) = (seen, bad);
         Ok(())
     }
 
@@ -2092,7 +2275,12 @@ impl Parts {
         let mut done = self.bytes();
         for piece in &self.pieces {
             job.check()?;
-            if pieces::read(&pieces_of(home.dir()), piece.id)?.is_none() {
+            // One that was damaged before is so here too, and is found again here.
+            let there = pieces_of(home.dir());
+            if !self.bad.contains(&piece.id)
+                && !pieces::is_on_drive(&there, piece.id)?
+                && !pieces::is_same_on_drive(&piece.path, &there, piece.id)
+            {
                 return Err(Error::BackupDamaged(piece.id.to_string()));
             }
             done += piece.bytes;
@@ -2111,7 +2299,11 @@ impl Parts {
             let copied = lists_of(home.dir()).join(&list.name);
             let arrived = match list.is_mark {
                 true => is_mark(&copied),
-                false => is_same_file(&list.source, &copied)?,
+                false => {
+                    let copied = past::read_within(&copied, super::auto::MAX_LIST);
+                    let list = pieces::read_within(&list.source, super::auto::MAX_LIST);
+                    matches!((list, copied), (Ok(list), Ok(copied)) if list == copied)
+                }
             };
             if !arrived {
                 return Err(Error::BackupDamaged(list.name.clone()));
@@ -2133,26 +2325,32 @@ impl Parts {
     fn remove(self, from: Arc<Home>, held: Vec<File>) {
         let dir = from.dir().to_path_buf();
         let (lists, pieces, manual) = (lists_of(&dir), pieces_of(&dir), dir.join("manual"));
-        // The lists first, so that none is there without its pieces.
         let mut files: Vec<PathBuf> = self.lists.into_iter().map(|list| list.source).collect();
-        let mut folders = HashSet::new();
-        for piece in self.pieces {
-            folders.extend(piece.path.parent().map(Path::to_path_buf));
-            files.push(piece.path);
-        }
         files.extend(self.zips.iter().map(|(name, _)| manual.join(name)));
+        let stored: Vec<PathBuf> = self.pieces.into_iter().map(|piece| piece.path).collect();
+        let folders = stored.iter().filter_map(|piece| piece.parent());
+        let folders: HashSet<PathBuf> = folders.map(Path::to_path_buf).collect();
         let mut left = 0;
         // Each from its folder, which is held meanwhile, and only the file that
         // was copied: what another put in its place stays.
         let seen = self.seen;
-        let files = files.into_iter().filter_map(|file| {
-            let id = seen.get(&file).copied();
-            left += usize::from(id.is_none());
-            Some((file, id?))
-        });
-        let mut stayed = 0;
-        remove_seen(files, |_, gone| stayed += usize::from(!gone));
-        left += stayed;
+        let mut remove = |files: Vec<PathBuf>| {
+            let files = files.into_iter().filter_map(|file| {
+                let id = seen.get(&file).copied();
+                left += usize::from(id.is_none());
+                Some((file, id?))
+            });
+            let mut stayed = 0;
+            remove_seen(files, |_, gone| stayed += usize::from(!gone));
+            left += stayed;
+        };
+        // The lists first, so that none is there without its pieces: if one stays, they
+        // stay too.
+        remove(files);
+        match from.has_lists() {
+            Ok(false) => remove(stored),
+            _ => left += stored.len(),
+        }
         // A folder that is held cannot be removed.
         drop(held);
         if left > 0 {
@@ -2329,7 +2527,7 @@ impl Job {
         }
     }
 
-    fn made_for(&self, cause: Cause) {
+    pub(super) fn made_for(&self, cause: Cause) {
         *locked(&self.cause) = Some(cause);
     }
 
@@ -2598,12 +2796,122 @@ pub(crate) mod tests {
     use crate::rights::testing::{self, Locked};
     use crate::store::Store;
 
+    /// The files that another program exchanges as soon as they have their names.
+    static EXCHANGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn published(target: &Path) {
+        if locked(&EXCHANGED).iter().any(|of| of == target) {
+            std::fs::remove_file(target).unwrap();
+            std::fs::write(target, "theirs").unwrap();
+        }
+    }
+
+    /// A folder that was made for backups that are moved.
+    fn new_home(place: &Path, server: &Server) -> NewHome {
+        NewHome {
+            dir: place.to_path_buf(),
+            home: Some(Arc::new(Home::create(place, server).unwrap())),
+            had_record: false,
+            files: Vec::new(),
+            held: HashMap::new(),
+            folders: NewFolders::default(),
+        }
+    }
+
+    /// Another program put something there since the move looked, or in the place of what
+    /// had just got its name. While something of it stays, the folder has an owner:
+    /// otherwise no move to it could be tried again.
+    #[test]
+    fn a_move_replaces_nothing_and_takes_away_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        let place = dir.path().join("new");
+        let mut new = new_home(&place, &server);
+        let [theirs, ours, exchanged, at_once] =
+            ["theirs", "ours", "exchanged", "at once"].map(|name| place.join(name));
+        std::fs::write(&theirs, "theirs").unwrap();
+        let refused = new.put(&theirs, b"ours");
+        assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
+        new.put(&ours, b"ours").unwrap();
+        new.put(&exchanged, b"ours").unwrap();
+        std::fs::remove_file(&exchanged).unwrap();
+        std::fs::write(&exchanged, "theirs").unwrap();
+        locked(&EXCHANGED).push(at_once.clone());
+        new.put(&at_once, b"ours").unwrap();
+        drop(new);
+        assert!(!ours.exists());
+        for path in [theirs, exchanged, at_once] {
+            assert_eq!(std::fs::read(path).unwrap(), b"theirs");
+        }
+        // The three and the record.
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_folder_has_its_owner_until_all_that_was_moved_there_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        for is_held in [false, true] {
+            let place = dir.path().join(format!("{is_held}"));
+            let mut new = new_home(&place, &server);
+            let file = place.join("ours");
+            new.put(&file, b"ours").unwrap();
+            let held = is_held.then(|| {
+                use std::os::windows::fs::OpenOptionsExt;
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).share_mode(0).open(&file).unwrap()
+            });
+            drop(new);
+            drop(held);
+            assert_eq!(file.exists(), is_held);
+            assert_eq!(place.join(RECORD).exists(), is_held);
+        }
+    }
+
+    /// Nobody could take it away again.
+    #[test]
+    fn a_file_that_cannot_be_told_from_others_gets_no_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        let place = dir.path().join("new");
+        let mut new = new_home(&place, &server);
+        let file = place.join("ours");
+        crate::files::handles::testing::fail_marks(&file, 1117, 1);
+        assert!(new.put(&file, b"ours").is_err());
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 1);
+        new.put(&file, b"ours").unwrap();
+        drop(new);
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+    }
+
+    /// Such as one that was put there by hand while nothing of it was open.
+    #[test]
+    fn what_is_known_of_a_folder_says_nothing_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        let desk = Desk::default();
+        let open = |name: &str| {
+            let mut home = Home::create(&dir.path().join(name), &server).unwrap();
+            desk.remember(&mut home);
+            home.notes.clone()
+        };
+        let first = open("one");
+        assert!(Arc::ptr_eq(&first, &open("one")));
+        let other = open("two");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&other, &open("two")));
+    }
+
     fn one_server(root: &Path) -> Arc<Backups> {
         one_server_with(Paths::with_roots(&root.join("home"), &root.join("local")))
     }
 
     /// An app with the server `a` in the folder for new servers.
     pub(crate) fn one_server_with(paths: Paths) -> Arc<Backups> {
+        one_server_of(paths, Options::default())
+    }
+
+    fn one_server_of(paths: Paths, options: Options) -> Arc<Backups> {
         let http = Arc::new(Http::new(&paths).unwrap());
         let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
@@ -2648,7 +2956,33 @@ pub(crate) mod tests {
         let here = Handle::try_current().unwrap_or_else(|_| RUNTIME.handle().clone());
         let _here = here.enter();
         let supervisor = Supervisor::new(ctx.clone());
-        Backups::new(ctx, supervisor)
+        Backups::with_options(ctx, supervisor, options)
+    }
+
+    /// One with a world, and backups of it, that waits for nothing long.
+    pub(in crate::backup) fn one_server_quick(root: &Path) -> Arc<Backups> {
+        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        let options = Options {
+            look_after: vec![Duration::from_millis(20); 3],
+            once_more: Duration::ZERO,
+            ..Options::default()
+        };
+        let backups = one_server_of(paths, options);
+        let world = backups.ctx.paths.servers.join("a/world");
+        std::fs::create_dir_all(&world).unwrap();
+        let level = format!("level in {}", root.display());
+        std::fs::write(world.join("level.dat"), level).unwrap();
+        let planned = backups.ctx.plans.change("a", |plans| {
+            plans.backup.dir = Some(root.join("backups"));
+            Ok(())
+        });
+        planned.unwrap();
+        let server = backups
+            .ctx
+            .store
+            .with_server("a", |server| Ok(server.clone()));
+        drop(Home::create(&root.join("backups"), &server.unwrap()).unwrap());
+        backups
     }
 
     /// The server `a` with an empty backup folder, and a copy of a modpack that
@@ -2747,6 +3081,9 @@ pub(crate) mod tests {
         let before = LISTS_READ.get();
         let made = backups.auto_now(&job, "a", cause, true).unwrap();
         assert!(matches!(made, Auto::Made(_)));
+        assert_eq!(LISTS_READ.get() - before, 1 + 4);
+        // What goes for it goes once it was looked at.
+        backups.tidy("a", &home).unwrap();
         assert_eq!(LISTS_READ.get() - before, 1 + 4 + 5);
         // Within the days and the room of a plan as it is at first: all stay.
         assert_eq!(home.auto_listing().unwrap().backups.len(), 5);

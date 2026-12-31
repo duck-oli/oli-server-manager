@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDiskFreeSpaceW};
 
 use crate::config::world_path;
 use crate::net_agent::NetState;
@@ -408,6 +408,18 @@ pub fn drive_free(dir: &Path) -> Option<u64> {
         )
     };
     (done != 0).then_some(free)
+}
+
+/// How much the drive that `dir` is on gives out at once: every file takes whole ones of
+/// these. `None` if it does not say.
+pub(crate) fn drive_unit(dir: &Path) -> Option<u64> {
+    let units = dir.as_os_str().encode_wide();
+    let path: Vec<u16> = units.chain([u16::from(b'\\'), 0]).collect();
+    let (mut sectors, mut bytes, mut free, mut all) = (0, 0, 0, 0);
+    // SAFETY: the path ends in a zero, and the numbers outlive the call.
+    let done =
+        unsafe { GetDiskFreeSpaceW(path.as_ptr(), &mut sectors, &mut bytes, &mut free, &mut all) };
+    (done != 0).then(|| u64::from(sectors) * u64::from(bytes))
 }
 
 /// The share of the whole PC, 0 to 100, of a program that computed for `busy` in a

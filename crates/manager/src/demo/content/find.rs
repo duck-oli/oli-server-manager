@@ -23,13 +23,14 @@ use crate::backend::Fut;
 /// As many as one page of Modrinth's holds.
 const PAGE: usize = 20;
 /// When the versions of the mockup are of, the newest first: December 24 and 2,
-/// November 11, October 20 and September 30 of 2026, at noon.
+/// November 11, October 20 and September 30 of 2025, at noon. That year is over, so the
+/// page says it with them whenever this is run.
 const DATES: [u64; 5] = [
-    1_798_113_600,
-    1_796_212_800,
-    1_794_398_400,
-    1_792_497_600,
-    1_790_769_600,
+    1_766_577_600,
+    1_764_676_800,
+    1_762_862_400,
+    1_760_961_600,
+    1_759_233_600,
 ];
 const NEWEST: &str = "최신 버전";
 

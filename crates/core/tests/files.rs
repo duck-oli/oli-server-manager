@@ -90,6 +90,20 @@ fn entry(files: &ServerFiles, dir: &str, name: &str) -> FileEntry {
         .unwrap_or_else(|| panic!("{name} is not listed in {dir:?}"))
 }
 
+/// The folder it is in tells the time of a folder late, for some of them.
+#[test]
+fn a_folder_is_listed_as_it_is() {
+    let (_tmp, server) = server();
+    for number in 0..300 {
+        let name = format!("{number}/world");
+        put(&server.dir, &format!("{name}/level.dat"), "old");
+        let files = ServerFiles::open(&server, false);
+        let listed = files.list(&rel(&number.to_string())).unwrap();
+        let now = std::fs::symlink_metadata(server.dir.join(name)).unwrap();
+        assert_eq!(listed[0].modified, now.modified().unwrap(), "{number}");
+    }
+}
+
 #[test]
 fn paths_stay_inside() -> Result<()> {
     for bad in [
