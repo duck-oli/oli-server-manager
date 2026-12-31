@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use fake::{Unwritable, config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe, stand_in};
 use restore::{PATIENCE, Place, all_in, differences, noise, write};
 
 type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -98,10 +98,7 @@ impl Sandbox {
     /// nothing of the game, so nobody agrees to anything here.
     fn add_fake(&self, id: &str) -> PathBuf {
         let exe = java_exe(&self.place.paths);
-        if !exe.exists() {
-            fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(exe, fake_server()).unwrap();
-        }
+        stand_in(&exe, fake_server());
         let dir = self.place.add(&config(id, "--world"));
         self.servers.lock().unwrap().push(dir.clone());
         fs::write(dir.join("server.jar"), "").unwrap();

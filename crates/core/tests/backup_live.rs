@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{config, fake_server, free_port, java_exe, stand_in};
 
 /// How long a test waits for what has to happen.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -122,8 +122,7 @@ impl World {
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
         let ctx = core(&paths);
         let exe = java_exe(&paths);
-        fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::write(exe, fake_server()).unwrap();
+        stand_in(&exe, fake_server());
         let supervisor = supervisor(&ctx);
         let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
         let free = Arc::new(Mutex::new(Some(1 << 40)));

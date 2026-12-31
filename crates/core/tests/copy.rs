@@ -30,7 +30,7 @@ use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error};
 use tempfile::TempDir;
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{config, fake_server, free_port, java_exe, stand_in};
 
 /// How long a test waits for what has to happen.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -223,10 +223,7 @@ impl World {
     /// Starts a server and waits until it runs.
     async fn run(&self, id: &str) {
         let exe = java_exe(&self.paths);
-        if !exe.exists() {
-            fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(exe, fake_server()).unwrap();
-        }
+        stand_in(&exe, fake_server());
         self.supervisor.start(id, false).await.unwrap();
         let mut state = self.supervisor.state(id);
         let reached = state.wait_for(|now| matches!(now.state, RunState::Running { .. }));

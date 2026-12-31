@@ -137,8 +137,7 @@ impl World {
     /// Puts a Java that runs where an installed one would be.
     fn java(&self, folder: &str) {
         let exe = self.paths.java.join(folder).join("bin").join("java.exe");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(exe, fake::fake_server()).unwrap();
+        fake::stand_in(&exe, fake::fake_server());
     }
 
     /// The temporary folder spelled the way the store spells folders.

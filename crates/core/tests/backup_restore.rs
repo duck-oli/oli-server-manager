@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{config, fake_server, free_port, java_exe, stand_in};
 use restore::{PATIENCE, Place, Snapshot, all_in, differences, noise, write};
 
 /// How long it is watched that something does not happen.
@@ -112,10 +112,7 @@ impl World {
     /// game, so nobody agrees to anything here.
     fn add_fake(&self, id: &str, jvm_args: &str) -> PathBuf {
         let exe = java_exe(&self.place.paths);
-        if !exe.exists() {
-            fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(exe, fake_server()).unwrap();
-        }
+        stand_in(&exe, fake_server());
         let dir = self.place.add(&config(id, jvm_args));
         self.servers.lock().unwrap().push(dir.clone());
         fs::write(dir.join("server.jar"), "").unwrap();

@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 
+mod stand_in;
+pub use stand_in::stand_in;
+
 /// The built `fake_server`. It is built here, because `cargo test --test run`
 /// builds no examples, and in a folder of its own, because another run of these
 /// tests may do the same.

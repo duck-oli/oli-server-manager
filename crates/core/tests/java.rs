@@ -33,7 +33,7 @@ use zip::write::SimpleFileOptions;
 
 use JavaNeed::{Build, Run};
 use JavaVendor::{Adoptium, Mojang};
-use fake::fake_server;
+use fake::{fake_server, stand_in};
 
 const ALL: &[u8] = include_bytes!("fixtures/java_mojang_all.json");
 const MANIFEST: &str = include_str!("fixtures/java_mojang_manifest.json");
@@ -1877,7 +1877,7 @@ async fn two_starts_get_a_broken_java_anew_once() {
 impl World {
     /// Puts a Java there that says it is of version 21, whatever its folder says.
     fn another(&self, folder: &str) {
-        write(&self.java_exe(folder), fake_server());
+        stand_in(&self.java_exe(folder), fake_server());
         write(&self.java_exe(folder).with_file_name("is-21"), b"");
     }
 }

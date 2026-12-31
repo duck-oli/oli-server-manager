@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{config, fake_server, free_port, java_exe, stand_in};
 
 /// How long a test waits for what has to happen.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -144,8 +144,7 @@ impl World {
             http,
         };
         let exe = java_exe(&paths);
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(exe, fake_server()).unwrap();
+        stand_in(&exe, fake_server());
         let free_mb = Arc::new(AtomicU32::new(64_000));
         let supervisor = supervisor(&ctx, &free_mb, options);
         World {

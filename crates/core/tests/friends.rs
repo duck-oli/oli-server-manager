@@ -1540,8 +1540,7 @@ impl Running {
         let settings = format!("server-ip=127.0.0.1\nserver-port={}\n", fake::free_port());
         fs::write(server.join("server.properties"), settings).unwrap();
         let java = fake::java_exe(paths);
-        fs::create_dir_all(java.parent().unwrap()).unwrap();
-        fs::write(&java, fake::fake_server()).unwrap();
+        fake::stand_in(&java, fake::fake_server());
         supervisor.start(ID, false).await.unwrap();
         let mut state = supervisor.state(ID);
         let reached = state.wait_for(|now| matches!(now.state, RunState::Running { .. }));

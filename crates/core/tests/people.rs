@@ -31,7 +31,7 @@ use uuid::Uuid;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{config, fake_server, free_port, java_exe, stand_in};
 
 const PROPERTIES: &str = "server.properties";
 const OPS: &str = "ops.json";
@@ -1053,8 +1053,7 @@ async fn a_running_server_is_not_edited_by_its_files() {
         http,
     };
     let exe = java_exe(&paths);
-    fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    fs::write(&exe, fake_server()).unwrap();
+    stand_in(&exe, fake_server());
     let options = Options {
         free_memory_mb: Arc::new(|| Some(64_000)),
         program_data: None,

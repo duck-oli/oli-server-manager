@@ -43,7 +43,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use fake::{Unwritable, config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe, stand_in};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The one server of most tests.
@@ -200,10 +200,7 @@ impl World {
     /// Starts a server and waits until it runs.
     async fn run(&self, id: &str) {
         let exe = java_exe(&self.paths);
-        if !exe.exists() {
-            fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(exe, fake_server()).unwrap();
-        }
+        stand_in(&exe, fake_server());
         self.supervisor.start(id, false).await.unwrap();
         self.until(id, |state| matches!(state, RunState::Running { .. }))
             .await;
