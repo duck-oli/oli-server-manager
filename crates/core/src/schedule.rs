@@ -875,7 +875,8 @@ impl Known {
     }
 
     /// Takes over what could be read. What was changed in when it is due counts
-    /// from now on. Runs of what was deleted or switched off end.
+    /// from `now` on, and nothing from before its last run: another version of the app
+    /// may have done it meanwhile. Runs of what was deleted or switched off end.
     fn adopt(
         &mut self,
         plans: Plans,
@@ -901,7 +902,12 @@ impl Known {
                     wall,
                     done,
                 },
-                _ => Planned::new(schedule, now, clock),
+                _ => {
+                    // Of a clock that was wrong nothing is taken.
+                    let last = schedule.last.as_ref();
+                    let last = last.map_or(now, |last| last.at.min(clock.now()));
+                    Planned::new(schedule, now.max(last), clock)
+                }
             })
             .collect();
         let before = std::mem::replace(&mut self.schedules, schedules);

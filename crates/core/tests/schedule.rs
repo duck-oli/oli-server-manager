@@ -1595,6 +1595,51 @@ async fn what_was_due_begins_once_the_app_is_started_again() {
     }
 }
 
+/// By a version of the app that knows of no holding, or because the note of it could
+/// not be removed.
+#[tokio::test(start_paused = true)]
+async fn what_was_done_since_they_were_held_is_not_done_again() {
+    // At the time itself, and by hand or late: that may have been for it.
+    for (minute, second) in [(0, 0), (20, 7)] {
+        let mut w = World::new().await;
+        w.put("a", start_at_six());
+        w.put("b", every("e", 15));
+        w.hands.turn_on("b");
+        settle().await;
+        let file = w.paths.state.join("held.json");
+        assert!(w.schedules.hold(&file).unwrap());
+        w.go_to(6, 25, 0).await;
+        w.work.abort();
+        let at = w.clock.at((2026, 12, 27), (6, minute, second));
+        let result = RunResult::Done;
+        w.edit("a", "s", |one| one.last = Some(LastRun { at, result }));
+        w.calls();
+
+        w.start_app_anew(&file);
+        settle().await;
+        let mut calls = w.calls();
+        calls.sort_unstable();
+        // What nobody has done is still done.
+        assert_eq!(calls, ["backed up b", "backup b (이름 e)"]);
+        assert!(!file.exists());
+    }
+}
+
+/// The clock was wrong when it was noted.
+#[tokio::test(start_paused = true)]
+async fn a_last_run_from_later_than_now_holds_up_nothing() {
+    let mut w = World::new().await;
+    w.put("a", start_at_six());
+    let file = w.paths.state.join("held.json");
+    let at = w.clock.at((2028, 1, 27), (6, 0, 0));
+    let result = RunResult::Done;
+    w.edit("a", "s", |one| one.last = Some(LastRun { at, result }));
+    w.start_app_anew(&file);
+    settle().await;
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_is_due_of_plans_that_cannot_be_read_is_kept_for_them_alone() {
     let mut w = World::new().await;
