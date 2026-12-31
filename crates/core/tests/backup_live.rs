@@ -1418,7 +1418,17 @@ async fn moving_the_folder_takes_all_or_nothing() {
     assert_eq!(world.plan("a"), to(&new));
     let now = world.backups.overview("a").await.unwrap();
     assert_eq!(now.auto.backups, overview.auto.backups);
-    assert_eq!(now.manual.backups, overview.manual.backups);
+    // A file that was copied was written anew: whoever had chosen it before is told
+    // that it is gone, and chooses again.
+    let without_stamps = |listing: &Listing| {
+        let mut backups = listing.backups.clone();
+        backups.iter_mut().for_each(|one| one.stamp.clear());
+        backups
+    };
+    assert_eq!(
+        without_stamps(&now.manual),
+        without_stamps(&overview.manual)
+    );
     assert!(
         now.auto
             .backups

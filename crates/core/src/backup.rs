@@ -119,6 +119,7 @@ impl From<&String> for Chosen {
 
 /// What came of asking for an automatic backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "one at a time, and never kept")]
 pub enum Auto {
     Made(BackupInfo),
     /// Nobody was there since the last one, so there is nothing new.
