@@ -2238,6 +2238,47 @@ async fn a_move_that_fails_leaves_what_backups_there_need() {
     assert_eq!(left, pieces);
 }
 
+/// One of the pieces is bad in both folders. That of the new one is not made another bad
+/// one, and is in the way of nothing.
+#[tokio::test]
+async fn a_bad_piece_is_moved_over_none() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    fs::write(dir.join("world/region"), noise(73, 300_000)).unwrap();
+    world.make("a", EVERY).await;
+    let old = world.plan("a").dir.unwrap();
+    let new = world.dir.path().join("other");
+    for (name, _) in all_in(&old) {
+        fs::create_dir_all(new.join(&name).parent().unwrap()).unwrap();
+        fs::copy(old.join(&name), new.join(&name)).unwrap();
+    }
+    let all = all_in(&new);
+    let is_piece = |name: &Path| name.starts_with("auto/pieces");
+    let (bad, _) = all.iter().find(|(name, _)| is_piece(name)).unwrap();
+    fs::write(old.join(bad), b"\0one").unwrap();
+    fs::write(new.join(bad), b"\0another").unwrap();
+    let before = all_in(&new);
+
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    let server = world.backups.clone();
+    world.on_step(move |step| {
+        if step == Step::Moved {
+            let job = server.jobs().borrow()[0].id;
+            server.cancel(job);
+        }
+    });
+    let failed = world.backups.set_plan("a", plan.clone(), true).await;
+    assert!(matches!(failed, Err(Error::Cancelled)), "{failed:?}");
+    assert_eq!(all_in(&new), before);
+    world.on_step(|_| {});
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    assert_eq!(fs::read(new.join(bad)).unwrap(), b"\0another");
+    assert_eq!(world.plan("a").dir.unwrap(), new);
+}
+
 /// A damaged list keeps all pieces, and on a drive that is full there is no other
 /// backup for which it could go. What the user deletes makes the room for that.
 #[tokio::test]

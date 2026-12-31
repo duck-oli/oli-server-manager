@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use tempfile::NamedTempFile;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -28,8 +29,10 @@ use super::room::{Room, SPARE};
 use super::world::{self, Worlds, resolved, walk};
 use super::{Auto, BackupInfo, Cause, Listing, Progress};
 use crate::config::{level_name, load};
-use crate::files::handles::{Identity, id_of, identity};
+use crate::exchange::patiently;
+use crate::files::handles::{Identity, id_of, identity, move_new};
 use crate::files::{Recycle, RelPath, runs_elsewhere};
+use crate::http::long_path;
 use crate::install::pings;
 use crate::jobs::JobState;
 use crate::model::Server;
@@ -37,7 +40,7 @@ use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
 use crate::rights::{self, Use};
 use crate::run::{FreeDisk, RunState, Supervisor};
-use crate::store::{Changing, NewFolders, persist, write_atomic};
+use crate::store::{Changing, NewFolders, stage, write_atomic};
 use crate::{CoreCtx, Error, Result, exchange, metrics};
 
 /// How long a server may take to save its world, and to get to where it can.
@@ -2014,7 +2017,7 @@ struct NewHome {
     home: Option<Arc<Home>>,
     had_record: bool,
     /// What was put there.
-    files: Vec<PathBuf>,
+    files: Vec<(PathBuf, Identity)>,
     /// The folders that were made in it, held so that they stay the plain
     /// folders they are while files are put there or taken back. Let go before
     /// the empty ones are removed.
@@ -2041,14 +2044,33 @@ impl NewHome {
     }
 }
 
+impl NewHome {
+    /// Writes a file where none is: one that is there is [`Error::Exists`] and stays.
+    fn put(&mut self, target: &Path, bytes: &[u8]) -> Result<()> {
+        let staged = stage(target, bytes).map_err(|error| match error {
+            Error::Io { path, source } => unwritten(&path, source),
+            error => error,
+        })?;
+        self.publish(staged, target)
+    }
+
+    /// Gives a file that was written its name, unless another has it.
+    fn publish(&mut self, staged: NamedTempFile, target: &Path) -> Result<()> {
+        let (staged, to) = (staged.into_temp_path(), long_path(target));
+        let to = to.map_err(|error| unwritten(target, error))?;
+        patiently(HELD_LIMIT, || move_new(&staged, &to))?;
+        // Only this very file goes again if the move fails.
+        self.files.push((target.to_path_buf(), identity(target)?));
+        Ok(())
+    }
+}
+
 impl Drop for NewHome {
     fn drop(&mut self) {
         let Some(home) = self.home.take() else {
             return;
         };
-        for file in &self.files {
-            let _ = std::fs::remove_file(file);
-        }
+        remove_seen(std::mem::take(&mut self.files).into_iter(), |_, _| ());
         // It holds its record.
         drop(home);
         if !self.had_record {
@@ -2067,6 +2089,8 @@ struct Parts {
     lists: Vec<ToMove>,
     /// Which file each of them was when it was copied: only that one is removed.
     seen: HashMap<PathBuf, Identity>,
+    /// The pieces that are bad in both folders, of which none was copied.
+    bad: HashSet<PieceId>,
 }
 
 impl Parts {
@@ -2077,6 +2101,7 @@ impl Parts {
             pieces: pieces::look_to_move(&pieces_of(home.dir()))?.pieces,
             zips: home.full_to_move()?,
             seen: HashMap::new(),
+            bad: HashSet::new(),
         })
     }
 
@@ -2090,7 +2115,7 @@ impl Parts {
     /// Copies all of it. The lists come last: one that is there has its pieces.
     fn copy(&mut self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
         let to = new.dir.clone();
-        let mut seen = HashMap::new();
+        let (mut seen, mut bad) = (HashMap::new(), HashSet::new());
         let total = 2 * self.bytes();
         let mut done = 0;
         let mut count = |bytes: u64| {
@@ -2113,10 +2138,13 @@ impl Parts {
                 let bytes = pieces::read_open(file, pieces::PIECE as u64 + 1).map_err(unread)?;
                 new.make_folder(&folder)?;
                 // One that is bad there may be of a backup that stays there: it is mended
-                // by this, and not taken away again.
-                match is_there(&target) {
-                    true => write_atomic(&target, &bytes)?,
-                    false => self.put(&target, &bytes, new)?,
+                // by this, and not taken away again. One that is bad here mends nothing.
+                match new.put(&target, &bytes) {
+                    Err(Error::Exists { .. }) if pieces::is_sound(&bytes, piece.id) => {
+                        write_atomic(&target, &bytes)?;
+                    }
+                    Err(Error::Exists { .. }) => _ = bad.insert(piece.id),
+                    put => put?,
                 }
             }
             count(piece.bytes);
@@ -2150,8 +2178,7 @@ impl Parts {
             part.as_file()
                 .sync_all()
                 .map_err(|error| unwritten(&target, error))?;
-            persist(part, &target).map_err(|error| unwritten(&target, error))?;
-            new.files.push(target);
+            new.publish(part, &target)?;
         }
         // The marks before the lists they are for.
         let marks = self.lists.iter().filter(|list| list.is_mark);
@@ -2170,7 +2197,7 @@ impl Parts {
                         return Err(Error::Exists { name });
                     }
                     true => {}
-                    false => self.put(&target, b"", new)?,
+                    false => new.put(&target, b"")?,
                 }
             } else if !is_there(&target) {
                 // No more than a list is, and only what is one, whatever has
@@ -2180,23 +2207,14 @@ impl Parts {
                         .map_err(|error| unwritten(source, error))?,
                     false => list_to_move(source, &list.name)?,
                 };
-                self.put(&target, &bytes, new)?;
+                new.put(&target, &bytes)?;
             } else if !is_same_file(source, &target)? {
                 let name = list.name.clone();
                 return Err(Error::Exists { name });
             }
             count(list.bytes);
         }
-        self.seen = seen;
-        Ok(())
-    }
-
-    fn put(&self, target: &Path, bytes: &[u8], new: &mut NewHome) -> Result<()> {
-        write_atomic(target, bytes).map_err(|error| match error {
-            Error::Io { path, source } => unwritten(&path, source),
-            error => error,
-        })?;
-        new.files.push(target.to_path_buf());
+        (self.seen, self.bad) = (seen, bad);
         Ok(())
     }
 
@@ -2210,7 +2228,8 @@ impl Parts {
             job.check()?;
             // One that was damaged before is so here too, and is found again here.
             let there = pieces_of(home.dir());
-            if !pieces::is_on_drive(&there, piece.id)?
+            if !self.bad.contains(&piece.id)
+                && !pieces::is_on_drive(&there, piece.id)?
                 && !pieces::is_same_on_drive(&piece.path, &there, piece.id)
             {
                 return Err(Error::BackupDamaged(piece.id.to_string()));
@@ -2698,6 +2717,39 @@ pub(crate) mod tests {
     use crate::plans::PlanStore;
     use crate::rights::testing::{self, Locked};
     use crate::store::Store;
+
+    /// Another program put it there since the move looked.
+    #[test]
+    fn a_move_replaces_nothing_and_takes_away_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        let place = dir.path().join("new");
+        let home = Home::create(&place, &server).unwrap();
+        let mut new = NewHome {
+            dir: place.clone(),
+            home: Some(Arc::new(home)),
+            had_record: true,
+            files: Vec::new(),
+            held: HashMap::new(),
+            folders: NewFolders::default(),
+        };
+        let [theirs, ours, exchanged] =
+            ["theirs", "ours", "exchanged"].map(|name| place.join(name));
+        std::fs::write(&theirs, "theirs").unwrap();
+        let refused = new.put(&theirs, b"ours");
+        assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
+        new.put(&ours, b"ours").unwrap();
+        new.put(&exchanged, b"ours").unwrap();
+        std::fs::remove_file(&exchanged).unwrap();
+        std::fs::write(&exchanged, "theirs").unwrap();
+        drop(new);
+        assert!(!ours.exists());
+        for path in [theirs, exchanged] {
+            assert_eq!(std::fs::read(path).unwrap(), b"theirs");
+        }
+        let left = std::fs::read_dir(&place).unwrap().count();
+        assert_eq!(left, 3);
+    }
 
     /// Such as one that was put there by hand while nothing of it was open.
     #[test]

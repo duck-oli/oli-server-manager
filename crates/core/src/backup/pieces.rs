@@ -314,6 +314,11 @@ pub(super) fn is_same_on_drive(from: &Path, dir: &Path, id: PieceId) -> bool {
     matches!((read(from), read(&path_of(dir, id))), (Ok(from), Ok(there)) if from == there)
 }
 
+/// Whether what is `stored` like this is the piece `id`.
+pub(super) fn is_sound(stored: &[u8], id: PieceId) -> bool {
+    content_of(stored, id).is_some()
+}
+
 /// What the piece `id` holds that is `stored` like this, if it is that piece.
 fn content_of(stored: &[u8], id: PieceId) -> Option<Vec<u8>> {
     let content = match stored.split_first() {
