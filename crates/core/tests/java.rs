@@ -1798,6 +1798,28 @@ async fn a_new_java_that_does_not_run_either_is_not_put_in_place_nor_got_again()
     assert_eq!(world.requests_for("/zip/").await, 1);
 }
 
+/// Windows has a program for a moment after it has ended, as after it was asked for its
+/// version. That is no server that runs.
+#[tokio::test]
+async fn a_broken_java_that_is_held_for_a_moment_is_got_anew() {
+    let world = World::new().await;
+    world.lacking_a_file().await;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 4) // others may read and delete, not write
+        .open(world.java_exe("adoptium-25-jre"))
+        .unwrap();
+    let lets_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+
+    world.to_run().await.unwrap();
+
+    assert_eq!(world.read("lib/modules"), b"modules");
+    lets_go.join().unwrap();
+}
+
 #[tokio::test]
 async fn a_java_a_server_runs_with_is_not_touched() {
     let world = World::new().await;
