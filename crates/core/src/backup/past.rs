@@ -15,8 +15,8 @@ const SECTOR: usize = 4096;
 const CHUNK: usize = 256 * 1024;
 
 /// Only where the drive says that it knows no such way is it read as any file, after
-/// what Windows still had to write of it was written.
-fn open(path: &Path) -> io::Result<File> {
+/// what Windows still had to write of it was written. `or_fail` has it fail there.
+fn open(path: &Path, or_fail: bool) -> io::Result<File> {
     static TOLD: Once = Once::new();
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(FILE_FLAG_NO_BUFFERING);
@@ -30,7 +30,7 @@ fn open(path: &Path) -> io::Result<File> {
     #[cfg(not(test))]
     let opened = options.open(path);
     match opened {
-        Err(error) if is_unknown_way(&error) => {
+        Err(error) if is_unknown_way(&error) && !or_fail => {
             TOLD.call_once(|| tracing::warn!("a drive cannot be read past the memory of Windows"));
             OpenOptions::new().write(true).open(path)?.sync_all()?;
             File::open(path)
@@ -39,10 +39,8 @@ fn open(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Gives `take` all of the file at `path`, part after part, and tells how much that was.
-/// Where a drive cannot be asked so, it is read as any file.
-pub(super) fn read(path: &Path, mut take: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64> {
-    let mut file = open(path)?;
+/// Gives `take` all of `file`, part after part, and tells how much that was.
+fn read(mut file: File, mut take: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64> {
     // Of a small file no more is asked for than it has, and one sector more, so that the
     // read that does not fill it says that this was the end.
     let size = file.metadata()?.len();
@@ -68,10 +66,19 @@ pub(super) fn read(path: &Path, mut take: impl FnMut(&[u8]) -> io::Result<()>) -
 }
 
 /// All of a file that is no longer than `limit`. A longer one is
-/// [`ErrorKind::FileTooLarge`].
+/// [`ErrorKind::FileTooLarge`]. Where a drive cannot be asked so, it is read as any file.
 pub(super) fn read_within(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    all_within(open(path, false)?, limit)
+}
+
+/// As [`read_within`], but fails where a drive cannot be asked so.
+pub(super) fn read_within_or_fail(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    all_within(open(path, true)?, limit)
+}
+
+fn all_within(file: File, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    read(path, |part| {
+    read(file, |part| {
         if (bytes.len() + part.len()) as u64 > limit {
             return Err(ErrorKind::FileTooLarge.into());
         }
@@ -98,7 +105,7 @@ impl Past {
         let memory = vec![0; CHUNK + SECTOR];
         let from = memory.as_ptr().align_offset(SECTOR);
         let mut past = Past {
-            file: open(path)?,
+            file: open(path, false)?,
             memory,
             from,
             length: 0,
@@ -293,7 +300,9 @@ pub(super) mod tests {
             fail(&path, code, 2);
             assert_eq!(read_within(&path, 9).is_ok(), is_read, "{code}");
             assert_eq!(Past::open(&path).is_ok(), is_read, "{code}");
-            assert_eq!(read_within(&path, 9).unwrap(), b"it");
+            fail(&path, code, 1);
+            assert!(read_within_or_fail(&path, 9).is_err(), "{code}");
+            assert_eq!(read_within_or_fail(&path, 9).unwrap(), b"it");
         }
     }
 }

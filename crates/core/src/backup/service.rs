@@ -433,11 +433,26 @@ impl Backups {
                 }
                 Ok(made)
             })
-            .await?;
-        if tidies && (matches!(made, Auto::Made(_)) || self.is_to_look_again(id)) {
+            .await;
+        // What is in doubt is asked for behind this too if none was made: it may be over,
+        // and then there may be room.
+        let is_open = match &made {
+            Ok(Auto::Made(_)) => true,
+            Ok(Auto::Nobody) => self.is_to_look_again(id) || self.has_doubts(id),
+            Err(_) => self.has_doubts(id),
+        };
+        if tidies && is_open {
             self.look_behind(id);
         }
-        Ok(made)
+        made
+    }
+
+    /// Whether one of the backups of this server is in doubt, as far as this run knows.
+    pub(super) fn has_doubts(&self, id: &str) -> bool {
+        let desk = self.desk(id);
+        let noted = locked(&desk.noted);
+        let notes = noted.as_ref().map(|(_, notes)| locked(notes));
+        notes.is_some_and(|notes| notes.is_in_doubt())
     }
 
     /// `auto` of a server that did not end in order, which its list then says.
@@ -1317,6 +1332,10 @@ impl Backups {
     /// Whether it is certain that nobody was on the server since its last automatic
     /// backup, which is `newest`.
     fn is_nobody_new(&self, id: &str, newest: Option<&Newest>) -> bool {
+        #[cfg(test)]
+        if tests::is_idle(&self.ctx.paths.servers) {
+            return true;
+        }
         let Some(last) = newest.map(Newest::at) else {
             return false;
         };
@@ -2819,6 +2838,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The folders for servers where it is certain that nobody was on one.
+    static IDLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn is_idle(servers: &Path) -> bool {
+        locked(&IDLE).iter().any(|of| of == servers)
+    }
+
+    pub(in crate::backup) fn say_nobody_comes(backups: &Backups) {
+        locked(&IDLE).push(backups.ctx.paths.servers.clone());
+    }
+
     /// A folder that was made for backups that are moved.
     fn new_home(place: &Path, server: &Server) -> NewHome {
         NewHome {
@@ -2974,10 +3004,19 @@ pub(crate) mod tests {
 
     /// One with a world, and backups of it, that waits for nothing long.
     pub(in crate::backup) fn one_server_quick(root: &Path) -> Arc<Backups> {
+        one_server_with_room(root, |_| Some(u64::MAX))
+    }
+
+    /// [`one_server_quick`] on a drive with this much room.
+    pub(in crate::backup) fn one_server_with_room(
+        root: &Path,
+        free: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static,
+    ) -> Arc<Backups> {
         let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
         let options = Options {
             look_after: vec![Duration::from_millis(20); 3],
             once_more: Duration::ZERO,
+            free_disk: Arc::new(free),
             ..Options::default()
         };
         let backups = one_server_of(paths, options);
