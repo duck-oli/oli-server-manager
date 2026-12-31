@@ -598,6 +598,17 @@ fn deleting_a_folder_keeps_its_servers_at_its_place(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui_kit::test]
+fn deleting_a_folder_says_to_a_screen_reader_that_the_servers_stay(cx: &mut TestAppContext) {
+    let run = laid(cx, "a -모드팩[b c] d");
+    right_click(&run, cx, "folder-모드팩");
+    let said = run.step(cx, |window, _| {
+        let entry = window.find("menu-ungroup");
+        entry.description().unwrap_or_default().to_string()
+    });
+    assert_eq!(said, "서버는 그대로 남습니다");
+}
+
 fn is_focused(run: &Run, cx: &mut TestAppContext, part: &str) -> bool {
     let part = SharedString::from(part.to_string());
     run.step(cx, |window, _| {
