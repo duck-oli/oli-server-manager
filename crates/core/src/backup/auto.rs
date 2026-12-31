@@ -1007,7 +1007,7 @@ impl Home {
         if lists.unreadable > 0 && !are_damaged() || !self.lists_dir().is_dir() {
             return Ok(());
         }
-        self.remove_unused(&|piece| used.contains(piece), lists.unfinished, freed)
+        self.remove_unused(&used, lists, freed)
     }
 
     /// Whether a list is there still, whatever is in it.
@@ -1026,29 +1026,40 @@ impl Home {
         Ok(())
     }
 
-    /// Removes the pieces that are there now and of which `is_used` says that no
-    /// list uses them, and what unfinished backups left, among the pieces and
-    /// `unfinished` among the lists. Adds what that freed to `freed`.
+    /// Removes the pieces that are there now and are not `used` by the lists that were
+    /// `read`, and what unfinished backups left, among the pieces and among the lists.
+    /// Adds what that freed to `freed`.
     fn remove_unused(
         &self,
-        is_used: &dyn Fn(&PieceId) -> bool,
-        unfinished: Vec<(PathBuf, u64)>,
+        used: &HashSet<PieceId>,
+        mut read: Lists,
         freed: &mut u64,
     ) -> Result<()> {
         let found = pieces::look(&self.pieces_dir())?;
-        let unused = found.pieces.into_iter().filter(|piece| !is_used(&piece.id));
-        let to_go: Vec<(PathBuf, u64)> = unused
-            .map(|piece| (piece.path, piece.bytes))
-            .chain(found.unfinished)
-            .chain(unfinished)
-            .collect();
-        self.remove(&to_go, freed);
+        let unused = found.pieces.into_iter();
+        let unused = unused.filter(|piece| !used.contains(&piece.id)).collect();
+        let unfinished = found.unfinished.into_iter();
+        let unfinished = unfinished.chain(std::mem::take(&mut read.unfinished));
+        self.remove(unused, &read.readable, unfinished.collect(), freed);
         Ok(())
     }
 
-    /// Removes these files, which are of the app's and of no backup, and adds
-    /// what that freed to `freed`.
-    fn remove(&self, to_go: &[(PathBuf, u64)], freed: &mut u64) {
+    /// Removes the pieces `unused` by the lists that were `read` right before, and files
+    /// that never got their names, and adds what that freed to `freed`. All pieces go by
+    /// this, and what speaks for a backup whose list was not read goes before them.
+    fn remove(
+        &self,
+        unused: Vec<PieceFile>,
+        read: &[Head],
+        unfinished: Vec<(PathBuf, u64)>,
+        freed: &mut u64,
+    ) {
+        if !unused.is_empty() {
+            let read = read.iter().map(|head| head.id.as_str()).collect();
+            self.noted().forget_others(&read);
+        }
+        let unused = unused.into_iter().map(|piece| (piece.path, piece.bytes));
+        let to_go: Vec<(PathBuf, u64)> = unused.chain(unfinished).collect();
         let sizes: HashMap<&Path, u64> = to_go
             .iter()
             .map(|(path, bytes)| (path.as_path(), *bytes))
@@ -1089,7 +1100,7 @@ impl Home {
         self.dir().join("auto")
     }
 
-    fn lists_dir(&self) -> PathBuf {
+    pub(super) fn lists_dir(&self) -> PathBuf {
         self.auto().join("lists")
     }
 
@@ -1342,6 +1353,7 @@ impl Home {
         let found = pieces::look(&self.pieces_dir())?;
         let unused = found.pieces.into_iter();
         let mut unused: Vec<PieceFile> = unused.filter(|piece| !is_used(&piece.id)).collect();
+        let mut read_last = Vec::new();
         if !unused.is_empty() {
             // Only of those that may go is it noted who uses them now.
             let asked: HashSet<PieceId> = unused.iter().map(|piece| piece.id).collect();
@@ -1358,14 +1370,10 @@ impl Home {
                 return Ok(freed);
             }
             unused.retain(|piece| !used.contains(&piece.id));
+            read_last = lists.readable;
         }
-        let to_go: Vec<(PathBuf, u64)> = unused
-            .into_iter()
-            .map(|piece| (piece.path, piece.bytes))
-            .chain(found.unfinished)
-            .chain(unfinished)
-            .collect();
-        self.remove(&to_go, &mut freed);
+        let unfinished = found.unfinished.into_iter().chain(unfinished).collect();
+        self.remove(unused, &read_last, unfinished, &mut freed);
         Ok(freed)
     }
 

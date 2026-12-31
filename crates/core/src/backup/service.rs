@@ -414,12 +414,13 @@ impl Backups {
                 Ok(made)
             })
             .await;
-        // What is in doubt is asked for behind this too if none was made: it may be over,
-        // and then there may be room.
+        // What is in doubt is asked for behind this too if none was made as nobody was there
+        // or for lack of room: it may be over, and then there may be room.
         let is_open = match &made {
             Ok(Auto::Made(_)) => true,
             Ok(Auto::Nobody) => self.is_to_look_again(id) || self.has_doubts(id),
-            Err(_) => self.has_doubts(id),
+            Err(Error::NoRoom { .. } | Error::DiskFull { .. }) => self.has_doubts(id),
+            Err(_) => false,
         };
         if tidies && is_open {
             self.look_behind(id);
