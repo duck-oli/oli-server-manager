@@ -7621,6 +7621,193 @@ mod updating {
         });
     }
 
+    /// An exchange is broken off in the middle, its folder goes away, the server is
+    /// taken off the list and the data of the app is removed: all of that keeps the
+    /// server from nothing once it is back.
+    #[test]
+    fn what_was_broken_off_is_taken_back_after_the_data_of_the_app_was_removed() {
+        use mcsm_core::import::{Seen, inspect};
+        use mcsm_core::places::{Removal, remove};
+        let runtime = Runtime::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (id, dir) = runtime.block_on(async {
+            let world = World::open(root.path()).await;
+            let (id, dir) = world.make(&first_pack()).await;
+            write(&dir, "config/a.toml", b"my own");
+            write(&dir, "mods/mine.jar", b"mine");
+            write(&dir, "world/level.dat", b"level");
+            mine_waits(&world, &id);
+            (id, dir)
+        });
+        ended_in(root.path(), "", Moment::Moved, 4, None);
+        assert_ne!(pack_in(&dir), with_the_first(), "nothing was moved");
+        let away = root.path().join("away");
+        std::fs::rename(&dir, &away).unwrap();
+        let state = runtime.block_on(async {
+            let world = World::open(root.path()).await;
+            world.ctx.store.forget(&id).unwrap();
+            world.paths.state.clone()
+        });
+        let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let what = Removal {
+            downloads: false,
+            records: true,
+        };
+        // As often as it is asked, and it counts as removed.
+        for _ in 0..2 {
+            assert!(remove(&paths, what).unwrap());
+            let mut left: Vec<PathBuf> = Vec::new();
+            for folder in std::fs::read_dir(&state).unwrap() {
+                let names = std::fs::read_dir(folder.unwrap().path()).unwrap();
+                left.extend(names.map(|name| name.unwrap().path()));
+            }
+            assert_eq!(left.len(), 2, "{left:?}");
+        }
+
+        std::fs::rename(&away, &dir).unwrap();
+        runtime.block_on(async {
+            let world = World::open(root.path()).await;
+            assert!(world.ctx.store.ids().is_empty());
+            inspect(&world.paths, &world.ctx.store, &dir).unwrap();
+            let seen = Seen::of(&dir).unwrap();
+            let back = world.ctx.store.relist(&dir, &seen).unwrap();
+            assert_eq!(back.config.id, id);
+            assert!(world.backups.restore_unfinished(&id));
+            for (_, taken_back) in world.backups.recover() {
+                taken_back.unwrap();
+            }
+            assert_eq!(pack_in(&dir), with_the_first());
+            assert!(!dir.join(".mcsm-restore").exists());
+            let one = ChangeId::stand_in("one");
+            assert_eq!(world.ctx.contents.waiting_as(&id), (1, Some(one)));
+        });
+    }
+
+    /// The record of an exchange says done, and cannot be brought onto the disk:
+    /// nothing is noted by it, and nothing it would need again goes.
+    #[test]
+    fn nothing_is_noted_by_an_exchange_that_may_not_be_over() {
+        let runtime = Runtime::new().unwrap();
+        for way in ["taking back", "put back"] {
+            let root = tempfile::tempdir().unwrap();
+            let id = runtime.block_on(async {
+                let world = World::open(root.path()).await;
+                let (id, dir) = world.make(&first_pack()).await;
+                write(&dir, "mods/mine.jar", b"mine");
+                world.backups.manual(&id, "").await.unwrap();
+                world.update(&id, &second_pack()).await.unwrap();
+                if way == "taking back" {
+                    mine_waits(&world, &id);
+                }
+                id
+            });
+            ended_in(root.path(), way, Moment::Marked, 1, None);
+            runtime.block_on(async {
+                let world = World::open(root.path()).await;
+                let state = &world.paths.state;
+                let journal = state.join("restoring").join(format!("{id}.json"));
+                // Whoever holds it lets nobody write to it.
+                let held = kept_in_place(&journal);
+                let notes = || {
+                    let mut all: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                    for folder in ["undo", "content", "restoring"] {
+                        for file in std::fs::read_dir(state.join(folder)).unwrap() {
+                            let file = file.unwrap().path();
+                            if file.is_file() {
+                                all.push((file.clone(), std::fs::read(&file).unwrap()));
+                            }
+                        }
+                    }
+                    all.sort();
+                    all
+                };
+                let before = notes();
+                let told = world.backups.recover();
+                let is_told =
+                    matches!(&told[..], [(of, Err(Error::RestoreUnfinished(_)))] if *of == id);
+                assert!(is_told, "{way}: {told:?}");
+                assert_eq!(notes(), before, "{way}");
+                assert!(world.supervisor.start(&id, true).await.is_err(), "{way}");
+                assert_eq!(notes(), before, "{way}");
+                drop(held);
+                for (_, done) in world.backups.recover() {
+                    done.unwrap();
+                }
+                assert_eq!(world.noted(&id)["number"], "1.0.0", "{way}");
+                assert!(world.backups.undo_of_pack(&id).is_none(), "{way}");
+                assert_eq!(world.ctx.contents.waiting(&id), 0, "{way}");
+                assert!(!journal.exists(), "{way}");
+            });
+        }
+    }
+
+    /// A part of what waits is done and stays outside of the world that goes back:
+    /// it is noted before the rest goes, or nothing is put back.
+    #[tokio::test]
+    async fn no_world_goes_back_over_a_part_that_cannot_be_noted() {
+        let world = World::new().await;
+        let (id, dir) = world.make(&first_pack()).await;
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, "world/datapacks/x.zip", b"x");
+        let backup = world.backups.manual(&id, "").await.unwrap().info.id;
+        write(&dir, "world/level.dat", b"played");
+        let step = |kind: &str, at: &str, bytes: &[u8]| {
+            json!({
+                "kind": kind,
+                "title": at,
+                "was": { "path": at, "sha512": sha512(bytes).hex() },
+                "then": null,
+                "begun": true,
+            })
+        };
+        // The first is done: its file is gone.
+        let steps = [
+            step("mod", "mods/mine.jar", b"mine"),
+            step("datapack", "world/datapacks/x.zip", b"x"),
+        ];
+        let next = json!({ "schema": 1, "change": "one", "steps": steps });
+        let file = world.paths.state.join("content");
+        let file = file.join(format!("{id}.next.json"));
+        std::fs::write(&file, next.to_string()).unwrap();
+        let restore = async || {
+            let leave = Leave {
+                may_stop: MayStop::No,
+                gives_up: world.ctx.contents.waiting_as(&id).1,
+            };
+            let backups = &world.backups;
+            let restoring = backups.restore(&id, Tab::Manual, &backup, What::World, leave);
+            restoring.await
+        };
+
+        let held = kept_in_place(&record_file(&world, &id));
+        let refused = restore().await;
+        // Not that something waits: that was given up.
+        assert!(matches!(refused, Err(Error::Io { .. })), "{refused:?}");
+        assert_eq!(read(&dir, "world/level.dat"), "played");
+        assert_eq!(world.ctx.contents.waiting(&id), 1);
+        assert_eq!(
+            world
+                .backups
+                .overview(&id)
+                .await
+                .unwrap()
+                .manual
+                .backups
+                .len(),
+            1
+        );
+        drop(held);
+
+        restore().await.unwrap();
+        assert_eq!(read(&dir, "world/level.dat"), "level");
+        assert!(!file.exists());
+        let record = std::fs::read(record_file(&world, &id)).unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        let parts = record["last_change"]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["title"], "mods/mine.jar");
+    }
+
     /// A change was begun, and one of its two parts done, when the app ended.
     fn half_waits(world: &World, id: &str, dir: &Path) -> PathBuf {
         write(dir, "mods/yours.jar", b"yours");
