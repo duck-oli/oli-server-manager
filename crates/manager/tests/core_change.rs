@@ -2053,7 +2053,7 @@ fn what_waits_is_asked_about_before_the_core_comes_back(cx: &mut TestAppContext)
         run.click(cx, UNDO);
         run.answer(cx, "끄고 되돌리기");
         assert!(
-            run.shows(cx, "다음에 켤 때 바뀔 콘텐츠가 있습니다."),
+            run.shows(cx, "'참나무 마을'에 다음에 켤 때 바뀔 콘텐츠가 있습니다."),
             "{:?}",
             run.names(cx)
         );
@@ -2067,4 +2067,29 @@ fn what_waits_is_asked_about_before_the_core_comes_back(cx: &mut TestAppContext)
     assert_eq!(undos(&run), 3);
     assert!(run.shows(cx, "Vanilla 26.3으로 되돌렸습니다"));
     assert!(run.told(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn what_waits_is_asked_about_only_where_the_core_was_to_come_back(cx: &mut TestAppContext) {
+    let refused = |cx: &mut TestAppContext| {
+        let demo = DemoBackend::changed_core_mockup();
+        let run = settings_of(cx, demo.with_server("lab", "모드 실험실"));
+        run.backend.hold_core_change();
+        run.backend
+            .fail_next_backup(Error::ContentWaits(OAK.to_string()));
+        run.click(cx, UNDO);
+        run.answer(cx, "끄고 되돌리기");
+        common::Refused {
+            model: run.model,
+            backend: run.backend,
+            comes: |backend| backend.release_core_change(),
+            done: |backend| {
+                let undo = Call::UndoCore(OAK.to_string());
+                let calls = backend.calls();
+                calls.iter().filter(|call| **call == undo).count()
+            },
+        }
+    };
+    let yes = "버리고 되돌리기";
+    common::asked_only_where_it_belongs(cx, yes, NOT_UNDONE, refused, None);
 }

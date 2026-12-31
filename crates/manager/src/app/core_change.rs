@@ -3,9 +3,9 @@
 //! when it does not work. The page shows how far it is from the job of the
 //! backups, and says when it is done.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{App, Context, Task};
 use mcsm_core::{
     Error,
     backup::{BackupJob, MayStop, Work},
@@ -16,7 +16,7 @@ use mcsm_core::{
 };
 
 use super::{AppModel, Notification, Wanted, packs::GivesUp};
-use crate::stops::{Refused, is_answered, to_its_end};
+use crate::stops::{Refused, Stands, is_answered, to_its_end};
 use crate::{
     backend::CoreSeen,
     messages::{explain, kind_of},
@@ -177,12 +177,14 @@ impl AppModel {
 
     /// Changes the core of a server back, as the user agreed to with `undo`.
     /// It may stop the server if the button that was pressed said so, and asks
-    /// about what waits for the next start.
+    /// about what waits for the next start, as long as the undo `stands` before
+    /// the user.
     pub(crate) fn undo_core(
         &mut self,
         id: &str,
         undo: Undo,
         leave: impl Into<Leave>,
+        stands: impl Fn(&App) -> bool + 'static,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
@@ -194,6 +196,7 @@ impl AppModel {
         let jobs = self.backend.backup_jobs();
         let before: Vec<u64> = jobs.borrow().iter().map(|job| job.id).collect();
         let mut leave = leave.into();
+        let stands: Stands = Rc::new(stands);
         let ask = move |model: &mut Self, id: &str, leave: Leave, cx: &mut Context<Self>| {
             model.cores.ops.insert(id.to_string(), CoreOp::Undo);
             cx.notify();
@@ -212,12 +215,16 @@ impl AppModel {
                     model.cores.ops.remove(&id);
                     cx.notify();
                 });
-                match Self::asked_to_give_up(&this, &id, &asked_at, "버리고 되돌리기", cx).await
+                match Self::asked_to_give_up(&this, &id, &stands, "버리고 되돌리기", cx).await
                 {
                     GivesUp::Yes(change) => leave.gives_up = change,
                     GivesUp::No => return CoreDone::Failed,
                     GivesUp::NotAsked => {
-                        let _ = this.update(cx, |model, cx| model.tell_not_undone(&id, &error, cx));
+                        let _ = this.update(cx, |model, cx| {
+                            if !model.quitting() {
+                                model.tell_not_undone(&id, &error, cx);
+                            }
+                        });
                         return CoreDone::Failed;
                     }
                 }

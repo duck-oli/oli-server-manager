@@ -12,7 +12,7 @@ use std::{
     rc::Rc,
 };
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{App, Context, Task};
 use mcsm_core::{
     Error,
     backup::{BackupJob, Cause, Overview, Stage, Tab, What, Work},
@@ -23,7 +23,7 @@ use mcsm_core::{
 use tokio::sync::watch;
 
 use super::{AppModel, Notification, Page, Question, Waited, Wanted, is_of_rights, packs::GivesUp};
-use crate::stops::{Refused, is_answered, to_its_end};
+use crate::stops::{Refused, Stands, is_answered, to_its_end};
 use crate::{
     backend::Fut,
     messages::{Notice, core_taken_back, explain, explain_open, kind_of, taken_back},
@@ -742,16 +742,17 @@ impl AppModel {
 
     /// Puts a backup back into the folder of its server, which is stopped for it
     /// if the user agreed to that with the `leave`. What waits for the next start
-    /// is asked about if it is in the way. The task gives what was refused if the
+    /// is asked about if it is in the way, as long as the backup is still the one
+    /// that `stands` chosen before the user. The task gives what was refused if the
     /// server turned out to be on without leave, or with another run: that is to
     /// ask anew. How it fails else is told, by this or with the other backups.
     pub fn restore_backup(
         &mut self,
         id: &str,
-        tab: Tab,
-        backup: &str,
+        (tab, backup): (Tab, &str),
         what: What,
         leave: impl Into<Leave>,
+        stands: impl Fn(&App) -> bool + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Option<Refused>> {
         if self.quitting() {
@@ -760,6 +761,7 @@ impl AppModel {
         tracing::info!(server = %id, "a backup is to be put back");
         let origin = self.page_in_front();
         let mut leave = leave.into();
+        let stands: Stands = Rc::new(stands);
         let backup = backup.to_string();
         let ask =
             move |model: &mut Self, id: &str, leave: Leave, cx: &mut Context<Self>| -> Fut<_> {
@@ -777,13 +779,15 @@ impl AppModel {
                 if !matches!(error, Error::ContentWaits(_)) {
                     break error;
                 }
-                match Self::asked_to_give_up(&this, &of, &origin, "버리고 되살리기", cx).await
+                match Self::asked_to_give_up(&this, &of, &stands, "버리고 되살리기", cx).await
                 {
                     GivesUp::Yes(change) => leave.gives_up = change,
                     GivesUp::No => return None,
                     GivesUp::NotAsked => {
                         let _ = this.update(cx, |model, cx| {
-                            model.tell_restore_refused(&of, &error, cx);
+                            if !model.quitting() {
+                                model.tell_restore_refused(&of, &error, cx);
+                            }
                         });
                         return None;
                     }

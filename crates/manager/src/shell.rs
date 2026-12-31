@@ -32,8 +32,8 @@ use mcsm_ui::{
 use crate::{
     address::CopyAddress,
     app::{
-        AppModel, Content, EndAnswer, Instead, PackChange, Page, Question, ServerItem, WAITS,
-        Wanted, one_address,
+        AppModel, Content, EndAnswer, Instead, Page, Question, ServerItem, WAITS, Wanted,
+        one_address,
     },
     downloads,
     eula::{self, eula_dialog},
@@ -292,6 +292,12 @@ impl Shell {
         if matches!(question, Question::Eula { .. }) && window.has_active_dialog(cx) {
             return;
         }
+        // The next one comes once this is gone.
+        if let Question::ContentGoes { number, .. } = question
+            && !AppModel::goes_stands(&self.model, number, cx)
+        {
+            return;
+        }
         let anew = std::mem::take(&mut self.asks_anew);
         let id = self.open_dialog(number, question, anew, window, cx);
         self.asked = Some((number, id));
@@ -445,25 +451,27 @@ impl Shell {
                 )),
             ),
             // What it gives up is lost: Enter alone does not say yes.
-            Question::PackWaits { count, .. } | Question::ContentGoes { count, .. } => {
+            Question::ContentGoes {
+                number,
+                id,
+                count,
+                label,
+            } => {
                 let many = match count {
                     0 => String::new(),
                     count => format!(" {count}개"),
                 };
-                let label = match question {
-                    Question::ContentGoes { label, .. } => label,
-                    Question::PackWaits {
-                        change: PackChange::Update(_),
-                        ..
-                    } => "버리고 업데이트",
-                    _ => "버리고 되돌리기",
-                };
-                let refused = answer.clone();
-                return dialog(format!("다음에 켤 때 바뀔 콘텐츠{many}가 있습니다."))
+                let name = model.name_of(id);
+                let title = format!("'{name}'에 다음에 켤 때 바뀔 콘텐츠{many}가 있습니다.");
+                let (label, number) = (*label, *number);
+                let (refused, model) = (answer.clone(), self.model.clone());
+                return dialog(title)
                     .cancel_label("취소")
                     .on_cancel(move |_, cx| refused(false, cx))
                     .careful_action(label, BtnStyle::Primary, move |_, cx| {
-                        answer(true, cx);
+                        if AppModel::goes_stands(&model, number, cx) {
+                            answer(true, cx);
+                        }
                         true
                     })
                     .open(window, cx);

@@ -58,8 +58,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     APP_NAME, Error,
-    backup::{Cause, MayStop},
-    content::ChangeId,
+    backup::Cause,
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
@@ -536,21 +535,13 @@ pub enum Question {
         notices: Vec<Notice>,
         way: Instead,
     },
-    /// Changes of the contents wait, and the pack of the server is about to be
-    /// changed. Yes says that they may go with that, and goes on.
-    PackWaits {
-        id: String,
-        /// How many, or 0 where only the core knows of it.
-        count: usize,
-        /// The last of them, by which they are known again.
-        asked: Option<ChangeId>,
-        change: PackChange,
-        may_stop: MayStop,
-    },
-    /// The same before a backup is put back or the core comes back: `label` says
-    /// which. Whoever asked waits for the answer under `number`.
+    /// Changes of the contents of a server wait, and its files are about to be
+    /// exchanged, as `label` says. Yes says that they may go with those. Whoever
+    /// asked waits for the answer under `number`.
     ContentGoes {
         number: u64,
+        id: String,
+        /// How many, or 0 where only the core knows of it.
         count: usize,
         label: &'static str,
     },
@@ -1641,21 +1632,6 @@ impl AppModel {
                     self.back_up_allowed(&id, cause, notices, cx);
                 }
             }
-            Question::PackWaits {
-                id,
-                asked,
-                change,
-                may_stop,
-                ..
-            } => {
-                if yes {
-                    let leave = mcsm_core::packs::Leave {
-                        may_stop,
-                        gives_up: asked,
-                    };
-                    self.change_over_waiting(&id, change, leave, cx);
-                }
-            }
             Question::ContentGoes { number, .. } => self.answer_goes(number, yes),
             Question::PortsHeld { id, .. } => {
                 // A schedule can have started it while this was asked.
@@ -1744,6 +1720,7 @@ impl AppModel {
                     window.remove_window();
                     self.window = None;
                     self.forget_pack_refused();
+                    self.forget_goes();
                     // The next window begins as a new way in does.
                     self.part_asked = Default::default();
                     self.overview = None;

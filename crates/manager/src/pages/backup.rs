@@ -39,7 +39,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, BackupDemo, WAITS, Wanted},
+    app::{AppModel, BackupDemo, Page, WAITS, Wanted},
     downloads,
     messages::Notice,
     pages::nothing_yet,
@@ -203,6 +203,12 @@ impl BackupPage {
     /// What of the page is in front: its settings or a list, and which.
     fn place(&self) -> (bool, Tab) {
         (self.settings, self.tab)
+    }
+
+    /// Whether the user has this page of the server before them.
+    fn is_in_front(&self, server: &str, cx: &App) -> bool {
+        let (page, of) = self.model.read(cx).page_in_front();
+        page == Page::Backup && of.as_deref() == Some(server)
     }
 
     /// Whether this backup is one of those there are of the server.

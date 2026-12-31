@@ -7,6 +7,8 @@
 //! the server has another one the question goes, and one about what is there
 //! now takes its place; and when the core finds another one it is asked anew.
 
+use std::rc::Rc;
+
 use gpui_kit::{App, Context, Entity, Task, Window, component::WindowExt as _};
 use mcsm_core::{Error, backup::MayStop, run::RunState};
 use mcsm_ui::Dialog;
@@ -89,6 +91,11 @@ pub(crate) fn is_answered(error: &Error) -> bool {
 
 /// The page that was in front as a yes was given, with its server.
 pub(crate) type Origin = (Page, Option<String>);
+
+/// Whether what a question is about is still what the user has before them: the
+/// page it was asked from, with its server and what was chosen there. Not to be
+/// asked while the model or that page is being changed.
+pub(crate) type Stands = Rc<dyn Fn(&App) -> bool>;
 
 /// A yes that the core refused, and nothing was done. It is told by itself, once,
 /// when this goes without [`Self::asked`]: also with the window, the page or the

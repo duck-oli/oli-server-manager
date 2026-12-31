@@ -426,8 +426,15 @@ impl SettingsPage {
                     .child(lines(rest))
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
+                let stands = {
+                    let (page, server, undo) = (page.clone(), server.clone(), undo.clone());
+                    move |cx: &App| {
+                        let page = page.upgrade();
+                        page.is_some_and(|page| page.read(cx).has_undo(&server, &undo, cx))
+                    }
+                };
                 let done = done_model.update(cx, |model, cx| {
-                    model.undo_core(&server, undo.clone(), shown.leave(), cx)
+                    model.undo_core(&server, undo.clone(), shown.leave(), stands, cx)
                 });
                 let (said, page) = (said.clone(), page.clone());
                 let (model, server, undo) = (done_model.clone(), server.clone(), undo.clone());

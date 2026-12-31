@@ -2280,3 +2280,24 @@ fn another_source_of_packs_comes_up_below_a_head_that_stays(cx: &mut TestAppCont
     cx.executor().advance_clock(motion::MOVE);
     assert_eq!(top(cx, "pack-filters"), filters);
 }
+
+#[gpui_kit::test]
+fn what_waits_is_asked_about_only_where_the_pack_was_to_change(cx: &mut TestAppContext) {
+    let refused = |cx: &mut TestAppContext| {
+        let backend = DemoBackend::pack_mockup();
+        backend.set_pack_server("lab");
+        backend.set_pack_update(Err(Error::ContentWaits(COBBLE.to_string())));
+        let run = contents(cx, backend);
+        run.click(cx, "Cobblemon 업데이트");
+        run.backend.hold_pack_updates();
+        run.answer(cx, "끄고 업데이트");
+        common::Refused {
+            model: run.model,
+            backend: run.backend,
+            comes: |backend| backend.release_pack_updates(),
+            done: |backend| backend.pack_updates().len(),
+        }
+    };
+    let (yes, failed) = ("버리고 업데이트", "업데이트하지 못했습니다");
+    common::asked_only_where_it_belongs(cx, yes, failed, refused, None);
+}

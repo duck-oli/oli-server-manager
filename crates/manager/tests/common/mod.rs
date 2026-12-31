@@ -3,12 +3,14 @@
 // Each test binary takes what it needs of it.
 #![allow(dead_code)]
 
+use std::rc::Rc;
+
 use gpui_kit::{
     Background, Bounds, Pixels, Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use mcsm_manager::{AppModel, Question};
-use mcsm_ui::tokens::color;
+use mcsm_manager::{AppModel, OpenError, Page, Question, demo::DemoBackend};
+use mcsm_ui::tokens::{color, motion};
 
 /// Whether what is called `name` is painted as the one blue button.
 pub fn is_blue(window: &mut Window, name: &str) -> bool {
@@ -152,6 +154,99 @@ pub fn gone_at_each_turn(
         assert_eq!(told(&model, cx).len(), 1, "after {turns}");
     }
     panic!("it is never asked about");
+}
+
+/// Something was asked for in the page, and the core refuses it for what waits.
+pub struct Refused {
+    pub model: gpui_kit::Entity<AppModel>,
+    pub backend: Rc<DemoBackend>,
+    /// Has the refusal come, which is held until then.
+    pub comes: fn(&DemoBackend),
+    /// How often the core was asked to do it.
+    pub done: fn(&DemoBackend) -> usize,
+}
+
+/// Has the user turn away from the page where something is `refused` for what
+/// waits: while they are asked whether that may go, which `yes` says, and while
+/// something else is in front of that question. It is not asked over what they are
+/// at then, and a yes to it does nothing. There has to be a server "lab", and
+/// `gone` takes away what it is about, if that can be.
+pub fn asked_only_where_it_belongs(
+    cx: &mut gpui_kit::TestAppContext,
+    yes: &str,
+    failed: &str,
+    refused: impl Fn(&mut gpui_kit::TestAppContext) -> Refused,
+    gone: Option<fn(&DemoBackend)>,
+) {
+    use gpui_kit::AppContext as _;
+
+    let has = |model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::TestAppContext| {
+        let window = cx.read(|cx| model.read(cx).window()).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find_by_label(yes).is_some()
+        })
+        .unwrap()
+    };
+    let turns = ["page", "server", "window", "gone"];
+    for turn in &turns[..3 + usize::from(gone.is_some())] {
+        for behind in [false, true] {
+            let at = format!("{turn}, behind another: {behind}");
+            let of = refused(cx);
+            let model = &of.model;
+            if behind {
+                of.backend.fail_next_open(OpenError::Failed);
+                cx.update(|cx| {
+                    model.update(cx, |model, cx| model.open_backup_folder("lab", cx));
+                });
+                cx.run_until_parked();
+            }
+            (of.comes)(&of.backend);
+            cx.run_until_parked();
+            assert_eq!(has(model, cx), !behind, "{at}");
+            let before = (of.done)(&of.backend);
+
+            match *turn {
+                "page" => cx.update(|cx| {
+                    model.update(cx, |model, cx| model.open(Page::Users, cx));
+                }),
+                "server" => cx.update(|cx| {
+                    model.update(cx, |model, cx| model.select("lab", cx));
+                }),
+                "window" => {
+                    to_the_tray(model, cx);
+                    cx.update(|cx| model.update(cx, |model, cx| model.show_window(cx)));
+                }
+                _ => gone.unwrap()(&of.backend),
+            }
+            cx.run_until_parked();
+            if behind {
+                // What was in front is read.
+                let front = cx.read(|cx| model.read(cx).question().map(|(number, _)| number));
+                cx.update(|cx| {
+                    model.update(cx, |model, cx| model.answer(front.unwrap(), false, cx));
+                });
+                cx.run_until_parked();
+                assert!(!has(model, cx), "{at}");
+            } else if has(model, cx) {
+                cx.executor().advance_clock(motion::ARM * 2);
+                let window = cx.read(|cx| model.read(cx).window()).unwrap();
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let id = window.find_by_label(yes).path().last().unwrap().clone();
+                    window.click(id, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+                assert!(!has(model, cx), "{at}");
+            }
+            assert_eq!((of.done)(&of.backend), before, "{at}");
+            let told = told(model, cx);
+            // Whoever closes the window has seen the question.
+            let is_told = told.iter().any(|told| told.ends_with(failed));
+            assert!(is_told || *turn == "window", "{at}: {told:?}");
+        }
+    }
 }
 
 /// The titles of all that went wrong and was told, which are answered by this.

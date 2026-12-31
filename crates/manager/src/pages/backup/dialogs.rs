@@ -388,8 +388,20 @@ impl BackupPage {
                 }
                 // Which of the lists is in front goes with it.
                 let place = page.upgrade().map(|page| page.read(cx).place());
+                let stands = {
+                    let (page, server, backup) = (page.clone(), server.clone(), backup_id.clone());
+                    move |cx: &App| {
+                        page.upgrade().is_some_and(|page| {
+                            let page = page.read(cx);
+                            page.is_in_front(&server, cx)
+                                && Some(page.place()) == place
+                                && page.is_listed(&server, tab, &backup, cx)
+                        })
+                    }
+                };
                 let done = model.update(cx, |model, cx| {
-                    model.restore_backup(&server, tab, &backup_id, what, shown.leave(), cx)
+                    let backup = (tab, &*backup_id);
+                    model.restore_backup(&server, backup, what, shown.leave(), stands, cx)
                 });
                 let again = Restore {
                     server: server.clone(),

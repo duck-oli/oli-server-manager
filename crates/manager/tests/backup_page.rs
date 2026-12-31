@@ -2648,7 +2648,7 @@ fn the_start_in_the_head_is_blue_while_that_of_the_page_waits(cx: &mut TestAppCo
 fn what_waits_is_asked_about_before_a_restore(cx: &mut TestAppContext) {
     let run = launch(cx, backend_with_backups());
     run.open_backups(cx);
-    let question = "다음에 켤 때 바뀔 콘텐츠가 있습니다.";
+    let question = "'참나무 마을'에 다음에 켤 때 바뀔 콘텐츠가 있습니다.";
     let refused = |cx: &mut TestAppContext| {
         run.backend
             .fail_next_backup(Error::ContentWaits(OAK.into()));
@@ -2696,4 +2696,35 @@ fn what_waits_is_not_asked_about_over_another_page(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "되살리지 못했습니다"), "{:?}", run.names(cx));
     assert!(!run.has(cx, "버리고 되살리기"));
     assert_eq!(restores(&run).len(), 1);
+}
+
+#[gpui_kit::test]
+fn what_waits_is_asked_about_only_where_the_backup_was_chosen(cx: &mut TestAppContext) {
+    let refused = |cx: &mut TestAppContext| {
+        let backend = backend_with_backups().with_server("lab", "모드 실험실");
+        backend.set_backups("lab", sample_overview());
+        // The window goes without the app.
+        let since = SystemTime::now();
+        backend.set_state("lab", RunState::Running { since });
+        let run = launch(cx, backend);
+        run.open_backups(cx);
+        run.backend.hold_backup_answers();
+        run.backend
+            .fail_next_backup(Error::ContentWaits(OAK.into()));
+        run.click(cx, "오늘 18:00, 되살리기");
+        run.answer(cx, "되살리기");
+        common::Refused {
+            model: run.model,
+            backend: run.backend,
+            comes: |backend| backend.release_backup_answers(),
+            done: |backend| {
+                let calls = backend.calls();
+                let restores = |call: &&Call| matches!(call, Call::RestoreBackup(..));
+                calls.iter().filter(restores).count()
+            },
+        }
+    };
+    let gone: fn(&DemoBackend) = |backend| backend.set_backups(OAK, without_a1());
+    let yes = "버리고 되살리기";
+    common::asked_only_where_it_belongs(cx, yes, REFUSED, refused, Some(gone));
 }

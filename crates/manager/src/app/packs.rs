@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Context, Entity, Task, WeakEntity};
 use mcsm_core::{
     Error,
     backup::{MayStop, Work},
@@ -27,7 +27,7 @@ use crate::{
     backend::Fut,
     messages::{Notice, explain, kind_of},
     pages::{object, settings::unheld},
-    stops::{Origin, Refused, is_answered},
+    stops::{Origin, Refused, Stands, is_answered},
 };
 
 /// A pack is asked about no more often than this, unless it became another.
@@ -152,10 +152,18 @@ pub(super) enum GivesUp {
     NotAsked,
 }
 
+/// A [`Question::ContentGoes`] that is not answered.
+struct Goes {
+    says: oneshot::Sender<bool>,
+    stands: Stands,
+    /// The window in which it was asked for.
+    window: Option<AnyWindowHandle>,
+}
+
 #[derive(Default)]
 pub(super) struct PackState {
     /// Who waits for the answer to a [`Question::ContentGoes`], by its number.
-    goes: HashMap<u64, oneshot::Sender<bool>>,
+    goes: HashMap<u64, Goes>,
     servers: HashMap<String, ServerPack>,
     kept_at: Option<KeptAt>,
     wanted: Option<AskPack>,
@@ -515,10 +523,11 @@ impl AppModel {
         id: &str,
         waits: Waits,
         to: Version,
+        stands: Stands,
         cx: &mut Context<Self>,
     ) {
-        let may_stop = self.run_shown(id).leave();
-        self.ask_waits(id.to_string(), waits, PackChange::Update(to), may_stop, cx);
+        let asked = (PackChange::Update(to), self.run_shown(id).leave());
+        self.ask_waits(id.to_string(), waits, asked, stands, cx);
     }
 
     pub(crate) fn has_forget_wanted(&self, id: &str) -> bool {
@@ -749,11 +758,11 @@ impl AppModel {
 
     /// Asks whether what waits for the contents of `id` may go with a backup that
     /// is put back or the core that comes back, as `label` says, and waits for the
-    /// answer: only where that was asked for, at `origin`.
+    /// answer.
     pub(super) async fn asked_to_give_up(
         this: &WeakEntity<Self>,
         id: &str,
-        origin: &Origin,
+        stands: &Stands,
         label: &'static str,
         cx: &mut AsyncApp,
     ) -> GivesUp {
@@ -762,63 +771,122 @@ impl AppModel {
             return GivesUp::No;
         };
         let (count, change) = waits.await;
-        let answer = this.update(cx, |model, cx| {
-            if model.window.is_none() || model.page_in_front() != *origin {
-                return None;
-            }
-            let (says, said) = oneshot::channel();
-            model.packs.asked += 1;
-            let number = model.packs.asked;
-            model.packs.goes.insert(number, says);
+        let said = this.update(cx, |model, cx| {
+            model.ask_goes(id, count, label, stands.clone(), cx)
+        });
+        let Ok(said) = said else {
+            return GivesUp::No;
+        };
+        match said.await {
+            Ok(true) => GivesUp::Yes(change),
+            Ok(false) => GivesUp::No,
+            Err(_) => GivesUp::NotAsked,
+        }
+    }
+
+    /// The question of all that is done over what waits for the next start. What
+    /// this gives says what was answered, or fails if nobody answers any more:
+    /// it is shown, and its answer taken, only while it `stands` in the window
+    /// there is now, see [`Self::goes_stands`].
+    fn ask_goes(
+        &mut self,
+        id: &str,
+        count: usize,
+        label: &'static str,
+        stands: Stands,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<bool> {
+        let (says, said) = oneshot::channel();
+        self.packs.asked += 1;
+        let number = self.packs.asked;
+        let window = self.window;
+        // Without a window there is nobody to ask, and none is opened for it.
+        if window.is_some() {
+            let goes = Goes {
+                says,
+                stands,
+                window,
+            };
+            self.packs.goes.insert(number, goes);
             let question = Question::ContentGoes {
                 number,
+                id: id.to_string(),
                 count,
                 label,
             };
-            model.ask(question, cx);
-            Some(said)
-        });
-        match answer {
-            Ok(Some(said)) => match said.await {
-                Ok(true) => GivesUp::Yes(change),
-                _ => GivesUp::No,
-            },
-            Ok(None) => GivesUp::NotAsked,
-            Err(_) => GivesUp::No,
+            self.ask(question, cx);
         }
+        said
+    }
+
+    /// Whether the question `number` of [`Self::ask_goes`] is about what the user
+    /// has before them. If not it goes, and nothing is done.
+    pub(crate) fn goes_stands(model: &Entity<Self>, number: u64, cx: &mut App) -> bool {
+        let now = model.read(cx);
+        let stands = now.packs.goes.get(&number);
+        let stands = stands.filter(|goes| goes.window == now.window);
+        let stands = stands.map(|goes| goes.stands.clone());
+        if stands.is_some_and(|stands| stands(cx)) {
+            return true;
+        }
+        model.update(cx, |model, cx| {
+            model.packs.goes.remove(&number);
+            model.questions.retain(
+                |(_, asked)| !matches!(asked, Question::ContentGoes { number: of, .. } if *of == number),
+            );
+            cx.notify();
+        });
+        false
     }
 
     pub(super) fn answer_goes(&mut self, number: u64, yes: bool) {
-        if let Some(says) = self.packs.goes.remove(&number) {
-            let _ = says.send(yes);
+        if let Some(goes) = self.packs.goes.remove(&number) {
+            let _ = goes.says.send(yes);
         }
     }
 
-    /// Nobody is to answer any more.
+    /// Nobody is to answer any more: the window is gone, or the app ends.
     pub(super) fn forget_goes(&mut self) {
         self.packs.goes.clear();
+        self.questions
+            .retain(|(_, question)| !matches!(question, Question::ContentGoes { .. }));
     }
 
-    /// Asks whether what waits may be given up.
+    /// Asks whether what waits may be given up for a change of the pack.
     pub(crate) fn ask_waits(
         &mut self,
         id: String,
         (count, asked): Waits,
-        change: PackChange,
-        may_stop: MayStop,
+        (change, may_stop): (PackChange, MayStop),
+        stands: Stands,
         cx: &mut Context<Self>,
     ) {
         self.set_pack_busy(&id, false, cx);
-        self.ask(
-            Question::PackWaits {
-                id,
-                count,
-                asked,
-                change,
-                may_stop,
-            },
-            cx,
-        );
+        let label = match change {
+            PackChange::Update(_) => "버리고 업데이트",
+            PackChange::Undo(_) => "버리고 되돌리기",
+        };
+        let said = self.ask_goes(&id, count, label, stands, cx);
+        cx.spawn(async move |this, cx| {
+            let said = said.await;
+            let _ = this.update(cx, |model, cx| match said {
+                Ok(true) => {
+                    let leave = Leave {
+                        may_stop,
+                        gives_up: asked,
+                    };
+                    model.change_over_waiting(&id, change, leave, cx);
+                }
+                Ok(false) => {}
+                // To tell it would open the window that the user has just closed.
+                Err(_) if model.quitting() || model.window.is_none() => {}
+                Err(_) => {
+                    let error = Error::ContentWaits(id.clone());
+                    model.pack_failed(&id, change.failed(), &error, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn changed_pack(

@@ -26,7 +26,7 @@ use mcsm_ui::{
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
 use crate::{
-    app::{AskPack, CanPack, PackChange, PackDemo, ServerPack, WAITS, Wanted, numbers},
+    app::{AskPack, CanPack, PackChange, PackDemo, Page, ServerPack, WAITS, Wanted, numbers},
     downloads::backup_doing,
     messages::{explain, kind_of},
     pages::{
@@ -34,7 +34,7 @@ use crate::{
         toward,
     },
     shell::line,
-    stops::{Refused, ask_again, of_run},
+    stops::{Refused, Stands, ask_again, of_run},
 };
 
 /// The part of the page that the modpack of the server has.
@@ -679,12 +679,13 @@ impl ContentPage {
                 if page.server.as_ref() != Some(&server) || !page.shown {
                     return;
                 }
+                let stands = Self::stands(&server, PackChange::Update(to.clone()), cx);
                 match waits.0 {
                     0 => {
                         page.open_update(to, None, window, cx);
                     }
-                    _ => page.model.update(cx, |model, cx| {
-                        model.ask_update_waits(&server, waits, to, cx);
+                    _ => page.model.clone().update(cx, |model, cx| {
+                        model.ask_update_waits(&server, waits, to, stands, cx);
                     }),
                 }
             });
@@ -735,8 +736,9 @@ impl ContentPage {
                     }
                     match (waits, change) {
                         (Some((waits, may_stop)), change) => {
+                            let stands = Self::stands(&server, change.clone(), cx);
                             page.model.update(cx, |model, cx| {
-                                model.ask_waits(server, waits, change, may_stop, cx);
+                                model.ask_waits(server, waits, (change, may_stop), stands, cx);
                             });
                             true
                         }
@@ -757,6 +759,20 @@ impl ContentPage {
                 }),
             }
         });
+    }
+
+    /// Whether the user has this page of the server before them, with what `change`
+    /// is about, whenever that is asked.
+    fn stands(server: &str, change: PackChange, cx: &Context<Self>) -> Stands {
+        let (page, server) = (cx.entity().downgrade(), server.to_string());
+        Rc::new(move |cx| {
+            page.upgrade().is_some_and(|page| {
+                let page = page.read(cx);
+                let here = (Page::Content, Some(server.clone()));
+                page.model.read(cx).page_in_front() == here
+                    && page.can_change_pack(&server, &change, cx)
+            })
+        })
     }
 
     /// Whether the page has this server, and what `change` is about.
@@ -917,10 +933,12 @@ impl ContentPage {
                         }
                         window.close_dialog_by_id(asked, cx);
                         let is_here = page.shown && page.server.as_ref() == Some(&waited);
+                        let change = PackChange::Update(wanted.clone());
+                        let stands = Self::stands(&waited, change, cx);
                         page.model.update(cx, |model, cx| {
                             model.forget_can_update(&waited);
                             if let Some(waits) = waits.filter(|_| is_here) {
-                                model.ask_update_waits(&waited, waits, wanted, cx);
+                                model.ask_update_waits(&waited, waits, wanted, stands, cx);
                             }
                         });
                     });
