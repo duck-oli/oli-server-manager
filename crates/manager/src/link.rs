@@ -148,6 +148,9 @@ struct Core {
     /// What a test holds while it is to be slow to read which servers friends see.
     #[cfg(test)]
     slow_scan: Arc<Mutex<Slow>>,
+    /// What a test holds while each look at the servers is to be slow.
+    #[cfg(test)]
+    slow_look: Arc<Mutex<Slow>>,
     /// What a test has done before the host is closed.
     #[cfg(test)]
     closing: Arc<Mutex<Option<Hook>>>,
@@ -194,8 +197,8 @@ impl Core {
     }
 
     /// Waits until it is known of all servers that friends see whether they were left on, or
-    /// for [`KNOWN`], within which it is also read which these are. There is no word for not knowing it: a friend would be told that the
-    /// server is off.
+    /// for [`KNOWN`], within which it is also read which these are. There is no word for not
+    /// knowing it: a friend would be told that the server is off.
     async fn until_known(&self) {
         let ids = self.blocking(|core| {
             #[cfg(test)]
@@ -325,6 +328,8 @@ impl Link {
                 slow: Default::default(),
                 #[cfg(test)]
                 slow_scan: Default::default(),
+                #[cfg(test)]
+                slow_look: Default::default(),
                 #[cfg(test)]
                 closing: Default::default(),
                 notes: Default::default(),
@@ -555,6 +560,12 @@ impl Link {
         *locked(&self.core.slow_scan) = Some(slow);
     }
 
+    /// No look at the servers comes through as long as the test holds `slow`.
+    #[cfg(test)]
+    pub(crate) fn slow_look(&self, slow: Arc<Mutex<()>>) {
+        *locked(&self.core.slow_look) = Some(slow);
+    }
+
     #[cfg(test)]
     pub(crate) async fn until_known(&self) {
         self.core.until_known().await;
@@ -591,24 +602,20 @@ impl Link {
             secret: Mutex::new(keys.secret),
             addresses: Mutex::new(addresses),
             seen: Mutex::default(),
+            looked: watch::Sender::new(false),
             changed: Notify::new(),
             stale: Notify::new(),
             fetches: Fetches::default(),
         });
-        // So that what a friend is told first is right.
-        core.until_known().await;
-        let looking = door.clone();
-        core.blocking(move |_| {
-            looking.look();
-            Ok(())
-        })
-        .await?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn_on(tell(door.clone(), self.count()), &core.runtime);
+        // Where the drive hangs the link opens all the same, and a friend is told once the
+        // look came through.
+        let _ = timeout(KNOWN, door.looked()).await;
         // Without the text of what went wrong, which can hold an address.
         let (key, games) = (Key::new(keys.key), self.games.clone());
         let host = Host::open_with(key, door.clone(), net(), games).await;
         let host = host.map_err(|_| Error::Offline)?;
-        let mut tasks = JoinSet::new();
-        tasks.spawn_on(tell(door.clone(), self.count()), &core.runtime);
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         *locked(&self.door) = Arc::downgrade(&door);
         let (on, count) = (host.friends(), self.count.clone());
@@ -670,6 +677,8 @@ async fn counted(
 
 /// Looks at the servers again and again, and tells each friend what has changed.
 async fn tell(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
+    // So that what a friend is told first is right.
+    door.core.until_known().await;
     loop {
         let looking = door.clone();
         let done = door.core.blocking(move |_| {
@@ -958,6 +967,8 @@ struct ServerDoor {
     secret: Mutex<Secret>,
     addresses: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
     seen: Mutex<Seen>,
+    /// Whether there was a first look.
+    looked: watch::Sender<bool>,
     /// Something of what friends are told may have changed.
     changed: Notify,
     /// The same of the lists of what they need.
@@ -976,6 +987,11 @@ impl ServerDoor {
 
     /// Reads how the servers are now and tells each friend. Reads the disk.
     fn look(&self) {
+        #[cfg(test)]
+        {
+            let slow = locked(&self.core.slow_look).clone();
+            drop(slow.as_ref().map(|slow| slow.lock()));
+        }
         let friends = self.core.friends();
         let named = locked(&self.seen)
             .guests
@@ -1046,6 +1062,7 @@ impl ServerDoor {
             }
             seen.guests = guests;
         }
+        self.looked.send_replace(true);
         if came.is_empty() {
             return;
         }
@@ -1200,6 +1217,11 @@ impl Door for ServerDoor {
         }
         // Of a connection that is being cut off: told once, and no more.
         watch::channel(seen.told(None).0).1
+    }
+
+    async fn looked(&self) {
+        // The sender is ours, so it does not end.
+        let _ = self.looked.subscribe().wait_for(|looked| *looked).await;
     }
 
     fn me(&self, friend: [u8; 32], connection: u64, number: u64, who: Option<&Player>) {

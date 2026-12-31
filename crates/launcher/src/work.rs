@@ -375,13 +375,6 @@ impl Work {
     ) -> Work {
         let player = hands.player();
         backend.tell_me(player.clone());
-        {
-            // Before anything is shown or placed, and never again: so no place can go while
-            // its server comes back.
-            let managers = backend.managers();
-            let named = managers.borrow().iter().flat_map(ids).collect();
-            order::clear(&order, &named, |id| choices.of(id).hidden);
-        }
         let shown = Shown {
             set_aside: backend.list_set_aside(),
             login: match player {
@@ -418,6 +411,10 @@ impl Work {
             look_at_net: Notify::new(),
             stop: CancellationToken::new(),
         });
+        // Those that a first list has left out by now were shown the last time.
+        if inner.seat(&inner.backend.kept()) {
+            inner.write_order_soon();
+        }
         let mut list = inner.backend.managers();
         list.mark_unchanged();
         inner.merge();
@@ -618,6 +615,15 @@ impl Inner {
         came
     }
 
+    /// Has each server of these that is not hidden have its place. `true` if that is to be
+    /// written.
+    fn seat(&self, managers: &[Manager]) -> bool {
+        let choices = lock(&self.choices);
+        let all = managers.iter().flat_map(ids);
+        let seen = all.filter(|id| !choices.of(id).hidden);
+        lock(&self.order).came(seen.map(|id| id.key()).collect())
+    }
+
     fn write_order_soon(self: &Arc<Self>) {
         let inner = self.clone();
         self.handle.spawn_blocking(move || inner.write_order());
@@ -636,7 +642,9 @@ impl Inner {
             let wrote = step.write(store);
             if let Err(error) = &wrote {
                 tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
-                self.tell("순서를 저장하지 못했습니다");
+                if matches!(step, order::Step::Change(_)) {
+                    self.tell("순서를 저장하지 못했습니다");
+                }
             }
             self.change(|shown| {
                 let mut order = lock(&self.order);
@@ -647,35 +655,25 @@ impl Inner {
     }
 
     /// What the friend took out and cannot put back, and what is of a manager they have no
-    /// more, has no place. Waits for the disk.
-    fn forget_places(&self) {
-        let store = lock(&self.ordering);
-        let hosts: HashSet<[u8; 32]> = {
-            let managers = self.backend.managers();
-            let managers = managers.borrow();
-            managers.iter().map(|one| one.host).collect()
-        };
-        // Both of one moment: see `hide`.
-        let (leaving, choices) = {
+    /// more, has no place. All of it is of one moment.
+    fn forget_places(self: &Arc<Self>) {
+        let any = {
             let state = lock(&self.state);
-            (state.leaving.clone(), lock(&self.choices).clone())
+            let managers = self.backend.managers();
+            let hosts: HashSet<[u8; 32]> = managers.borrow().iter().map(|one| one.host).collect();
+            let choices = lock(&self.choices);
+            let is_out = |id: &Id| choices.of(id).hidden && !state.leaving.contains_key(id);
+            lock(&self.order).forget(|key| {
+                let id = Id::from_key(key);
+                id.is_none_or(|id| !hosts.contains(&id.host) || is_out(&id))
+            })
         };
-        let is_out = |id: &Id| choices.of(id).hidden && !leaving.contains_key(id);
-        let left = store.forget(|key| {
-            let id = Id::from_key(key);
-            id.is_none_or(|id| !hosts.contains(&id.host) || is_out(&id))
-        });
-        match left {
-            Ok(left) => self.change(|shown| {
-                lock(&self.order).forgot(left);
-                // One that is shown again since then gets a new one.
+        if any {
+            self.change(|shown| {
                 self.place(shown);
-            }),
-            Err(error) => {
-                tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
-            }
+            });
+            self.write_order_soon();
         }
-        self.write_pending(&store);
     }
 
     // The managers.
@@ -684,7 +682,17 @@ impl Inner {
     fn merge(self: &Arc<Self>) {
         let mut list = self.backend.managers();
         loop {
-            let managers = list.borrow_and_update().clone();
+            let (managers, came) = {
+                // Whoever holds the state sees each server that was ever taken in: in the
+                // list, or by its place.
+                let _state = lock(&self.state);
+                let managers = list.borrow_and_update().clone();
+                let came = self.seat(&managers);
+                (managers, came)
+            };
+            if came {
+                self.write_order_soon();
+            }
             self.take_in(&managers);
             // Two of these can run at once, and the slower one would leave a list from
             // before.
@@ -2598,13 +2606,17 @@ impl Inner {
     /// Shows a server again that was taken out. `false` if its manager is being removed,
     /// which is too late.
     fn show_again(self: &Arc<Self>, id: &Id) -> bool {
-        let mut own = Own::default();
+        let (mut own, mut came) = (Own::default(), false);
         let taken = take_back(&self.state, id, || {
             let mut choices = lock(&self.choices);
             own = choices.of(id);
             own.hidden = false;
             choices.set(id, own.clone());
+            came = lock(&self.order).came(vec![id.key()]);
         });
+        if came {
+            self.write_order_soon();
+        }
         if taken {
             self.show_own(id, own);
             self.merge();
@@ -2666,17 +2678,6 @@ impl Inner {
         true
     }
 
-    /// The servers of a manager that have a place, listed or not. `None` if that is not
-    /// known, as the places that were kept could not be read.
-    fn known_of(&self, host: [u8; 32]) -> Option<Vec<Id>> {
-        if lock(&self.ordering).is_unread() {
-            return None;
-        }
-        let order = lock(&self.order).now();
-        let known = order.servers().into_iter().filter_map(Id::from_key);
-        Some(known.filter(|id| id.host == host).collect())
-    }
-
     /// Forgets the managers of which every server was taken out, and the places of all
     /// that were, but nothing of what can be put back still. A manager stays for any server
     /// of it that the friend did not take out, also one that it does not list now: it is
@@ -2686,12 +2687,7 @@ impl Inner {
         for host in managers.iter().map(|one| one.host) {
             let _one = self.members.lock().await;
             // Looked at only now: one of them may be shown again, or the link be put in
-            // anew.
-            let inner = self.clone();
-            let known = tokio::task::spawn_blocking(move || inner.known_of(host)).await;
-            let Some(known) = known.ok().flatten() else {
-                continue;
-            };
+            // anew. The list and the places are of one moment, see `merge`.
             let all_hidden = is_going(&self.state, host, |state| {
                 let managers = self.backend.managers().borrow().clone();
                 let choices = lock(&self.choices);
@@ -2699,10 +2695,14 @@ impl Inner {
                 let mut ids = managers.iter().filter(|one| one.host == host).flat_map(ids);
                 // One that can be put back may be hidden by its owner just now.
                 let waits = state.leaving.keys().any(|id| id.host == host);
+                let is_left = |key: &str| {
+                    let id = Id::from_key(key).filter(|id| id.host == host);
+                    id.is_some_and(|id| !is_out(id))
+                };
                 !waits
                     && ids.next().is_some_and(is_out)
                     && ids.all(is_out)
-                    && known.into_iter().all(is_out)
+                    && !lock(&self.order).may_have(is_left)
             });
             let removed = all_hidden && self.backend.remove(host).await.is_ok();
             lock(&self.state).going = None;
@@ -2718,8 +2718,7 @@ impl Inner {
                 });
             }
         }
-        let inner = self.clone();
-        let _ = tokio::task::spawn_blocking(move || inner.forget_places()).await;
+        self.forget_places();
     }
 
     /// Once at the start: what no server of the friend's has any more goes from the

@@ -3,84 +3,22 @@
 //! that could not be written goes back, and none that came after it.
 //!
 //! A server has its place from the moment it is seen first, and keeps it while its owner
-//! hides it or its manager is away, until [`Order::forgot`]. All that are shown have one.
+//! hides it or its manager is away, until [`Order::forget`]. All that are shown have one.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use mcsm_core::{
     Result,
     layout::{Layout, LayoutChange, LayoutStore},
 };
 
-use crate::shown::Id;
-
-/// Above so many places those of servers that are nowhere go at the next start: a manager can
-/// list ever new ones.
-const MANY: usize = 10_000;
-
-/// The servers that lose their places so that no more than `most` are left. Only of those
-/// that are not `held`, from the end, and first of the manager that has the most of them.
-fn over(kept: &Layout, most: usize, held: impl Fn(&str) -> bool) -> HashSet<String> {
-    let all = kept.servers();
-    let mut left = all.len().saturating_sub(most);
-    let mut free: HashMap<&str, Vec<&str>> = HashMap::new();
-    if left > 0 {
-        for key in all.into_iter().filter(|key| !held(key)) {
-            let host = key.split_once('-').map_or("", |(host, _)| host);
-            free.entry(host).or_default().push(key);
-        }
-    }
-    let mut over = HashSet::new();
-    while left > 0 {
-        let most = free
-            .iter_mut()
-            .max_by_key(|(host, keys)| (keys.len(), **host));
-        let Some(key) = most.and_then(|(_, keys)| keys.pop()) else {
-            break;
-        };
-        over.insert(key.to_string());
-        left -= 1;
-    }
-    over
-}
-
-/// Clears the places above [`MANY`], once at the start: those of servers that no manager
-/// names. Waits for the disk.
-pub(crate) fn clear(store: &LayoutStore, named: &HashSet<Id>, is_out: impl Fn(&Id) -> bool) {
-    clear_above(MANY, store, named, is_out);
-}
-
-/// Of each manager one place stays of a server that is not out, or it would be taken for one
-/// of which the friend has deleted all.
-fn clear_above(
-    most: usize,
-    store: &LayoutStore,
-    named: &HashSet<Id>,
-    is_out: impl Fn(&Id) -> bool,
-) {
-    let kept = store.all();
-    let mut held: HashSet<String> = named.iter().map(Id::key).collect();
-    let mut hosts = HashSet::new();
-    for id in kept.servers().into_iter().filter_map(Id::from_key) {
-        if !is_out(&id) && hosts.insert(id.host) {
-            held.insert(id.key());
-        }
-    }
-    let over = over(&kept, most, |key| held.contains(key));
-    if over.is_empty() {
-        return;
-    }
-    tracing::warn!(most, "places of servers that are not there go");
-    if let Err(error) = store.forget(|key| over.contains(key)) {
-        tracing::warn!(kind = error.kind(), "places of servers are not forgotten");
-    }
-}
-
 /// What is to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
     /// Servers that were seen for the first time, by their keys.
     Came(Vec<String>),
+    /// Servers that lose their places, by their keys.
+    Gone(HashSet<String>),
     Change(LayoutChange),
 }
 
@@ -88,6 +26,7 @@ impl Step {
     pub(crate) fn write(&self, store: &LayoutStore) -> Result<Layout> {
         match self {
             Step::Came(new) => Ok(store.add(new)),
+            Step::Gone(gone) => store.forget(|key| gone.contains(key)),
             Step::Change(change) => {
                 let all = store.all();
                 let all: Vec<String> = all.servers().into_iter().map(str::to_string).collect();
@@ -102,6 +41,8 @@ pub(crate) struct Order {
     kept: Layout,
     /// What is not written yet, the oldest first.
     pending: VecDeque<Step>,
+    /// Places may be missing that were known once.
+    begun_anew: bool,
 }
 
 impl Order {
@@ -112,6 +53,7 @@ impl Order {
         Order {
             kept,
             pending: VecDeque::new(),
+            begun_anew: store.is_begun_anew(),
         }
     }
 
@@ -121,8 +63,10 @@ impl Order {
         let new: Vec<String> = {
             let mut placed: HashSet<&str> = self.kept.servers().into_iter().collect();
             for step in &self.pending {
-                if let Step::Came(new) = step {
-                    placed.extend(new.iter().map(String::as_str));
+                match step {
+                    Step::Came(new) => placed.extend(new.iter().map(String::as_str)),
+                    Step::Gone(gone) => placed.retain(|id| !gone.contains(*id)),
+                    Step::Change(_) => {}
                 }
             }
             let new = listed.iter().filter(|id| !placed.contains(id.as_str()));
@@ -141,12 +85,30 @@ impl Order {
         for step in &self.pending {
             match step {
                 Step::Came(new) => now.add(new),
+                Step::Gone(gone) => now.take_out(|id| gone.contains(id)),
                 Step::Change(change) => {
                     now.apply(change);
                 }
             }
         }
         now
+    }
+
+    /// Takes the places of the servers that are `out`. `false` if there are none.
+    pub(crate) fn forget(&mut self, out: impl Fn(&str) -> bool) -> bool {
+        let now = self.now();
+        let gone = now.servers().into_iter().filter(|key| out(key));
+        let gone: HashSet<String> = gone.map(str::to_string).collect();
+        let any = !gone.is_empty();
+        if any {
+            self.pending.push_back(Step::Gone(gone));
+        }
+        any
+    }
+
+    /// Whether it may be that a server has a place for which `is` holds.
+    pub(crate) fn may_have(&self, is: impl Fn(&str) -> bool) -> bool {
+        self.begun_anew || self.now().servers().into_iter().any(is)
     }
 
     pub(crate) fn ask(&mut self, change: LayoutChange) {
@@ -164,10 +126,6 @@ impl Order {
         if let Some(kept) = kept {
             self.kept = kept;
         }
-    }
-
-    pub(crate) fn forgot(&mut self, kept: Layout) {
-        self.kept = kept;
     }
 }
 
@@ -236,47 +194,26 @@ mod tests {
         assert_eq!(LayoutStore::open(&paths.core()).all(), shown);
     }
 
+    /// It can be put back, or its manager be there again, before that is written.
     #[test]
-    fn places_of_servers_that_are_nowhere_go_first_where_there_are_most() {
-        let keys = ["a-1", "b-1", "a-2", "b-2", "a-3", "a-4", "b-3", "a-5"];
-        let mut kept = Layout::default();
-        kept.add(&ids(&keys));
-        let gone = |most: usize, held: &[&str]| {
-            let over = over(&kept, most, |key| held.contains(&key));
-            let mut over: Vec<String> = over.into_iter().collect();
-            over.sort();
-            over
-        };
-        assert!(gone(8, &[]).is_empty());
-        assert_eq!(gone(6, &[]), ["a-4", "a-5"]);
-        assert_eq!(gone(4, &[]), ["a-3", "a-4", "a-5", "b-3"]);
-        // What is held stays, also if there are too many then.
-        assert_eq!(gone(6, &["a-5", "a-4", "a-3"]), ["b-2", "b-3"]);
-        assert_eq!(gone(1, &["a-1", "a-5", "b-1", "b-2"]).len(), 4);
-    }
-
-    /// A manager stays for a server that its owner hides, see `Work`. One that is out does
-    /// not count for that.
-    #[test]
-    fn of_each_manager_a_place_stays_that_is_not_out() {
+    fn a_server_whose_place_went_has_a_new_one_when_it_comes() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::under(temp.path());
         paths.make().unwrap();
         let store = LayoutStore::open(&paths.core());
-        let id = |host: u8, server: &str| Id {
-            host: [host; 32],
-            server: server.into(),
-        };
-        let listed: Vec<Id> = (0..5).map(|n| id(1, &format!("s{n}"))).collect();
-        let (out, kept, over) = (id(2, "out"), id(2, "kept"), id(2, "over"));
-        let all = [&listed[..], &[out.clone(), kept.clone(), over]].concat();
-        store.add(&all.iter().map(Id::key).collect::<Vec<_>>());
-        clear_above(3, &store, &listed.iter().cloned().collect(), |id| {
-            *id == out
-        });
-        let left = LayoutStore::open(&paths.core()).all();
-        let stay = [&listed[..], &[kept]].concat();
-        assert_eq!(left.servers(), stay.iter().map(Id::key).collect::<Vec<_>>());
+        let mut order = Order::of(&store);
+        order.came(ids(&["a", "b", "c"]));
+        assert!(order.forget(|id| id == "a"));
+        assert!(!order.forget(|id| id == "a"));
+        assert!(!order.may_have(|id| id == "a"));
+        assert_eq!(order.now().servers(), ["b", "c"]);
+        assert!(order.came(ids(&["a", "b"])));
+        assert!(order.may_have(|id| id == "a"));
+        let shown = order.now();
+        assert_eq!(shown.servers(), ["b", "c", "a"]);
+        write_all(&mut order, &store);
+        assert_eq!(order.now(), shown);
+        assert_eq!(LayoutStore::open(&paths.core()).all(), shown);
     }
 
     /// Servers of a manager that is away for now, say.

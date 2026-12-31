@@ -599,6 +599,15 @@ fn the_link_opens_soon_also_where_it_is_not_known_what_runs() {
     world.block(friend.close());
 }
 
+/// How long the link takes to open, and who is let in then.
+fn opened(world: &World) -> (Duration, Friend) {
+    let began = Instant::now();
+    let invite = world.invite();
+    let took = began.elapsed();
+    let _within = world.runtime.enter();
+    (took, world.dial(2, &invite))
+}
+
 /// Nor does it where it cannot be read which servers friends see.
 #[test]
 fn the_link_opens_without_what_hangs() {
@@ -607,9 +616,37 @@ fn the_link_opens_without_what_hangs() {
     let slow = Arc::new(Mutex::new(()));
     world.backend.link().slow_scan(slow.clone());
     let held = slow.lock().unwrap();
-    let friend = world.join(2, &world.invite());
+    let (took, friend) = opened(&world);
+    assert!(took < Duration::from_millis(3500), "{took:?}");
     world.told(&friend, |told| card(told, "a").is_some());
     drop(held);
+    world.block(friend.close());
+}
+
+/// Nor for the first look at the servers. Until that is through a friend is told nothing at
+/// all, and never that there are none.
+#[test]
+fn a_friend_is_told_no_list_before_the_first_look_is_through() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    let link = world.backend.link();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_look(slow.clone());
+    let held = slow.lock().unwrap();
+    let (took, friend) = opened(&world);
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(friend.servers().borrow().is_none());
+    assert_eq!(*friend.state().borrow(), Linked::Away, "it is connecting");
+    drop(held);
+    let mut servers = friend.servers();
+    let first = world.block(async {
+        let told = servers.wait_for(|told| told.is_some()).await.unwrap();
+        told.clone().unwrap()
+    });
+    assert_eq!(first.servers.len(), 2, "{first:?}");
+    world.state(&friend, Linked::Direct);
     world.block(friend.close());
 }
 

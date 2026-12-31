@@ -2040,6 +2040,151 @@ async fn no_manager_goes_while_it_is_not_known_what_the_friend_has_of_it() {
     assert!(!world.managers.took().contains(&"remove 1".to_string()));
 }
 
+fn removed(world: &World) -> bool {
+    world.managers.took().contains(&"remove 1".to_string())
+}
+
+/// Ten thousand of the same manager were deleted in their time. No place goes for being one of
+/// many.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_server_is_not_lost_however_many_places_there_are() {
+    let world = world_with(two(), |_| {}).await;
+    world.work.close().await;
+    let list = world.managers.list.borrow().clone();
+    let many: Vec<Id> = (0..10_000)
+        .map(|number| id(&format!("gone{number}")))
+        .collect();
+    let mut choices = Choices::open(&world.paths).unwrap();
+    for one in &many {
+        let mut own = choices.of(one);
+        own.hidden = true;
+        choices.set(one, own);
+    }
+    choices.save().unwrap();
+    let mut kept = Layout::default();
+    kept.add(&[key("lab")]);
+    kept.add(&many.iter().map(Id::key).collect::<Vec<_>>());
+    kept.add(&[key("oak")]);
+    assert!(kept.apply(&LayoutChange::new_group(key("oak"))));
+    let file = world.paths.core().state.join("layout.json");
+    std::fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+    unlist(&world, "oak");
+    world.managers.took();
+    let work = again(&world);
+    work.take_out(&id("lab"), None);
+    sleep(Duration::from_secs(60)).await;
+    assert!(!removed(&world));
+    world.managers.list.send_replace(list);
+    world.rest().await;
+    assert_eq!(shape(&work.shown().borrow().layout()), "새 폴더[oak]");
+    work.close().await;
+}
+
+/// The order is changed at another manager, which begins the file anew, and the launcher
+/// starts again and again.
+#[tokio::test(start_paused = true)]
+async fn no_manager_goes_after_a_layout_that_was_begun_anew() {
+    let world = world_with(of_two_managers(), |_| {}).await;
+    let file = world.paths.core().state.join("layout.json");
+    once_written(&world, "lab oak elm ash fir").await;
+    world.work.close().await;
+    std::fs::write(&file, "{").unwrap();
+    unlist(&world, "oak");
+    unlist(&world, "elm");
+    world.managers.took();
+    let work = again(&world);
+    work.change_order(LayoutChange::new_group(of_second("fir").key()));
+    work.close().await;
+    assert!(file.with_extension("unread").exists());
+    assert_eq!(written(&world), "lab ash 새 폴더[fir]");
+    let work = again(&world);
+    work.take_out(&id("lab"), None);
+    sleep(Duration::from_secs(60)).await;
+    work.close().await;
+    let work = again(&world);
+    sleep(Duration::from_secs(60)).await;
+    assert!(!removed(&world));
+    let oak = server("oak", "참나무 마을", State::On);
+    let add = |list: &mut Vec<Manager>| list[0].servers.push(oak);
+    world.managers.list.send_modify(add);
+    world.rest().await;
+    let now = shape(&work.shown().borrow().layout());
+    assert_eq!(now, "ash 새 폴더[fir] oak");
+}
+
+/// All that the friend has of two managers is out. While the first is being removed, which
+/// takes its time, the second lists one more, which its owner hides again.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_comes_and_is_hidden_while_the_removal_waits_is_not_lost() {
+    let mut list = two();
+    list.push(manager(2, vec![server("ash", "물푸레", State::On)]));
+    let world = world_with(list, |_| {}).await;
+    world.managers.took();
+    *world.managers.slow.lock().unwrap() = Duration::from_secs(4);
+    for one in [id("lab"), id("oak"), of_second("ash")] {
+        world.work.take_out(&one, None);
+    }
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(world.managers.took(), ["remove 1"], "it is at it still");
+    let of_two = |change: &dyn Fn(&mut Manager)| {
+        world.managers.list.send_modify(|list| {
+            change(list.iter_mut().find(|one| one.host == [2; 32]).unwrap());
+        });
+    };
+    of_two(&|two| two.servers.push(server("new", "새것", State::On)));
+    world.rest().await;
+    assert_eq!(order(&world), "new");
+    of_two(&|two| two.servers.retain(|one| one.id != "new"));
+    sleep(Duration::from_secs(60)).await;
+    assert!(world.managers.took().is_empty(), "the second stays");
+    of_two(&|two| two.servers.push(server("new", "새것", State::On)));
+    world.rest().await;
+    assert_eq!(order(&world), "new");
+}
+
+/// It was in the list that was kept, as with a launcher that knew of no places, and its owner
+/// hid it since: the first list of the manager came before anything was shown.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_the_first_list_leaves_out_is_not_lost() {
+    let world = world_with(two(), |_| {}).await;
+    world.work.close().await;
+    std::fs::remove_file(world.paths.core().state.join("layout.json")).unwrap();
+    *world.managers.kept.lock().unwrap() = two();
+    unlist(&world, "oak");
+    world.managers.took();
+    let work = again(&world);
+    work.take_out(&id("lab"), None);
+    sleep(Duration::from_secs(60)).await;
+    assert!(!removed(&world));
+    // One that is out already is no reason to stay.
+    work.close().await;
+    world.managers.list.send_replace(two());
+    let work = again(&world);
+    work.take_out(&id("oak"), None);
+    work.close().await;
+    unlist(&world, "oak");
+    let _work = again(&world);
+    sleep(Duration::from_secs(60)).await;
+    assert!(removed(&world));
+}
+
+/// The press comes as the time is over and its place goes, while its owner hides it.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_put_back_late_has_a_place_again() {
+    let world = world_with(three(), |_| {}).await;
+    world.managers.took();
+    world.work.take_out(&id("oak"), None);
+    unlist(&world, "oak");
+    sleep(Duration::from_secs(12)).await;
+    once_written(&world, "lab elm").await;
+    world.work.put_back(&id("oak"));
+    once_written(&world, "lab elm oak").await;
+    world.work.take_out(&id("lab"), None);
+    world.work.take_out(&id("elm"), None);
+    sleep(Duration::from_secs(60)).await;
+    assert!(!removed(&world));
+}
+
 /// It is pressed while another manager is being removed, which takes its time, and then the
 /// launcher ends.
 #[tokio::test(start_paused = true)]
@@ -2104,68 +2249,6 @@ async fn a_server_has_its_place_in_the_step_that_shows_it() {
     world.rest().await;
     assert_eq!(order(&world), "lab oak elm ash fir first second");
     once_written(&world, "lab oak elm ash fir first second").await;
-}
-
-/// Ten thousand places of servers that are nowhere now, and one more server comes. While the
-/// launcher runs no place goes: such a server can come back at any moment.
-#[tokio::test(start_paused = true)]
-async fn a_new_server_can_be_put_in_order_however_many_were_there_before() {
-    let world = world_with(of_two_managers(), |_| {}).await;
-    world.work.close().await;
-    let mut kept = Layout::default();
-    let gone = (0..10_000).map(|number| key(&format!("gone{number}")));
-    kept.add(&gone.collect::<Vec<_>>());
-    let file = world.paths.core().state.join("layout.json");
-    std::fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
-    let work = Work::open(
-        world.managers.clone(),
-        world.fake.clone(),
-        None,
-        Choices::open(&world.paths).unwrap(),
-        LayoutStore::open(&world.paths.core()),
-        16 * 1024,
-    );
-    let now = || shape(&work.shown().borrow().layout());
-    assert_eq!(now(), "lab oak elm ash fir");
-    let new = server("new", "새것", State::On);
-    let add = |list: &mut Vec<Manager>| list[0].servers.push(new);
-    world.managers.list.send_modify(add);
-    world.rest().await;
-    work.change_order(before("new", "lab"));
-    assert_eq!(now(), "new lab oak elm ash fir");
-    work.change_order(LayoutChange::new_group(key("new")));
-    assert_eq!(now(), "새 폴더[new] lab oak elm ash fir");
-    let old = server("gone9999", "옛것", State::On);
-    let add = |list: &mut Vec<Manager>| list[0].servers.push(old);
-    world.managers.list.send_modify(add);
-    world.rest().await;
-    assert_eq!(now(), "gone9999 새 폴더[new] lab oak elm ash fir");
-    unlist(&world, "gone9999");
-    work.close().await;
-    let written = LayoutStore::open(&world.paths.core()).all();
-    assert_eq!(written.servers().len(), 10_006);
-    // At the next start those go that are too many.
-    let work = again(&world);
-    let old = server("gone9993", "옛것", State::On);
-    let add = |list: &mut Vec<Manager>| list[0].servers.push(old);
-    world.managers.list.send_modify(add);
-    world.rest().await;
-    assert_eq!(
-        shape(&work.shown().borrow().layout()),
-        "gone9993 새 폴더[new] lab oak elm ash fir"
-    );
-    work.close().await;
-    let written = LayoutStore::open(&world.paths.core()).all();
-    let servers = written.servers();
-    // The six that are there, and of the others those that were there first.
-    assert_eq!(servers.len(), 10_000);
-    assert!(servers.contains(&&*key("gone9993")));
-    assert!(!servers.contains(&&*key("gone9994")));
-    let end = &written.items[written.items.len() - 6..];
-    let end = Layout {
-        items: end.to_vec(),
-    };
-    assert_eq!(shape(&end), "새 폴더[new] lab oak elm ash fir");
 }
 
 #[tokio::test(start_paused = true)]

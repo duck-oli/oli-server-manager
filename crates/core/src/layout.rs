@@ -22,6 +22,10 @@ const MAX_GROUP_NAME: usize = 64;
 /// The longest file that is read. One of a hundred thousand servers is shorter.
 const MAX_FILE: u64 = 16 << 20;
 
+/// Stands in a file that was begun anew in the place of one that could not be read, and in
+/// each that is written after it: places may be missing that were known once.
+const BEGUN_ANEW: &str = "begun_anew";
+
 /// What files that could not be read are kept as, beside the one written in their place.
 const SET_ASIDE: [&str; 3] = ["unread", "unread-2", "unread-3"];
 
@@ -195,6 +199,13 @@ impl Layout {
         let all = self.servers().into_iter().map(str::to_string);
         let all: Vec<String> = all.chain(new.iter().cloned()).collect();
         self.fit(&all);
+    }
+
+    /// Takes out the servers that are `gone`.
+    pub fn take_out(&mut self, gone: impl Fn(&str) -> bool) {
+        let all = self.servers().into_iter();
+        let left: Vec<String> = all.filter(|id| !gone(id)).map(str::to_string).collect();
+        self.fit(&left);
     }
 
     /// Applies `change` and reports whether anything changed. Unknown ids or
@@ -601,6 +612,8 @@ impl LayoutStore {
                 path: self.file.clone(),
                 source,
             })?;
+            let anew = (BEGUN_ANEW.to_string(), Value::Bool(true));
+            kept.unknown.of_all.extend([anew]);
         }
         match kept.unknown.with(next) {
             Some(whole) => write_json_up_to(&self.file, &whole, MAX_FILE)?,
@@ -638,10 +651,12 @@ impl LayoutStore {
         layout
     }
 
-    /// Whether there is a file that could not be read, so that places are not known that
-    /// were kept.
-    pub fn is_unread(&self) -> bool {
-        self.kept().unread
+    /// Whether places may be missing that were known once: there is a file that could not be
+    /// read, or this one was begun in the place of such a one.
+    pub fn is_begun_anew(&self) -> bool {
+        let kept = self.kept();
+        let says = kept.unknown.of_all.get(BEGUN_ANEW);
+        kept.unread || says.is_some_and(|says| *says != Value::Bool(false))
     }
 
     /// As it is kept, also with what is not listed now.
@@ -654,10 +669,8 @@ impl LayoutStore {
     pub fn forget(&self, gone: impl Fn(&str) -> bool) -> Result<Layout> {
         let mut kept = self.kept();
         let mut next = kept.layout.clone();
-        let all = next.servers().into_iter();
-        let left: Vec<String> = all.filter(|id| !gone(id)).map(str::to_string).collect();
-        if left.len() < next.servers().len() {
-            next.fit(&left);
+        next.take_out(gone);
+        if next.servers().len() < kept.layout.servers().len() {
             self.write(&mut kept, &next)?;
         }
         Ok(next)
@@ -802,7 +815,7 @@ mod tests {
         let store = LayoutStore::open(&paths);
         assert_eq!(store.add(&ids(&["a", "b"])).servers(), ["a", "b"]);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
-        assert!(store.is_unread());
+        assert!(store.is_begun_anew());
         for (id, to) in [("b", Spot::First), ("b", Spot::Last)] {
             let change = LayoutChange::Move { id: id.into(), to };
             store.change(&ids(&["a", "b"]), &change).unwrap();
@@ -810,6 +823,30 @@ mod tests {
         let beside = std::fs::read_to_string(file.with_extension("unread"));
         assert_eq!(beside.unwrap(), later);
         assert_eq!(LayoutStore::open(&paths).all().servers(), ["a", "b"]);
+    }
+
+    /// It says so in itself for good, and one that was always read does not.
+    #[test]
+    fn a_layout_that_was_begun_anew_says_so_after_each_later_write() {
+        for (first, is_anew) in [("{", true), (r#"{"items":[{"server":"b"}]}"#, false)] {
+            let (_tmp, paths) = sandbox();
+            std::fs::create_dir_all(&paths.state).unwrap();
+            assert!(!LayoutStore::open(&paths).is_begun_anew(), "there is none");
+            std::fs::write(paths.state.join(LAYOUT_FILE), first).unwrap();
+            for to in [Spot::First, Spot::Last, Spot::First] {
+                let store = LayoutStore::open(&paths);
+                assert_eq!(store.is_begun_anew(), is_anew);
+                let id = "b".to_string();
+                store
+                    .change(&ids(&["a", "b"]), &LayoutChange::Move { id, to })
+                    .unwrap();
+                store.add(&ids(&["c"]));
+                assert_eq!(store.is_begun_anew(), is_anew);
+            }
+            let kept = LayoutStore::open(&paths);
+            assert_eq!(kept.is_begun_anew(), is_anew);
+            assert_eq!(kept.all().servers(), ["b", "a", "c"]);
+        }
     }
 
     #[test]
