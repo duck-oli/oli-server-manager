@@ -50,6 +50,24 @@ pub fn dialog_is_open(cx: &App) -> bool {
         .is_some_and(|opened| Rc::strong_count(&opened.0) > 1)
 }
 
+/// What the user would lose if the app ended by itself holds a part of this until it is
+/// gone: a name that is being written, and a notice with a button.
+#[derive(Default)]
+struct Unfinished(Rc<()>);
+
+impl Global for Unfinished {}
+
+pub(crate) fn unfinished(cx: &mut App) -> Rc<()> {
+    cx.default_global::<Unfinished>().0.clone()
+}
+
+/// Whether a name is being written in any window, or a notice there can still be pressed,
+/// as one with a way back.
+pub fn is_unfinished(cx: &App) -> bool {
+    cx.try_global::<Unfinished>()
+        .is_some_and(|all| Rc::strong_count(&all.0) > 1)
+}
+
 /// What a press that may answer with consent was made with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Press {
@@ -1270,8 +1288,10 @@ impl Toast {
     /// [`close_toast`].
     pub fn show_numbered(self, window: &mut Window, cx: &mut App) -> Option<ToastId> {
         let host = Root::read(window, cx).plugin::<ToastHost>()?;
+        let offers = self.action.is_some().then(|| unfinished(cx));
         Some(host.update(cx, |host, cx| {
             host.shown += 1;
+            host.offers = offers;
             host.toast = Some(self);
             // Replacing the task stops the time of the notice before.
             host.hide = Some(cx.spawn(async move |host, cx| {
@@ -1329,11 +1349,14 @@ struct ToastHost {
     /// How high the notice was laid out last.
     height: Pixels,
     hide: Option<Task<()>>,
+    /// While the notice has a button.
+    offers: Option<Rc<()>>,
 }
 
 impl ToastHost {
     fn close(&mut self, cx: &mut Context<Self>) {
         self.toast = None;
+        self.offers = None;
         cx.notify();
     }
 }

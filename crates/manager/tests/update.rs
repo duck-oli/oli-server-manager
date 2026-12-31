@@ -447,6 +447,43 @@ fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
     assert!(run.has(cx, "업데이트하지 못했습니다"));
 }
 
+/// A name can be written beside the tile of a server and in its row.
+#[gpui_kit::test]
+fn a_name_that_is_written_is_waited_for(cx: &mut TestAppContext) {
+    for part in ["server-oak", "home-row-oak"] {
+        let run = launch(cx, with_update());
+        run.click(cx, DOT);
+        run.click(cx, "업데이트");
+        run.open(cx, Page::Home);
+        run.step(cx, |window, cx| window.right_click(part, cx));
+        run.click(cx, "이름 바꾸기");
+        run.step(cx, |window, cx| window.input("새 이름", cx));
+        run.pass(cx, LONG);
+        assert!(!run.left(), "{part}");
+        run.step(cx, |window, cx| window.press("enter", cx));
+        run.pass(cx, LONG);
+        assert!(run.left(), "{part}");
+        assert_eq!(cx.read(|cx| run.model.read(cx).name_of(OAK)), "새 이름");
+    }
+}
+
+/// It goes by itself, and is waited for no longer then.
+#[gpui_kit::test]
+fn a_way_back_that_a_notice_offers_is_waited_for(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    run.open(cx, Page::Home);
+    run.step(cx, |window, cx| {
+        let notice = mcsm_ui::toast("삭제했습니다");
+        notice.action("되돌리기", |_, _| {}).show(window, cx);
+    });
+    run.pass(cx, Duration::from_secs(5));
+    assert!(!run.left());
+    run.pass(cx, Duration::from_secs(5));
+    assert!(run.left());
+}
+
 /// Whatever is typed or chosen in a window of the app would go with it.
 #[gpui_kit::test]
 fn the_app_does_not_end_for_its_update_while_a_window_of_it_is_open(cx: &mut TestAppContext) {

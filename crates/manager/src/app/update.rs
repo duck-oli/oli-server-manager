@@ -247,6 +247,8 @@ impl AppModel {
             // and the answer of the press would find no one.
             || self.asking_for_rights()
             || self.reach_any_allowing()
+            // A name that is written, or a way back that a notice offers still.
+            || mcsm_ui::is_unfinished(cx)
         {
             return Some("하던 일이 끝나면 바꿉니다");
         }
