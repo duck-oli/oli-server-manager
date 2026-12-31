@@ -5733,6 +5733,41 @@ mod updating {
         assert_eq!(world.noted(&id)["number"], "1.0.0");
     }
 
+    /// The backup that is the way back of the pack, chosen in the list of the backups.
+    #[tokio::test]
+    async fn a_way_back_that_was_chosen_as_a_backup_has_to_be_that_backup_still() {
+        let world = World::new().await;
+        let one = simple(&world, "1.0.0", &[]).await;
+        let two = simple(&world, "2.0.0", &[]).await;
+        let (id, _) = world.make(&one).await;
+        world.update(&id, &two).await.unwrap();
+        let undo = world.backups.undo_of_pack(&id).unwrap();
+        let listed = world.backups.overview(&id).await.unwrap().manual.backups;
+        let shown = listed.iter().find(|one| one.id == undo.backup).unwrap();
+        let file = backup_file(&world, &undo.backup);
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let writes = |at| {
+            let open = std::fs::OpenOptions::new().write(true).open(&file);
+            open.unwrap().set_modified(at).unwrap();
+        };
+        let put_back = || {
+            let backups = &world.backups;
+            backups.restore(&id, Tab::Manual, shown, What::Whole, true)
+        };
+
+        writes(written + Duration::from_secs(1));
+        let refused = put_back().await;
+        assert!(
+            matches!(&refused, Err(Error::UnknownBackup(of)) if *of == undo.backup),
+            "{refused:?}"
+        );
+        assert_eq!(world.noted(&id)["number"], "2.0.0");
+
+        writes(written);
+        put_back().await.unwrap();
+        assert_eq!(world.noted(&id)["number"], "1.0.0");
+    }
+
     #[tokio::test]
     async fn what_the_user_has_under_that_name_is_backed_up_and_put_back_as_any_other() {
         let world = World::new().await;

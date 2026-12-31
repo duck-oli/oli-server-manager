@@ -710,7 +710,7 @@ impl Backups {
             let (this, server) = (self.clone(), id.to_string());
             let undo = blocking(move || Ok(this.undo_of_pack(&server))).await?;
             if let Some(undo) = undo.filter(|undo| undo.reachable && undo.backup == backup) {
-                return self.undo_pack(id, &undo, leave).await;
+                return self.undo_pack_by(id, &undo, stamp, leave).await;
             }
         }
         let server = id.to_string();

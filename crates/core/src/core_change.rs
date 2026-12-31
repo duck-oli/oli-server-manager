@@ -447,7 +447,7 @@ impl Backups {
         let (server, agreed) = (id.to_string(), undo.clone());
         self.run(id, Work::Restore, move |this, job| {
             let is_it = |note: &UndoNote| note.pack.is_none() && is_agreed(note, &agreed);
-            undone(this, job, &server, &is_it, &leave)
+            undone(this, job, &server, &is_it, None, &leave)
         })
         .await
     }
@@ -805,12 +805,13 @@ fn changed(
 }
 
 /// The rest of taking a change back: the caller has the turn of the server and
-/// that of copying.
+/// that of copying. `stamp` is that of the backup if the user chose it in the list.
 fn undone(
     this: &Backups,
     job: &Job,
     id: &str,
     is_agreed: &dyn Fn(&UndoNote) -> bool,
+    stamp: Option<&str>,
     leave: &Leave,
 ) -> Result<()> {
     let state = &this.ctx.paths.state;
@@ -846,7 +847,7 @@ fn undone(
     let asked = Asked {
         tab: Tab::Manual,
         backup: &note.backup,
-        stamp: None,
+        stamp,
         what: What::Whole,
         of_core: Some(OfCore {
             mark: &note.mark,
@@ -878,6 +879,7 @@ pub(crate) fn pack_undone(
     job: &Job,
     id: &str,
     (backup, at): (&str, SystemTime),
+    stamp: Option<&str>,
     leave: &Leave,
 ) -> Result<()> {
     let is_it = |note: &UndoNote| {
@@ -888,7 +890,7 @@ pub(crate) fn pack_undone(
     // noted.
     let contents = &this.ctx.contents;
     let _unchanged = contents.hold_for_exchange(id, leave.gives_up.as_ref())?;
-    undone(this, job, id, &is_it, leave)
+    undone(this, job, id, &is_it, stamp, leave)
 }
 
 /// Writes down an update of a modpack that is about to be exchanged, as a

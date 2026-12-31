@@ -366,7 +366,18 @@ impl Backups {
         undo: &PackUndo,
         leave: impl Into<Leave>,
     ) -> Result<()> {
-        let leave = leave.into();
+        self.undo_pack_by(id, undo, None, leave.into()).await
+    }
+
+    /// [`Self::undo_pack`] by a backup that was chosen in the list, which has to be
+    /// the one of this `stamp` still.
+    pub(crate) async fn undo_pack_by(
+        self: &Arc<Self>,
+        id: &str,
+        undo: &PackUndo,
+        stamp: Option<String>,
+        leave: Leave,
+    ) -> Result<()> {
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
@@ -379,7 +390,8 @@ impl Backups {
         .await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
-            pack_undone(this, job, &server, (&backup, at), &leave)
+            let stamp = stamp.as_deref();
+            pack_undone(this, job, &server, (&backup, at), stamp, &leave)
         })
         .await
     }
