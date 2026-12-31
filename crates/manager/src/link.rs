@@ -9,7 +9,7 @@ use std::{
     fs::File,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -98,6 +98,10 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// How long the link waits at most for whether servers were left on. That is one small file
 /// and is known long before, unless it cannot be read just now.
 const KNOWN: Duration = Duration::from_secs(2);
+
+/// How long after the opening of the link friends are told no list while a server cannot be
+/// read. Then the others are not kept from them any longer.
+const UNREAD: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 type Hook = Box<dyn FnOnce() + Send>;
@@ -603,6 +607,7 @@ impl Link {
             addresses: Mutex::new(addresses),
             seen: Mutex::default(),
             looked: watch::Sender::new(false),
+            began: Instant::now(),
             changed: Notify::new(),
             stale: Notify::new(),
             fetches: Fetches::default(),
@@ -686,7 +691,8 @@ async fn tell(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
             Ok(())
         });
         note(done.await);
-        let wait = if *count.borrow() > 0 { LOOK } else { IDLE };
+        let waited_for = *count.borrow() > 0 || !*door.looked.borrow();
+        let wait = if waited_for { LOOK } else { IDLE };
         tokio::select! {
             () = sleep(wait) => {}
             () = door.changed.notified() => {}
@@ -967,8 +973,10 @@ struct ServerDoor {
     secret: Mutex<Secret>,
     addresses: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
     seen: Mutex<Seen>,
-    /// Whether there was a first look.
+    /// Whether there was a first look to which nothing was unknown, or [`UNREAD`] is over.
     looked: watch::Sender<bool>,
+    /// When the link was begun to be opened.
+    began: Instant,
     /// Something of what friends are told may have changed.
     changed: Notify,
     /// The same of the lists of what they need.
@@ -999,12 +1007,19 @@ impl ServerDoor {
             .any(|guest| guest.me.is_some());
         let mut lan = None;
         let listed = self.core.ctx.store.servers().into_iter();
+        // One that is broken, gone or hidden is known.
+        let mut all_known = true;
         let servers: Vec<Served> = listed
             .filter_map(|listed| match listed {
-                Listed::Ok(server) if friends.shown(&server.config.id) => {
-                    self.served(&server, named, &mut lan)
+                Listed::Ok(server) => {
+                    let shown = friends.shown_if_read(&server.config.id);
+                    all_known &= shown.is_some();
+                    shown?.then(|| self.served(&server, named, &mut lan))?
                 }
-                _ => None,
+                Listed::Broken { id, unread, .. } => {
+                    all_known &= !unread || friends.shown_if_read(&id) == Some(false);
+                    None
+                }
             })
             .take(MAX_SERVERS)
             .collect();
@@ -1062,7 +1077,12 @@ impl ServerDoor {
             }
             seen.guests = guests;
         }
-        self.looked.send_replace(true);
+        if all_known || self.began.elapsed() >= UNREAD {
+            let before = self.looked.send_replace(true);
+            if !before && !all_known {
+                tracing::warn!("friends are told a list without what cannot be read");
+            }
+        }
         if came.is_empty() {
             return;
         }

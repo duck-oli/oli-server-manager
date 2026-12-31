@@ -640,13 +640,84 @@ fn a_friend_is_told_no_list_before_the_first_look_is_through() {
     assert!(friend.servers().borrow().is_none());
     assert_eq!(*friend.state().borrow(), Linked::Away, "it is connecting");
     drop(held);
+    assert_eq!(first_list(&world, &friend), ["a", "b"]);
+    world.state(&friend, Linked::Direct);
+    world.block(friend.close());
+}
+
+/// Nobody else can read the file until this is dropped.
+fn hold_file(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).share_mode(0).open(path).unwrap()
+}
+
+/// The first list that the friend is told at all.
+fn first_list(world: &World, friend: &Friend) -> Vec<String> {
     let mut servers = friend.servers();
-    let first = world.block(async {
+    let told = world.block(async {
         let told = servers.wait_for(|told| told.is_some()).await.unwrap();
         told.clone().unwrap()
     });
-    assert_eq!(first.servers.len(), 2, "{first:?}");
-    world.state(&friend, Linked::Direct);
+    told.servers.into_iter().map(|card| card.id).collect()
+}
+
+/// Its settings, or whether friends see it.
+#[test]
+fn a_friend_is_told_no_list_while_a_server_cannot_be_read() {
+    for of_settings in [true, false] {
+        let world = World::new();
+        world.add("a", "vanilla", "");
+        let dir = world.add("b", "vanilla", "");
+        Friends::open(&world.paths).show("b", true).unwrap();
+        let held = hold_file(&match of_settings {
+            true => dir.join("server.json"),
+            false => world.paths.state.join("friends").join("b.json"),
+        });
+        let (took, friend) = opened(&world);
+        assert!(took < Duration::from_millis(3500), "{took:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(friend.servers().borrow().is_none(), "{of_settings}");
+        drop(held);
+        assert_eq!(first_list(&world, &friend), ["a", "b"], "{of_settings}");
+        world.block(friend.close());
+    }
+}
+
+/// Its drive is out, say. It comes as soon as it can be read.
+#[test]
+fn a_server_that_cannot_be_read_does_not_keep_the_others_from_a_friend_for_ever() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let dir = world.add("b", "vanilla", "");
+    let held = hold_file(&dir.join("server.json"));
+    let began = Instant::now();
+    let (_, friend) = opened(&world);
+    assert_eq!(first_list(&world, &friend), ["a"]);
+    let took = began.elapsed();
+    let range = Duration::from_secs(10)..Duration::from_secs(20);
+    assert!(range.contains(&took), "{took:?}");
+    drop(held);
+    world.told(&friend, |told| card(told, "b").is_some());
+    world.block(friend.close());
+}
+
+/// What is known of a server need not be good: nothing is waited for then.
+#[test]
+fn a_server_that_is_broken_gone_or_hidden_does_not_hold_up_the_list() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let broken = world.add("b", "vanilla", "");
+    std::fs::write(broken.join("server.json"), "{").unwrap();
+    std::fs::remove_dir_all(world.add("c", "vanilla", "")).unwrap();
+    let hidden = world.add("d", "vanilla", "");
+    Friends::open(&world.paths).show("d", false).unwrap();
+    let _held = hold_file(&hidden.join("server.json"));
+    let began = Instant::now();
+    let (_, friend) = opened(&world);
+    assert_eq!(first_list(&world, &friend), ["a"]);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
     world.block(friend.close());
 }
 
