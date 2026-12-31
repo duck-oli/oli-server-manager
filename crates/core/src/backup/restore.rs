@@ -212,12 +212,9 @@ pub(crate) fn restore(
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
     crate::core_change::settle_or_drop(this, id, whole)?;
-    if list_goes && let Err(error) = contents.end_begun(this, id) {
-        // Only the way back of a modpack hangs on what is noted.
-        if of_pack {
-            return Err(error);
-        }
-        tracing::warn!(server = %id, kind = error.kind(), "what was done of a change of contents is not noted");
+    // Not over what is done of it and cannot be noted.
+    if list_goes {
+        contents.end_begun(this, id)?;
     }
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;

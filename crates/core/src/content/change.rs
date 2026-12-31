@@ -806,26 +806,19 @@ impl Contents {
 
     /// Notes what the app did of a change that was begun and broken off. The
     /// rest of it waits as if it had not been begun, to go with the exchange,
-    /// or to stay if that fails. For whoever holds the contents for an
-    /// exchange, with the server off and kept so.
+    /// or to stay if that fails. Fails if what was done cannot be noted: only
+    /// what waits says it then. For whoever holds the contents for an exchange,
+    /// with the server off and kept so.
     pub(crate) fn end_begun(&self, backups: &Backups, id: &str) -> Result<()> {
         let held = self.held(id);
         let begun = || Ok(self.read_next_anew(id, &held)?.filter(Next::is_underway));
-        let Some(next) = begun()? else {
-            return Ok(());
-        };
-        if next.noting.is_some() {
-            self.note_again(id, &held, &next);
-        } else {
+        if begun()?.is_some_and(|next| next.noting.is_none()) {
             self.store.with_server(id, |server| {
                 self.apply_to(backups, id, &held, server, Way::KeepRest)
             })?;
         }
-        // It could not be noted: not over that.
-        match begun()? {
-            Some(_) => Err(Error::ContentWaits(id.to_string())),
-            None => Ok(()),
-        }
+        // Why it could not be noted, if it was not.
+        self.note_what_waits(id, &held)
     }
 
     /// Has what waits read anew: the folder was exchanged, or was to be, and
