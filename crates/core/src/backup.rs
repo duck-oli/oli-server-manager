@@ -22,6 +22,7 @@ mod past;
 mod pieces;
 pub mod place;
 pub(crate) mod restore;
+mod room;
 pub mod service;
 pub mod world;
 

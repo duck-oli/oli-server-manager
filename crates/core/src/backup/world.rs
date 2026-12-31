@@ -140,35 +140,74 @@ pub(crate) fn is_below(path: &str, folder: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Whether the file at `path` in a world is one that Minecraft itself keeps there,
-/// in any of the dimensions, and writes in the plain way. Each such write shows in
-/// the marks of the file at once.
-///
-/// Mods and plugins put files of their own into a world, databases among them,
-/// which may be written through a map of the file. Whatever has another name or
-/// another place than those of the game is taken for one of these.
-pub(super) fn is_games_own(path: &str) -> bool {
+/// What a file in a world is, by its name and its place in any of the dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Of {
+    /// Of the game, which writes it in the plain way. Each such write shows in the marks
+    /// of the file at once.
+    Game,
+    /// The chunks of a region. Mods and tools write to these too.
+    Region,
+    /// Mods and plugins put files of their own into a world, databases among them,
+    /// which may be written through a map of the file. Whatever has another name or
+    /// another place than those of the game is taken for one of these.
+    Other,
+}
+
+pub(super) fn kind_of(path: &str) -> Of {
     let parts: Vec<&str> = path.split('/').collect();
     let Some((name, folders)) = parts.split_last() else {
-        return false;
+        return Of::Other;
     };
     let folders = match folders {
         ["DIM-1" | "DIM1", rest @ ..] | ["dimensions", _, _, rest @ ..] => rest,
         all => all,
     };
-    let ends = |endings: &[&str]| {
-        let ending = name.rsplit_once('.').map(|(_, ending)| ending);
-        ending.is_some_and(|ending| endings.contains(&ending))
-    };
-    match folders {
+    let (stem, ending) = name.rsplit_once('.').unwrap_or((name, ""));
+    let is_of_player = |endings: &[&str]| is_player(stem) && endings.contains(&ending);
+    let is_games = match folders {
         [] => LEVEL_FILES.contains(name),
-        ["region" | "entities" | "poi"] => ends(&["mca", "mcc"]),
+        ["region" | "entities" | "poi"] if matches!(ending, "mca" | "mcc") => return Of::Region,
         // With `players` before them since 26.1.
-        ["playerdata"] | ["players", "data"] => ends(&["dat", "dat_old"]),
-        ["stats" | "advancements"] | ["players", "stats" | "advancements"] => ends(&["json"]),
-        ["data"] | ["data", "minecraft", ..] => ends(&["dat"]),
+        ["playerdata"] | ["players", "data"] => is_of_player(&["dat", "dat_old"]),
+        ["stats" | "advancements"] | ["players", "stats" | "advancements"] => {
+            is_of_player(&["json"])
+        }
+        ["data"] | ["data", "minecraft"] => ending == "dat" && is_games_data(stem),
         _ => false,
+    };
+    match is_games {
+        true => Of::Game,
+        false => Of::Other,
     }
+}
+
+/// Whether it is written as the UUID of a player, which these files are named by.
+fn is_player(stem: &str) -> bool {
+    let is_dash = |at: usize| matches!(at, 8 | 13 | 18 | 23);
+    let mut letters = stem.bytes().enumerate();
+    stem.len() == 36
+        && letters.all(|(at, letter)| match is_dash(at) {
+            true => letter == b'-',
+            false => letter.is_ascii_hexdigit(),
+        })
+}
+
+/// What the game itself keeps in `data`.
+fn is_games_data(stem: &str) -> bool {
+    const DATA: [&str; 7] = [
+        "chunks",
+        "idcounts",
+        "raids",
+        "raids_end",
+        "random_sequences",
+        "scoreboard",
+        "world_border",
+    ];
+    let map = stem.strip_prefix("map_");
+    let is_map =
+        |number: &str| !number.is_empty() && number.bytes().all(|letter| letter.is_ascii_digit());
+    DATA.contains(&stem) || map.is_some_and(is_map)
 }
 
 /// The server folder itself may be reached through a link, as everywhere.
@@ -372,28 +411,38 @@ mod tests {
 
     #[test]
     fn what_the_game_itself_writes_is_told_from_everything_else() {
+        const PLAYER: &str = "5afb4b3e-8e0c-4d0e-9a53-0c5f2a7b9d11";
         for path in [
             "level.dat",
             "level.dat_old",
+            "DIM1/data/raids_end.dat",
+            "dimensions/minecraft/overworld/data/minecraft/raids.dat",
+            "data/map_7.dat",
+            "data/idcounts.dat",
+        ] {
+            assert_eq!(kind_of(path), Of::Game, "{path}");
+        }
+        for (folder, ending) in [
+            ("playerdata", "dat"),
+            ("playerdata", "dat_old"),
+            ("stats", "json"),
+            ("advancements", "json"),
+            ("players/data", "dat"),
+            ("players/stats", "json"),
+            ("players/advancements", "json"),
+        ] {
+            let of = |name: &str| kind_of(&format!("{folder}/{name}.{ending}"));
+            assert_eq!(of(PLAYER), Of::Game, "{folder} {ending}");
+            assert_eq!(of("economy"), Of::Other, "{folder} {ending}");
+        }
+        for path in [
             "region/r.0.-1.mca",
             "poi/r.0.0.mca",
             "DIM-1/entities/r.0.0.mca",
             "DIM1/region/c.10.12.mcc",
-            "DIM1/data/raids_end.dat",
             "dimensions/minecraft/overworld/region/r.0.0.mca",
-            "dimensions/a_mod/moon/data/a_mod.dat",
-            "dimensions/minecraft/overworld/data/minecraft/raids.dat",
-            "data/map_7.dat",
-            "data/minecraft/maps/last_id.dat",
-            "playerdata/5a.dat",
-            "playerdata/5a.dat_old",
-            "stats/5a.json",
-            "advancements/5a.json",
-            "players/data/5a.dat",
-            "players/stats/5a.json",
-            "players/advancements/5a.json",
         ] {
-            assert!(is_games_own(path), "{path}");
+            assert_eq!(kind_of(path), Of::Region, "{path}");
         }
         for path in [
             "",
@@ -403,7 +452,11 @@ mod tests {
             "region/r.0.0.linear",
             "region/a/r.0.0.mca",
             "data/map.mv.db",
+            "data/map_.dat",
+            "data/map_a.dat",
+            "data/a_mod.dat",
             "data/a_mod/things.dat",
+            "dimensions/a_mod/moon/data/a_mod.dat",
             "data/DistantHorizons.sqlite",
             "data/DistantHorizons.sqlite-wal",
             "playerdata/5a.json",
@@ -414,7 +467,7 @@ mod tests {
             "datapacks/a/data/things.dat",
             "voxy/000001.ldb",
         ] {
-            assert!(!is_games_own(path), "{path}");
+            assert_eq!(kind_of(path), Of::Other, "{path}");
         }
     }
 }

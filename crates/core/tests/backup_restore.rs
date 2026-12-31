@@ -892,7 +892,7 @@ async fn nothing_goes_for_a_restore_until_the_backup_of_it_was_read_back() {
             done.unwrap();
             assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
             let made = world.listed("a", Tab::Auto).await;
-            assert_eq!(made.len(), 2, "{made:?}");
+            assert_eq!(made.len(), 3, "{made:?}");
             continue;
         }
         assert!(matches!(done, Err(Error::BackupDamaged(_))), "{done:?}");

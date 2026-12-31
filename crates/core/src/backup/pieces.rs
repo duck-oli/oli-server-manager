@@ -21,6 +21,7 @@ use super::look::is_broken;
 use super::moment::{Moment, reached};
 use super::past;
 use super::place::BadPlace;
+use super::room::Room;
 use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete};
 use crate::http::long_path;
 use crate::store::persist;
@@ -308,6 +309,12 @@ pub(super) fn is_on_drive(dir: &Path, id: PieceId) -> Result<bool> {
     Ok(on_drive(dir, id)? == OnDrive::Whole)
 }
 
+/// Whether the drive has the very bytes of the file `from` as the piece `id`.
+pub(super) fn is_same_on_drive(from: &Path, dir: &Path, id: PieceId) -> bool {
+    let read = |path: &Path| past::read_within(path, PIECE as u64 + 1);
+    matches!((read(from), read(&path_of(dir, id))), (Ok(from), Ok(there)) if from == there)
+}
+
 /// What the piece `id` holds that is `stored` like this, if it is that piece.
 fn content_of(stored: &[u8], id: PieceId) -> Option<Vec<u8>> {
     let content = match stored.split_first() {
@@ -359,15 +366,37 @@ impl Packer {
 /// Where a new backup puts its pieces.
 pub(super) struct Writer<'a> {
     dir: PathBuf,
-    /// Called before the first piece that a list uses is written again.
-    doubt: Box<dyn Fn() -> Result<()> + Sync + 'a>,
-    /// Those that a list uses and that were written again.
-    rewritten: Mutex<HashSet<PieceId>>,
-    /// The pieces that lists use.
-    used: HashSet<PieceId>,
-    /// Whether what is stored is read before it is used again.
-    verify: bool,
+    /// What the lists use.
+    uses: Uses,
+    /// What of the pieces that are there is read before it is used again.
+    trust: Trust,
+    /// Called before the first piece is written again that may be another's.
+    raise: Box<dyn Fn() -> Result<()> + Sync + 'a>,
+    is_raised: Mutex<bool>,
+    room: &'a Room<'a>,
     state: Mutex<Stored>,
+}
+
+/// What is known of the pieces that the lists use.
+#[derive(Default)]
+pub(super) struct Uses {
+    pub(super) pieces: HashSet<PieceId>,
+    /// Something held a list just now, so what it uses is not among them. It can have
+    /// been looked at.
+    pub(super) misses_some: bool,
+    /// All lists could be read, and none of the backups is in doubt.
+    pub(super) are_all: bool,
+}
+
+/// How far the pieces that are there are trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trust {
+    /// Those that a list uses are what they were.
+    Used,
+    /// Each is read before it is used.
+    Read,
+    /// It is read from the drive itself.
+    Drive,
 }
 
 struct Stored {
@@ -381,14 +410,23 @@ struct Stored {
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(dir: PathBuf, used: HashSet<PieceId>, verify: bool) -> Result<Writer<'a>> {
+    /// `raise` is called before the first piece is written again that may be of
+    /// another backup too.
+    pub(super) fn new(
+        dir: PathBuf,
+        uses: Uses,
+        trust: Trust,
+        room: &'a Room<'a>,
+        raise: impl Fn() -> Result<()> + Sync + 'a,
+    ) -> Result<Writer<'a>> {
         let there = look(&dir)?.pieces;
         Ok(Writer {
             dir,
-            doubt: Box::new(|| Ok(())),
-            rewritten: Mutex::default(),
-            used,
-            verify,
+            uses,
+            trust,
+            raise: Box::new(raise),
+            is_raised: Mutex::default(),
+            room,
             state: Mutex::new(Stored {
                 bytes: there
                     .into_iter()
@@ -398,22 +436,6 @@ impl<'a> Writer<'a> {
                 new: Vec::new(),
             }),
         })
-    }
-
-    /// Has `doubt` called before the first piece that a list uses is written again.
-    pub(super) fn telling(mut self, doubt: impl Fn() -> Result<()> + Sync + 'a) -> Writer<'a> {
-        self.doubt = Box::new(doubt);
-        self
-    }
-
-    /// The pieces that a list uses and that were written again.
-    pub(super) fn rewritten(&self) -> HashSet<PieceId> {
-        std::mem::take(&mut *locked(&self.rewritten))
-    }
-
-    /// Has these written again wherever they are wanted, whatever is there of them.
-    pub(super) fn distrust(&self, bad: &HashSet<PieceId>) {
-        self.state().bytes.retain(|id, _| !bad.contains(id));
     }
 
     fn state(&self) -> MutexGuard<'_, Stored> {
@@ -441,8 +463,12 @@ impl<'a> Writer<'a> {
         if there.is_some_and(|bytes| bytes > 1) {
             // One that no list uses may be there in name only, after a power cut.
             // What cannot be read at all is written again too.
-            let trusted = self.used.contains(&id) && !self.verify;
-            if trusted || matches!(read(&self.dir, id), Ok(Some(_))) {
+            let is_whole = match self.trust {
+                Trust::Used if self.uses.pieces.contains(&id) => true,
+                Trust::Used | Trust::Read => matches!(read(&self.dir, id), Ok(Some(_))),
+                Trust::Drive => matches!(is_on_drive(&self.dir, id), Ok(true)),
+            };
+            if is_whole {
                 return Ok(id);
             }
         }
@@ -450,18 +476,18 @@ impl<'a> Writer<'a> {
             Some(packed) => (DEFLATED, packed),
             None => (PLAIN, content),
         };
-        if self.used.contains(&id) {
+        if self.uses.pieces.contains(&id) || self.uses.misses_some {
             // Held until it is noted, so that no other thread writes one before that.
-            let mut rewritten = locked(&self.rewritten);
-            if rewritten.is_empty() {
-                (self.doubt)()?;
+            let mut is_raised = locked(&self.is_raised);
+            if !*is_raised {
+                (self.raise)()?;
+                *is_raised = true;
             }
-            rewritten.insert(id);
         }
         self.write(id, how, bytes)?;
         let mut state = self.state();
         state.bytes.insert(id, bytes.len() as u64 + 1);
-        if there.is_none() && !self.used.contains(&id) {
+        if there.is_none() && !self.uses.pieces.contains(&id) {
             state.new.push(id);
         }
         Ok(id)
@@ -473,6 +499,7 @@ impl<'a> Writer<'a> {
         make_folder(folder)?;
         let _held = hold_folder(folder)?;
         let write = || {
+            let _taken = self.room.take(bytes.len() as u64 + 1)?;
             let mut temp = NamedTempFile::new_in(long_path(folder)?)?;
             temp.write_all(&[how])?;
             reached(Moment::PieceHalfWritten);
@@ -488,14 +515,18 @@ impl<'a> Writer<'a> {
     pub(super) fn new_bytes(&self, pieces: &HashSet<PieceId>) -> u64 {
         let state = self.state();
         pieces
-            .difference(&self.used)
+            .difference(&self.uses.pieces)
             .filter_map(|id| state.bytes.get(id))
             .sum()
     }
 
     /// Removes what was stored for a backup that is not to be. It can be much, on
-    /// the disk that the server needs to save its world.
+    /// the disk that the server needs to save its world. Nothing goes while a list
+    /// that cannot be read may be missing it.
     pub(super) fn take_back(self) {
+        if !self.uses.are_all {
+            return;
+        }
         let state = self.state.into_inner();
         let mut new = state.unwrap_or_else(PoisonError::into_inner).new;
         // Those of one folder together.
@@ -530,10 +561,16 @@ mod tests {
 
     use super::*;
 
+    fn writer<'a>(dir: &Path, room: &'a Room<'a>) -> Writer<'a> {
+        let uses = Uses::default();
+        Writer::new(dir.to_path_buf(), uses, Trust::Used, room, || Ok(())).unwrap()
+    }
+
     #[test]
     fn only_what_shrinks_is_stored_deflated() {
         let dir = tempfile::tempdir().unwrap();
-        let pieces = Writer::new(dir.path().to_path_buf(), HashSet::new(), false).unwrap();
+        let room = Room::default();
+        let pieces = writer(dir.path(), &room);
         let mut packer = Packer::new();
         let hashes: Vec<u8> = (0..PIECE as u32 / 32)
             .flat_map(|number| PieceId::of(&number.to_le_bytes()).0)
@@ -592,7 +629,8 @@ mod tests {
     #[test]
     fn a_piece_that_the_drive_has_otherwise_is_told_from_one_that_is_held() {
         let dir = tempfile::tempdir().unwrap();
-        let pieces = Writer::new(dir.path().to_path_buf(), HashSet::new(), false).unwrap();
+        let room = Room::default();
+        let pieces = writer(dir.path(), &room);
         let id = pieces.put(b"one", &mut Packer::new()).unwrap();
         let is_there = || is_on_drive(dir.path(), id);
         let asked = past::tests::asked_in(dir.path());

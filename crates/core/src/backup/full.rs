@@ -29,6 +29,7 @@ use super::auto::{
 use super::past::Past;
 use super::pieces::{self, UNFINISHED, make_folder, unwritten};
 use super::place::{BadPlace, Home};
+use super::room::{Room, Roomed};
 use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
@@ -182,12 +183,14 @@ impl Home {
         carried: Option<&[u8]>,
         p: &Progress,
     ) -> Result<FullMade> {
-        let settle = &File::sync_all;
-        self.back_up_whole_with(server, worlds, running, cause, note, at, carried, p, settle)
+        let (settle, room) = (&File::sync_all, Room::default());
+        self.back_up_whole_with(
+            server, worlds, running, cause, note, at, carried, p, settle, &room,
+        )
     }
 
     /// `settle` puts the zip on the disk once it has its name, so that a test can have
-    /// that fail.
+    /// that fail. What `room` does not have is not written.
     #[expect(clippy::too_many_arguments, reason = "all of it is one backup")]
     pub(super) fn back_up_whole_with(
         &self,
@@ -200,6 +203,7 @@ impl Home {
         carried: Option<&[u8]>,
         p: &Progress,
         settle: &(dyn Fn(&File) -> io::Result<()> + Sync),
+        room: &Room,
     ) -> Result<FullMade> {
         if server.config.id != self.server {
             return Err(Error::BackupPlace(BadPlace::OtherServer));
@@ -228,7 +232,11 @@ impl Home {
             note: shortened(note),
         };
         let left = LeftOut::new(running, &worlds.folders);
-        in_background(|| pack_server(&folder, &root, worlds, left, about, carried, p, settle))
+        in_background(|| {
+            pack_server(
+                &folder, &root, worlds, left, about, carried, p, settle, room,
+            )
+        })
     }
 
     /// The whole backups, and what they take with what is left of unfinished ones.
@@ -472,7 +480,8 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
             EntryKind::Dir => 0,
         });
         meter.expect(2 * sizes.sum::<u64>());
-        let mut packing = Packing::new(&part, p.cancel);
+        let room = Room::default();
+        let mut packing = Packing::new(&part, p.cancel, &room);
         for number in 0..contents.entries().len() {
             packing.check()?;
             let Entry { path, kind } = contents.entries()[number].clone();
@@ -522,10 +531,11 @@ fn pack_server(
     carried: Option<&[u8]>,
     p: &Progress,
     settle: &dyn Fn(&File) -> io::Result<()>,
+    room: &Room,
 ) -> Result<FullMade> {
     let part = part_in(folder, UNFINISHED)?;
     let meter = Meter::new(p.on);
-    let mut packing = Packing::new(&part, p.cancel);
+    let mut packing = Packing::new(&part, p.cancel, room);
     let mut buffer = vec![0; CHUNK];
     let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
     let all = &worlds.folders;
@@ -773,7 +783,7 @@ fn read_back(
 
 /// A zip that is being written into a file that has no name yet.
 struct Packing<'a> {
-    zip: ZipWriter<BufWriter<&'a File>>,
+    zip: ZipWriter<BufWriter<Roomed<'a, &'a File>>>,
     file: &'a File,
     /// Where the file is, for what goes wrong.
     path: &'a Path,
@@ -785,10 +795,15 @@ struct Packing<'a> {
 }
 
 impl<'a> Packing<'a> {
-    fn new(part: &'a NamedTempFile, cancel: &'a CancellationToken) -> Packing<'a> {
+    fn new(
+        part: &'a NamedTempFile,
+        cancel: &'a CancellationToken,
+        room: &'a Room<'a>,
+    ) -> Packing<'a> {
         let file = part.as_file();
+        let to = Roomed { to: file, room };
         Packing {
-            zip: ZipWriter::new(BufWriter::with_capacity(CHUNK, file)),
+            zip: ZipWriter::new(BufWriter::with_capacity(CHUNK, to)),
             file,
             path: part.path(),
             cancel,
@@ -1287,7 +1302,8 @@ mod tests {
         let meter = Meter::new(&|_, _| {});
         let read = |said: &[u8], change: &dyn Fn(&Path)| {
             let part = part_in(dir.path(), UNFINISHED).unwrap();
-            let mut packing = Packing::new(&part, &cancel);
+            let room = Room::default();
+            let mut packing = Packing::new(&part, &cancel, &room);
             packing.add("a", &[7; 5000], 0).unwrap();
             let put = packing.finish(b"it".to_vec()).unwrap();
             change(part.path());

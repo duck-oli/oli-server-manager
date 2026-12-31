@@ -43,6 +43,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         kept,
         clean: true,
         looked: true,
+        damaged: false,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -510,6 +511,8 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     let newest = world.make("a", EVERY).await;
     assert_eq!(world.ids("a").await, [newest]);
 
+    // Those that were moved are looked at again, which tidies up.
+    world.limit(None);
     open.send(()).unwrap();
     moving.await.unwrap().unwrap();
     fs::rename(&aside, &away).unwrap();

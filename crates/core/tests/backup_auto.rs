@@ -647,6 +647,8 @@ fn what_is_written_through_a_map_is_in_the_next_backup() {
     let odd = 50 * 4096 + 7;
     for (path, size, changed) in [
         ("world/a_mod/data.mdb", 50 * 4096, 25 * 4096),
+        ("world/data/economy.dat", 50 * 4096, 25 * 4096),
+        ("world/playerdata/economy.dat", odd, 60_000),
         ("world/region/r.0.0.mca", 50 * 4096, 5000),
         ("world/region/r.0.0.mca", 50 * 4096, 3),
         ("world/DIM-1/region/c.0.0.mcc", 50 * 4096, 0),
@@ -664,6 +666,31 @@ fn what_is_written_through_a_map_is_in_the_next_backup() {
         change_mapped(&world.path(path), changed);
         let next = world.back_up(&home, day(0) + HOUR).info.id;
         assert_holds(&home, &next, &world.now(&["world"]));
+    }
+}
+
+/// One that was read already is written to while another is.
+#[test]
+fn what_is_written_through_a_map_while_another_file_is_read_is_in_the_backup() {
+    for (path, size) in [
+        ("world/a_mod/data.db", 50 * 4096 + 7),
+        ("world/region/r.0.0.mca", 50 * 4096),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"level");
+        world.write(path, &noise(1, size));
+        world.write("world/region/r.9.9.mca", &noise(2, 80 * PIECE));
+        let home = world.home();
+        let written = AtomicU64::new(0);
+        let on = |done: u64, _: u64| {
+            if done > 60 * PIECE as u64 && written.fetch_add(1, Ordering::Relaxed) == 0 {
+                change_mapped(&world.path(path), 100);
+            }
+        };
+        let made = world.back_up_with(&home, day(0), &on, &CancellationToken::new());
+        assert!(written.into_inner() > 0);
+        assert_holds(&home, &made.unwrap().info.id, &world.now(&["world"]));
     }
 }
 
@@ -858,7 +885,7 @@ fn a_file_from_later_than_now_is_read_whatever_its_time_says() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
     // Of this one nothing but the marks is asked.
-    let path = "world/playerdata/a.dat";
+    let path = "world/playerdata/5afb4b3e-8e0c-4d0e-9a53-0c5f2a7b9d11.dat";
     let file = world.path(path);
     world.write("world/level.dat", b"level");
     world.write(path, b"old");
@@ -1420,6 +1447,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         kept,
         clean: true,
         looked: true,
+        damaged: false,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -1593,6 +1621,7 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
         kept: false,
         clean: true,
         looked: true,
+        damaged: false,
         pieces: newest.pieces.clone(),
     });
     let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
@@ -1738,7 +1767,7 @@ fn one_that_was_not_read_back_neither_goes_nor_lets_another_go() {
         let known = home.weight_known(&mut Known::default());
         assert_eq!(known.unwrap().unwrap(), weight);
         let list = list_file(&home, &third);
-        let (piece, whole) = (fs::read(&new).unwrap(), fs::read(&list).unwrap());
+        let whole = fs::read(&list).unwrap();
         match what {
             "piece" => fs::write(&new, b"\0another").unwrap(),
             "no piece" => fs::remove_file(&new).unwrap(),
@@ -1759,11 +1788,184 @@ fn one_that_was_not_read_back_neither_goes_nor_lets_another_go() {
             continue;
         }
         assert_eq!(home.look_at_all().unwrap(), 1);
-        fs::write(&list, &whole).unwrap();
-        assert_eq!(weigh(), std::slice::from_ref(&first), "{what}");
-        fs::write(&new, &piece).unwrap();
+        // In doubt nothing goes, however full it is.
+        assert!(home.weigh().unwrap().is_none());
+        assert!(home.weight(&HashSet::new(), None).unwrap().is_none());
+        let known = home.weight_known(&mut Known::default());
+        assert!(known.unwrap().is_none());
+        fs::write(home.dir().join("auto/pieces/no list has this"), b"").unwrap();
+        assert_eq!(home.sweep().unwrap(), 0);
+
+        // Another one ends that. Of a damaged list nothing is left.
+        let last = world.back_up(&home, day(3)).info.id;
         assert_eq!(home.look_at_all().unwrap(), 0);
-        assert_eq!(weigh(), [first, second], "{what}");
+        home.sweep().unwrap();
+        assert_eq!(list.exists(), what != "list");
+        let mut expected = vec![first, second];
+        expected.extend((what != "list").then_some(third));
+        assert_eq!(weigh(), expected, "{what}");
+        assert_holds(&home, &last, &world.now(&["world"]));
+    }
+}
+
+/// Writes what no backup has into the world, and backs it up.
+fn back_up_new(world: &World, home: &Home, seed: u64, at: SystemTime) -> String {
+    world.write("world/level.dat", &noise(seed, PIECE));
+    world.back_up(home, at).info.id
+}
+
+/// Whatever the clock says, only one that was made after a damaged list was found ends
+/// the doubt, and any one that was does.
+#[test]
+fn no_clock_tells_that_a_backup_came_after_a_damaged_one() {
+    for (good, damaged, next) in [(5, 1, 0), (5, 1, 9), (1, 5, 0), (1, 5, 9)] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        let good = back_up_new(&world, &home, 1, day(good));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let before = piece_files(&home);
+        let damaged = back_up_new(&world, &home, 2, day(damaged));
+        let list = list_file(&home, &damaged);
+        fs::write(&list, "{").unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        let there = piece_files(&home);
+        assert!(there.len() > before.len());
+        assert_eq!(home.sweep().unwrap(), 0);
+        assert_eq!((piece_files(&home), list.exists()), (there, true));
+
+        let next = back_up_new(&world, &home, 3, day(next));
+        // Not before it was read back.
+        assert_eq!(home.sweep().unwrap(), 0);
+        assert!(list.exists());
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        assert!(home.sweep().unwrap() > 0);
+        let left = home.auto_listing().unwrap();
+        let left: HashSet<String> = left.backups.into_iter().map(|one| one.id).collect();
+        assert_eq!(left, [good, next].into());
+        assert!(!list.exists());
+    }
+}
+
+/// The good one is asked for when something is to go, not when it was found good.
+#[test]
+fn a_good_one_that_is_gone_or_damaged_by_then_ends_no_doubt() {
+    for is_deleted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        back_up_new(&world, &home, 1, day(0));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let damaged = back_up_new(&world, &home, 2, day(1));
+        let list = list_file(&home, &damaged);
+        fs::write(&list, "{").unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        let good = back_up_new(&world, &home, 3, day(2));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        match is_deleted {
+            true => home.delete_auto(&good).unwrap(),
+            false => forge(&list_file(&home, &good), "26.4.1", "26.4.2"),
+        }
+        let there = piece_files(&home);
+        assert_eq!(home.sweep().unwrap(), 0);
+        assert_eq!((piece_files(&home), list.exists()), (there, true));
+    }
+}
+
+/// What was chosen to go before that was known stays all the same.
+#[test]
+fn nothing_that_was_chosen_goes_once_something_is_in_doubt_or_unreadable() {
+    for what in ["doubt", "unreadable", "nothing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        let old = back_up_new(&world, &home, 1, day(0));
+        back_up_new(&world, &home, 2, day(1));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        if what == "unreadable" {
+            // Of a version that this one does not know: it is no damaged one.
+            fs::write(home.dir().join("auto/lists/what is it"), "").unwrap();
+        }
+        if what == "doubt" {
+            let before = piece_files(&home);
+            back_up_new(&world, &home, 3, day(2));
+            let there = piece_files(&home);
+            let new = there.iter().find(|(name, _)| !before.contains_key(*name));
+            fs::write(new.unwrap().1, b"\0another").unwrap();
+            assert_eq!(home.look_at_all().unwrap(), 1);
+            // As if one were whole still.
+            let last = back_up_new(&world, &home, 4, day(3));
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert!(list_file(&home, &last).exists());
+        }
+        let mut known = Known::default();
+        let all = home.weigh_readable_known(&mut known).unwrap();
+        assert!(too_old(&all, day(400), 14).contains(&old));
+        let gone = home.delete_auto_known(&mut known, &old);
+        assert_eq!(gone.is_ok(), what == "nothing", "{what}: {gone:?}");
+        assert_eq!(list_file(&home, &old).exists(), what != "nothing");
+    }
+}
+
+/// One piece that all have in common is damaged: the history is not lost for that.
+#[test]
+fn a_piece_that_many_share_takes_none_of_them_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"level");
+    world.write("world/region/r.0.0.mca", &noise(9, PIECE));
+    let shared = world.back_up(&home, day(0)).info.id;
+    let piece = piece_files(&home).into_values();
+    let piece = piece.max_by_key(|path| fs::metadata(path).unwrap().len());
+    let mut all = vec![shared];
+    all.extend((1..5).map(|number| back_up_new(&world, &home, number, day(number))));
+    assert_eq!(home.look_at_all().unwrap(), 0);
+    let mut holds = Vec::new();
+    for id in &all {
+        holds.push(all_of(&mut *home.auto_contents(id).unwrap()).unwrap());
+    }
+    fs::write(piece.unwrap(), b"\0another").unwrap();
+    // Those that were looked at are asked again once one is found.
+    let last = back_up_new(&world, &home, 7, day(6));
+    fs::remove_file(home.dir().join("auto/looked.json")).unwrap();
+    assert_eq!(home.look_at_all().unwrap(), 6);
+    let next = back_up_new(&world, &home, 8, day(7));
+    assert_eq!(home.look_at_all().unwrap(), 0);
+    home.sweep().unwrap();
+    assert_eq!(home.auto_listing().unwrap().backups.len(), 7);
+    for (id, expected) in all.iter().zip(&holds) {
+        assert_holds(&home, id, expected);
+    }
+    // None of them is a reason that another goes, but each may go for the good one.
+    let weighed = home.weigh().unwrap().unwrap();
+    all.push(last);
+    assert_eq!(over_limit(&weighed, 0, 0), all);
+    let without: Vec<Weighed> = weighed.into_iter().filter(|one| one.id != next).collect();
+    assert!(over_limit(&without, 0, 0).is_empty() && too_old(&without, day(400), 1).is_empty());
+}
+
+#[test]
+fn a_damaged_one_that_is_deleted_by_hand_is_in_doubt_no_more() {
+    for by_hand in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        let home = world.home();
+        back_up_new(&world, &home, 1, day(0));
+        let before = piece_files(&home);
+        let damaged = back_up_new(&world, &home, 2, day(1));
+        let there = piece_files(&home);
+        let new = there.iter().find(|(name, _)| !before.contains_key(*name));
+        fs::write(new.unwrap().1, b"\0another").unwrap();
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        match by_hand {
+            true => home.delete_auto(&damaged).unwrap(),
+            // Nobody knows why.
+            false => fs::remove_file(list_file(&home, &damaged)).unwrap(),
+        }
+        home.sweep().unwrap();
+        let expected = if by_hand { before } else { there };
+        assert_eq!(piece_files(&home), expected);
     }
 }
 

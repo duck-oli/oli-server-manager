@@ -778,19 +778,57 @@ async fn a_backup_that_the_drive_has_otherwise_is_told_and_made_anew() {
     assert!(failed.len() == 1 && is_damaged(&failed[0]), "{failed:?}");
 }
 
-/// Also where there is room for all of them.
+/// What is whole of it can still be put back.
 #[tokio::test]
-async fn a_bad_one_goes_once_there_is_a_whole_one_in_its_place() {
-    let world = World::new();
+async fn a_bad_one_stays_as_long_as_there_is_room() {
+    let world = World::with(|options| options.gigabyte = 200_000);
     let dir = world.add_off("a");
     let first = world.make("a", EVERY).await.id;
     fs::write(dir.join("world/region"), noise(93, 3000)).unwrap();
     damages_next(&world, "a", 1);
     let bad = world.make("a", EVERY).await.id;
     let listing = world.listing("a").await;
-    assert_eq!(listing.backups.len(), 2);
     let ids = world.ids(&listing);
-    assert!(ids[1] == first && ids[0] != bad, "{ids:?}");
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(ids[1..], [&bad, &first]);
+    let good = ids[0].to_string();
+    assert!(world.held("a", &good, "world/region").await == noise(93, 3000));
+
+    fs::write(dir.join("world/region"), noise(95, 300_000)).unwrap();
+    world.change_plan("a", |plan| plan.limit_gb = Some(1));
+    let last = world.make("a", EVERY).await.id;
+    let left = world.listing("a").await;
+    assert!(!world.ids(&left).contains(&bad.as_str()));
+    assert_eq!(world.ids(&left)[0], last);
+}
+
+/// The first try to make another fails, and so does the second.
+#[tokio::test]
+async fn another_is_made_as_soon_as_it_can_be() {
+    let world = World::with(|options| {
+        options.look_after = vec![Duration::from_millis(300); 40];
+    });
+    let dir = world.add_off("a");
+    world.make("a", EVERY).await;
+    let auto = world.plan("a").dir.unwrap().join("auto");
+    for path in pieces_there(&world, "a") {
+        let path = auto.join("pieces").join(path);
+        if path.is_file() {
+            fs::write(path, b"\0another").unwrap();
+        }
+    }
+    fs::remove_file(auto.join("looked.json")).unwrap();
+    let away = world.dir.path().join("away");
+    fs::rename(dir.join("world"), &away).unwrap();
+    world.backups.look_again().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+    fs::rename(&away, dir.join("world")).unwrap();
+    let end = Instant::now() + PATIENCE;
+    while world.listing("a").await.backups.len() < 2 {
+        assert!(Instant::now() < end, "it is not tried again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -908,12 +946,10 @@ async fn a_damaged_list_is_told_once_and_is_in_the_way_of_nothing() {
         assert_eq!(listing.unreadable, 0);
         assert!(!world.ids(&listing).contains(&bad.as_str()));
         let told = world.backups.take_failed();
-        // In the place of the one made last there is another.
-        let expected = if is_newest { (1, 2) } else { (0, 1) };
-        assert_eq!((told.len(), listing.backups.len()), expected);
-        // Its pieces stay until there is a good one after it, and then go.
-        let aside = fs::read_dir(folder.join("aside")).unwrap().count();
-        assert_eq!(aside, 0);
+        // Another was made, and then nothing of the damaged one is left.
+        assert_eq!(told.len(), usize::from(is_newest));
+        assert_eq!(listing.backups.len(), 2);
+        assert!(!list.exists());
         assert!(!there.is_subset(&pieces_there(&world, "a")));
 
         world.backups.look_again().await;
@@ -941,13 +977,28 @@ async fn what_a_damaged_list_named_stays_while_there_is_no_good_one() {
     fs::rename(dir.join("world"), &away).unwrap();
     world.backups.look_again().await;
     let listing = world.listing("a").await;
-    assert_eq!((listing.backups.len(), listing.unreadable), (1, 0));
+    assert_eq!((listing.backups.len(), listing.unreadable), (1, 1));
     assert!(there.is_subset(&pieces_there(&world, "a")));
-    assert!(folder.join("aside").join(format!("{second}.json")).exists());
+    assert_eq!(fs::read(&list).unwrap(), b"{");
+
+    // Nor is it left behind by a move, or what it named.
+    let to = world.dir.path().join("other/backups");
+    let plan = BackupPlan {
+        dir: Some(to.clone()),
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    world.looked_at().await;
+    assert!(!list.exists());
+    let list = to.join("auto/lists").join(format!("{second}.json"));
+    assert_eq!(fs::read(&list).unwrap(), b"{");
+    assert!(there.is_subset(&pieces_there(&world, "a")));
 
     fs::rename(&away, dir.join("world")).unwrap();
+    fs::write(dir.join("world/region"), noise(96, 300_000)).unwrap();
     world.make("a", EVERY).await;
-    assert_eq!(fs::read_dir(folder.join("aside")).unwrap().count(), 0);
+    assert!(!list.exists());
+    assert!(!there.is_subset(&pieces_there(&world, "a")));
 }
 
 /// Of another version of the app, or changed by hand: nobody knows what it is.
@@ -1854,12 +1905,10 @@ async fn a_folder_with_an_unreadable_automatic_backup_cannot_move() {
     let made = world.make("a", EVERY).await;
     let plan = world.plan("a");
     let old = plan.dir.as_ref().unwrap();
-    fs::write(
-        old.join("auto/lists").join(format!("{}.json", made.id)),
-        "damaged",
-    )
-    .unwrap();
     let files = all_in(old);
+    let list = old.join("auto/lists").join(format!("{}.json", made.id));
+    let mut options = OpenOptions::new();
+    let held = options.read(true).share_mode(0).open(list).unwrap();
     let new = world.dir.path().join("new");
     let wanted = BackupPlan {
         dir: Some(new.clone()),
@@ -1867,6 +1916,7 @@ async fn a_folder_with_an_unreadable_automatic_backup_cannot_move() {
     };
     let failed = world.backups.set_plan("a", wanted, true).await;
     assert!(matches!(failed, Err(Error::BackupDamaged(_))), "{failed:?}");
+    drop(held);
     assert_eq!(world.plan("a"), plan);
     assert_eq!(all_in(old), files);
     assert!(!new.exists());

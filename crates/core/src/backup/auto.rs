@@ -22,11 +22,12 @@ use super::keep::{MayGo, Weighed, Weight, removable};
 use super::look::Notes;
 use super::moment::{Moment, reached};
 use super::pieces::{
-    self, PIECE, Packer, PieceFile, Writer, hold_folder, is_unfinished, make_folder, refuse_link,
-    remove_held, unwritten,
+    self, PIECE, Packer, PieceFile, Trust, Uses, Writer, hold_folder, is_unfinished, make_folder,
+    refuse_link, remove_held, unwritten,
 };
 use super::place::BadPlace;
 use super::place::Home;
+use super::room::Room;
 use super::world::{self, Seen, Walked, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, PieceId, Progress};
 use crate::config::world_path;
@@ -38,7 +39,7 @@ use crate::java::Places;
 use crate::model::{Server, ServerKind};
 use crate::paths::{is_file_name, is_stored_name};
 use crate::store::{persist, stage, write_atomic};
-use crate::together::give_way;
+use crate::together::{each, give_way};
 use crate::{Error, Result};
 
 const SCHEMA: u32 = 1;
@@ -250,23 +251,25 @@ impl List {
 
     /// Tells one that is damaged from one of another version of the app.
     pub(super) fn read(bytes: &[u8]) -> Readable {
-        let split = |bytes: &[u8]| -> Option<bool> {
+        let split = |bytes: &'_ [u8]| -> Option<(String, std::ops::Range<usize>)> {
             let (hash, rest) = bytes.strip_prefix(START)?.split_at_checked(64)?;
             let body = rest.strip_prefix(MIDDLE)?.strip_suffix(END)?;
-            Some(hex(&Sha256::digest(body)).as_bytes() == hash)
+            let hash = String::from_utf8_lossy(hash).into_owned();
+            let from = START.len() + 64 + MIDDLE.len();
+            (hex(&Sha256::digest(body)) == hash).then_some((hash, from..from + body.len()))
         };
-        match (split(bytes), List::parsed(bytes)) {
-            (Some(true), Some(list)) => Readable::Whole(Box::new(list)),
-            (Some(true), None) => Readable::Unknown,
-            _ => Readable::Damaged,
+        let Some((hash, body)) = split(bytes) else {
+            return Readable::Damaged;
+        };
+        match List::parsed(&bytes[body], hash) {
+            Some(list) => Readable::Whole(Box::new(list)),
+            None => Readable::Unknown,
         }
     }
 
-    fn parsed(bytes: &[u8]) -> Option<List> {
-        let (hash, rest) = bytes.strip_prefix(START)?.split_at_checked(64)?;
-        let body = rest.strip_prefix(MIDDLE)?.strip_suffix(END)?;
+    fn parsed(body: &[u8], hash: String) -> Option<List> {
         let mut list: List = serde_json::from_slice(body).ok()?;
-        list.hash = String::from_utf8_lossy(hash).into_owned();
+        list.hash = hash;
         let sound = list.schema == SCHEMA && list.at <= MAX_MILLIS && list.unsound().is_none();
         sound.then_some(list)
     }
@@ -321,6 +324,7 @@ impl Head {
             kept,
             clean: !self.unclean,
             looked: notes.has(self),
+            damaged: notes.is_told(&self.id, &self.hash),
             pieces: Vec::new(),
         }
     }
@@ -343,13 +347,20 @@ pub(super) struct Lists {
     /// that something renamed, whose pieces are still wanted.
     unreadable: usize,
     /// The ids of those among them that are named as lists.
-    pub(super) unread: Vec<String>,
+    pub(super) unread: Vec<Unread>,
     /// Files that never got their name, with their sizes.
     unfinished: Vec<(PathBuf, u64)>,
     /// The ids that are taken, also by a mark that is left alone.
     ids: Vec<String>,
     /// What all of it takes.
     bytes: u64,
+}
+
+/// A list that cannot be read.
+pub(super) struct Unread {
+    pub(super) id: String,
+    /// Something held it, or the drive did not give it: that may pass.
+    is_held: bool,
 }
 
 /// How far above the highest number that can be read a list is numbered for
@@ -392,6 +403,8 @@ pub(super) struct ToMove {
     pub(super) name: String,
     pub(super) bytes: u64,
     pub(super) is_mark: bool,
+    /// Nothing can be read from this list. It is taken along as it is.
+    pub(super) is_damaged: bool,
 }
 
 impl Home {
@@ -400,20 +413,24 @@ impl Home {
     /// backup behind: if a list cannot be read, or two files would be one there.
     pub(super) fn lists_to_move(&self) -> Result<Vec<ToMove>> {
         let readable = self.scan(|_, _| {})?.readable;
-        if self.waits_for_a_good_one(&readable.iter().collect::<Vec<_>>())? {
-            // Nobody knows which pieces are its.
-            return Err(Error::BackupDamaged("lists".to_string()));
-        }
         let mut found = Vec::new();
         let mut names = HashSet::new();
         for (source, bytes) in pieces::entries(&self.lists_dir())? {
             let file_name = source.file_name().unwrap_or_default();
             let damaged = || Error::BackupDamaged(file_name.to_string_lossy().into_owned());
+            let mut is_damaged = false;
             let (name, is_mark) = match Named::of(file_name) {
-                Named::List(id) if readable.iter().any(|head| head.id == id) => {
+                Named::List(id) => {
+                    if !readable.iter().any(|head| head.id == id) {
+                        let bytes = pieces::read_within(&source, MAX_LIST);
+                        let read = bytes.map(|bytes| List::read(&bytes));
+                        is_damaged = matches!(read, Ok(Readable::Damaged));
+                        if !is_damaged {
+                            return Err(damaged());
+                        }
+                    }
                     (format!("{id}.json"), false)
                 }
-                Named::List(_) => return Err(damaged()),
                 // It says all it has to say by being there, and is made anew.
                 Named::Mark(_) if bytes != 0 || !is_mark(&source) => return Err(damaged()),
                 Named::Mark(id) => (format!("{id}.keep"), true),
@@ -427,6 +444,7 @@ impl Home {
                 name,
                 bytes,
                 is_mark,
+                is_damaged,
             });
         }
         Ok(found)
@@ -453,7 +471,7 @@ impl Home {
             server,
             worlds,
             (cause, true),
-            &HashSet::new(),
+            &Room::default(),
             at,
             p,
             File::sync_all,
@@ -462,7 +480,8 @@ impl Home {
 
     /// `clean`: the server runs or has ended in order.
     ///
-    /// The pieces that are `bad` are written again, whatever is there of them.
+    /// What `room` does not have is not written. While one of the backups is in doubt,
+    /// nothing of any is taken over that was not read from the drive before.
     ///
     /// `settle` puts the list on the disk once it has its name, so that a test can
     /// have that fail.
@@ -472,7 +491,7 @@ impl Home {
         server: &Server,
         worlds: &Worlds,
         (cause, clean): (Cause, bool),
-        bad: &HashSet<PieceId>,
+        room: &Room,
         at: SystemTime,
         p: &Progress,
         settle: impl FnOnce(&File) -> io::Result<()>,
@@ -502,8 +521,9 @@ impl Home {
         let keeps_one = cause != Cause::BeforeRestore;
         let Lists {
             readable: heads,
-            ids,
+            mut ids,
             unreadable,
+            unread,
             ..
         } = self.scan(|head, list| {
             used.extend(list.pieces());
@@ -515,11 +535,14 @@ impl Home {
                 latest = Some((head.id.clone(), list));
             }
         })?;
+        let doubts = self.notes()?.doubts;
+        // One that is gone may be named there still.
+        ids.extend(doubts.values().flatten().cloned());
         let id = free_id(at, &ids)?;
         let path = self.list_path(&id);
         let previous = latest.map(|(_, list)| list).filter(|list| {
             let passed = at.checked_sub(list.all_read).map(Duration::from_millis);
-            passed.is_some_and(|passed| passed < LOOK_AGAIN)
+            doubts.is_empty() && passed.is_some_and(|passed| passed < LOOK_AGAIN)
         });
         let previous = previous.as_ref();
         let numbers = heads.iter().filter_map(|head| head.number);
@@ -528,9 +551,17 @@ impl Home {
         // above it once it can be read again.
         let step = NUMBER_LEAP.saturating_mul(unreadable as u64).max(1);
         let number = numbers.max().unwrap_or(0).saturating_add(step);
-        let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
-        let writer = writer.telling(|| self.doubt());
-        writer.distrust(bad);
+        let uses = Uses {
+            pieces: used,
+            misses_some: unread.iter().any(|one| one.is_held),
+            are_all: unreadable == 0 && doubts.is_empty(),
+        };
+        let trust = match previous {
+            _ if !doubts.is_empty() => Trust::Drive,
+            None => Trust::Read,
+            Some(_) => Trust::Used,
+        };
+        let writer = Writer::new(self.pieces_dir(), uses, trust, room, || self.raise())?;
         let reader = Reader {
             root: &root,
             worlds: &worlds.folders,
@@ -585,7 +616,10 @@ impl Home {
                 }
                 list.new_bytes = writer.new_bytes(&list.pieces().collect());
                 reached(Moment::ListUnwritten);
-                let staged = stage(&path, &list.to_bytes(&path)?).map_err(|error| match error {
+                let bytes = list.to_bytes(&path)?;
+                let _taken = room.take(bytes.len() as u64);
+                let _taken = _taken.map_err(|error| unwritten(&path, error))?;
+                let staged = stage(&path, &bytes).map_err(|error| match error {
                     Error::Io { path, source } => unwritten(&path, source),
                     error => error,
                 })?;
@@ -596,11 +630,6 @@ impl Home {
                 Ok((list, staged, written))
             });
         let changed = std::mem::take(&mut *locked(&reader.changed));
-        let rewritten = writer.rewritten();
-        if !rewritten.is_empty() && self.rewritten(&rewritten).is_err() {
-            // Then all of them are looked at anew.
-            tracing::warn!("cannot note which backups are to be looked at again");
-        }
         let (list, staged, written) = match staged {
             Ok(staged) => staged,
             Err(error) => {
@@ -649,7 +678,7 @@ impl Home {
             .map(|piece| (piece.id, piece.bytes))
             .collect();
         let mut all = Vec::new();
-        let notes = self.looked();
+        let notes = self.notes()?;
         let lists = self.scan(|head, list| {
             let pieces: HashSet<PieceId> = list.pieces().collect();
             all.push(Weighed {
@@ -660,7 +689,7 @@ impl Home {
                 ..head.weighed(self.is_kept(&head.id), &notes)
             });
         })?;
-        Ok((lists.unreadable == 0).then_some(all))
+        Ok((lists.unreadable == 0 && notes.doubts.is_empty()).then_some(all))
     }
 
     /// Those whose list can be read, without their pieces: for what is decided by
@@ -668,11 +697,11 @@ impl Home {
     /// back counts as kept, as in `weight`: it stays however old it is.
     pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
         let heads = self.scan(|_, _| {})?.readable;
-        Ok(self.weigh_heads(&heads.iter().collect::<Vec<_>>()))
+        self.weigh_heads(&heads.iter().collect::<Vec<_>>())
     }
 
-    fn weigh_heads(&self, heads: &[&Head]) -> Vec<Weighed> {
-        let notes = self.looked();
+    fn weigh_heads(&self, heads: &[&Head]) -> Result<Vec<Weighed>> {
+        let notes = self.notes()?;
         let weighed = heads
             .iter()
             .map(|head| head.weighed(self.is_kept(&head.id), &notes));
@@ -682,7 +711,7 @@ impl Home {
         for at in last_before_restore(&all, &before_restore) {
             all[at].kept = true;
         }
-        all
+        Ok(all)
     }
 
     /// What a limit of the room decides by. `None` while a list cannot be read:
@@ -707,14 +736,14 @@ impl Home {
             .collect();
         let mut all: Vec<Weighed> = Vec::new();
         let (mut marked, mut before_restore) = (Vec::new(), Vec::new());
-        let notes = self.looked();
+        let notes = self.notes()?;
         let lists = self.scan(|head, list| {
             if without.contains(&head.id) {
                 return;
             }
             let (kept, at) = (self.is_kept(&head.id), all.len());
             let weighed = head.weighed(kept, &notes);
-            let looked = weighed.looked;
+            let (looked, is_known) = (weighed.looked, weighed.is_known());
             all.push(weighed);
             marked.push(kept);
             if head.cause == Cause::BeforeRestore && looked {
@@ -722,10 +751,10 @@ impl Home {
             }
             for piece in list.pieces() {
                 let piece = uses.entry(piece).or_insert(Use::of(0));
-                piece.stays |= kept || !looked;
+                piece.stays |= kept || !is_known;
                 // What only one takes that was not looked at yet is no reason that
                 // another goes.
-                if !looked {
+                if !is_known {
                     continue;
                 }
                 let is_later = |last: usize| later(&all[at]) > later(&all[last]);
@@ -734,7 +763,7 @@ impl Home {
                 }
             }
         })?;
-        if lists.unreadable > 0 {
+        if lists.unreadable > 0 || !notes.doubts.is_empty() {
             return Ok(None);
         }
         for at in last_before_restore(&all, &before_restore) {
@@ -758,6 +787,7 @@ impl Home {
                 kept: false,
                 clean: all[last].clean,
                 looked: true,
+                damaged: false,
                 pieces: Vec::new(),
             });
         }
@@ -766,7 +796,7 @@ impl Home {
         let places: Vec<Option<usize>> = all.iter().map(|backup| place_of(&backup.id)).collect();
         for at in 0..lists {
             let is_copied = next.is_some() && last_made == Some(at);
-            if (places[at].is_some() || marked[at] || !all[at].looked) && !is_copied {
+            if (places[at].is_some() || marked[at] || !all[at].is_known()) && !is_copied {
                 continue;
             }
             for piece in self.read(&all[at].id)?.pieces() {
@@ -843,7 +873,39 @@ impl Home {
         if self.is_kept(id) {
             return Err(Error::BackupKept);
         }
-        std::fs::remove_file(&path).map_err(|error| failed(&path, error))
+        std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
+        if self.forget(id).is_err() {
+            // It holds up the tidying until the next good backup.
+            tracing::warn!("cannot forget what was noted of a backup that is gone");
+        }
+        Ok(())
+    }
+
+    /// Whether one that was chosen to go by what `known` has read may go for the others
+    /// that are there now: nothing is in doubt, all lists can be read, and another
+    /// backup was looked at and is whole, which is read once more.
+    fn may_go(&self, known: &Known, id: &str) -> Result<bool> {
+        let notes = self.notes()?;
+        let Some(read) = &known.read else {
+            return Ok(false);
+        };
+        if !notes.doubts.is_empty() || read.lists.unreadable > 0 {
+            return Ok(false);
+        }
+        let others = read.there().map(|(_, head)| head);
+        let others = others.filter(|head| head.id != id && notes.has(head));
+        let last = others.max_by_key(|head| (head.number, head.at, order(&head.id)));
+        Ok(last.is_some_and(|head| {
+            let list = self.read(&head.id);
+            list.is_ok_and(|list| list.hash == head.hash)
+        }))
+    }
+
+    /// Reads the lists for whoever deletes more than one by them.
+    pub(super) fn know(&self) -> Result<Known> {
+        let mut known = Known::default();
+        self.make_sure(&mut known)?;
+        Ok(known)
     }
 
     /// [`Home::delete_auto`] of one that `known` has read and that someone decided
@@ -862,23 +924,12 @@ impl Home {
             known.read = None;
             return Err(Error::UnknownBackup(id.to_string()));
         }
+        if !self.may_go(known, id)? {
+            return Err(Error::BackupKept);
+        }
         std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
         known.deleted(id);
         Ok(())
-    }
-
-    /// [`Home::delete_auto`] of the one whose list has this hash.
-    pub(super) fn delete_auto_read(&self, id: &str, hash: &str) -> Result<()> {
-        let _changing = self.change();
-        let _held = self.hold_auto()?;
-        let path = self.existing(id)?;
-        if self.is_kept(id) {
-            return Err(Error::BackupKept);
-        }
-        if read_list(&path, id)?.hash != hash {
-            return Err(Error::UnknownBackup(id.to_string()));
-        }
-        std::fs::remove_file(&path).map_err(|error| failed(&path, error))
     }
 
     pub fn keep_auto(&self, id: &str, kept: bool) -> Result<()> {
@@ -913,12 +964,12 @@ impl Home {
             0
         });
         let _held = self.hold_auto()?;
+        if self.settle_doubts()? {
+            return Ok(freed);
+        }
         let mut used: HashSet<PieceId> = HashSet::new();
         let lists = self.scan(|_, list| used.extend(list.pieces()))?;
         if lists.unreadable > 0 || !self.lists_dir().is_dir() {
-            return Ok(freed);
-        }
-        if self.waits_for_a_good_one(&lists.readable.iter().collect::<Vec<_>>())? {
             return Ok(freed);
         }
         let is_used = |piece: &PieceId| used.contains(piece);
@@ -1002,11 +1053,11 @@ impl Home {
     }
 
     /// The file that is there while the backup is to be kept.
-    fn mark_path(&self, id: &str) -> PathBuf {
+    pub(super) fn mark_path(&self, id: &str) -> PathBuf {
         self.lists_dir().join(format!("{id}.keep"))
     }
 
-    fn is_kept(&self, id: &str) -> bool {
+    pub(super) fn is_kept(&self, id: &str) -> bool {
         // If that cannot be told, it is.
         match std::fs::symlink_metadata(self.mark_path(id)) {
             Ok(meta) => keep_marker(&meta),
@@ -1205,7 +1256,7 @@ impl Home {
     /// [`Home::weigh_readable`] by what `known` has read of the lists.
     pub fn weigh_readable_known(&self, known: &mut Known) -> Result<Vec<Weighed>> {
         let (read, _) = self.make_sure(known)?;
-        Ok(self.weigh_heads(&read.there().map(|(_, head)| head).collect::<Vec<_>>()))
+        self.weigh_heads(&read.there().map(|(_, head)| head).collect::<Vec<_>>())
     }
 
     /// [`Home::sweep`] for whoever has `known`. What that has read of the lists
@@ -1225,12 +1276,12 @@ impl Home {
             0
         });
         let _held = self.hold_auto()?;
+        if self.settle_doubts()? {
+            return Ok(freed);
+        }
         // With the folders held, and last before anything goes.
         let (read, unfinished) = self.make_sure(known)?;
         if read.lists.unreadable > 0 || !self.lists_dir().is_dir() {
-            return Ok(freed);
-        }
-        if self.waits_for_a_good_one(&read.there().map(|(_, head)| head).collect::<Vec<_>>())? {
             return Ok(freed);
         }
         let there = read.there_words();
@@ -1284,7 +1335,10 @@ impl Home {
         let (mut marked, mut before_restore) = (Vec::new(), Vec::new());
         // Where the list at each place of those that were read is in `all`.
         let mut at_of: Vec<Option<usize>> = vec![None; read.lists.readable.len()];
-        let notes = self.looked();
+        let notes = self.notes()?;
+        if !notes.doubts.is_empty() {
+            return Ok(None);
+        }
         for (place, head) in read.there() {
             let kept = self.is_kept(&head.id);
             at_of[place] = Some(all.len());
@@ -1310,7 +1364,7 @@ impl Home {
             let (mut last, mut piece_stays) = (None::<usize>, false);
             for at in bits(users).filter_map(|place| at_of[place]) {
                 piece_stays |= stays(at);
-                if !all[at].looked {
+                if !all[at].is_known() {
                     continue;
                 }
                 if last.is_none_or(|last| later(&all[at]) > later(&all[last])) {
@@ -1361,9 +1415,10 @@ fn read_listed(
                 each(lists.readable.len(), &head, list);
                 lists.readable.push(head);
             }
-            Err(_) => {
+            Err(error) => {
                 lists.unreadable += 1;
-                lists.unread.push(id);
+                let is_held = !matches!(error, Error::BackupDamaged(_));
+                lists.unread.push(Unread { id, is_held });
             }
         }
     }
@@ -1378,6 +1433,11 @@ pub(super) struct Newest {
 impl Newest {
     pub(super) fn at(&self) -> SystemTime {
         from_millis(self.list.at)
+    }
+
+    /// Why it was made, and whether the server had ended in order or was running.
+    pub(super) fn made_for(&self) -> (Cause, bool) {
+        (self.list.cause.clone(), !self.list.unclean)
     }
 
     /// How much of the worlds in `root` as they are now a backup would write, as far as
@@ -1737,15 +1797,23 @@ impl Reader<'_> {
             // what it is.
             dirs = std::mem::take(&mut walked.dirs);
             let mut before = std::mem::take(&mut files);
-            walked.files.retain(|(path, _)| {
-                let at = world::path_of(self.root, path);
-                match before.remove(path) {
-                    Some(file) if is_as_marked(&at, file.marks()) => {
-                        files.insert(path.clone(), file);
-                        false
-                    }
-                    _ => true,
+            let read: Vec<&Listed> = before.values().collect();
+            let is_same = each(&read, THREADS, |file| {
+                // A single one is looked at by this thread itself.
+                if read.len() > 1 {
+                    give_way();
                 }
+                self.check()?;
+                Ok(self.is_still(file))
+            })?;
+            let same = read.iter().zip(is_same).filter(|(_, is_same)| *is_same);
+            let same: HashSet<String> = same.map(|(file, _)| file.path.clone()).collect();
+            walked.files.retain(|(path, _)| match before.remove(path) {
+                Some(file) if same.contains(path) => {
+                    files.insert(path.clone(), file);
+                    false
+                }
+                _ => true,
             });
             if walked.files.is_empty() {
                 return Ok((false, Vec::new()));
@@ -1844,9 +1912,9 @@ impl Reader<'_> {
             return Err(Untaken::Unread(ErrorKind::NotFound.into()));
         };
         let size = before.size;
-        let trust = self.trust(path, size);
-        let marked = ends(&mut file, trust, size).map_err(Untaken::Unread)?;
-        if trust != Trust::None
+        let told = Told::by(self.kind_of(path), size);
+        let marked = ends(&mut file, told, size).map_err(Untaken::Unread)?;
+        if told != Told::Nothing
             && let Some(file) = self.unchanged(path, &before, marked, now)
         {
             return Ok(Some(file));
@@ -1871,7 +1939,7 @@ impl Reader<'_> {
         }
         if read != size
             || marks_of(&file).map_err(Untaken::Unread)? != Some(before)
-            || ends(&mut file, trust, size).map_err(Untaken::Unread)? != marked
+            || ends(&mut file, told, size).map_err(Untaken::Unread)? != marked
         {
             return Ok(None);
         }
@@ -1887,26 +1955,29 @@ impl Reader<'_> {
         }))
     }
 
-    /// What tells of a file of this size whether it is still the same.
-    fn trust(&self, path: &str, size: u64) -> Trust {
-        let is_region = |path: &str| {
-            let ending = path.rsplit_once('.').map(|(_, ending)| ending);
-            matches!(ending, Some("mca" | "mcc"))
+    /// Whether a file is still what was read of it.
+    fn is_still(&self, file: &Listed) -> bool {
+        let at = world::path_of(self.root, &file.path);
+        let Some(known) = file.ends else {
+            return is_as_marked(&at, file.marks());
         };
-        match self.is_games_own(path) {
-            true if is_region(path) => Trust::Head,
-            true => Trust::Marks,
-            false if may_be_mapped(size) => Trust::None,
-            false => Trust::Ends,
-        }
+        let told = Told::by(self.kind_of(&file.path), file.size);
+        let now = || -> io::Result<bool> {
+            let mut open = open(&at)?;
+            Ok(marks_of(&open)? == Some(file.marks())
+                && ends(&mut open, told, file.size)? == Some(known))
+        };
+        now().unwrap_or(false)
     }
 
-    fn is_games_own(&self, path: &str) -> bool {
-        self.worlds.iter().any(|world| {
+    fn kind_of(&self, path: &str) -> world::Of {
+        let within = self.worlds.iter().filter_map(|world| {
             let within = path.strip_prefix(world.as_str());
-            let within = within.and_then(|rest| rest.strip_prefix('/'));
-            within.is_some_and(world::is_games_own)
-        })
+            within.and_then(|rest| rest.strip_prefix('/'))
+        });
+        let mut kinds = within.map(world::kind_of);
+        let known = kinds.find(|kind| *kind != world::Of::Other);
+        known.unwrap_or(world::Of::Other)
     }
 
     /// What the previous backup has of the file, if its marks, which are `marks` at
@@ -1987,9 +2058,9 @@ pub(crate) fn is_as_read(path: &Path, now: Seen, read: Seen) -> bool {
 /// What is asked of a file to know whether it is still the same. Its marks always are,
 /// but Windows notes no write there that was done through a map of the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Trust {
+enum Told {
     /// Nothing tells it, so all of it is read.
-    None,
+    Nothing,
     Marks,
     /// And its first 8 KB: there a region has where its chunks are, and since when.
     Head,
@@ -1997,15 +2068,26 @@ enum Trust {
     Ends,
 }
 
+impl Told {
+    fn by(kind: world::Of, size: u64) -> Told {
+        match kind {
+            world::Of::Game => Told::Marks,
+            world::Of::Region => Told::Head,
+            world::Of::Other if may_be_mapped(size) => Told::Nothing,
+            world::Of::Other => Told::Ends,
+        }
+    }
+}
+
 /// The hash of what is read of a file, of this size, to tell whether it is still the
 /// same. The file is at its start then.
-fn ends(file: &mut File, trust: Trust, size: u64) -> io::Result<Option<PieceId>> {
+fn ends(file: &mut File, told: Told, size: u64) -> io::Result<Option<PieceId>> {
     const HEAD: u64 = 8 << 10;
     const END: u64 = 64 << 10;
-    let (first, last) = match trust {
-        Trust::Marks => return Ok(None),
-        Trust::Head => (HEAD.min(size), 0),
-        Trust::None | Trust::Ends => (END.min(size), END.min(size.saturating_sub(END))),
+    let (first, last) = match told {
+        Told::Marks => return Ok(None),
+        Told::Head => (HEAD.min(size), 0),
+        Told::Nothing | Told::Ends => (END.min(size), END.min(size.saturating_sub(END))),
     };
     let mut bytes = vec![0; (first + last) as usize];
     let (head, end) = bytes.split_at_mut(first as usize);
@@ -2232,7 +2314,7 @@ impl Home {
         let bytes = list.to_bytes(&path).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         // Its pieces hold nothing, so it cannot be looked at.
-        self.note(&id, &List::from_bytes(&bytes).unwrap().hash)
+        self.note_whole(&id, &List::from_bytes(&bytes).unwrap().hash)
             .unwrap();
         id
     }
@@ -2278,6 +2360,8 @@ pub(super) fn a_server(root: &Path) -> Server {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::super::keep::too_old;
     use super::*;
 
@@ -2386,7 +2470,7 @@ mod tests {
                 &server,
                 &worlds,
                 cause,
-                &HashSet::new(),
+                &Room::default(),
                 at,
                 &progress,
                 File::sync_all,
@@ -2455,12 +2539,13 @@ mod tests {
             assert_eq!(tidied, expected, "{limit}");
             assert_eq!(there(&new), there(&old), "{limit}");
             // Each of the six once to decide by. Then each that goes once more
-            // itself, and those that are left before pieces go: after the two
+            // itself, with the good one it goes for, and those that are left before
+            // pieces go: after the two
             // that are too old, and after those that go for the room.
             let expected = match limit {
-                u64::MAX => 6 + 2 + 4,
-                0 => 6 + 2 + 4 + 2 + 2,
-                _ => 6 + 2 + 4 + 1 + 3,
+                u64::MAX => 6 + 2 * 2 + 4,
+                0 => 6 + 2 * 2 + 4 + 2 * 2 + 2,
+                _ => 6 + 2 * 2 + 4 + 2 + 3,
             };
             assert_eq!(once, expected, "{limit}");
             assert!(many >= 6 + 4 + 4, "{many}");
@@ -2598,6 +2683,94 @@ mod tests {
         assert!(has(9));
     }
 
+    /// What the pieces take, which `room` is asked for before each.
+    fn backed_up_within(home: &Home, server: &Server, room: u64) -> Result<Made> {
+        let dir = home.pieces_dir();
+        let taken = || {
+            let pieces = pieces::look(&dir).map_or(Vec::new(), |found| found.pieces);
+            let taken = pieces
+                .iter()
+                .map(|piece| piece.bytes.next_multiple_of(4096));
+            taken.sum::<u64>()
+        };
+        let before = taken();
+        let room = Room::of(|| {
+            let taken = taken() - before;
+            assert!(taken <= room, "{taken} of {room}");
+            Some(super::super::room::SPARE + room - taken)
+        });
+        let worlds = world::find(&server.dir, "world").unwrap();
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &CancellationToken::new(),
+        };
+        let cause = (Cause::Manual, true);
+        let now = SystemTime::now();
+        home.back_up_with(
+            server,
+            &worlds,
+            cause,
+            &room,
+            now,
+            &progress,
+            File::sync_all,
+        )
+    }
+
+    #[test]
+    fn a_backup_never_takes_of_what_is_to_stay_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = a_server(dir.path());
+        let home = Home::create(&dir.path().join("backups"), &server).unwrap();
+        for number in 0..30u8 {
+            let path = server.dir.join(format!("world/{number}"));
+            let bytes = (0..100_000u32 / 32)
+                .flat_map(|at| Sha256::digest([&at.to_le_bytes()[..], &[number]].concat()));
+            std::fs::write(path, bytes.collect::<Vec<u8>>()).unwrap();
+        }
+        let failed = backed_up_within(&home, &server, 1_000_000);
+        assert!(matches!(failed, Err(Error::DiskFull { .. })), "{failed:?}");
+        assert!(pieces::look(&home.pieces_dir()).unwrap().pieces.is_empty());
+        // The list needs room too.
+        let all = 30 * 100_000u64.next_multiple_of(4096) + 4096;
+        let failed = backed_up_within(&home, &server, all);
+        assert!(matches!(failed, Err(Error::DiskFull { .. })), "{failed:?}");
+        assert!(home.ids().unwrap().is_empty());
+        // What four are writing is reckoned until each has its name.
+        backed_up_within(&home, &server, all + 5 * 102_400).unwrap();
+    }
+
+    /// The list of a backup is held, so nobody knows that it misses the piece that was
+    /// written again.
+    #[test]
+    fn what_a_held_list_may_be_missing_is_not_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = a_server(dir.path());
+        let home = Home::create(&dir.path().join("backups"), &server).unwrap();
+        let id = backed_up_within(&home, &server, u64::MAX / 2)
+            .unwrap()
+            .info
+            .id;
+        let piece = pieces::look(&home.pieces_dir()).unwrap().pieces.remove(0);
+        std::fs::remove_file(&piece.path).unwrap();
+        let hold = || {
+            let mut options = OpenOptions::new();
+            options.read(true).share_mode(0);
+            options.open(home.list_path(&id)).unwrap()
+        };
+        let number = || serde_json::to_value(home.notes().unwrap()).unwrap()["number"].as_u64();
+        assert_eq!(number(), Some(0));
+        let held = hold();
+        // Enough for the piece and not for the list.
+        let failed = backed_up_within(&home, &server, 4096);
+        assert!(matches!(failed, Err(Error::DiskFull { .. })), "{failed:?}");
+        drop(held);
+        assert!(piece.path.exists());
+        // What was found of that backup before counts no more.
+        assert_eq!(number(), Some(1));
+        assert_eq!(home.look_at_all().unwrap(), 0);
+    }
+
     #[test]
     fn each_mark_that_is_not_the_same_has_the_file_reckoned() {
         let dir = tempfile::tempdir().unwrap();
@@ -2606,7 +2779,7 @@ mod tests {
         let worlds = world::find(&server.dir, "world").unwrap();
         let progress = Progress {
             on: &|_, _| {},
-            cancel: &tokio_util::sync::CancellationToken::new(),
+            cancel: &CancellationToken::new(),
         };
         let made = home.back_up(
             &server,
@@ -2706,7 +2879,7 @@ mod tests {
             &server,
             &worlds,
             (Cause::Manual, true),
-            &HashSet::new(),
+            &Room::default(),
             at,
             &progress,
             unsettled,
