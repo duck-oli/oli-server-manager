@@ -3,11 +3,33 @@
 // Each test binary takes what it needs of it.
 #![allow(dead_code)]
 
+use std::{
+    cell::Cell,
+    time::{Duration, SystemTime},
+};
+
 use gpui_kit::{
     Background, Bounds, Pixels, Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
+use mcsm_core::schedule::{Clock as _, WindowsClock};
 use mcsm_ui::tokens::color;
+
+/// For a test that asks for "오늘" or "어제", before it makes the first time of such a day:
+/// the page goes by the real clock, so within the last minute of a day it waits for the
+/// next one. Only once in a test, as what it made already is of the day it began on.
+pub fn stay_within_a_day() {
+    thread_local! {
+        static LOOKED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LOOKED.replace(true) {
+        return;
+    }
+    let now = WindowsClock.local(SystemTime::now());
+    if (now.hour, now.minute) == (23, 59) {
+        std::thread::sleep(Duration::from_secs(61 - u64::from(now.second)));
+    }
+}
 
 /// Whether what is called `name` is painted as the one blue button.
 pub fn is_blue(window: &mut Window, name: &str) -> bool {

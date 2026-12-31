@@ -33,6 +33,8 @@ use mcsm_manager::{
 use mcsm_ui::tokens::motion;
 use serde_json::Value as Json;
 
+mod common;
+
 const OAK: &str = "oak";
 const CHANGE: &str = "서버의 코어 바꾸기";
 const UNDO: &str = "Vanilla 26.3으로 되돌리기";
@@ -345,6 +347,7 @@ fn concerns_of(wish: &CoreWish) -> CanChange {
 }
 
 fn undo_to_vanilla(reachable: bool) -> Undo {
+    common::stay_within_a_day();
     Undo {
         kind: ServerKind::Vanilla,
         loader: None,

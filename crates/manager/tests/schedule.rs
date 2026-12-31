@@ -235,6 +235,7 @@ fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
 }
 
 fn today_at(hour: u8, minute: u8) -> SystemTime {
+    common::stay_within_a_day();
     let now = SystemTime::now();
     let local = Local {
         hour,
@@ -246,6 +247,7 @@ fn today_at(hour: u8, minute: u8) -> SystemTime {
 }
 
 fn tomorrow_at(hour: u8, minute: u8) -> SystemTime {
+    common::stay_within_a_day();
     let day = SystemTime::now() + Duration::from_secs(24 * 3600);
     let local = Local {
         hour,

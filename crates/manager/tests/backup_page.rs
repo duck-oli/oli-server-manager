@@ -38,6 +38,8 @@ use mcsm_manager::{
 };
 use mcsm_ui::tokens::{color, motion};
 
+mod common;
+
 const OAK: &str = "oak";
 const NAME: &str = "참나무 마을";
 const MIB: u64 = 1024 * 1024;
@@ -333,6 +335,7 @@ fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
 }
 
 fn local_at(days_offset: i64, hour: u8, minute: u8) -> SystemTime {
+    common::stay_within_a_day();
     let now = SystemTime::now();
     let day = if days_offset >= 0 {
         now + Duration::from_secs(days_offset as u64 * 24 * 3600)
@@ -467,16 +470,6 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "모드 바꾸기 전"));
     assert!(!run.shows(cx, "오늘 18:00"));
 
-    // Create a manual backup with a note.
-    run.click(cx, "지금 백업");
-    run.type_in(cx, "메모 입력", "엔더 드래곤 전");
-    run.click(cx, "백업하기");
-    assert_eq!(
-        run.count(&Call::BackUp(OAK.into(), "엔더 드래곤 전".into())),
-        1
-    );
-    assert!(run.shows(cx, "엔더 드래곤 전"));
-
     // Edit note of an existing manual backup.
     run.of_menu(cx, "오늘 13:20", "메모");
     run.type_in(cx, "메모 입력", "네더 요새 찾은 뒤");
@@ -490,6 +483,17 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
         1
     );
     assert!(run.shows(cx, "네더 요새 찾은 뒤"));
+
+    // Create a manual backup with a note. After the other, whose line is called by its
+    // minute: this one may be of the same.
+    run.click(cx, "지금 백업");
+    run.type_in(cx, "메모 입력", "엔더 드래곤 전");
+    run.click(cx, "백업하기");
+    assert_eq!(
+        run.count(&Call::BackUp(OAK.into(), "엔더 드래곤 전".into())),
+        1
+    );
+    assert!(run.shows(cx, "엔더 드래곤 전"));
 
     // Without a limit, no progress bar is shown.
     let mut no_limit = sample_overview();

@@ -81,6 +81,7 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
 
 /// The mockup, with its page of players in front.
 fn players(cx: &mut TestAppContext) -> Run {
+    common::stay_within_a_day();
     shown(cx, DemoBackend::users_mockup())
 }
 

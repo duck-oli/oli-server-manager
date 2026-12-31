@@ -2660,7 +2660,7 @@ fn another_version_can_be_chosen(cx: &mut TestAppContext) {
     run.click(cx, "버전 고르기");
 
     assert!(run.shows(cx, "LuckPerms 버전"));
-    assert_eq!(run.description(cx, "5.5.4"), "12월 24일");
+    assert_eq!(run.description(cx, "5.5.4"), "2025년 12월 24일");
     assert_eq!(run.description(cx, "5.5.2"), "지금 버전");
     assert!(run.checked(cx, "5.5.2"));
     assert!(run.disabled(cx, "바꾸기"));
