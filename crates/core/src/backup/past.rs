@@ -183,6 +183,23 @@ pub(super) mod tests {
             .push((path.to_path_buf(), code, times));
     }
 
+    /// What happens while this file is asked for the next time, for nothing else.
+    type Deed = Box<dyn FnOnce() + Send>;
+    static MEANWHILE: Mutex<Vec<(PathBuf, Deed)>> = Mutex::new(Vec::new());
+
+    pub(in crate::backup) fn meanwhile(path: &Path, deed: impl FnOnce() + Send + 'static) {
+        let mut deeds = MEANWHILE.lock().unwrap();
+        deeds.push((path.to_path_buf(), Box::new(deed)));
+    }
+
+    /// The drive can read it again.
+    pub(in crate::backup) fn mend(path: &Path) {
+        FAILS
+            .lock()
+            .unwrap()
+            .retain(|(of, ..)| place(of) != place(path));
+    }
+
     /// The name of the file and of the folder of the test it is in. The way to that may
     /// be written in another way, and backups of two tests can have the same name.
     fn place(path: &Path) -> (Option<&OsStr>, Option<&OsStr>) {
@@ -192,12 +209,24 @@ pub(super) mod tests {
 
     pub(super) fn fails(path: &Path) -> Option<io::Error> {
         ASKED.lock().unwrap().push(path.to_path_buf());
-        let mut fails = FAILS.lock().unwrap();
-        let (_, code, left) = fails
-            .iter_mut()
-            .find(|(of, _, left)| place(of) == place(path) && *left > 0)?;
-        *left -= 1;
-        Some(io::Error::from_raw_os_error(*code))
+        let code = {
+            let mut fails = FAILS.lock().unwrap();
+            let mut fails = fails.iter_mut();
+            let found = fails.find(|(of, _, left)| place(of) == place(path) && *left > 0);
+            found.map(|(_, code, left)| {
+                *left -= 1;
+                *code
+            })
+        };
+        let deed = {
+            let mut deeds = MEANWHILE.lock().unwrap();
+            let at = deeds.iter().position(|(of, _)| place(of) == place(path));
+            at.map(|at| deeds.remove(at).1)
+        };
+        if let Some(deed) = deed {
+            deed();
+        }
+        code.map(io::Error::from_raw_os_error)
     }
 
     /// How many of them are in `folder`.

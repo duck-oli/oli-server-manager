@@ -20,7 +20,7 @@ use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked}
 use super::full::{self, FullMade, Marked, in_background, part_in};
 use super::keep::{Doomed, Weight, next_after, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::look::{Found as Looked, Looks, Notes, ONCE_MORE, Seen, Unlooked, Way};
+use super::look::{Found as Looked, Looks, Notes, Seen, Unlooked, Way};
 use super::past;
 use super::pieces::{
     self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_named, remove_seen, unwritten,
@@ -192,7 +192,7 @@ impl Default for Options {
             look_after: [1, 5, 30]
                 .map(|after| Duration::from_secs(after * 60))
                 .to_vec(),
-            once_more: ONCE_MORE,
+            once_more: Duration::from_secs(60),
             held_limit: HELD_LIMIT,
             turn_limit: TURN_LIMIT,
             bin: None,
@@ -937,7 +937,7 @@ impl Backups {
         // While one is in doubt there may be none that is whole.
         if let Some(newest) = &newest
             && self.is_nobody_new(id, newest.as_ref())
-            && !home.is_in_doubt()
+            && !home.needs_another()?
         {
             return Ok(Auto::Nobody);
         }
@@ -2847,6 +2847,10 @@ pub(crate) mod tests {
 
     /// An app with the server `a` in the folder for new servers.
     pub(crate) fn one_server_with(paths: Paths) -> Arc<Backups> {
+        one_server_of(paths, Options::default())
+    }
+
+    fn one_server_of(paths: Paths, options: Options) -> Arc<Backups> {
         let http = Arc::new(Http::new(&paths).unwrap());
         let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
@@ -2887,7 +2891,33 @@ pub(crate) mod tests {
         };
         ctx.store.add(&paths.servers.join("a"), &config).unwrap();
         let supervisor = Supervisor::new(ctx.clone());
-        Backups::new(ctx, supervisor)
+        Backups::with_options(ctx, supervisor, options)
+    }
+
+    /// One with a world, and backups of it, that waits for nothing long.
+    pub(in crate::backup) fn one_server_quick(root: &Path) -> Arc<Backups> {
+        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        let options = Options {
+            look_after: vec![Duration::from_millis(20); 3],
+            once_more: Duration::ZERO,
+            ..Options::default()
+        };
+        let backups = one_server_of(paths, options);
+        let world = backups.ctx.paths.servers.join("a/world");
+        std::fs::create_dir_all(&world).unwrap();
+        let level = format!("level in {}", root.display());
+        std::fs::write(world.join("level.dat"), level).unwrap();
+        let planned = backups.ctx.plans.change("a", |plans| {
+            plans.backup.dir = Some(root.join("backups"));
+            Ok(())
+        });
+        planned.unwrap();
+        let server = backups
+            .ctx
+            .store
+            .with_server("a", |server| Ok(server.clone()));
+        drop(Home::create(&root.join("backups"), &server.unwrap()).unwrap());
+        backups
     }
 
     /// The server `a` with an empty backup folder, and a copy of a modpack that

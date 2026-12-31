@@ -521,16 +521,14 @@ impl Home {
         settle: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Made> {
         let _changing = self.change();
-        let (begun, in_doubt) = {
-            let mut notes = self.noted();
-            (notes.next(), notes.is_in_doubt())
-        };
+        let begun = self.noted().next();
         for folder in [self.auto(), self.lists_dir(), self.pieces_dir()] {
             make_folder(&folder)?;
         }
         let _held = self
             .hold_auto()?
             .ok_or(Error::BackupPlace(BadPlace::Missing))?;
+        let in_doubt = self.needs_another()?;
         let root = world::resolved(&server.dir)?;
         // What cannot be told now has every file read.
         let drive = identity(&root).ok().map(|(drive, ..)| drive);
