@@ -1445,11 +1445,20 @@ fn is_held(error: &Error) -> bool {
 
 /// Tries `work` again for a while as long as something holds what it is about:
 /// virus scanners do that with what has just appeared.
-pub(crate) fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn patiently<T>(limit: Duration, work: impl FnMut() -> Result<T>) -> Result<T> {
+    again_while(is_held, limit, work)
+}
+
+/// Tries `work` again for a while as long as its error is one that `can_pass`.
+pub(crate) fn again_while<T>(
+    can_pass: impl Fn(&Error) -> bool,
+    limit: Duration,
+    mut work: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let end = Instant::now() + limit;
     loop {
         match work() {
-            Err(error) if is_held(&error) && Instant::now() < end => {
+            Err(error) if can_pass(&error) && Instant::now() < end => {
                 std::thread::sleep(HELD_POLL);
             }
             done => return done,

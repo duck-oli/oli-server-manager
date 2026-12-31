@@ -34,10 +34,10 @@ use crate::core_change::{Move, Verdict, Why, world_moves};
 use crate::error::Instead;
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
-    in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole, recorded, spot,
-    unwritten,
+    again_while, in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole,
+    recorded, spot, unwritten,
 };
-use crate::files::handles::{Marks, failed, hold, is_link, marks_at};
+use crate::files::handles::{Marks, failed, hold, is_link, marks_of_any};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
@@ -215,7 +215,8 @@ pub(crate) fn restore(
             }
         };
         // Nothing goes that is not as the backup of just now has it.
-        let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
+        let limit = this.options.held_limit;
+        let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held, limit);
         let on_step = |step| match step {
             SwapStep::Swapping => job.stage(Stage::Swapping),
             SwapStep::Tidying => job.stage(Stage::Tidying),
@@ -524,7 +525,7 @@ pub(crate) fn held_in(contents: &dyn Contents, marked: &Marked) -> Held {
 }
 
 /// Whether a file that is as `now` tells is what the backup `held`. Where one of them
-/// does not know all marks, its size and its time have to do. A file that `was_moved`
+/// says that it does not know all marks, its size and its time have to do. A file that `was_moved`
 /// itself has another time of its last change for that.
 fn is_held(held: Marks, now: Marks, was_moved: bool) -> bool {
     let knows = |marks: Marks| marks.number != 0 && marks.changed != 0;
@@ -539,8 +540,14 @@ fn is_held(held: Marks, now: Marks, was_moved: bool) -> bool {
 /// has there. Only the lock of the game, which says nothing and is
 /// right beside the `level.dat` of a world, may go without being in it. It is
 /// looked at in `from`: the folder of the server `root`, or where it was put
-/// aside.
-pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
+/// aside. What cannot be looked at is tried again until `limit`.
+pub(crate) fn unchanged(
+    from: &Path,
+    root: &Path,
+    at: &str,
+    held: &Held,
+    limit: Duration,
+) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
     let is_aside = from != root;
     let (root, place) = (from, path_of(from, at));
@@ -570,16 +577,15 @@ pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Resu
     for (path, _) in &walked.files {
         // A folder can have a file as it was before, so the file itself is asked.
         let file = path_of(root, path);
-        let plain = || {
-            let now = std::fs::metadata(&file).ok()?;
-            Some(Marks {
-                size: now.len(),
-                modified: now.last_write_time(),
-                number: 0,
-                changed: 0,
-            })
-        };
-        let now = marks_at(&file).ok().flatten().or_else(plain);
+        // That it cannot be told now says nothing of the drive.
+        let now = again_while(
+            |_| true,
+            limit,
+            || match marks_of_any(&file) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                now => now.map_err(|error| failed(&file, error)),
+            },
+        )?;
         let kept = held.get(path).copied().flatten().zip(now);
         if !kept.is_some_and(|(kept, now)| is_held(kept, now, is_aside && path == at)) {
             return Err(changed(path));
@@ -689,7 +695,7 @@ fn prepared(
     }
     // What goes is deleted in the end: all of it has to be in that backup as it is.
     for unit in units.iter().filter(|unit| unit.was_there) {
-        unchanged(root, root, &unit.at, &held)?;
+        unchanged(root, root, &unit.at, &held, this.options.held_limit)?;
     }
     let files = match asked.what {
         What::World => level_named(root, &coming.level_name, &server.config.game)?,
@@ -1227,6 +1233,8 @@ fn exchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::handles::marks_at;
+    use crate::files::handles::testing::fail_marks;
 
     #[test]
     fn what_was_unpacked_is_moved_as_patiently_as_all_else() {
@@ -1276,6 +1284,86 @@ mod tests {
             assert!(is_held(held, unknown, false) && is_held(unknown, held, false));
         }
         assert!(!is_held(held, marks(2, 0, 0), false) && !is_held(marks(2, 0, 0), held, false));
+    }
+
+    /// The file `a.dat` in the folder, and its marks.
+    fn one_file(root: &Path) -> (std::path::PathBuf, Marks) {
+        let file = root.join("a.dat");
+        std::fs::write(&file, "one").unwrap();
+        let marks = marks_at(&file).unwrap().unwrap();
+        (file, marks)
+    }
+
+    fn holding(marks: Marks) -> Held {
+        Held::from([("a.dat".to_string(), Some(marks))])
+    }
+
+    /// That something cannot be asked says nothing of the drive.
+    #[test]
+    fn marks_that_cannot_be_asked_now_are_asked_again_and_then_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (file, marks) = one_file(root);
+        // Another file, as far as is known, but with the same size and time.
+        let other = holding(Marks {
+            number: marks.number + 1,
+            ..marks
+        });
+        let held = holding(marks);
+        let limit = Duration::from_secs(5);
+        let look = |held: &Held, limit| unchanged(root, root, "a.dat", held, limit);
+        for code in [32, 5, 1117, 23] {
+            fail_marks(&file, code, 2);
+            look(&held, limit).unwrap();
+            fail_marks(&file, code, 1);
+            assert!(matches!(look(&other, limit), Err(Error::ChangedOnDisk(_))));
+            fail_marks(&file, code, 1);
+            let failed = look(&held, Duration::ZERO);
+            let is_told = match &failed {
+                Err(Error::InUse { .. }) => code == 32,
+                Err(Error::Io { source, .. }) => source.raw_os_error() == Some(code),
+                _ => false,
+            };
+            assert!(is_told, "{code}: {failed:?}");
+        }
+        look(&held, Duration::ZERO).unwrap();
+        // It went between two looks.
+        fail_marks(&file, 2, 1);
+        let gone = look(&held, Duration::ZERO);
+        assert!(matches!(gone, Err(Error::ChangedOnDisk(_))), "{gone:?}");
+    }
+
+    /// Whatever a link leads to, and also if that has the size and the time.
+    #[test]
+    fn a_link_or_a_folder_in_the_place_of_a_file_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("server");
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let place = root.join("a.dat");
+        let of = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            holding(Marks {
+                size: meta.len(),
+                modified: meta.last_write_time(),
+                number: 1,
+                changed: 1,
+            })
+        };
+        let look = |held: &Held| unchanged(&root, &root, "a.dat", held, Duration::ZERO);
+        std::fs::create_dir(&place).unwrap();
+        let folder = look(&of(&place));
+        assert!(matches!(folder, Err(Error::ChangedOnDisk(_))), "{folder:?}");
+        std::fs::remove_dir(&place).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&place, &target])
+            .output();
+        assert!(made.unwrap().status.success());
+        let link = look(&of(&target));
+        assert!(matches!(link, Err(Error::ChangedOnDisk(_))), "{link:?}");
+        std::fs::remove_dir(&place).unwrap();
     }
 
     #[test]

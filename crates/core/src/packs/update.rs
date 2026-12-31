@@ -1402,7 +1402,7 @@ fn exchanged(
         // What goes is deleted in the end: all of it has to be in that backup
         // as it is.
         for unit in units.iter().filter(|unit| unit.was_there) {
-            unchanged(&root, &root, &unit.at, &held)?;
+            unchanged(&root, &root, &unit.at, &held, this.options.held_limit)?;
         }
         // Since it was stopped another program may have started it, which
         // nothing here prevents.
@@ -1438,7 +1438,7 @@ fn exchanged(
         }
     };
     // Nothing goes that is not as the backup of just now has it.
-    let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
+    let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held, this.options.held_limit);
     let on_step = |step| match step {
         SwapStep::Swapping => job.stage(Stage::Swapping),
         SwapStep::Tidying => job.stage(Stage::Tidying),

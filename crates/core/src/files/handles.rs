@@ -434,9 +434,11 @@ pub(crate) fn marks_of(file: &File) -> std::io::Result<Option<Marks>> {
             size_of::<FILE_BASIC_INFO>() as u32,
         )
     };
-    // A drive that cannot say it is like one that does not note it.
     let changed = match told {
-        0 => 0,
+        0 => match std::io::Error::last_os_error() {
+            error if is_not_known(&error) => 0,
+            error => return Err(error),
+        },
         _ => u64::try_from(info.ChangeTime).unwrap_or(0),
     };
     Ok(Some(Marks {
@@ -447,12 +449,36 @@ pub(crate) fn marks_of(file: &File) -> std::io::Result<Option<Marks>> {
     }))
 }
 
+/// Whether a drive says that it does not know what it was asked for, and not that this
+/// failed: `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_PARAMETER`,
+/// `ERROR_CALL_NOT_IMPLEMENTED` or `ERROR_INVALID_LEVEL`.
+fn is_not_known(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1 | 50 | 87 | 120 | 124))
+}
+
+/// [`marks_at`], also of a file that OneDrive has. `None` for a folder and for a link,
+/// which is not followed.
+pub(crate) fn marks_of_any(path: &Path) -> std::io::Result<Option<Marks>> {
+    if let Some(marks) = marks_at(path)? {
+        return Ok(Some(marks));
+    }
+    let file = open_attributes(path)?;
+    match file.metadata()?.file_type().is_symlink() {
+        true => Ok(None),
+        false => marks_of(&file),
+    }
+}
+
 /// The marks of the file at `path` now, asked of the file itself without opening it
 /// to read. `None` for what is no plain file: a folder, a link, or what is somewhere
 /// else, as a file of OneDrive may be.
 ///
 /// It finds out nothing about whoever has the file for themselves.
 pub(crate) fn marks_at(path: &Path) -> std::io::Result<Option<Marks>> {
+    #[cfg(test)]
+    if let Some(error) = testing::fails(path) {
+        return Err(error);
+    }
     if let Some(by_name) = by_name()
         && let Some(marks) = marks_by_name(by_name, path)
     {
@@ -863,6 +889,32 @@ pub(crate) fn remove(file: File, path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// What asking for the marks of what is at a path fails with, and how often.
+    static FAILS: Mutex<Vec<(PathBuf, i32, usize)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn fail_marks(path: &Path, code: i32, times: usize) {
+        FAILS
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), code, times));
+    }
+
+    pub(super) fn fails(path: &Path) -> Option<std::io::Error> {
+        let mut fails = FAILS.lock().unwrap();
+        let (_, code, left) = fails
+            .iter_mut()
+            .find(|(of, _, left)| of == path && *left > 0)?;
+        *left -= 1;
+        Some(std::io::Error::from_raw_os_error(*code))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -874,6 +926,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(stamp_for_rename(dir.path()).is_ok());
         assert!(stamp_for_rename(&dir.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn only_a_drive_that_says_so_does_not_know_a_mark() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(
+            [1, 50, 87, 120, 124]
+                .into_iter()
+                .all(|code| is_not_known(&error(code)))
+        );
+        assert!(
+            ![5, 21, 23, 32, 59, 1117]
+                .into_iter()
+                .any(|code| is_not_known(&error(code)))
+        );
     }
 
     #[test]
@@ -894,10 +961,12 @@ mod tests {
         let two = marks_through(&path).unwrap().unwrap();
         assert!(two.size == 6 && two.changed > one.changed && two.number == one.number);
         assert_eq!(marks_at(&path).unwrap(), Some(two));
+        assert_eq!(marks_of_any(&path).unwrap(), Some(two));
 
         // Neither has any of a folder, and what is not there is told as that.
         assert_eq!(marks_at(dir.path()).unwrap(), None);
         assert_eq!(marks_through(dir.path()).unwrap(), None);
+        assert_eq!(marks_of_any(dir.path()).unwrap(), None);
         let gone = marks_at(&dir.path().join("gone")).unwrap_err();
         assert_eq!(gone.kind(), ErrorKind::NotFound);
     }
