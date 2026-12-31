@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -130,6 +130,7 @@ struct Downloads {
 }
 
 /// What a manifest asks for, every path checked.
+#[derive(Clone)]
 pub(super) struct Tree {
     folders: Vec<PathBuf>,
     files: Vec<(PathBuf, Artifact)>,
@@ -219,6 +220,7 @@ pub(super) async fn install(
     }
 
     let total = tree.total;
+    let stop = &cancel.child_token();
     let received = &Mutex::new(0u64);
     let downloads = tree.files.clone().into_iter().map(|(path, file)| {
         let dest = stage.home.join(path);
@@ -230,17 +232,25 @@ pub(super) async fn install(
                 *received = *received - mine.swap(done, Ordering::Relaxed) + done;
                 on(*received, Some(total));
             };
-            http.download(&file, &dest, &count, cancel).await
+            http.download(&file, &dest, &count, stop).await
         }
     });
-    stream::iter(downloads)
-        .buffer_unordered(AT_ONCE)
-        .try_collect::<()>()
-        .await
-        .map_err(|error| match error {
-            Error::DiskFull { .. } => Error::DiskFull { need: Some(total) },
-            other => other,
-        })
+    // After the first that fails the others end where they stand, and are waited
+    // for: one that was only let go would still be put on the disk, on a thread of
+    // its own, while the folder it is in is taken away.
+    let mut downloads = stream::iter(downloads).buffer_unordered(AT_ONCE);
+    let mut failed = None;
+    while let Some(done) = downloads.next().await {
+        if let (Err(error), None) = (done, &failed) {
+            stop.cancel();
+            failed = Some(error);
+        }
+    }
+    match failed {
+        None => Ok(()),
+        Some(Error::DiskFull { .. }) => Err(Error::DiskFull { need: Some(total) }),
+        Some(other) => Err(other),
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +271,62 @@ mod tests {
             })
             .collect();
         serde_json::to_vec(&serde_json::json!({ "files": files })).unwrap()
+    }
+
+    /// What holds the folder of a Java that was stopped is the launcher's own work: the
+    /// files that are still being put on the disk, each on a thread of its own.
+    #[tokio::test]
+    async fn what_is_on_its_way_ends_before_a_stopped_download_does() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use super::super::{Downloads, Turn};
+        use crate::http::Settling;
+        use crate::paths::Paths;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc"))
+            .mount(&server)
+            .await;
+        let files: serde_json::Map<String, Value> = (0..4)
+            .map(|number| {
+                let raw = serde_json::json!({
+                    "url": format!("{}/{number}", server.uri()), "sha1": SHA1, "size": 3
+                });
+                let file = serde_json::json!({ "type": "file", "downloads": { "raw": raw } });
+                (format!("lib/{number}"), file)
+            })
+            .collect();
+        let list = serde_json::to_vec(&serde_json::json!({ "files": files })).unwrap();
+        let tree = tree(&server.uri(), &list).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let Turn::Lead(lead) = Downloads::default().join("java") else {
+            panic!("nothing else is downloading");
+        };
+        let stage = Stage::new(root.path(), root.path(), "java", std::sync::Arc::new(lead));
+        let stage = stage.unwrap();
+        let mut http = Http::new(&Paths::with_roots(root.path(), root.path())).unwrap();
+        // As a disk that is busy.
+        http.settle = Settling(std::sync::Arc::new(|file: &std::fs::File| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            file.sync_all()
+        }));
+        let cancel = CancellationToken::new();
+        let on = |done: u64, _: Option<u64>| {
+            if done == tree.total {
+                cancel.cancel();
+            }
+        };
+
+        let result = install(&http, &tree, &stage, &on, &cancel).await;
+
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        // None is written any more: its folder can go at once.
+        for (path, _) in &tree.files {
+            let part = part_name(&stage.home.join(path));
+            assert!(!part.exists(), "{}", path.display());
+        }
     }
 
     #[test]

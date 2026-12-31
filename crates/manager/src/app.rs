@@ -944,6 +944,19 @@ impl AppModel {
         })
     }
 
+    /// How many of these servers are on, also outside of this app. `None` while it is
+    /// not found out yet whether one of them was left on. One that cannot be read is not.
+    pub(crate) fn how_many_on<'a>(
+        &self,
+        mut servers: impl Iterator<Item = &'a ServerItem>,
+    ) -> Option<usize> {
+        servers.try_fold(0, |on, item| match self.status(item) {
+            Some(RunState::Unknown) => None,
+            Some(RunState::Running { .. } | RunState::Left { .. }) => Some(on + 1),
+            _ => Some(on),
+        })
+    }
+
     pub fn busy_starting(&self, id: &str) -> bool {
         self.starting.contains_key(id)
     }

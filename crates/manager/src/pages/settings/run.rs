@@ -17,7 +17,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, button, card, text_input,
     tokens::{StyledText as _, color, size, text},
-    with_scrollbar,
+    with_scrollbar, wrong_name,
 };
 
 use super::{SettingsPage, copy::not_copyable};
@@ -33,22 +33,10 @@ use crate::{
     shell::line,
 };
 
-/// The longest name a server is given here.
-pub(super) const NAME_MAX: usize = 64;
 /// The lines of the card, in their order.
 const ROWS: usize = 7;
 const CORE_ROW: usize = 1;
 const JAVA_ROW: usize = 3;
-
-pub(crate) fn wrong_name(name: &str) -> Option<&'static str> {
-    if name.trim().is_empty() {
-        Some("이름을 적어 주세요")
-    } else if name.trim().chars().count() > NAME_MAX {
-        Some("이름은 64자까지 적을 수 있습니다")
-    } else {
-        None
-    }
-}
 
 /// What is wrong with these JVM options for this server.
 fn wrong_options(config: &ServerConfig, options: &str) -> Option<&'static str> {

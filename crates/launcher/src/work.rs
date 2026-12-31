@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     content::modrinth::{Found, Page as Results, Query},
     install::{Progress, Step as Stage},
+    layout::{LayoutChange, LayoutStore},
     web_files::{self, Watching, WebFile, gone_of},
 };
 use mcsm_link::{Invite, NetError, Pack, Place, ServerCard, State as Runs};
@@ -51,6 +52,7 @@ use crate::{
     hands::{self, Got, Hands, Look, Page, Site, Wanted, lock, same},
     line::{Act, Big, NOT_KEPT, REFUSED, first_by_hand, line, to, with},
     logs::{Ran, Why},
+    order::{self, Order},
     own::{At, Change, Done as Changed, New, Undo},
     play::Sizes,
     shown::{
@@ -169,6 +171,9 @@ struct Inner {
     updates: Option<Arc<dyn Updates>>,
     shown: watch::Sender<Shown>,
     choices: Mutex<Choices>,
+    order: Mutex<Order>,
+    /// Held while the order is written. Never taken by who holds `order`.
+    ordering: Mutex<LayoutStore>,
     /// Held while they are written, so that the newest go last.
     saving: Mutex<()>,
     /// The same for the lists of the servers.
@@ -230,8 +235,11 @@ struct State {
     awaited: HashMap<[u8; 32], u64>,
     /// The number of the link that was put in last.
     last_link: u64,
-    /// The number of the last time a server of each manager was taken out or put back.
-    hidden: HashMap<[u8; 32], u64>,
+    /// The servers that were taken out and can be put back still, each with the number of
+    /// that time.
+    leaving: HashMap<Id, u64>,
+    /// The manager that is being removed, with all its servers.
+    going: Option<[u8; 32]>,
     /// The number of the newest look for the folder of each server.
     folder_looks: HashMap<Id, u64>,
     /// The servers whose folder is on its way to the Recycle Bin.
@@ -333,6 +341,27 @@ fn forget_let_in(manager: &mut Manager) {
     }
 }
 
+/// Has `show` show servers of a manager again that were taken out, unless it is being removed.
+/// Decided and done under one lock, which [`is_going`] takes as well: whichever is first
+/// holds, and the other sees it.
+fn take_back(state: &Mutex<State>, host: [u8; 32], show: impl FnOnce(&mut State)) -> bool {
+    let mut state = lock(state);
+    if state.going == Some(host) {
+        return false;
+    }
+    show(&mut state);
+    true
+}
+
+/// Whether a manager is to be removed as `all_out` says so of its servers. From then on none
+/// of them is taken back, see [`take_back`].
+fn is_going(state: &Mutex<State>, host: [u8; 32], all_out: impl FnOnce(&State) -> bool) -> bool {
+    let mut state = lock(state);
+    let goes = all_out(&state);
+    state.going = goes.then_some(host);
+    goes
+}
+
 impl Work {
     /// Within a tokio runtime, which all of it then runs on.
     pub fn open(
@@ -340,6 +369,7 @@ impl Work {
         hands: Arc<dyn Hands>,
         updates: Option<Arc<dyn Updates>>,
         choices: Choices,
+        order: LayoutStore,
         memory_mb: u32,
     ) -> Work {
         let player = hands.player();
@@ -352,6 +382,7 @@ impl Work {
             },
             player,
             last: choices.last().cloned(),
+            order: order.all(),
             told_tray: choices.told_tray(),
             memory_mb,
             place: hands.place(),
@@ -364,6 +395,8 @@ impl Work {
             updates,
             shown: watch::Sender::new(shown),
             choices: Mutex::new(choices),
+            order: Mutex::new(Order::of(&order)),
+            ordering: Mutex::new(order),
             saving: Mutex::default(),
             keeping: Mutex::default(),
             members: tokio::sync::Mutex::default(),
@@ -377,6 +410,10 @@ impl Work {
             look_at_net: Notify::new(),
             stop: CancellationToken::new(),
         });
+        // Those that a first list has left out by now were shown the last time.
+        if inner.seat(&inner.backend.kept()) {
+            inner.write_order_soon();
+        }
         let mut list = inner.backend.managers();
         list.mark_unchanged();
         inner.merge();
@@ -417,7 +454,11 @@ impl Work {
         let mut shown = self.0.shown.subscribe();
         let _ = timeout(WRITTEN, shown.wait_for(|shown| shown.writes == 0)).await;
         let inner = self.0.clone();
-        let _ = tokio::task::spawn_blocking(move || inner.save_now()).await;
+        let written = move || {
+            inner.save_now();
+            inner.write_order();
+        };
+        let _ = tokio::task::spawn_blocking(written).await;
     }
 }
 
@@ -560,13 +601,97 @@ impl Inner {
         self.save();
     }
 
+    // The order of the servers.
+
+    /// Has the order as it is shown go with the servers that are: each has its place in the
+    /// step that shows it, so what is asked for with it then finds it. `true` if some got
+    /// their first, which is to be written.
+    fn place(&self, shown: &mut Shown) -> bool {
+        let listed = shown.servers().map(|(id, ..)| id.key()).collect();
+        let mut order = lock(&self.order);
+        let came = order.came(listed);
+        shown.order = order.now();
+        came
+    }
+
+    /// Has each server of these that is not hidden have its place. `true` if that is to be
+    /// written.
+    fn seat(&self, managers: &[Manager]) -> bool {
+        let choices = lock(&self.choices);
+        let all = managers.iter().flat_map(ids);
+        let seen = all.filter(|id| !choices.of(id).hidden);
+        lock(&self.order).came(seen.map(|id| id.key()).collect())
+    }
+
+    fn write_order_soon(self: &Arc<Self>) {
+        let inner = self.clone();
+        self.handle.spawn_blocking(move || inner.write_order());
+    }
+
+    /// Writes what was changed, one after the other. Waits for the disk.
+    fn write_order(&self) {
+        self.write_pending(&lock(&self.ordering));
+    }
+
+    fn write_pending(&self, store: &LayoutStore) {
+        loop {
+            let Some(step) = lock(&self.order).next() else {
+                return;
+            };
+            let wrote = step.write(store);
+            if let Err(error) = &wrote {
+                tracing::warn!(kind = error.kind(), "the order of the servers is not kept");
+                if matches!(step, order::Step::Change(_)) {
+                    self.tell("순서를 저장하지 못했습니다");
+                }
+            }
+            self.change(|shown| {
+                let mut order = lock(&self.order);
+                order.wrote(wrote.ok());
+                shown.order = order.now();
+            });
+        }
+    }
+
+    /// What the friend took out and cannot put back, and what is of a manager they have no
+    /// more, has no place. All of it is of one moment.
+    fn forget_places(self: &Arc<Self>) {
+        let any = {
+            let state = lock(&self.state);
+            let managers = self.backend.managers();
+            let hosts: HashSet<[u8; 32]> = managers.borrow().iter().map(|one| one.host).collect();
+            let choices = lock(&self.choices);
+            let is_out = |id: &Id| choices.of(id).hidden && !state.leaving.contains_key(id);
+            lock(&self.order).forget(|key| {
+                let id = Id::from_key(key);
+                id.is_none_or(|id| !hosts.contains(&id.host) || is_out(&id))
+            })
+        };
+        if any {
+            self.change(|shown| {
+                self.place(shown);
+            });
+            self.write_order_soon();
+        }
+    }
+
     // The managers.
 
     /// Takes in how it stands with the managers now.
     fn merge(self: &Arc<Self>) {
         let mut list = self.backend.managers();
         loop {
-            let managers = list.borrow_and_update().clone();
+            let (managers, came) = {
+                // Whoever holds the state sees each server that was ever taken in: in the
+                // list, or by its place.
+                let _state = lock(&self.state);
+                let managers = list.borrow_and_update().clone();
+                let came = self.seat(&managers);
+                (managers, came)
+            };
+            if came {
+                self.write_order_soon();
+            }
             self.take_in(&managers);
             // Two of these can run at once, and the slower one would leave a list from
             // before.
@@ -579,7 +704,7 @@ impl Inner {
     /// Which servers are hidden is read in the step that shows the others, as that can
     /// change meanwhile. So nothing may hold the choices and wait for what is shown.
     fn take_in(self: &Arc<Self>, managers: &[Manager]) {
-        let mut new = Vec::new();
+        let (mut new, mut came) = (Vec::new(), false);
         let failed: HashMap<Id, Failed> = {
             let state = lock(&self.state);
             let games = state.last_games.iter();
@@ -663,7 +788,11 @@ impl Inner {
                     new.push(id);
                 }
             }
+            came = self.place(shown);
         });
+        if came {
+            self.write_order_soon();
+        }
         for id in new {
             lock(&self.gone).remove(&id);
             self.goes_on(|inner| async move { inner.remember(&id).await });
@@ -2473,29 +2602,84 @@ impl Inner {
         }
     }
 
-    fn hide(self: &Arc<Self>, id: &Id, hidden: bool) {
-        let number = {
-            let mut state = lock(&self.state);
-            if hidden {
-                state.then.take_if(|then| then.id == *id);
+    /// Shows servers of a manager again that were taken out, each of which has its place from
+    /// then on. `false` if the manager is being removed, which is too late.
+    fn show_again(
+        self: &Arc<Self>,
+        host: [u8; 32],
+        which: impl FnOnce(&Choices) -> Vec<Id>,
+    ) -> bool {
+        let (mut owns, mut came) = (Vec::new(), false);
+        let taken = take_back(&self.state, host, |state| {
+            let mut choices = lock(&self.choices);
+            for id in which(&choices) {
+                let mut own = choices.of(&id);
+                own.hidden = false;
+                choices.set(&id, own.clone());
+                state.leaving.remove(&id);
+                owns.push((id, own));
             }
-            state.number += 1;
-            let number = state.number;
-            state.hidden.insert(id.host, number);
-            number
-        };
-        self.set(id, |own| own.hidden = hidden);
-        self.merge();
-        if hidden {
-            let host = id.host;
-            self.goes_on(|inner| async move {
-                sleep(TAKEN_BACK).await;
-                // The time counts from the last one.
-                if lock(&inner.state).hidden.get(&host) == Some(&number) {
-                    inner.forget_the_taken_out().await;
+            let keys = owns.iter().map(|(id, _)| id.key());
+            came = lock(&self.order).came(keys.collect());
+        });
+        if came {
+            self.write_order_soon();
+        }
+        if taken {
+            let folders: Vec<PathBuf> = owns
+                .iter()
+                .map(|(id, own)| {
+                    self.hands.folder(&Site {
+                        id: id.clone(),
+                        own: own.clone(),
+                        others: Vec::new(),
+                    })
+                })
+                .collect();
+            self.change(|shown| {
+                for ((id, own), folder) in owns.into_iter().zip(folders) {
+                    if let Some(of) = shown.of.get_mut(&id) {
+                        of.own = own;
+                        of.folder = folder;
+                    }
                 }
             });
+            self.save();
+            self.merge();
         }
+        taken
+    }
+
+    /// Whoever holds the state sees a server that can be put back either among those that
+    /// are leaving, or not hidden: it is among them before it is hidden, and until it is
+    /// not.
+    fn hide(self: &Arc<Self>, id: &Id) {
+        let number = {
+            let mut state = lock(&self.state);
+            state.then.take_if(|then| then.id == *id);
+            state.number += 1;
+            let number = state.number;
+            state.leaving.insert(id.clone(), number);
+            number
+        };
+        self.set(id, |own| own.hidden = true);
+        self.merge();
+        let id = id.clone();
+        self.goes_on(|inner| async move {
+            sleep(TAKEN_BACK).await;
+            // Each has its own time, whatever is done with the others.
+            let is_over = {
+                let mut state = lock(&inner.state);
+                let is_over = state.leaving.get(&id) == Some(&number);
+                if is_over {
+                    state.leaving.remove(&id);
+                }
+                is_over
+            };
+            if is_over {
+                inner.forget_the_taken_out().await;
+            }
+        });
     }
 
     /// Forgets all that was chosen for a server and takes it out: the next time it is a
@@ -2520,23 +2704,35 @@ impl Inner {
         true
     }
 
-    /// Forgets the managers of which every server was taken out.
+    /// Forgets the managers of which every server was taken out, and the places of all
+    /// that were, but nothing of what can be put back still. A manager stays for any server
+    /// of it that the friend did not take out, also one that it does not list now: it is
+    /// hidden by its owner, and nobody can tell for how long.
     async fn forget_the_taken_out(self: &Arc<Self>) {
         let managers = self.backend.managers().borrow().clone();
         for host in managers.iter().map(|one| one.host) {
             let _one = self.members.lock().await;
             // Looked at only now: one of them may be shown again, or the link be put in
-            // anew.
-            let all_hidden = {
+            // anew. The list and the places are of one moment, see `merge`.
+            let all_hidden = is_going(&self.state, host, |state| {
                 let managers = self.backend.managers().borrow().clone();
                 let choices = lock(&self.choices);
+                let is_out = |id: Id| choices.of(&id).hidden && !state.leaving.contains_key(&id);
                 let mut ids = managers.iter().filter(|one| one.host == host).flat_map(ids);
-                let first = ids.next();
-                first.is_some_and(|first| {
-                    choices.of(&first).hidden && ids.all(|id| choices.of(&id).hidden)
-                })
-            };
-            if all_hidden && self.backend.remove(host).await.is_ok() {
+                // One that can be put back may be hidden by its owner just now.
+                let waits = state.leaving.keys().any(|id| id.host == host);
+                let is_left = |key: &str| {
+                    let id = Id::from_key(key).filter(|id| id.host == host);
+                    id.is_some_and(|id| !is_out(id))
+                };
+                !waits
+                    && ids.next().is_some_and(is_out)
+                    && ids.all(is_out)
+                    && !lock(&self.order).may_have(is_left)
+            });
+            let removed = all_hidden && self.backend.remove(host).await.is_ok();
+            lock(&self.state).going = None;
+            if removed {
                 // The next link of theirs shows them all.
                 lock(&self.choices).show_all(&host);
                 self.save();
@@ -2548,6 +2744,7 @@ impl Inner {
                 });
             }
         }
+        self.forget_places();
     }
 
     /// Once at the start: what no server of the friend's has any more goes from the
@@ -2646,7 +2843,7 @@ impl Inner {
             }
         });
         if self.clear(id) {
-            self.hide(id, true);
+            self.hide(id);
         }
         self.tell("게임 폴더를 휴지통으로 보냈습니다");
     }
@@ -2694,24 +2891,32 @@ impl Inner {
             return Ok(true);
         }
         let before: HashSet<Id> = self.now().servers().map(|(id, ..)| id).collect();
-        lock(&self.choices).show_all(&host);
-        self.save();
-        let number = {
-            let mut state = lock(&self.state);
-            state.number += 1;
-            state.number
-        };
-        self.change(|shown| {
-            if added != Added::Same {
+        if added != Added::Same {
+            let number = {
+                let mut state = lock(&self.state);
+                state.number += 1;
+                state.number
+            };
+            self.change(|shown| {
                 shown.links.insert(host, number);
-            }
-            for (id, of) in &mut shown.of {
-                if id.host == host {
-                    of.own.hidden = false;
-                }
-            }
+            });
+        }
+        // Taken before the choices are held, see `clear`.
+        let listed: HashMap<Id, usize> = {
+            let managers = self.backend.managers();
+            let managers = managers.borrow();
+            managers.iter().flat_map(ids).zip(0..).collect()
+        };
+        // Nobody removes it meanwhile, see `members`.
+        self.show_again(host, |choices| {
+            let mut hidden = choices.hidden_of(&host);
+            // As they are listed, and then those that their owner hides now.
+            hidden.sort_by_cached_key(|id| {
+                let at = listed.get(id).copied();
+                (at.unwrap_or(usize::MAX), id.key())
+            });
+            hidden
         });
-        self.merge();
         if added == Added::New {
             // It is told of once its servers are known.
             return Ok(true);
@@ -3054,7 +3259,7 @@ impl Desk for Work {
             let goes = lock(&self.0.state).to_bin.contains(id);
             let can = !goes && !self.0.is_busy(id);
             if can {
-                self.0.hide(id, true);
+                self.0.hide(id);
             }
             return can;
         };
@@ -3078,11 +3283,15 @@ impl Desk for Work {
     }
 
     fn put_back(&self, id: &Id) {
+        // At once: whoever forgets or saves something from here on sees it.
+        if self.0.show_again(id.host, |_| vec![id.clone()]) {
+            return;
+        }
+        // Too late, unless its manager stays after all.
         let id = id.clone();
         self.0.goes_on(|inner| async move {
-            // Not while its manager is being forgotten, or a link of theirs taken in.
             let _one = inner.members.lock().await;
-            inner.hide(&id, false);
+            inner.show_again(id.host, |_| vec![id]);
         });
     }
 
@@ -3094,6 +3303,15 @@ impl Desk for Work {
             .spawn(async move { inner.add(invite, true).await })
             .await;
         done.map_err(|_| Error::NotWritten)?
+    }
+
+    fn change_order(&self, change: LayoutChange) {
+        self.0.change(|shown| {
+            let mut order = lock(&self.0.order);
+            order.ask(change);
+            shown.order = order.now();
+        });
+        self.0.write_order_soon();
     }
 
     async fn add(&self, invite: Invite) -> Result<()> {
@@ -3552,11 +3770,49 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use mcsm_link::State as Runs;
 
     use super::*;
+
+    /// Each comes in the middle of the other: it waits, and then sees what was done.
+    #[test]
+    fn taking_back_and_going_are_decided_one_after_the_other() {
+        let id = Id {
+            host: [1; 32],
+            server: "lab".into(),
+        };
+        let held = || std::thread::sleep(Duration::from_millis(200));
+        for back_is_first in [true, false] {
+            let state = Mutex::new(State::default());
+            let hidden = AtomicBool::new(true);
+            let show = || hidden.store(false, Ordering::SeqCst);
+            let is_hidden = || hidden.load(Ordering::SeqCst);
+            let (taken, goes) = std::thread::scope(|scope| {
+                if back_is_first {
+                    let mut goes = None;
+                    let taken = take_back(&state, id.host, |_| {
+                        goes = Some(scope.spawn(|| is_going(&state, id.host, |_| is_hidden())));
+                        held();
+                        show();
+                    });
+                    (taken, goes.unwrap().join().unwrap())
+                } else {
+                    let mut taken = None;
+                    let goes = is_going(&state, id.host, |_| {
+                        let goes = is_hidden();
+                        taken = Some(scope.spawn(|| take_back(&state, id.host, |_| show())));
+                        held();
+                        goes
+                    });
+                    (taken.unwrap().join().unwrap(), goes)
+                }
+            });
+            assert_eq!((taken, goes), (back_is_first, !back_is_first));
+            assert_eq!(is_hidden(), !back_is_first);
+        }
+    }
 
     #[tokio::test]
     async fn what_is_told_while_it_settles_is_taken_and_what_comes_later_waits() {

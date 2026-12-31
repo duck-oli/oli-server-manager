@@ -31,7 +31,7 @@ use crate::content::{Sha512, sha512_of, written};
 use crate::files::handles::{failed, is_link, open_plain};
 use crate::packs::reads_through;
 use crate::paths::{Paths, is_file_name};
-use crate::store::{read_json, write_json};
+use crate::store::{is_unread, read_json, write_json};
 use crate::web_files::origin;
 use crate::{Error, Result};
 
@@ -201,6 +201,14 @@ impl Friends {
     /// Whether friends see the server. Not where that cannot be told.
     pub fn shown(&self, id: &str) -> bool {
         self.chosen(id).is_ok_and(|chosen| chosen.shown)
+    }
+
+    /// The same, and `None` where that could not be read just now.
+    pub fn shown_if_read(&self, id: &str) -> Option<bool> {
+        match self.chosen(id) {
+            Err(error) if is_unread(&error) => None,
+            chosen => Some(chosen.is_ok_and(|chosen| chosen.shown)),
+        }
     }
 
     pub fn show(&self, id: &str, shown: bool) -> Result<()> {

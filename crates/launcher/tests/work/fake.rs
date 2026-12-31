@@ -16,6 +16,7 @@ use mcsm_core::{
         modrinth::{Page, Query},
     },
     install::{Progress, Step as Stage},
+    layout::LayoutStore,
 };
 use mcsm_launcher::{
     Error, Result,
@@ -143,12 +144,18 @@ pub struct Managers {
     pub calls: Mutex<Vec<String>>,
     /// Which managers were to be looked for at once, `None` for all of them.
     pub hurried: Mutex<Vec<Option<u8>>>,
+    /// The managers as they were kept, where the list is another by now.
+    pub kept: Mutex<Vec<Manager>>,
 }
 
 #[async_trait]
 impl Backend for Managers {
     fn managers(&self) -> watch::Receiver<Vec<Manager>> {
         self.list.subscribe()
+    }
+
+    fn kept(&self) -> Vec<Manager> {
+        self.kept.lock().unwrap().clone()
     }
 
     fn list_set_aside(&self) -> bool {
@@ -933,10 +940,19 @@ pub async fn world_after(
         on_me: Mutex::default(),
         calls: Mutex::default(),
         hurried: Mutex::default(),
+        kept: Mutex::default(),
     });
     let mut choices = Choices::open(&paths).unwrap();
+    let order = LayoutStore::open(&paths.core());
     choose(&mut choices);
-    let work = Work::open(managers.clone(), fake.clone(), None, choices, 16 * 1024);
+    let work = Work::open(
+        managers.clone(),
+        fake.clone(),
+        None,
+        choices,
+        order,
+        16 * 1024,
+    );
     let world = World {
         work: Arc::new(work),
         fake,

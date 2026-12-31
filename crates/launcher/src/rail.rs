@@ -1,40 +1,39 @@
-//! The rail at the left: home, the servers, of which alone the row scrolls, the button
-//! for a link, and at its foot the downloads and the settings.
+//! The rail at the left: home, the servers and their folders, of which alone the row
+//! scrolls, the button for a link, and at its foot the downloads and the settings. How the
+//! servers are put in order is in `mcsm_ui::order`.
 
 use std::collections::HashMap;
 
 use gpui_kit::{
-    App, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window, base::Selectable as _, div,
+    AnyElement, App, ClickEvent, Context, Div, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
+    base::{ElementExt as _, Selectable as _},
+    div,
 };
+use mcsm_core::layout::{Group, Item, Layout, LayoutChange};
 use mcsm_ui::{
-    Dot, IconName, Rise as _, Side, glide, icon_button, menu_area, newcomers, rail_mark,
-    server_tile,
+    Dot, Glide, Held, IconName, Mini, Rise as _, RowState, ServerRow, Side, coming_or_going,
+    folder, folder_face, folder_tile, glide, icon_button, menu_area, newcomers, rail_mark,
+    row_spill, server_face, server_tile, stops, tile_of,
     tokens::{radius, size},
 };
 
 use crate::{
     app::{Page, ShowsMenu},
     pages::settings::TITLE,
-    parts::{colour_of, first_letter, state_of},
+    parts::{colour_of, first_letter, how_many_on, state_of},
+    server_menu::Rename,
     shell::Shell,
-    shown::{Id, Update},
+    shown::{Id, Shown, Update},
 };
-
-/// Above and below the row, so that the dot past the lower corner of a tile is not cut off.
-fn spill() -> Pixels {
-    size::SERVER_DOT_PAST + size::SERVER_DOT_RING
-}
 
 pub(crate) struct Rail {
     /// Of the button of home, which is there whatever else goes.
     pub(crate) home: FocusHandle,
-    scroll: ScrollHandle,
-    /// Kept by the server, so that the focus stays on a tile that moves.
-    focus: HashMap<Id, FocusHandle>,
+    row: RowState,
     /// The tile that was brought into view last, and whether it had the focus.
-    seen: Option<Id>,
+    seen: Option<String>,
     had_focus: bool,
 }
 
@@ -42,8 +41,7 @@ impl Rail {
     pub(crate) fn new(cx: &mut App) -> Rail {
         Rail {
             home: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
-            focus: HashMap::new(),
+            row: RowState::default(),
             seen: None,
             had_focus: false,
         }
@@ -54,10 +52,102 @@ impl Rail {
 struct Tile {
     id: Id,
     name: String,
-    number: usize,
     dot: Option<Dot>,
     word: &'static str,
     ground: gpui_kit::Rgba,
+}
+
+impl Tile {
+    fn mini(&self) -> Mini {
+        Mini {
+            letter: first_letter(&self.name),
+            color: self.ground,
+            image: None,
+        }
+    }
+}
+
+/// The servers by their keys.
+fn tiles(shown: &Shown) -> HashMap<String, Tile> {
+    let servers = shown.servers().enumerate();
+    let tiles = servers.map(|(number, (id, manager, server))| {
+        let (dot, word) = state_of(shown.offline, manager, server);
+        let tile = Tile {
+            name: server.name.clone(),
+            dot,
+            word,
+            ground: colour_of(number, server),
+            id,
+        };
+        (tile.id.key(), tile)
+    });
+    tiles.collect()
+}
+
+/// What all tiles of one frame have in common.
+struct Frame {
+    tiles: HashMap<String, Tile>,
+    mark: Glide,
+    /// The one tile at which Tab stops.
+    stop: Option<String>,
+    came: HashMap<String, f32>,
+}
+
+impl ServerRow for Shell {
+    fn row(&self) -> &RowState {
+        &self.rail.row
+    }
+
+    fn row_mut(&mut self) -> &mut RowState {
+        &mut self.rail.row
+    }
+
+    fn layout<'a>(&self, cx: &'a App) -> &'a Layout {
+        self.launcher.read(cx).layout()
+    }
+
+    fn change_layout(&mut self, change: LayoutChange, cx: &mut Context<Self>) {
+        self.launcher
+            .update(cx, |launcher, cx| launcher.change_layout(change, cx));
+    }
+
+    fn ghost(&self, held: &Held, cx: &App) -> Option<Div> {
+        let tiles = tiles(self.shown(cx));
+        match held {
+            Held::Server(id) => {
+                let tile = tiles.get(id)?;
+                let letter = first_letter(&tile.name);
+                Some(server_face(letter, tile.ground, None, tile.dot))
+            }
+            Held::Folder(id) => {
+                let group = folder(self.layout(cx), id)?;
+                Some(folder_face(group.open, minis(group, &tiles)))
+            }
+        }
+    }
+
+    /// What `--demo folder-drag` and the like show once the row has its places.
+    fn placed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let show = self
+            .launcher
+            .update(cx, |launcher, _| launcher.take_shown_order());
+        let Some(show) = show else {
+            return;
+        };
+        if show(&mut self.rail.row) {
+            cx.notify();
+            window.defer(cx, |window, _| window.refresh());
+        } else {
+            self.launcher
+                .update(cx, |launcher, _| launcher.show_order(Some(show)));
+        }
+    }
+}
+
+fn minis(group: &Group, tiles: &HashMap<String, Tile>) -> Vec<Mini> {
+    let servers = group.servers.iter().take(4);
+    let servers = servers.filter_map(|id| tiles.get(id));
+    servers.map(Tile::mini).collect()
 }
 
 impl Shell {
@@ -73,34 +163,25 @@ impl Shell {
             true => format!("{TITLE}, 새 버전 있음"),
             false => TITLE.to_string(),
         };
-        let servers = shown.servers().enumerate();
-        let tiles: Vec<Tile> = servers
-            .map(|(number, (id, manager, server))| {
-                let (dot, word) = state_of(shown.offline, manager, server);
-                Tile {
-                    id,
-                    name: server.name.clone(),
-                    number,
-                    dot,
-                    word,
-                    ground: colour_of(number, server),
-                }
-            })
-            .collect();
-        self.rail
-            .focus
-            .retain(|id, _| tiles.iter().any(|tile| tile.id == *id));
-        self.bring_into_view(&tiles, &page, window);
-        let stop = self.rail_stop(&tiles, &page, window);
-        let ids = tiles.iter().map(|tile| tile.id.clone());
+        let tiles = tiles(shown);
+        let layout = self.layout(cx).clone();
+        self.rail.row.hand_focus_on(&layout, window, cx);
+        self.rail.row.forget(&layout, &[]);
+        self.follow_the_page(&layout, &page, window);
+        let ids = layout.servers().into_iter().map(str::to_string);
         let came = newcomers("rail-came", "servers", ids, window, cx);
-        let tile_id = |id: &Id| SharedString::from(format!("server-{}", key(id)));
-        let mark = rail_mark(match &page {
-            Page::Server(id) => Some(tile_id(id)),
+        let chosen = match &page {
+            Page::Server(id) => Some(id.key()),
             _ => None,
-        })
-        // As round as a mark of this width can be, which a tile's own is by itself.
-        .rounded_right(size::RAIL_MARK.0 / 2.);
+        };
+        let chosen = chosen.map(|id| SharedString::from(tile_of(&layout, &id).to_string()));
+        let frame = Frame {
+            tiles,
+            // As round as a mark of this width can be, which a tile's own is by itself.
+            mark: rail_mark(chosen).rounded_right(size::RAIL_MARK.0 / 2.),
+            stop: self.rail_stop(&layout, &page, window),
+            came,
+        };
         let ground = glide(
             "rail-ground",
             match page {
@@ -110,35 +191,12 @@ impl Shell {
             },
         )
         .rounded(radius::SERVER);
-        let tiles: Vec<_> = tiles
-            .into_iter()
-            .map(|tile| {
-                let focus = self.rail.focus.entry(tile.id.clone());
-                let focus = focus.or_insert_with(|| cx.focus_handle()).clone();
-                let to = tile.id.clone();
-                let part = came.get(&tile.id).copied().unwrap_or(1.);
-                let shown = server_tile(
-                    tile_id(&tile.id),
-                    first_letter(&tile.name),
-                    tile.ground,
-                    tile.dot.unwrap_or(Dot::Off),
-                    page == Page::Server(tile.id.clone()),
-                    SharedString::from(format!("{}, {}", tile.name, tile.word)),
-                )
-                .unknown(tile.dot.is_none())
-                .mark(&mark)
-                .track_focus(&focus)
-                .tab_stop(stop.as_ref() == Some(&tile.id))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.open(Page::Server(to.clone()), cx);
-                }));
-                let area = SharedString::from(format!("rail-area-{}", key(&tile.id)));
-                let menu = self.server_menu(&tile.id, cx);
-                let demo = self.menu_demo(ShowsMenu::Rail, &tile.id, cx);
-                let shown = menu_area(area, Side::Beside, shown, menu)
-                    .scrolls(&self.rail.scroll)
-                    .demo(demo);
-                div().flex_none().risen(part, Pixels::ZERO).child(shown)
+        let tiles: Vec<AnyElement> = layout
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Server(id) => self.server_row(id, false, &frame, &page, cx),
+                Item::Group(group) => Some(self.folder_block(group, &frame, &page, window, cx)),
             })
             .collect();
         div()
@@ -151,16 +209,20 @@ impl Shell {
             .items_center()
             .pt(size::RAIL_PAD_TOP)
             .pb(size::RAIL_PAD_BOTTOM)
+            .on_prepaint(self.rail.row.drawn_in())
             .child(ground.clone())
             .child(
-                div().flex_none().mb(size::RAIL_HOME_BELOW - spill()).child(
-                    icon_button("home", IconName::House, "홈")
-                        .large()
-                        .selected(page == Page::Home)
-                        .mark(&ground)
-                        .track_focus(&self.rail.home)
-                        .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Home, cx))),
-                ),
+                div()
+                    .flex_none()
+                    .mb(size::RAIL_HOME_BELOW - row_spill())
+                    .child(
+                        icon_button("home", IconName::House, "홈")
+                            .large()
+                            .selected(page == Page::Home)
+                            .mark(&ground)
+                            .track_focus(&self.rail.home)
+                            .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Home, cx))),
+                    ),
             )
             .child(
                 div()
@@ -172,20 +234,25 @@ impl Shell {
                     .flex_col()
                     .items_center()
                     .gap(size::RAIL_GAP)
-                    .py(spill())
+                    .py(row_spill())
                     .overflow_y_scroll()
-                    .track_scroll(&self.rail.scroll)
+                    .track_scroll(&self.rail.row.scroll)
                     .relative()
                     .on_key_down(cx.listener(Self::rail_key))
-                    .child(mark)
+                    .child(frame.mark)
                     .children(tiles),
             )
             .child(
-                div().flex_none().mt(size::RAIL_ADD_ABOVE - spill()).child(
-                    icon_button("add-server", IconName::Plus, "링크로 추가")
-                        .large()
-                        .on_click(cx.listener(|shell, _, window, cx| shell.ask_link(window, cx))),
-                ),
+                div()
+                    .flex_none()
+                    .mt(size::RAIL_ADD_ABOVE - row_spill())
+                    .child(
+                        icon_button("add-server", IconName::Plus, "링크로 추가")
+                            .large()
+                            .on_click(
+                                cx.listener(|shell, _, window, cx| shell.ask_link(window, cx)),
+                            ),
+                    ),
             )
             .child(div().flex_1().min_h(size::RAIL_FOOT_GAP))
             .child(self.downloads_button(cx))
@@ -199,71 +266,155 @@ impl Shell {
                         .on_click(cx.listener(|shell, _, _, cx| shell.open(Page::Settings, cx))),
                 ),
             )
+            .children(self.drag_layer(cx))
+    }
+
+    fn server_row(
+        &mut self,
+        id: &str,
+        in_folder: bool,
+        frame: &Frame,
+        page: &Page,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tile = frame.tiles.get(id)?;
+        let focus = self.rail.row.focus_of(id, cx);
+        let (dragged, quiet) = self.rail.row.dragging(id);
+        let to = tile.id.clone();
+        let shown = server_tile(
+            format!("server-{id}"),
+            first_letter(&tile.name),
+            tile.ground,
+            tile.dot.unwrap_or(Dot::Off),
+            *page == Page::Server(tile.id.clone()),
+            format!("{}, {}", tile.name, tile.word),
+        )
+        .unknown(tile.dot.is_none())
+        .in_folder(in_folder)
+        .dragged(dragged)
+        .quiet(quiet)
+        .mark(&frame.mark)
+        .track_focus(&focus)
+        .tab_stop(frame.stop.as_deref() == Some(id))
+        .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
+            if !shell.rail.row.ends_a_drag(event) {
+                shell.open(Page::Server(to.clone()), cx);
+            }
+        }));
+        let menu = self.server_menu(&tile.id, cx);
+        let area = menu_area(format!("rail-area-{id}"), Side::Beside, shown, menu)
+            .scrolls(&self.rail.row.scroll)
+            .demo(self.menu_demo(ShowsMenu::Rail, &tile.id, cx));
+        let came = frame.came.get(id).copied().unwrap_or(1.);
+        Some(
+            self.held_row(Held::Server(id.to_string()), area, cx)
+                .risen(came, Pixels::ZERO)
+                .into_any_element(),
+        )
+    }
+
+    /// The row of a folder's tile, and of its servers if it is open.
+    fn folder_block(
+        &mut self,
+        group: &Group,
+        frame: &Frame,
+        page: &Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = group.id.as_str();
+        let focus = self.rail.row.focus_of(id, cx);
+        let (dragged, quiet) = self.rail.row.dragging(id);
+        let inside = || group.servers.iter().filter_map(|id| frame.tiles.get(id));
+        let mut name = format!("{} 폴더, 서버 {}개", group.name, group.servers.len());
+        // Nobody knows it of one whose manager is away, nor then how many are on.
+        if let Some(on) = how_many_on(inside().map(|tile| tile.dot)) {
+            name += &format!(", 켜짐 {on}");
+        }
+        let hides_chosen =
+            !group.open && inside().any(|tile| *page == Page::Server(tile.id.clone()));
+        let (pressed, open) = (group.id.clone(), group.open);
+        let minis = minis(group, &frame.tiles);
+        let tile = folder_tile(
+            format!("folder-{id}"),
+            name,
+            group.name.clone(),
+            open,
+            minis,
+        )
+        .chosen(hides_chosen)
+        .dragged(dragged)
+        .quiet(quiet)
+        .mark(&frame.mark)
+        .track_focus(&focus)
+        .tab_stop(frame.stop.as_deref() == Some(id))
+        .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
+            shell.press_folder(&pressed, open, event, cx);
+        }));
+        let menu = self.folder_menu(id, Rename::Beside, cx);
+        let area = menu_area(format!("rail-area-{id}"), Side::Beside, tile, menu)
+            .scrolls(&self.rail.row.scroll);
+        let head = self.held_row(Held::Folder(id.to_string()), area, cx);
+        let opened = coming_or_going(format!("folder-opened-{id}"), open, window, cx);
+        let servers = group.servers.iter().filter(|_| open || opened > 0.);
+        let servers = servers.filter_map(|id| self.server_row(id, true, frame, page, cx));
+        let servers = servers.collect();
+        self.folder_box(group, opened, head, servers)
     }
 
     /// The one tile at which Tab stops: where the keyboard is, or else that of the page, or
     /// the first.
-    fn rail_stop(&self, tiles: &[Tile], page: &Page, window: &Window) -> Option<Id> {
-        let of_page = |tile: &&Tile| *page == Page::Server(tile.id.clone());
-        let has_focus = |tile: &&Tile| {
-            let focus = self.rail.focus.get(&tile.id);
-            focus.is_some_and(|focus| focus.is_focused(window))
+    fn rail_stop(&self, layout: &Layout, page: &Page, window: &Window) -> Option<String> {
+        let stops = stops(layout);
+        let focused = self.rail.row.focused(window);
+        let focused = focused.filter(|id| stops.contains(id));
+        let of_page = match page {
+            Page::Server(id) => Some(id.key()),
+            _ => None,
         };
-        let stop = tiles.iter().find(has_focus);
-        let stop = stop.or_else(|| tiles.iter().find(of_page));
-        stop.or(tiles.first()).map(|tile| tile.id.clone())
+        let of_page = of_page.as_deref().map(|id| tile_of(layout, id));
+        let of_page = of_page.filter(|id| stops.contains(id));
+        let stop = focused.or(of_page).or(stops.first().copied());
+        stop.map(str::to_string)
     }
 
-    /// The arrows, Home and End go from server to server.
+    /// The arrows, Home and End go from tile to tile.
     fn rail_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let ids = self.shown(cx).servers().map(|(id, ..)| id);
-        let tiles: Vec<_> = ids.filter_map(|id| self.rail.focus.get(&id)).collect();
-        let Some(at) = tiles.iter().position(|focus| focus.is_focused(window)) else {
+        let stops = stops(self.layout(cx));
+        let focused = self.rail.row.focused(window);
+        let Some(at) = stops.iter().position(|id| Some(*id) == focused) else {
             return;
         };
         let to = match event.keystroke.key.as_str() {
             "up" => at.saturating_sub(1),
-            "down" => (at + 1).min(tiles.len() - 1),
+            "down" => (at + 1).min(stops.len() - 1),
             "home" => 0,
-            "end" => tiles.len() - 1,
+            "end" => stops.len() - 1,
             _ => return,
         };
-        tiles[to].clone().focus(window, cx);
+        let to = stops[to].to_string();
+        self.rail.row.focus_of(&to, cx).focus(window, cx);
         cx.stop_propagation();
         cx.notify();
     }
 
     /// Scrolls the row to the tile the keyboard has reached, or else to that of the page,
     /// when it is another than before. One that gets the focus may have been scrolled away.
-    fn bring_into_view(&mut self, tiles: &[Tile], page: &Page, window: &Window) {
-        let mut focused = self.rail.focus.iter();
-        let focused = focused.find(|(_, focus)| focus.is_focused(window));
+    fn follow_the_page(&mut self, layout: &Layout, page: &Page, window: &Window) {
+        let focused = self.rail.row.focused(window).map(str::to_string);
         let has_focus = focused.is_some();
         let got_focus = !std::mem::replace(&mut self.rail.had_focus, has_focus) && has_focus;
         let now = match (focused, page) {
-            (Some((id, _)), _) => Some(id.clone()),
-            (None, Page::Server(id)) => Some(id.clone()),
+            (Some(id), _) => Some(id),
+            (None, Page::Server(id)) => Some(tile_of(layout, &id.key()).to_string()),
             _ => None,
         };
         if now != self.rail.seen || got_focus {
-            let at = tiles.iter().find(|tile| Some(&tile.id) == now.as_ref());
-            if let Some(tile) = at {
-                let scroll = &self.rail.scroll;
-                let seen = scroll.bounds().size.height;
-                if seen == Pixels::ZERO {
-                    // Not laid out yet. The mark of the chosen one comes before them.
-                    scroll.scroll_to_item(tile.number + 1);
-                } else {
-                    // With the room around it for its dot and the line of the keyboard.
-                    let top = (size::SERVER_TILE + size::RAIL_GAP) * tile.number as f32;
-                    let high = size::SERVER_TILE + spill() * 2.;
-                    let mut offset = scroll.offset();
-                    offset.y = offset.y.min(seen - top - high).max(-top);
-                    scroll.set_offset(offset);
-                }
+            if let Some(id) = &now {
+                self.rail.row.reveal(id);
             }
             self.rail.seen = now;
         }
@@ -272,6 +423,5 @@ impl Shell {
 
 /// What tells a server from all others, in the id of a part of the window.
 pub(crate) fn key(id: &Id) -> String {
-    let host: String = id.host.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("{host}-{}", id.server)
+    id.key()
 }

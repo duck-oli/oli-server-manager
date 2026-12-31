@@ -1,15 +1,16 @@
 //! Processes that are known by their number and their start time, and the record
 //! of the ones that belong to servers.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -79,12 +80,24 @@ enum Waited {
     Failed,
 }
 
+/// Whose an answer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// Of the process, or of one it started.
+    Own,
+    Other,
+    /// Windows did not say, or not in time.
+    Unknown,
+}
+
 /// An open process. Its number cannot go to another one meanwhile. Dropping this
 /// leaves the process alone.
 #[derive(Debug)]
 pub(crate) struct Process {
     handle: OwnedHandle,
     pid: u32,
+    /// Had by the one look at its connections that waits for Windows.
+    pub(super) looks: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl From<Child> for Process {
@@ -92,6 +105,7 @@ impl From<Child> for Process {
         Process {
             pid: child.id(),
             handle: child.into(),
+            looks: Arc::default(),
         }
     }
 }
@@ -115,7 +129,11 @@ impl Process {
         }
         // SAFETY: the handle is new and belongs to no one else.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Ok(Some(Process { handle, pid }))
+        Ok(Some(Process {
+            handle,
+            pid,
+            looks: Arc::default(),
+        }))
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -189,10 +207,65 @@ impl Process {
     /// Some installations of Java start another one, which is the real server.
     pub(super) fn listens_at(&self, address: SocketAddr) -> bool {
         listeners().iter().any(|(listener, pid)| {
-            listener.port() == address.port()
-                && serves(listener.ip(), address.ip())
-                && (*pid == self.pid || self.is_above(*pid))
+            gets(*listener, address) && (*pid == self.pid || self.is_above(*pid))
         })
+    }
+
+    /// Whose the end `theirs` of a connection from `ours` on this PC is. To be asked while
+    /// the connection is open.
+    pub(super) fn whose(&self, theirs: SocketAddr, ours: Option<SocketAddr>) -> Whose {
+        // Seldom needed: a server is mostly the process itself.
+        let parents = LazyCell::new(parents);
+        let whose = |pid: u32| match pid == self.pid || self.has_started(pid, &parents)? {
+            true => Some(Whose::Own),
+            false => Some(Whose::Other),
+        };
+        let whose = |pid| whose(pid).unwrap_or(Whose::Unknown);
+        let connections = connection_tables().into_iter().flatten().flatten();
+        let mut there = connections.filter(|&(at, from, pid)| {
+            // One that is closed is nobody's.
+            pid != 0 && same_end(at, theirs) && ours.is_some_and(|ours| same_end(from, ours))
+        });
+        if let Some((.., pid)) = there.next() {
+            return whose(pid);
+        }
+        // It is closed already: whoever listens could have been it.
+        let listeners = listeners().into_iter();
+        let could = listeners.filter(|&(listener, _)| gets(listener, theirs));
+        let could: Vec<Whose> = could.map(|(_, pid)| whose(pid)).collect();
+        if could.contains(&Whose::Other) {
+            Whose::Other
+        } else if could.is_empty() || could.contains(&Whose::Unknown) {
+            Whose::Unknown
+        } else {
+            Whose::Own
+        }
+    }
+
+    /// Whether this process started the one with this number, itself or by way of
+    /// others. `None` if that cannot be told: one of those is gone, or Windows does not
+    /// say when it was started.
+    fn has_started(&self, pid: u32, parents: &HashMap<u32, u32>) -> Option<bool> {
+        let started = |pid| Process::open(pid, false).ok()??.started().ok();
+        let own = self.started().ok()?;
+        let (mut below, mut since) = (pid, started(pid)?);
+        // No more steps than there are processes: numbers are given anew.
+        for _ in 0..parents.len() {
+            if since < own {
+                return Some(false);
+            }
+            let parent = *parents.get(&below)?;
+            if parent == self.pid {
+                return Some(true);
+            }
+            let older = started(parent)?;
+            // One that is younger only has the number of the parent, which is gone.
+            if older > since {
+                return None;
+            }
+            (below, since) = (parent, older);
+        }
+        None
     }
 
     /// Whether this process started the one with this number, itself or by way of
@@ -265,6 +338,24 @@ pub(super) fn awake() -> Option<u64> {
 pub(super) fn processors() -> u32 {
     // SAFETY: takes no pointers.
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+}
+
+/// Whether what comes to `address` can reach someone who listens at `listener`.
+fn gets(listener: SocketAddr, address: SocketAddr) -> bool {
+    listener.port() == address.port()
+        && can_be_one_scope(listener, address)
+        && serves(listener.ip(), address.ip())
+}
+
+/// Whether both can be on one interface. The same address of IPv6 can be there on
+/// several, which the number of the interface tells apart; 0 is none.
+fn can_be_one_scope(a: SocketAddr, b: SocketAddr) -> bool {
+    let scope = |address| match address {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(address) => address.scope_id(),
+    };
+    let (a, b) = (scope(a), scope(b));
+    a == b || a == 0 || b == 0
 }
 
 /// Whether someone who listens at `listener` serves a server's address `wanted`.
@@ -348,12 +439,9 @@ impl Holders {
         let (Some(server), Some(connections)) = (process.open(), &self.connections) else {
             return false;
         };
-        let same = |a: SocketAddr, b: SocketAddr| {
-            a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
-        };
         let mut there = connections
             .iter()
-            .filter(|&&(at, from, _)| same(at, theirs) && same(from, ours))
+            .filter(|&&(at, from, _)| same_end(at, theirs) && same_end(from, ours))
             .peekable();
         there.peek().is_some() && there.all(|&(_, _, pid)| self.is_of(&server, pid))
     }
@@ -364,13 +452,18 @@ impl Holders {
     }
 }
 
+/// Whether both are the same end of a connection, however its address is written.
+fn same_end(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && can_be_one_scope(a, b) && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
 /// Whether what comes to `address` reaches what `bound` says is there, and all
 /// of that is the server's.
 fn alone(address: SocketAddr, bound: &[(SocketAddr, u32)], ours: impl Fn(u32) -> bool) -> bool {
     // All that could get it: Windows is not relied on to pick the one of ours.
     let mut there = bound
         .iter()
-        .filter(|(at, _)| at.port() == address.port() && serves(at.ip(), address.ip()))
+        .filter(|&&(at, _)| gets(at, address))
         .peekable();
     there.peek().is_some() && there.all(|&(_, pid)| ours(pid))
 }
@@ -421,7 +514,7 @@ fn listener_tables() -> [Option<Vec<(SocketAddr, u32)>>; 2] {
     });
     let new = tcp_rows::<TCP_V6>(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER).map(|rows| {
         let rows = rows.into_iter();
-        rows.map(|row| (at_v6(&row[..4], row[5]), row[13]))
+        rows.map(|row| (at_v6(&row[..4], row[4], row[5]), row[13]))
             .collect()
     });
     [old, new]
@@ -438,7 +531,8 @@ fn connection_tables() -> [Option<Vec<(SocketAddr, SocketAddr, u32)>>; 2] {
     let new = tcp_rows::<TCP_V6>(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS).map(|rows| {
         let rows = rows.into_iter();
         rows.map(|row| {
-            let (here, there) = (at_v6(&row[..4], row[5]), at_v6(&row[6..10], row[11]));
+            let here = at_v6(&row[..4], row[4], row[5]);
+            let there = at_v6(&row[6..10], row[10], row[11]);
             (here, there, row[13])
         })
         .collect()
@@ -456,12 +550,13 @@ fn at_v4(ip: u32, port: u32) -> SocketAddr {
     (Ipv4Addr::from(ip.to_ne_bytes()), u16::from_be(port as u16)).into()
 }
 
-fn at_v6(numbers: &[u32], port: u32) -> SocketAddr {
+/// The number of the interface is in the byte order of the PC.
+fn at_v6(numbers: &[u32], scope: u32, port: u32) -> SocketAddr {
     let mut ip = [0; 16];
     for (bytes, number) in ip.chunks_mut(4).zip(numbers) {
         bytes.copy_from_slice(&number.to_ne_bytes());
     }
-    (Ipv6Addr::from(ip), u16::from_be(port as u16)).into()
+    SocketAddrV6::new(ip.into(), u16::from_be(port as u16), 0, scope).into()
 }
 
 /// A table of TCP, each row as `N` numbers. `None` if Windows does not give it.
@@ -489,7 +584,8 @@ fn udp_tables() -> [Option<Vec<(SocketAddr, u32)>>; 2] {
     });
     let new = udp_rows::<V6>(AF_INET6).map(|rows| {
         let rows = rows.into_iter();
-        rows.map(|row| (at_v6(&row[..4], row[5]), row[6])).collect()
+        rows.map(|row| (at_v6(&row[..4], row[4], row[5]), row[6]))
+            .collect()
     });
     [old, new]
 }
@@ -823,6 +919,7 @@ mod tests {
             // SAFETY: the handle is new and belongs to no one else.
             handle: unsafe { OwnedHandle::from_raw_handle(handle) },
             pid: child.id(),
+            looks: Arc::default(),
         };
         let nobody = GiveUp::new().unwrap();
         assert_eq!(blind.wait_or(&nobody), Waited::Failed);
@@ -875,7 +972,7 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "run::process::tests::listens_for_another_test"])
             .arg("--nocapture")
-            .env(LISTEN, "1")
+            .env(LISTEN, "127.0.0.1:0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -900,15 +997,77 @@ mod tests {
         child.wait().unwrap();
     }
 
+    /// Two can listen at one address, and Windows gives what comes to one of them.
+    #[tokio::test]
+    async fn who_answers_is_told_by_the_connection_and_not_by_who_listens() {
+        let at = |address: SocketAddr| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(address).unwrap();
+            socket.listen(5).unwrap()
+        };
+        let ours = at("127.0.0.1:0".parse().unwrap());
+        let address = ours.local_addr().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run::process::tests::listens_for_another_test"])
+            .arg("--nocapture")
+            .env(LISTEN, address.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It ends when this is dropped, also when this test fails.
+        let stdin = child.stdin.take();
+        let mut printed = BufReader::new(child.stdout.take().unwrap()).lines();
+        let there = printed.by_ref().map(|line| line.unwrap());
+        assert!(there.into_iter().any(|line| line.contains("listens at ")));
+        let this = Process::open(std::process::id(), false).unwrap().unwrap();
+        let server = Process::open(child.id(), false).unwrap().unwrap();
+        let connect = || tokio::net::TcpStream::connect(address);
+
+        // The first gets it, though the server listens there as well.
+        let stream = connect().await.unwrap();
+        let from = stream.local_addr().unwrap();
+        let limit = Duration::from_secs(10);
+        let taken = tokio::time::timeout(limit, ours.accept()).await;
+        let (taken, _) = taken.unwrap().unwrap();
+        assert!(server.listens_at(address));
+        assert_eq!(server.whose(address, Some(from)), Whose::Other);
+        assert_eq!(this.whose(address, Some(from)), Whose::Own);
+        // Once the connection is gone, one of the two is not the server.
+        assert_eq!(server.whose(address, None), Whose::Other);
+        drop((stream, taken, ours));
+
+        // Then it is the server that is there alone, which this one has started.
+        let stream = connect().await.unwrap();
+        let from = stream.local_addr().unwrap();
+        assert_eq!(server.whose(address, Some(from)), Whose::Own);
+        assert_eq!(this.whose(address, Some(from)), Whose::Own);
+        assert_eq!(server.whose(address, None), Whose::Own);
+        drop(stream);
+        drop(stdin);
+        // To the end: it cannot finish if no one takes what it still prints.
+        printed.for_each(drop);
+        child.wait().unwrap();
+        // Nobody is there any more: nothing speaks for it or against it.
+        assert_eq!(this.whose(address, None), Whose::Unknown);
+    }
+
     const LISTEN: &str = "MCSM_TEST_LISTEN";
 
-    /// The other process of the test above. By itself this does nothing.
+    /// The other process of the tests above. By itself this does nothing.
     #[test]
     fn listens_for_another_test() {
-        if std::env::var_os(LISTEN).is_none() {
+        let Ok(address) = std::env::var(LISTEN) else {
             return;
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // Also where another one listens already.
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(address.parse().unwrap()).unwrap();
+        let listener = socket.listen(5).unwrap();
         println!("listens at {}", listener.local_addr().unwrap());
         let _ = std::io::stdin().read(&mut [0]);
     }
@@ -1082,6 +1241,25 @@ mod tests {
             let served = serves(listener.parse().unwrap(), wanted.parse().unwrap());
             assert_eq!(served, expected, "{listener} for {wanted}");
         }
+    }
+
+    /// The same address on two interfaces is two places. One of which the interface is
+    /// not known can be either.
+    #[test]
+    fn an_address_of_one_interface_is_not_that_of_another() {
+        let at =
+            |scope| SocketAddr::from(SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope));
+        for (a, b, expected) in [(4, 4, true), (4, 5, false), (4, 0, true), (0, 5, true)] {
+            assert_eq!(same_end(at(a), at(b)), expected, "{a} and {b}");
+            assert_eq!(gets(at(a), at(b)), expected, "{a} for {b}");
+        }
+        // One for every address is on each interface.
+        assert!(gets("[::]:7".parse().unwrap(), at(4)));
+        // As Windows writes it.
+        let mut row = [0; 4];
+        row[0] = u32::from_ne_bytes([0xfe, 0x80, 0, 0]);
+        row[3] = u32::from_ne_bytes([0, 0, 0, 1]);
+        assert_eq!(at_v6(&row, 4, u32::from(7u16.to_be())), at(4));
     }
 
     #[test]

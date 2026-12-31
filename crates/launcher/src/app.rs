@@ -7,10 +7,13 @@ use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Task, Window, size,
 };
-use mcsm_core::run::split_args;
+use mcsm_core::{
+    layout::{Layout, LayoutChange},
+    run::split_args,
+};
 use mcsm_link::{Invite, Place};
 use mcsm_ui::{
-    toast,
+    RowState, toast,
     tokens::{motion, size as sizes},
     window_options,
 };
@@ -111,6 +114,9 @@ pub(crate) enum Find {
     Watching,
 }
 
+/// Shows something of the rail, as a drag. `false` while it is not drawn yet.
+pub(crate) type ShowsOrder = Box<dyn Fn(&mut RowState) -> bool>;
+
 /// JVM options as they stand in their field. They are kept once the friend is done with
 /// them and they can be used. Until then what worked before stays, and so do they.
 #[derive(Debug, Clone)]
@@ -125,6 +131,8 @@ pub struct Launcher {
     desktop: Rc<dyn Desktop>,
     /// As the desk showed it last.
     shown: Shown,
+    /// The servers and folders as the rail has them.
+    layout: Layout,
     page: Page,
     tab: Tab,
     /// The tab each server was left with.
@@ -169,6 +177,8 @@ pub struct Launcher {
     asks_to_find: Option<Find>,
     /// What `--demo` shows of the menu of a server, and of which.
     pub(crate) shows_menu: Option<(Id, ShowsMenu)>,
+    /// What `--demo` shows of the rail.
+    shows_order: Option<ShowsOrder>,
     quits: bool,
     /// Whether a new version waits, by who fetches it: what is shown of it can lag.
     update_waits: Box<dyn Fn() -> bool>,
@@ -192,10 +202,12 @@ impl Launcher {
             }
         });
         let last = shown.last.clone();
+        let layout = shown.layout();
         let mut launcher = Launcher {
             desk,
             desktop,
             shown,
+            layout,
             page: Page::Home,
             tab: Tab::ALL[0],
             tabs: HashMap::new(),
@@ -220,6 +232,7 @@ impl Launcher {
             asked: 0,
             asks_to_find: None,
             shows_menu: None,
+            shows_order: None,
             quits: false,
             update_waits: Box::new(|| false),
             unsaid: None,
@@ -263,6 +276,19 @@ impl Launcher {
         &self.shown
     }
 
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Changes the order of the servers, at once on the screen.
+    pub fn change_layout(&mut self, change: LayoutChange, cx: &mut Context<Self>) {
+        self.desk.change_order(change);
+        // As it stands with that: what the desk shows comes only after this.
+        self.shown.order = self.desk.shown().borrow().order.clone();
+        self.layout = self.shown.layout();
+        cx.notify();
+    }
+
     pub(crate) fn tab(&self) -> Tab {
         self.tab
     }
@@ -278,6 +304,7 @@ impl Launcher {
         }
         let before = std::mem::replace(&mut self.shown, now);
         (self.shown.covered, self.shown.typed) = (before.covered, before.typed);
+        self.layout = self.shown.layout();
         let notices = self.shown.notices.clone();
         let followed = self.followed;
         for notice in notices.iter().filter(|one| one.number > followed) {
@@ -867,6 +894,14 @@ impl Launcher {
 
     pub(crate) fn ask_to_find(&mut self, find: Find) {
         self.asks_to_find = Some(find);
+    }
+
+    pub(crate) fn show_order(&mut self, shows: Option<ShowsOrder>) {
+        self.shows_order = shows;
+    }
+
+    pub(crate) fn take_shown_order(&mut self) -> Option<ShowsOrder> {
+        self.shows_order.take()
     }
 
     pub(crate) fn take_find_question(&mut self) -> Option<Find> {

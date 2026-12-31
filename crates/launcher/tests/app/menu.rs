@@ -24,7 +24,14 @@ fn open_at(run: &Run, cx: &mut TestAppContext, place: &str, server: &str) {
 
 /// The entries of the menu that is open, with why one cannot be used now.
 fn entries(run: &Run, cx: &mut TestAppContext) -> Vec<(String, Option<String>)> {
-    const IDS: [&str; 4] = ["menu-main", "menu-settings", "menu-explorer", "menu-delete"];
+    const IDS: [&str; 6] = [
+        "menu-main",
+        "menu-settings",
+        "menu-explorer",
+        "menu-new-folder",
+        "menu-leave-folder",
+        "menu-delete",
+    ];
     let all = IDS.into_iter().filter_map(|id| {
         let (name, off) = run.step(cx, |window, _| {
             let found = window.try_find(id)?;
@@ -74,7 +81,10 @@ fn a_server_has_the_same_menu_in_the_rail_and_on_home(cx: &mut TestAppContext) {
         let run = small(cx, "home");
         open_at(&run, cx, place, "lab");
         let all = entries(&run, cx);
-        assert_eq!(names(&all), ["플레이", "설정", "탐색기로 열기", "삭제"]);
+        assert_eq!(
+            names(&all),
+            ["플레이", "설정", "탐색기로 열기", "새 폴더에 넣기", "삭제"]
+        );
         assert!(all.iter().all(|(_, why)| why.is_none()), "{all:?}");
         assert!(run.shows(cx, "모드 실험실 메뉴"));
         run.press(cx, "escape");
@@ -89,7 +99,7 @@ fn the_dots_of_a_line_open_the_same_menu(cx: &mut TestAppContext) {
     let run = small(cx, "home");
     run.click(cx, "참나무 마을 메뉴");
     let all = entries(&run, cx);
-    assert_eq!(names(&all), ["플레이", "설정", "탐색기로 열기", "삭제"]);
+    assert_eq!(all.len(), 5);
     // It is off, and the other is on.
     let why = "서버 주인이 켜면 들어갈 수 있습니다";
     assert_eq!(all[0].1.as_deref(), Some(why));
@@ -113,7 +123,7 @@ fn the_keyboard_opens_the_menu_of_a_server(cx: &mut TestAppContext) {
             }
             assert!(run.has_focus(cx, name), "{server}");
             run.press(cx, key);
-            assert_eq!(entries(&run, cx).len(), 4, "{server} by {key}");
+            assert_eq!(entries(&run, cx).len(), 5, "{server} by {key}");
             run.press(cx, "escape");
             assert!(run.has_focus(cx, name), "{server} by {key}");
         }
@@ -366,7 +376,7 @@ fn deleting_is_dim_while_something_goes_on_and_not_while_the_owner_is_away(
         open_at(&run, cx, "server", "lab");
         let all = entries(&run, cx);
         assert_eq!(
-            all[3],
+            all[4],
             ("삭제".into(), why.map(str::to_string)),
             "{variant}"
         );
@@ -516,7 +526,7 @@ fn a_menu_by_the_keyboard_brings_its_server_into_view(cx: &mut TestAppContext) {
         };
         assert!(!seen(&run, cx), "{place}: it was scrolled away");
         run.press(cx, key);
-        assert_eq!(entries(&run, cx).len(), 4, "{place}");
+        assert_eq!(entries(&run, cx).len(), 5, "{place}");
         assert!(seen(&run, cx), "{place}");
         // It stands at its server, and not where that was.
         let (menu, at) = run.step(cx, |window, _| {
@@ -639,7 +649,7 @@ fn the_menu_and_the_question_can_be_shown_by_a_demo(cx: &mut TestAppContext) {
     ] {
         let run = small(cx, variant);
         let all = entries(&run, cx);
-        assert_eq!(all.len(), 4, "{variant}");
+        assert_eq!(all.len(), 5, "{variant}");
         assert_eq!(dim(&all), off, "{variant}");
         run.press(cx, "escape");
         assert!(entries(&run, cx).is_empty(), "{variant}: opens once");

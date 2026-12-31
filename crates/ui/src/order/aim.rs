@@ -1,11 +1,10 @@
 //! Where a dragged one would go, reckoned from where the tiles of the row were
 //! drawn.
 
+use super::{Drawn, Held};
+use crate::tokens::size;
 use gpui_kit::{Bounds, Pixels, Point, point, px, size as extent};
 use mcsm_core::layout::{Item, Layout, LayoutChange, Spot};
-use mcsm_ui::tokens::size;
-
-use super::{Drawn, Held};
 
 /// A tile and where it is.
 #[derive(Debug, Clone)]
@@ -230,7 +229,7 @@ pub(super) fn blocks(layout: &Layout, drawn: &Drawn, view: Bounds<Pixels>) -> Ve
 
 /// One step with the keyboard: past a closed folder, into an open one, and out
 /// of the one it is in at its end.
-pub(super) fn one_step(layout: &Layout, held: &Held, up: bool) -> Option<LayoutChange> {
+pub fn one_step(layout: &Layout, held: &Held, up: bool) -> Option<LayoutChange> {
     let id = held.id();
     let to = |target: &str| match up {
         true => Where::Before(target.to_string()),

@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     content::modrinth::{Found, Page as Results, Query, What},
+    layout::LayoutChange,
     web_files::WebFile,
 };
 use mcsm_launcher::{
@@ -40,6 +41,8 @@ use tokio::sync::{oneshot::error::TryRecvError, watch};
 
 #[path = "app/alike.rs"]
 mod alike;
+#[path = "app/folders.rs"]
+mod folders;
 #[path = "app/looks.rs"]
 mod looks;
 #[path = "app/menu.rs"]
@@ -256,6 +259,17 @@ impl Desk for Asked {
             self.add(invite).await?;
         }
         Ok(is_there)
+    }
+
+    fn change_order(&self, change: LayoutChange) {
+        self.note(match &change {
+            LayoutChange::Move { .. } => "order",
+            LayoutChange::NewGroup { .. } => "new folder",
+            LayoutChange::Rename { .. } => "name of a folder",
+            LayoutChange::Open { .. } => "open or close a folder",
+            LayoutChange::Ungroup { .. } => "delete a folder",
+        });
+        self.demo.change_order(change);
     }
 
     async fn add(&self, invite: Invite) -> mcsm_launcher::Result<()> {

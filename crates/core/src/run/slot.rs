@@ -28,7 +28,7 @@ use super::console::Console;
 use super::counter::Counter;
 use super::ends::{End, Ends};
 use super::log::{LogEvent, event_of};
-use super::meter::{Meter, ask, look_after};
+use super::meter::{Meter, look_after, surely_answers};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, PaceInterval, RunSnapshot, RunState, Step};
@@ -79,6 +79,7 @@ pub(super) struct Shared {
     pub(super) free_disk: Arc<FreeDisk>,
     pub(super) program_data: Option<PathBuf>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
+    pub(super) answer_limit: Duration,
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
     pub(super) counter: Counter,
@@ -114,6 +115,7 @@ impl Shared {
             free_disk: options.free_disk,
             program_data: options.program_data,
             on_step: options.on_step,
+            answer_limit: options.answer_limit,
             store,
             counter: Counter::default(),
             asks: Asks::default(),
@@ -585,6 +587,7 @@ impl Slot {
         // `Running`. It is written before the state says so, so that whoever
         // sees that can rely on it, and not under the lock, which writing would
         // hold up.
+        (self.shared.on_step)(Step::Noting);
         if let Err(error) = self.shared.store.mark_settings_ready(&self.id) {
             let kind = match &error {
                 Error::Io { source, .. } => Some(source.kind()),
@@ -608,9 +611,13 @@ impl Slot {
     /// Whether the process is starting and, itself or by way of one it started,
     /// listens at `address`.
     pub(super) fn starts_at(&self, process: &Arc<Process>, address: SocketAddr) -> bool {
-        let is_starting = self.is_starting(&self.lock(), process);
         // Asking Windows takes a while, which is not for the lock.
-        is_starting && process.listens_at(address)
+        self.is_starting_now(process) && process.listens_at(address)
+    }
+
+    /// Whether the process is starting at this moment.
+    pub(super) fn is_starting_now(&self, process: &Arc<Process>) -> bool {
+        self.is_starting(&self.lock(), process)
     }
 
     /// Looks whether a server that did not say that it is ready is, once it was
@@ -701,7 +708,7 @@ impl Slot {
                         let listens = self.starts_at(process, address);
                         if listens {
                             let answered =
-                                self.meter.answers() && ask(&self.shared.asks, address).is_some();
+                                self.meter.answers() && surely_answers(self, process, address);
                             self.look_if_ready(process, address, answered);
                         }
                         next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };

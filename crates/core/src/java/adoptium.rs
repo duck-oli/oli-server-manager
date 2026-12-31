@@ -66,7 +66,7 @@ pub(super) async fn install(
     on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<Stage> {
-    let zip = stage.tmp.join("package.zip");
+    let zip = stage.dir.path.join("package.zip");
     http.download(package, &zip, on, cancel).await?;
     // Also stops the unpacking when this future is dropped.
     let stop = cancel.child_token();

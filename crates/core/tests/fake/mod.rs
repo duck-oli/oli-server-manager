@@ -1,14 +1,17 @@
 //! What tests of servers that run have in common. In place of Java runs
 //! `examples/fake_server.rs`: no real server is ever started.
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU16, Ordering};
 
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+
+mod port;
+// Not all of the tests want one.
+#[allow(unused_imports)]
+pub use port::free_port;
 
 /// The built `fake_server`. It is built here, because `cargo test --test run`
 /// builds no examples, and in a folder of its own, because another run of these
@@ -29,21 +32,6 @@ pub fn fake_server() -> &'static [u8] {
         folder.close().unwrap();
         program
     })
-}
-
-/// A port no program uses and no other test was given. Not one Windows picks: from
-/// 49152 on it could give the same to a listener of another test at any time.
-pub fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    // Two runs of these tests at once start at different ones.
-    let first = std::process::id() % 200 * 100;
-    loop {
-        let next = u32::from(NEXT.fetch_add(1, Ordering::SeqCst));
-        let port = 20_000 + ((first + next) % 25_000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 pub fn java_exe(paths: &Paths) -> PathBuf {
