@@ -3637,6 +3637,10 @@ fn taking_back_after_a_failed_start_holds_the_update_and_the_move(cx: &mut TestA
     assert_eq!(held(&run, cx), (Some(FOR_UPDATE), Some(FOR_PLACES)));
     run.backend.release_content_changes();
     cx.run_until_parked();
+    // The notice of the update still offers its way back, and goes by itself.
+    assert_eq!(held(&run, cx), (Some(FOR_UPDATE), None));
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
     assert_eq!(held(&run, cx), (None, None));
 }
 
