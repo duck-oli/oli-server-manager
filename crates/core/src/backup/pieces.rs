@@ -374,10 +374,18 @@ pub(super) struct Writer<'a> {
     uses: Uses,
     /// What of the pieces that are there is read before it is used again.
     trust: Trust,
-    /// Called before and after a piece is written again that may be another's.
-    raise: Box<dyn Fn() + Sync + 'a>,
+    tells: Tells<'a>,
     room: &'a Room<'a>,
     state: Mutex<Stored>,
+}
+
+/// Whom a writer tells of what it does.
+#[derive(Clone, Copy)]
+pub(super) struct Tells<'a> {
+    /// Called before and after a piece is written again that may be of another backup too.
+    pub(super) raise: &'a (dyn Fn() + Sync),
+    /// Called with each piece that was read from the drive itself.
+    pub(super) read: &'a (dyn Fn(PieceId) + Sync),
 }
 
 /// What is known of the pieces that the lists use.
@@ -406,26 +414,22 @@ struct Stored {
     /// Those one thread has seen to, or is seeing to. If it fails, so does the
     /// whole backup.
     claimed: HashSet<PieceId>,
-    /// Those that were not there before.
-    new: Vec<PieceId>,
 }
 
 impl<'a> Writer<'a> {
-    /// `raise` is called before and after a piece is written again that may be of
-    /// another backup too.
     pub(super) fn new(
         dir: PathBuf,
         uses: Uses,
         trust: Trust,
         room: &'a Room<'a>,
-        raise: impl Fn() + Sync + 'a,
+        tells: Tells<'a>,
     ) -> Result<Writer<'a>> {
         let there = look(&dir)?.pieces;
         Ok(Writer {
             dir,
             uses,
             trust,
-            raise: Box::new(raise),
+            tells,
             room,
             state: Mutex::new(Stored {
                 bytes: there
@@ -433,7 +437,6 @@ impl<'a> Writer<'a> {
                     .map(|piece| (piece.id, piece.bytes))
                     .collect(),
                 claimed: HashSet::new(),
-                new: Vec::new(),
             }),
         })
     }
@@ -466,7 +469,13 @@ impl<'a> Writer<'a> {
             let is_whole = match self.trust {
                 Trust::Used if self.uses.pieces.contains(&id) => true,
                 Trust::Used | Trust::Read => matches!(read(&self.dir, id), Ok(Some(_))),
-                Trust::Drive => matches!(is_on_drive(&self.dir, id), Ok(true)),
+                Trust::Drive => {
+                    let is_whole = matches!(is_on_drive(&self.dir, id), Ok(true));
+                    if is_whole {
+                        (self.tells.read)(id);
+                    }
+                    is_whole
+                }
             };
             if is_whole {
                 return Ok(id);
@@ -478,18 +487,15 @@ impl<'a> Writer<'a> {
         };
         let is_of_another = self.uses.pieces.contains(&id) || self.uses.misses_some;
         if is_of_another {
-            (self.raise)();
+            (self.tells.raise)();
         }
         let written = self.write(id, how, bytes);
         if is_of_another {
-            (self.raise)();
+            (self.tells.raise)();
         }
         written?;
         let mut state = self.state();
         state.bytes.insert(id, bytes.len() as u64 + 1);
-        if there.is_none() {
-            state.new.push(id);
-        }
         Ok(id)
     }
 
@@ -519,12 +525,6 @@ impl<'a> Writer<'a> {
             .filter_map(|id| state.bytes.get(id))
             .sum()
     }
-
-    /// What was stored where nothing was before.
-    pub(super) fn new_ones(self) -> Vec<PieceId> {
-        let state = self.state.into_inner();
-        state.unwrap_or_else(PoisonError::into_inner).new
-    }
 }
 
 /// Makes `folder` unless it is there. The one it is in is not made: on a drive that
@@ -551,9 +551,14 @@ mod tests {
 
     use super::*;
 
+    const NOBODY: Tells = Tells {
+        raise: &|| (),
+        read: &|_| (),
+    };
+
     fn writer<'a>(dir: &Path, room: &'a Room<'a>) -> Writer<'a> {
         let uses = Uses::default();
-        Writer::new(dir.to_path_buf(), uses, Trust::Used, room, || ()).unwrap()
+        Writer::new(dir.to_path_buf(), uses, Trust::Used, room, NOBODY).unwrap()
     }
 
     #[test]
@@ -594,7 +599,11 @@ mod tests {
             if is_used {
                 uses.pieces.insert(id);
             }
-            let pieces = Writer::new(dir.path().to_path_buf(), uses, Trust::Drive, &room, raise);
+            let tells = Tells {
+                raise: &raise,
+                ..NOBODY
+            };
+            let pieces = Writer::new(dir.path().to_path_buf(), uses, Trust::Drive, &room, tells);
             pieces.unwrap().put(b"one", &mut Packer::new()).unwrap();
             std::mem::take(&mut *seen.lock().unwrap())
         };

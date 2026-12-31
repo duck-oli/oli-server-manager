@@ -22,8 +22,8 @@ use super::keep::{Age, MayGo, Weighed, Weight, proof_of, removable};
 use super::look::Notes;
 use super::moment::{Moment, reached};
 use super::pieces::{
-    self, PIECE, Packer, PieceFile, Trust, Uses, Writer, hold_folder, is_unfinished, make_folder,
-    refuse_link, remove_held, unwritten,
+    self, PIECE, Packer, PieceFile, Tells, Trust, Uses, Writer, hold_folder, is_unfinished,
+    make_folder, refuse_link, remove_held, unwritten,
 };
 use super::place::BadPlace;
 use super::place::Home;
@@ -585,7 +585,11 @@ impl Home {
             None => Trust::Read,
             Some(_) => Trust::Used,
         };
-        let writer = Writer::new(self.pieces_dir(), uses, trust, room, || self.raise())?;
+        let tells = Tells {
+            raise: &|| self.raise(),
+            read: &|id| self.noted().was_read(&id.to_string()),
+        };
+        let writer = Writer::new(self.pieces_dir(), uses, trust, room, tells)?;
         let reader = Reader {
             root: &root,
             worlds: &worlds.folders,
@@ -657,7 +661,6 @@ impl Home {
         let (list, staged, written) = match staged {
             Ok(staged) => staged,
             Err(error) => {
-                self.noted().left.extend(writer.new_ones());
                 return Err(error);
             }
         };
@@ -904,7 +907,7 @@ impl Home {
             return Err(Error::BackupKept);
         }
         std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
-        self.forget(id);
+        self.noted().forget(id);
         Ok(())
     }
 
@@ -942,6 +945,7 @@ impl Home {
         }
         let path = self.existing(id)?;
         std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
+        self.noted().forget(id);
         known.deleted(id);
         Ok(())
     }
@@ -971,6 +975,11 @@ impl Home {
     /// unknown is among them, or all are gone with their folder, nobody knows what is
     /// used, and of the automatic backups nothing is removed.
     pub fn sweep(&self) -> Result<u64> {
+        self.sweep_for(false)
+    }
+
+    /// [`Self::sweep`], for the user or not: see [`Self::delete_for_user`].
+    fn sweep_for(&self, user: bool) -> Result<u64> {
         let _changing = self.change();
         // The pieces are tidied whatever is wrong with the folder of the whole ones.
         let mut freed = self.remove_unfinished_whole().unwrap_or_else(|_| {
@@ -978,18 +987,24 @@ impl Home {
             0
         });
         let _held = self.hold_auto()?;
-        if !self.settle_doubts()? {
-            self.sweep_unnamed(&mut freed)?;
+        if !self.settle_doubts()? || user {
+            self.sweep_unnamed(user, &mut freed)?;
         }
         Ok(freed)
     }
 
     /// Removes the pieces that no list uses, if all lists can be read, and adds what
-    /// that freed to `freed`. The caller keeps the backups as they are.
-    fn sweep_unnamed(&self, freed: &mut u64) -> Result<()> {
+    /// that freed to `freed`. For the `user` one that is damaged as it is now is passed
+    /// over. The caller keeps the backups as they are.
+    fn sweep_unnamed(&self, user: bool, freed: &mut u64) -> Result<()> {
         let mut used: HashSet<PieceId> = HashSet::new();
         let lists = self.scan(|_, list| used.extend(list.pieces()))?;
-        if lists.unreadable > 0 || !self.lists_dir().is_dir() {
+        let unread = &lists.unread;
+        let are_damaged = || {
+            user && lists.unreadable == unread.len()
+                && unread.iter().all(|one| self.is_known_damaged(&one.id))
+        };
+        if lists.unreadable > 0 && !are_damaged() || !self.lists_dir().is_dir() {
             return Ok(());
         }
         self.remove_unused(&|piece| used.contains(piece), lists.unfinished, freed)
@@ -1000,46 +1015,15 @@ impl Home {
         Ok(!self.listed()?.1.is_empty())
     }
 
-    /// Deletes a backup that the user does not want any more, and the pieces that only it
-    /// used. Those go also while a damaged list is there that may name them, of which
-    /// nothing can be put back anyway: on a full drive there is no other way to a new
-    /// backup, and that is what the damaged one waits for. What stopped backups have
-    /// stored goes with them then.
+    /// Deletes a backup that the user does not want any more, and all pieces that no list
+    /// uses, also while there are damaged lists. Of those nothing can be put back anyway,
+    /// and on a full drive there is no other way to a new backup, for which they wait.
     pub fn delete_for_user(&self, id: &str) -> Result<()> {
-        let pieces: HashSet<PieceId> = match self.read(id) {
-            Ok(list) => list.pieces().collect(),
-            Err(_) => HashSet::new(),
-        };
         self.delete_auto(id)?;
-        if self
-            .sweep()
-            .and_then(|_| self.sweep_deleted(&pieces))
-            .is_err()
-        {
+        if self.sweep_for(true).is_err() {
             tracing::warn!("cannot tidy the pieces of a backup that was deleted");
         }
         Ok(())
-    }
-
-    /// Removes those of `pieces`, and of what stopped backups have stored, that no list
-    /// uses that can be read, if the others are all known to be damaged.
-    fn sweep_deleted(&self, pieces: &HashSet<PieceId>) -> Result<()> {
-        let _changing = self.change();
-        let _held = self.hold_auto()?;
-        let mut used = HashSet::new();
-        let lists = self.scan(|_, list| used.extend(list.pieces()))?;
-        let is_damaged = |one: &Unread| self.noted().is_doubted(&one.id);
-        if !self.is_in_doubt()
-            || lists.unreadable != lists.unread.len()
-            || !lists.unread.iter().all(is_damaged)
-        {
-            return Ok(());
-        }
-        let left = std::mem::take(&mut self.noted().left);
-        let is_used = |piece: &PieceId| {
-            used.contains(piece) || !pieces.contains(piece) && !left.contains(piece)
-        };
-        self.remove_unused(&is_used, Vec::new(), &mut 0)
     }
 
     /// Removes the pieces that are there now and of which `is_used` says that no
@@ -1342,7 +1326,6 @@ impl Home {
         if self.settle_doubts()? {
             return Ok(freed);
         }
-        self.noted().left.clear();
         // With the folders held, and last before anything goes.
         let (read, unfinished) = self.make_sure(known)?;
         if read.lists.unreadable > 0 || !self.lists_dir().is_dir() {
