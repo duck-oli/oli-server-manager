@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -63,6 +63,9 @@ const STAGE: &str = ".mcsm-stage-";
 /// The file in that folder that is held open while the Java is made. It comes first and
 /// goes last: what is left of the folder is known by it.
 const HELD: &str = "held";
+/// How long a Java has to be in use to be taken for that, and how often it is looked at.
+const IN_USE_LIMIT: Duration = Duration::from_millis(500);
+const IN_USE_WAIT: Duration = Duration::from_millis(10);
 /// How often and how long the folder a Java was made in is tried to be removed.
 const REMOVE_TRIES: u32 = 10;
 const REMOVE_WAIT: Duration = Duration::from_millis(50);
@@ -379,7 +382,11 @@ impl JavaStore {
         };
         let home = self.root.join(&name);
         let known = lock(&self.hopeless).contains(&name) || lock(&self.others).contains(&name);
-        if known || in_use(&home) {
+        if known {
+            return Ok(None);
+        }
+        let in_use = cancel.run_until_cancelled(stays_in_use(&home)).await;
+        if in_use.ok_or(Error::Cancelled)? {
             return Ok(None);
         }
         tracing::warn!(folder = %name, "a Java is of no use and is got anew");
@@ -841,6 +848,19 @@ fn aside_of(target: &Path) -> PathBuf {
 /// be opened to be written to. Nothing is written.
 fn in_use(home: &Path) -> bool {
     in_use_with(home, |_| {})
+}
+
+/// `in_use`, believed only if it stays so. Windows has the `java.exe` that was just asked
+/// for its version for some milliseconds after that has ended.
+async fn stays_in_use(home: &Path) -> bool {
+    let start = Instant::now();
+    while in_use(home) {
+        if start.elapsed() >= IN_USE_LIMIT {
+            return true;
+        }
+        tokio::time::sleep(IN_USE_WAIT).await;
+    }
+    false
 }
 
 /// `in_use`, with `before` called with each folder before it is looked through,
@@ -1343,7 +1363,8 @@ impl Stage {
         if !self.target.exists() {
             return self.take_name(cancel).await;
         }
-        if in_use(&self.target) {
+        let in_use = cancel.run_until_cancelled(stays_in_use(&self.target)).await;
+        if in_use.ok_or(Error::Cancelled)? {
             return Err(self.busy());
         }
         // From here on nobody else may begin before this has ended.
@@ -1699,6 +1720,38 @@ mod tests {
         let exe = java_exe(&root.join(folder));
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(exe, b"old").unwrap();
+    }
+
+    /// As Windows does for a moment with a program that has just ended.
+    #[tokio::test]
+    async fn an_old_java_that_is_held_for_a_moment_makes_way_and_one_that_stays_held_does_not() {
+        for is_let_go in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            old_java(root.path(), "java");
+            let exe = java_exe(&root.path().join("java"));
+            let stage = made(root.path());
+            let program = OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 4) // others may read and delete, not write
+                .open(&exe)
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
+            // It waits only after a look that found it held.
+            let first = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(publishing.as_mut().poll(context))
+            })
+            .await;
+            assert!(first.is_pending(), "{first:?}");
+            let program = (!is_let_go).then_some(program);
+
+            let result = publishing.await;
+
+            assert_eq!(result.is_ok(), is_let_go, "{result:?}");
+            let expected: &[u8] = if is_let_go { b"new" } else { b"old" };
+            assert_eq!(std::fs::read(&exe).unwrap(), expected);
+            drop(program);
+        }
     }
 
     /// A start or an install that is given up drops what it waits for.
