@@ -38,7 +38,7 @@ use crate::files::handles::{
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
 use crate::store::{
-    Expected, SERVER_FILE, flush, read_up_to, stage, write_atomic_if, write_through,
+    Expected, SERVER_FILE, flush, is_unread, read_up_to, stage, write_atomic_if, write_through,
 };
 use crate::{Error, Result};
 
@@ -1426,12 +1426,18 @@ pub(crate) fn is_open(state: &Path, id: &str) -> bool {
 
 /// Whether an exchange is open for the server `id` that is not of the folder `dir`,
 /// by what `.mcsm-restore` says there: the folder is a copy then, and what is kept
-/// is for the one that is away. Of a record that cannot be read nobody knows which
-/// exchange it is of.
+/// is for the one that is away. Of a record that is broken nobody knows which
+/// exchange it is of. An error if it cannot be read just now.
 pub(crate) fn is_of_another(state: &Path, id: &str, dir: &Path) -> Result<bool> {
     let Some(file) = record_file(state, id).filter(|_| is_open(state, id)) else {
         return Ok(false);
     };
+    if let Err(error) = read_up_to(&file, MAX_RECORD) {
+        let error = failed(&file, error);
+        if matches!(error, Error::InUse { .. }) || is_unread(&error) {
+            return Err(error);
+        }
+    }
     let (is_scratch, _, mark) = look(&dir.join(RESTORE_DIR))?;
     Ok(match read_record(&file, id) {
         Ok(None) => false,

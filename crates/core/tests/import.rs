@@ -755,6 +755,46 @@ async fn a_folder_with_a_listed_id_in_other_letters_gets_an_id_of_its_own() {
     assert_eq!(world.ctx.store.servers().len(), 2);
 }
 
+/// Of which folder the exchange is that is noted there cannot be told while the note
+/// cannot be read: the folder is not taken in then, and nothing is changed. Once the
+/// note is broken for good, only a folder with a rest of an exchange can be the one.
+#[tokio::test]
+async fn a_folder_is_not_taken_in_while_a_note_of_an_exchange_cannot_be_read() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let id = world.import(req).await.0.unwrap().config.id;
+    world.ctx.store.forget(&id).unwrap();
+    let notes = world.paths.state.join("restoring");
+    std::fs::create_dir_all(&notes).unwrap();
+    let note = notes.join(format!("{id}.json"));
+    std::fs::write(&note, "broken").unwrap();
+    let file = dir.join("server.json");
+    let before = std::fs::read(&file).unwrap();
+    let rest = dir.join(".mcsm-restore");
+    for has_rest in [false, true] {
+        if has_rest {
+            std::fs::create_dir(&rest).unwrap();
+        }
+        let mut held = std::fs::OpenOptions::new();
+        let held = held.read(true).share_mode(0).open(&note).unwrap();
+        let refused = world.ctx.store.relist(&dir, &seen(&dir));
+        assert!(
+            matches!(&refused, Err(Error::InUse { name }) if *name == format!("{id}.json")),
+            "{has_rest}: {refused:?}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(world.ctx.store.ids().is_empty());
+        drop(held);
+        let added = world.ctx.store.relist(&dir, &seen(&dir)).unwrap();
+        assert_eq!(added.config.id == id, has_rest);
+        if !has_rest {
+            world.ctx.store.forget(&added.config.id).unwrap();
+            std::fs::write(&file, &before).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn relist_writes_nothing_when_it_is_refused() {
     let world = World::new().await;
