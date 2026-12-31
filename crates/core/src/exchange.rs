@@ -305,6 +305,7 @@ impl<'a> Swap<'a> {
                 let _kept = may_move()?;
                 let purpose = record.purpose;
                 let mut kept = take_back(root, &file, &mut record, limit, on_step)?;
+                list_found(self.state, id, &record, limit)?;
                 list_back(self.state, id, &record, limit)?;
                 conclude(self.state, id, &record, Outcome::TakenBack)?;
                 kept.extend(finish(root, &file, record, limit)?);
@@ -1232,11 +1233,7 @@ fn list_back(state: &Path, id: &str, record: &Record, limit: Duration) -> Result
     }
     let (aside, file) = (aside_file(state, id, &record.id)?, list_file(state, id)?);
     if !is_there(&aside)? {
-        // Back by an earlier try, or never moved.
-        return match is_there(&file)? {
-            true => flushed(&file, limit),
-            false => Ok(()),
-        };
+        return Ok(());
     }
     // Nothing of the app writes one while the record is open. What is there all the
     // same is set aside as a list that cannot be read is.
@@ -1249,6 +1246,19 @@ fn list_back(state: &Path, id: &str, record: &Record, limit: Duration) -> Result
     list_moved(&aside, &file, limit)?;
     reached(Moment::ListBack);
     Ok(())
+}
+
+/// Of an exchange that an earlier run of the app left: if the list is in its place,
+/// that run may have put it back without getting that to the disk.
+fn list_found(state: &Path, id: &str, record: &Record, limit: Duration) -> Result<()> {
+    if !record.list || is_there(&aside_file(state, id, &record.id)?)? {
+        return Ok(());
+    }
+    let file = list_file(state, id)?;
+    match is_there(&file)? {
+        true => flushed(&file, limit),
+        false => Ok(()),
+    }
 }
 
 /// Renames it, and has the new name on the disk when this returns: what is moved

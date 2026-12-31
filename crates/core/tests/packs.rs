@@ -6412,7 +6412,7 @@ mod updating {
             .state
             .join("content")
             .join(format!("{id}.next.json"));
-        let before = std::fs::read(&waits).unwrap();
+        assert!(waits.is_file());
 
         // It is asked to take the second back, and before that has the
         // contents to itself, a backup is put back.
@@ -6429,9 +6429,12 @@ mod updating {
             assert!(start.elapsed() < PATIENCE, "it is not asked");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let put_back = world
-            .backups
-            .restore(&id, Tab::Manual, &earlier, What::Whole, true);
+        let leave = Leave {
+            may_stop: MayStop::Any,
+            gives_up: world.ctx.contents.waiting_as(&id).1,
+        };
+        let backups = &world.backups;
+        let put_back = backups.restore(&id, Tab::Manual, &earlier, What::Whole, leave);
         let put_back = put_back.await;
         let after = std::fs::read(&waits).ok();
         *ASKED.lock().unwrap() = (false, true, true);
@@ -6444,8 +6447,7 @@ mod updating {
             matches!(&told, Err(Error::Changing(of)) if *of == id),
             "{told:?}"
         );
-        assert_eq!(std::fs::read(&waits).ok(), after);
-        assert!(after.is_none() || after == Some(before));
+        assert_eq!((std::fs::read(&waits).ok(), after), (None, None));
     }
 
     #[tokio::test]
