@@ -203,7 +203,8 @@ impl<'a> Swap<'a> {
         if !matches!(
             standing(&file, id, root),
             Standing::Clear | Standing::Whole(_)
-        ) {
+        ) || is_open(self.state, id)
+        {
             return Err(Error::RestoreUnfinished(id.to_string()));
         }
         let scratch = root.join(RESTORE_DIR);
@@ -290,10 +291,10 @@ impl<'a> Swap<'a> {
             Standing::Whole(Some(record)) => {
                 // It may have failed to get to the disk, and nothing goes before
                 // it is there.
-                if let Err(error) = flushed(&file, limit) {
+                flushed(&file, limit).map_err(|error| {
                     tracing::warn!(server = %id, kind = error.kind(), "what an exchange left stays for now");
-                    return nothing(Recovered::Nothing);
-                }
+                    unfinished()
+                })?;
                 let kept_beside = finish(root, &file, record, limit)?.len();
                 if kept_beside > 0 {
                     tracing::info!(server = %id, kept_beside, "kept what came and was written since");
@@ -1169,10 +1170,12 @@ pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
         // Of a folder that is away nothing is asked. The record stays for when
         // it is back.
         Ok(false) => false,
-        Ok(true) => !matches!(
-            standing(&file, id, dir),
-            Standing::Clear | Standing::Whole(_)
-        ),
+        Ok(true) => {
+            !matches!(
+                standing(&file, id, dir),
+                Standing::Clear | Standing::Whole(_)
+            ) || is_open(state, id)
+        }
         // Nothing is done in a folder that cannot be looked at, and whoever tries
         // is told why. Only a record says that an exchange is unfinished in it.
         Err(_) => !matches!(read_record(&file, id), Ok(None)),
@@ -1282,32 +1285,40 @@ fn full(path: &Path) -> Result<PathBuf> {
 }
 
 /// Where what waits for the contents of the server `id` may be found while it is
-/// aside: only as long as the exchange that moved it is open.
+/// aside: only as long as the exchange that moved it is open, see [`is_open`].
 pub(crate) fn open_list(state: &Path, id: &str) -> Result<Option<PathBuf>> {
     let Some(file) = record_file(state, id) else {
         return Ok(None);
     };
     match read_record(&file, id)? {
         Some(record) if record.list && !record.done => aside_file(state, id, &record.id).map(Some),
+        // One that is done says of no list any more that it had one.
+        Some(record) if record.done => {
+            let aside = aside_file(state, id, &record.id).ok();
+            let aside = aside.filter(|aside| is_there(aside).unwrap_or(true));
+            Ok(aside.filter(|_| is_open(state, id)))
+        }
         _ => Ok(None),
     }
 }
 
+/// The server of whose list this is the name while it is aside.
+fn aside_of(name: &std::ffi::OsStr) -> Option<&str> {
+    let of = name.to_str()?.strip_suffix(ASIDE)?;
+    let (id, mark) = of.rsplit_once('.')?;
+    is_mark(mark).then_some(id)
+}
+
 /// Removes each list that lies aside and whose exchange is over: that has come,
 /// or was given up, and nobody was to be asked about the list again. Not one of
-/// a server whose record is open, or cannot be read, or is not on the disk for
-/// certain. What cannot be removed now says nothing to anyone, and goes the
-/// next time.
+/// a server whose record is open. What cannot be removed now says nothing to
+/// anyone, and goes the next time.
 pub(crate) fn forget_lists(state: &Path) {
     let entries = std::fs::read_dir(state.join(CONTENT));
     for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let of = name.to_str().and_then(|name| name.strip_suffix(ASIDE));
-        let Some((id, mark)) = of.and_then(|of| of.rsplit_once('.')) else {
-            continue;
-        };
-        if is_mark(mark)
-            && is_over(state, id)
+        if let Some(id) = aside_of(&name)
+            && !is_open(state, id)
             && let Err(error) = std::fs::remove_file(entry.path())
         {
             tracing::warn!(server = %id, kind = %error.kind(), "what waited is not removed yet");
@@ -1315,28 +1326,26 @@ pub(crate) fn forget_lists(state: &Path) {
     }
 }
 
-/// Whether nothing is being exchanged in the folder of the server `id`, and
-/// would not be after the PC goes off either.
-fn is_over(state: &Path, id: &str) -> bool {
-    let Some(file) = record_file(state, id) else {
-        return true;
-    };
-    !is_open(state, id)
-        && (is_there(&file).is_ok_and(|is_there| !is_there)
-            || flushed(&file, Duration::ZERO).is_ok())
-}
-
 /// Whether a record says that something is being exchanged in the folder of the
 /// server `id`, or one that cannot be read may say so. What was there may be only
 /// in its backups then, wherever its folder is by now.
+///
+/// One that says done is flushed for whoever asks, and is open until that comes
+/// through: that it can be read says only that it has its name for now, and after
+/// the PC goes off the one before it could be there again. Nothing that goes by
+/// the end of an exchange may be done, or thrown away, before that.
 pub(crate) fn is_open(state: &Path, id: &str) -> bool {
     let Some(file) = record_file(state, id) else {
         return false;
     };
-    !matches!(
-        read_record(&file, id),
-        Ok(None) | Ok(Some(Record { done: true, .. }))
-    )
+    match read_record(&file, id) {
+        Ok(None) => false,
+        Ok(Some(record)) if record.done => {
+            let is_gone = || is_there(&file).is_ok_and(|is_there| !is_there);
+            flushed(&file, Duration::ZERO).is_err() && !is_gone()
+        }
+        _ => true,
+    }
 }
 
 /// How far an exchange in the folder of a server is.
@@ -4266,11 +4275,16 @@ mod tests {
             forget_lists(&place.state);
             assert_eq!(names_of(&content), aside);
             if is_done {
-                place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+                // It is open to everybody, and the list waits still.
+                assert!(place.is_unfinished() && is_open(&place.state, "a"));
+                assert!(open_list(&place.state, "a").unwrap().is_some());
+                assert!(place.swap().new_folder(Purpose::Core).is_err());
+                assert!(place.swap().recover(|| Ok(()), &|_| {}).is_err());
                 assert_eq!(names_of(&content), aside);
                 assert!(old.is_file() && file.is_file());
             }
             at_save::NO_FLUSH.set(None);
+            assert_eq!(is_open(&place.state, "a"), !is_done);
             forget_lists(&place.state);
             place.swap().recover(|| Ok(()), &|_| {}).unwrap();
             assert!(!place.has_rest());
