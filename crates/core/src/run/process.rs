@@ -5,7 +5,7 @@ use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -190,9 +190,7 @@ impl Process {
     /// Some installations of Java start another one, which is the real server.
     pub(super) fn listens_at(&self, address: SocketAddr) -> bool {
         listeners().iter().any(|(listener, pid)| {
-            listener.port() == address.port()
-                && serves(listener.ip(), address.ip())
-                && (*pid == self.pid || self.is_above(*pid))
+            gets(*listener, address) && (*pid == self.pid || self.is_above(*pid))
         })
     }
 
@@ -212,9 +210,8 @@ impl Process {
             return !is_other(pid);
         }
         // It is closed already: whoever listens could have been it.
-        let mut could = listeners().into_iter().filter(|(listener, _)| {
-            listener.port() == theirs.port() && serves(listener.ip(), theirs.ip())
-        });
+        let listeners = listeners().into_iter();
+        let mut could = listeners.filter(|&(listener, _)| gets(listener, theirs));
         could.all(|(_, pid)| !is_other(pid))
     }
 
@@ -316,6 +313,24 @@ pub(super) fn processors() -> u32 {
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
 }
 
+/// Whether what comes to `address` can reach someone who listens at `listener`.
+fn gets(listener: SocketAddr, address: SocketAddr) -> bool {
+    listener.port() == address.port()
+        && can_be_one_scope(listener, address)
+        && serves(listener.ip(), address.ip())
+}
+
+/// Whether both can be on one interface. The same address of IPv6 can be there on
+/// several, which the number of the interface tells apart; 0 is none.
+fn can_be_one_scope(a: SocketAddr, b: SocketAddr) -> bool {
+    let scope = |address| match address {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(address) => address.scope_id(),
+    };
+    let (a, b) = (scope(a), scope(b));
+    a == b || a == 0 || b == 0
+}
+
 /// Whether someone who listens at `listener` serves a server's address `wanted`.
 fn serves(listener: IpAddr, wanted: IpAddr) -> bool {
     // An address of the old family can be written as one of the new.
@@ -412,7 +427,7 @@ impl Holders {
 
 /// Whether both are the same end of a connection, however its address is written.
 fn same_end(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+    a.port() == b.port() && can_be_one_scope(a, b) && a.ip().to_canonical() == b.ip().to_canonical()
 }
 
 /// Whether what comes to `address` reaches what `bound` says is there, and all
@@ -421,7 +436,7 @@ fn alone(address: SocketAddr, bound: &[(SocketAddr, u32)], ours: impl Fn(u32) ->
     // All that could get it: Windows is not relied on to pick the one of ours.
     let mut there = bound
         .iter()
-        .filter(|(at, _)| at.port() == address.port() && serves(at.ip(), address.ip()))
+        .filter(|&&(at, _)| gets(at, address))
         .peekable();
     there.peek().is_some() && there.all(|&(_, pid)| ours(pid))
 }
@@ -472,7 +487,7 @@ fn listener_tables() -> [Option<Vec<(SocketAddr, u32)>>; 2] {
     });
     let new = tcp_rows::<TCP_V6>(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER).map(|rows| {
         let rows = rows.into_iter();
-        rows.map(|row| (at_v6(&row[..4], row[5]), row[13]))
+        rows.map(|row| (at_v6(&row[..4], row[4], row[5]), row[13]))
             .collect()
     });
     [old, new]
@@ -489,7 +504,8 @@ fn connection_tables() -> [Option<Vec<(SocketAddr, SocketAddr, u32)>>; 2] {
     let new = tcp_rows::<TCP_V6>(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS).map(|rows| {
         let rows = rows.into_iter();
         rows.map(|row| {
-            let (here, there) = (at_v6(&row[..4], row[5]), at_v6(&row[6..10], row[11]));
+            let here = at_v6(&row[..4], row[4], row[5]);
+            let there = at_v6(&row[6..10], row[10], row[11]);
             (here, there, row[13])
         })
         .collect()
@@ -507,12 +523,13 @@ fn at_v4(ip: u32, port: u32) -> SocketAddr {
     (Ipv4Addr::from(ip.to_ne_bytes()), u16::from_be(port as u16)).into()
 }
 
-fn at_v6(numbers: &[u32], port: u32) -> SocketAddr {
+/// The number of the interface is in the byte order of the PC.
+fn at_v6(numbers: &[u32], scope: u32, port: u32) -> SocketAddr {
     let mut ip = [0; 16];
     for (bytes, number) in ip.chunks_mut(4).zip(numbers) {
         bytes.copy_from_slice(&number.to_ne_bytes());
     }
-    (Ipv6Addr::from(ip), u16::from_be(port as u16)).into()
+    SocketAddrV6::new(ip.into(), u16::from_be(port as u16), 0, scope).into()
 }
 
 /// A table of TCP, each row as `N` numbers. `None` if Windows does not give it.
@@ -540,7 +557,8 @@ fn udp_tables() -> [Option<Vec<(SocketAddr, u32)>>; 2] {
     });
     let new = udp_rows::<V6>(AF_INET6).map(|rows| {
         let rows = rows.into_iter();
-        rows.map(|row| (at_v6(&row[..4], row[5]), row[6])).collect()
+        rows.map(|row| (at_v6(&row[..4], row[4], row[5]), row[6]))
+            .collect()
     });
     [old, new]
 }
@@ -1195,6 +1213,25 @@ mod tests {
             let served = serves(listener.parse().unwrap(), wanted.parse().unwrap());
             assert_eq!(served, expected, "{listener} for {wanted}");
         }
+    }
+
+    /// The same address on two interfaces is two places. One of which the interface is
+    /// not known can be either.
+    #[test]
+    fn an_address_of_one_interface_is_not_that_of_another() {
+        let at =
+            |scope| SocketAddr::from(SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope));
+        for (a, b, expected) in [(4, 4, true), (4, 5, false), (4, 0, true), (0, 5, true)] {
+            assert_eq!(same_end(at(a), at(b)), expected, "{a} and {b}");
+            assert_eq!(gets(at(a), at(b)), expected, "{a} for {b}");
+        }
+        // One for every address is on each interface.
+        assert!(gets("[::]:7".parse().unwrap(), at(4)));
+        // As Windows writes it.
+        let mut row = [0; 4];
+        row[0] = u32::from_ne_bytes([0xfe, 0x80, 0, 0]);
+        row[3] = u32::from_ne_bytes([0, 0, 0, 1]);
+        assert_eq!(at_v6(&row, 4, u32::from(7u16.to_be())), at(4));
     }
 
     #[test]
