@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT;
 
 use crate::backup::place::{find_backups, holds_backups};
-use crate::exchange::all_recorded;
+use crate::exchange::{all_recorded, left_open};
 use crate::files::handles::{
-    Identity, Stamp, erase_resolved, hold, id_of, is_at, is_link, keeps_id_on_rename,
+    Identity, Stamp, erase_all_but, hold, id_of, is_at, is_link, keeps_id_on_rename,
     locate_directory, move_new,
 };
 use crate::http::long_path;
@@ -601,13 +601,16 @@ fn erase(app: &Path, owned: &Owned) -> Result<()> {
             return Err(Error::HoldsServer(path.to_path_buf()));
         }
         refuse_backups(&real, path)?;
-        match erase_resolved(
-            &real,
-            Stamp {
-                id: owned.id,
-                file: None,
-            },
-        ) {
+        // By what is there now, as with the rest.
+        let kept = match *path == app.join("state") {
+            true => left_open(path)?,
+            false => Vec::new(),
+        };
+        let stamp = Stamp {
+            id: owned.id,
+            file: None,
+        };
+        match erase_all_but(&real, stamp, &kept) {
             Err(Error::InUse { .. } | Error::Io { .. }) if start.elapsed() < HELD_LIMIT => {
                 std::thread::sleep(HELD_POLL);
             }
@@ -1628,7 +1631,8 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
             tracing::warn!(kind = error.kind(), "cannot list what is being put back");
             Error::RestoreUnfinished(String::new())
         })?;
-        // Of a server that is neither listed nor there nothing can be put back.
+        // That of a server that is neither listed nor there is left lying, for when
+        // it comes back: see `remove`.
         for id in recorded {
             if is_known(base, &id).unwrap_or(true) {
                 return Err(Error::RestoreUnfinished(id));
@@ -1652,6 +1656,10 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
 
 /// Removes the app's own folders, no server and nothing it did not make. `false` if
 /// something of it is left, such as on a drive that is away. The app must not run.
+///
+/// Where an exchange is open in the folder of a server that is neither listed nor
+/// there, what tells how to take it back stays with what waits for its contents,
+/// and that counts as removed: once the server is added again it is whole by that.
 pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
     remove_with(base, what, || {}, |_| {})
 }

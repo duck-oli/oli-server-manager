@@ -1309,6 +1309,31 @@ fn aside_of(name: &std::ffi::OsStr) -> Option<&str> {
     is_mark(mark).then_some(id)
 }
 
+/// All that says how each exchange that is open is taken back, and what waits
+/// with it, by its place below `state`. An error if not all of it can be listed.
+pub(crate) fn left_open(state: &Path) -> Result<Vec<PathBuf>> {
+    let mut ids = all_recorded(state)?;
+    ids.retain(|id| is_open(state, id));
+    let mut left = Vec::new();
+    for id in &ids {
+        left.push(Path::new(RECORDS).join(format!("{id}.json")));
+        left.push(Path::new(CONTENT).join(format!("{id}.next.json")));
+    }
+    let content = state.join(CONTENT);
+    let unlisted = |error| failed(&content, error);
+    let entries = match std::fs::read_dir(&content) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(left),
+        entries => entries.map_err(unlisted)?,
+    };
+    for entry in entries {
+        let name = entry.map_err(unlisted)?.file_name();
+        if aside_of(&name).is_some_and(|of| ids.iter().any(|id| id == of)) {
+            left.push(Path::new(CONTENT).join(name));
+        }
+    }
+    Ok(left)
+}
+
 /// Removes each list that lies aside and whose exchange is over: that has come,
 /// or was given up, and nobody was to be asked about the list again. Not one of
 /// a server whose record is open. What cannot be removed now says nothing to

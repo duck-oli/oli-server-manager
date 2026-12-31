@@ -658,17 +658,30 @@ fn names_in(folder: &Path) -> std::io::Result<Vec<OsString>> {
 /// link is removed and never followed. Without `really`, only finds out whether
 /// all of it can be opened for that.
 pub(crate) fn erase(path: &Path, expected: Stamp, really: bool) -> Result<()> {
-    erase_from(path, expected, really, false)
+    erase_from(path, expected, really, false, &[])
 }
 
 /// `erase` for a folder that was noted with its resolved path: nothing is
 /// removed if `path` leads to it through a link by now, which could be turned
 /// elsewhere while the folder is emptied by path.
 pub(crate) fn erase_resolved(path: &Path, expected: Stamp) -> Result<()> {
-    erase_from(path, expected, true, true)
+    erase_from(path, expected, true, true, &[])
 }
 
-fn erase_from(path: &Path, expected: Stamp, really: bool, resolved: bool) -> Result<()> {
+/// `erase_resolved` for all but what is at the places `kept` below `path`, and
+/// the folders those are in.
+pub(crate) fn erase_all_but(path: &Path, expected: Stamp, kept: &[PathBuf]) -> Result<()> {
+    let kept: Vec<PathBuf> = kept.iter().map(|at| path.join(at)).collect();
+    erase_from(path, expected, true, true, &kept)
+}
+
+fn erase_from(
+    path: &Path,
+    expected: Stamp,
+    really: bool,
+    resolved: bool,
+    kept: &[PathBuf],
+) -> Result<()> {
     // The folders being emptied, each held so that it stays the folder it is,
     // with the names still in it.
     let mut open: Vec<(File, PathBuf, Vec<OsString>)> = Vec::new();
@@ -699,10 +712,14 @@ fn erase_from(path: &Path, expected: Stamp, really: bool, resolved: bool) -> Res
             return Ok(());
         };
         if let Some(name) = names.pop() {
-            next = Some(folder.join(name));
+            next = Some(folder.join(name)).filter(|path| !kept.contains(path));
         } else {
             let emptied = open.pop();
-            if really && let Some((file, path, _)) = emptied {
+            if really
+                && let Some((file, path, _)) = emptied
+                // Those that are kept need not be there.
+                && !kept.iter().any(|at| at.starts_with(&path) && at.exists())
+            {
                 remove(file, &path)?;
             }
         }
