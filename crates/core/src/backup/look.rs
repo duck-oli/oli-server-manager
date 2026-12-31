@@ -1055,6 +1055,10 @@ impl Backups {
         reads: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<(Unlooked, Result<Found>, Vec<Unlooked>)>> {
+        // Whoever gives the server another folder has that one looked at.
+        if self.ctx.plans.get(id)?.backup.dir.as_deref() != Some(dir) {
+            return Err(Error::Cancelled);
+        }
         let home = self.open(id, dir)?;
         let mut waiting = match waiting {
             Some(waiting) => waiting,
@@ -1830,6 +1834,34 @@ mod tests {
         let old = backups.open("a", &place).unwrap();
         assert!(Arc::ptr_eq(&backups.open("a", &other).unwrap(), &used));
         drop(old);
+    }
+
+    /// Nothing is kept of what a look finds in a folder that is not the server's any more,
+    /// so it would find it again each time.
+    #[tokio::test]
+    async fn a_look_ends_when_the_server_has_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let Ok(Auto::Made(made)) = backups.auto("a", EVERY).await else {
+            panic!("nothing was made");
+        };
+        at_rest(&backups).await;
+        let place = dir.path().join("backups");
+        let list = place.join(format!("auto/lists/{}.json", made.id));
+        std::fs::write(&list, "{").unwrap();
+        let (plans, other) = (backups.ctx.plans.clone(), dir.path().join("other"));
+        past::tests::meanwhile(&list, move || {
+            let changed = plans.change("a", |plans| {
+                plans.backup.dir = Some(other);
+                Ok(())
+            });
+            changed.unwrap();
+        });
+        backups.look_behind("a");
+        let looked = tokio::time::timeout(Duration::from_secs(5), backups.all_looked_at());
+        let is_over = looked.await.is_ok();
+        assert_eq!(backups.take_failed().len(), 1);
+        assert!(is_over);
     }
 
     /// There is no room for another backup until an old one went, and that waited for
