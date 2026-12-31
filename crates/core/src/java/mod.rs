@@ -862,10 +862,16 @@ fn in_use(home: &Path) -> bool {
 }
 
 /// `in_use`, believed only if it stays so. Windows has the `java.exe` that was just asked
-/// for its version for some milliseconds after that has ended.
+/// for its version for some milliseconds after that has ended. All of its files are
+/// looked at, which can take a while, so not on the thread of whoever asks.
 async fn stays_in_use(home: &Path) -> bool {
     let start = Instant::now();
-    while in_use(home) {
+    let look = || {
+        let home = home.to_path_buf();
+        tokio::task::spawn_blocking(move || in_use(&home))
+    };
+    // One that did not come to its end told nothing.
+    while look().await.unwrap_or(true) {
         if start.elapsed() >= IN_USE_LIMIT {
             return true;
         }
@@ -1779,6 +1785,19 @@ mod tests {
         std::fs::write(exe, b"old").unwrap();
     }
 
+    /// Whoever asks can do something else meanwhile, also if nothing holds it.
+    #[tokio::test]
+    async fn whether_a_java_is_in_use_is_not_looked_at_on_the_thread_that_asks() {
+        let root = tempfile::tempdir().unwrap();
+        old_java(root.path(), "java");
+        let home = root.path().join("java");
+        let mut looking = std::pin::pin!(stays_in_use(&home));
+        let first =
+            std::future::poll_fn(|context| std::task::Poll::Ready(looking.as_mut().poll(context)));
+        assert!(first.await.is_pending());
+        assert!(!looking.await);
+    }
+
     /// As Windows does for a moment with a program that has just ended.
     #[tokio::test]
     async fn an_old_java_that_is_held_for_a_moment_makes_way_and_one_that_stays_held_does_not() {
@@ -1794,12 +1813,9 @@ mod tests {
                 .unwrap();
             let cancel = CancellationToken::new();
             let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
-            // It waits only after a look that found it held.
-            let first = std::future::poll_fn(|context| {
-                std::task::Poll::Ready(publishing.as_mut().poll(context))
-            })
-            .await;
-            assert!(first.is_pending(), "{first:?}");
+            // For as long as some looks take, which find it held.
+            let first = tokio::time::timeout(IN_USE_LIMIT / 4, publishing.as_mut()).await;
+            assert!(first.is_err(), "{first:?}");
             let program = (!is_let_go).then_some(program);
 
             let result = publishing.await;
