@@ -1,24 +1,25 @@
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Another program has the file open and lets nobody else.
-const SHARING_VIOLATION: i32 = 32;
-
 /// Puts `program` at `exe`, in the place of an installed one, if it is not there
-/// already: Windows can hold the file for a moment after it ran, and nothing can be
-/// written over it then. One that cannot even be read for a moment is waited for.
+/// already. Windows can hold a program for a moment after it was written or ran: it
+/// cannot be written over then, and sometimes not even be read, which is waited for.
 pub fn stand_in(exe: &Path, program: &[u8]) {
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
     let start = Instant::now();
-    while std::fs::read(exe).ok().as_deref() != Some(program) {
-        match std::fs::write(exe, program) {
-            Err(error)
-                if error.raw_os_error() == Some(SHARING_VIOLATION)
-                    && start.elapsed() < Duration::from_secs(10) =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
+    loop {
+        let result = match std::fs::read(exe) {
+            Ok(there) if there == program => return,
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => std::fs::write(exe, program),
+        };
+        match result {
+            Ok(()) => return,
+            Err(error) if start.elapsed() > Duration::from_secs(10) => {
+                panic!("{}: {error}", exe.display())
             }
-            written => return written.unwrap(),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }
