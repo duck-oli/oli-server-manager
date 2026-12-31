@@ -7624,6 +7624,18 @@ mod updating {
         });
     }
 
+    fn copied(from: &Path, to: &Path) {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            match entry.file_type().unwrap().is_dir() {
+                true => copied(&entry.path(), &to),
+                false => drop(std::fs::copy(entry.path(), to).unwrap()),
+            }
+        }
+    }
+
     /// An exchange is broken off in the middle, its folder goes away, the server is
     /// taken off the list and the data of the app is removed: all of that keeps the
     /// server from nothing once it is back.
@@ -7642,6 +7654,9 @@ mod updating {
             mine_waits(&world, &id);
             (id, dir)
         });
+        // As it was before the exchange.
+        let copy = root.path().join("copy");
+        copied(&dir, &copy);
         ended_in(root.path(), "", Moment::Moved, 4, None);
         assert_ne!(pack_in(&dir), with_the_first(), "nothing was moved");
         let away = root.path().join("away");
@@ -7667,10 +7682,28 @@ mod updating {
             assert_eq!(left.len(), 2, "{left:?}");
         }
 
+        // A copy is brought in and started meanwhile: it is a server of its own.
+        let copied = files_in(&copy, &["mods", "config", "world"]);
+        let of_copy = runtime.block_on(async {
+            let world = World::open(root.path()).await;
+            let seen = Seen::of(&copy).unwrap();
+            let of_copy = world.ctx.store.relist(&copy, &seen).unwrap().config.id;
+            assert_ne!(of_copy, id);
+            assert!(world.backups.recover().is_empty());
+            world
+                .ctx
+                .contents
+                .apply(&world.backups, &of_copy)
+                .await
+                .unwrap();
+            of_copy
+        });
+        assert_eq!(files_in(&copy, &["mods", "config", "world"]), copied);
+
         std::fs::rename(&away, &dir).unwrap();
         runtime.block_on(async {
             let world = World::open(root.path()).await;
-            assert!(world.ctx.store.ids().is_empty());
+            assert_eq!(world.ctx.store.ids(), [of_copy]);
             inspect(&world.paths, &world.ctx.store, &dir).unwrap();
             let seen = Seen::of(&dir).unwrap();
             let back = world.ctx.store.relist(&dir, &seen).unwrap();

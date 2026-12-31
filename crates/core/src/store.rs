@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::DELETE;
 
 use crate::backup::place::BackupFolders;
 use crate::core_change::forget_undo;
-use crate::exchange::is_unfinished;
+use crate::exchange::{is_of_another, is_unfinished};
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
     handles::{Identity, id_of, identity, open_unwritable},
@@ -630,6 +630,7 @@ impl Store {
     /// Lists a folder that already has a `server.json` of ours, under its
     /// resolved path. One whose id is listed already, or is that of a server
     /// running from another folder, is a copy: it gets an id of its own. So does one
+    /// that is not the folder in which an exchange under its id is open, and one
     /// whose id is none the app would give. The file is written in no other case. A folder too long to start in
     /// is refused, and so is a `server.json` that is a link or too large, or would
     /// be too large once the new id is in it.
@@ -684,7 +685,9 @@ impl Store {
                 self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
             // It comes into the log and into the names of files.
             let plain = is_plain_id(&config.id);
-            if plain && !(listed || elsewhere) {
+            // What is kept to make another folder whole is not for this one.
+            let left = plain && is_of_another(&self.paths.state, &config.id, &dir)?;
+            if plain && !(listed || elsewhere || left) {
                 return self.adopt_unless(&dir, || still(&before));
             }
             // Nothing is written for a folder that would be refused.

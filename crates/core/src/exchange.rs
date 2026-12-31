@@ -1424,6 +1424,22 @@ pub(crate) fn is_open(state: &Path, id: &str) -> bool {
     }
 }
 
+/// Whether an exchange is open for the server `id` that is not of the folder `dir`,
+/// by what `.mcsm-restore` says there: the folder is a copy then, and what is kept
+/// is for the one that is away. Of a record that cannot be read nobody knows which
+/// exchange it is of.
+pub(crate) fn is_of_another(state: &Path, id: &str, dir: &Path) -> Result<bool> {
+    let Some(file) = record_file(state, id).filter(|_| is_open(state, id)) else {
+        return Ok(false);
+    };
+    let (is_scratch, _, mark) = look(&dir.join(RESTORE_DIR))?;
+    Ok(match read_record(&file, id) {
+        Ok(None) => false,
+        Ok(Some(record)) => mark != Some(record.id),
+        Err(_) => !is_scratch,
+    })
+}
+
 /// How far an exchange in the folder of a server is.
 enum Standing {
     /// Nothing is left of any.
@@ -4408,6 +4424,24 @@ mod tests {
             assert!(!place.has_rest() && !file.exists());
             at_save::NO_FLUSH.set(None);
         }
+    }
+
+    #[test]
+    fn an_open_exchange_is_told_from_that_of_another_folder() {
+        let place = Place::new();
+        let other = place.root.with_file_name("copy");
+        std::fs::create_dir(&other).unwrap();
+        let is_of_another = |dir: &Path| is_of_another(&place.state, "a", dir).unwrap();
+        assert!(!is_of_another(&other));
+        with_list_ended(&place);
+        assert!(!is_of_another(&place.root));
+        assert!(is_of_another(&other), "nothing of it is there");
+        let scratch = other.join(RESTORE_DIR);
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::write(scratch.join(MARK), Uuid::new_v4().to_string()).unwrap();
+        assert!(is_of_another(&other), "it is of another exchange");
+        place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert!(!is_of_another(&other), "it is over");
     }
 
     #[test]
