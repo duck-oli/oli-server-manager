@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked};
-use super::full::{self, FullMade, in_background, part_in};
+use super::full::{self, FullMade, Marked, in_background, part_in};
 use super::keep::{Doomed, Weighed, Weight, made, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::look::{Found as Looked, Looks, NOTES, Seen, Unlooked, Way};
@@ -432,7 +432,8 @@ impl Backups {
     pub async fn manual(self: &Arc<Self>, id: &str, note: &str) -> Result<FullMade> {
         let (server, note) = (id.to_string(), note.to_string());
         self.run(id, Work::Manual, move |this, job| {
-            this.whole_now(job, &server, Cause::Manual, &note)
+            let made = this.whole_now(job, &server, Cause::Manual, &note)?;
+            Ok(made.0)
         })
         .await
     }
@@ -1036,14 +1037,14 @@ impl Backups {
         }
     }
 
-    /// Makes a whole backup now, like `auto_now`.
+    /// Makes a whole backup now, like `auto_now`, and tells the marks of what it read.
     pub(crate) fn whole_now(
         &self,
         job: &Job,
         id: &str,
         cause: Cause,
         note: &str,
-    ) -> Result<FullMade> {
+    ) -> Result<(FullMade, Marked)> {
         let home = self.home(id)?;
         let bytes = self.ctx.store.with_server(id, whole_bytes)?;
         self.check_room(home.dir(), bytes)?;
@@ -1077,7 +1078,7 @@ impl Backups {
                         &room,
                     )
                 },
-                discard: &|made: &FullMade| home.delete_full(&made.info.id),
+                discard: &|(made, _): &(FullMade, Marked)| home.delete_full(&made.info.id),
             },
         )?;
         self.supervisor.mark_backup(id, true);

@@ -844,7 +844,9 @@ impl Home {
         });
         let mut entries: Vec<Entry> = dirs.collect();
         let mut pieces = vec![Vec::new(); entries.len()];
+        let mut noted = vec![(0, 0); entries.len()];
         for file in list.files {
+            noted.push((file.number, file.changed));
             entries.push(Entry {
                 path: file.path,
                 kind: EntryKind::File {
@@ -861,6 +863,7 @@ impl Home {
             kind: list.kind,
             entries,
             pieces,
+            noted,
         }))
     }
 
@@ -2223,9 +2226,14 @@ struct AutoContents {
     entries: Vec<Entry>,
     /// The pieces of each entry.
     pieces: Vec<Vec<PieceId>>,
+    noted: Vec<(u64, u64)>,
 }
 
 impl Contents for AutoContents {
+    fn noted(&self, entry: usize) -> (u64, u64) {
+        self.noted[entry]
+    }
+
     fn worlds(&self) -> &[String] {
         &self.worlds
     }

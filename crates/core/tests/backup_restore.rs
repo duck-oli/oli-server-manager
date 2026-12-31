@@ -842,6 +842,54 @@ async fn a_region_written_late_survives() {
     }
 }
 
+/// Some programs put the time of a file back, and the size is often the same.
+#[tokio::test]
+async fn what_was_written_late_survives_whatever_its_time_says() {
+    let (nether, notes) = ("world_nether/level.dat", "notes.txt");
+    for (what, late, nth, path) in [
+        (What::World, Step::Copied, 1, nether),
+        (What::World, Step::Swapping, 2, nether),
+        (What::World, Step::Moving, 2, nether),
+        (What::Whole, Step::Copied, 1, nether),
+        (What::Whole, Step::Copied, 1, notes),
+    ] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, nether, b"nether");
+        write(&dir, notes, b"notes");
+        let (tab, backup) = match what {
+            What::World => (Tab::Auto, world.auto("a").await.id),
+            What::Whole => {
+                let made = world.backups().manual("a", "").await.unwrap();
+                (Tab::Manual, made.info.id)
+            }
+        };
+        for path in ["world/level.dat", nether, notes] {
+            write(&dir, path, b"played on");
+        }
+
+        let (file, mut seen) = (dir.join(path), 0);
+        world.on_step(move |step| {
+            seen += usize::from(step == late);
+            if step == late && seen == nth {
+                let time = fs::metadata(&file).unwrap().modified().unwrap();
+                fs::write(&file, b"late edit").unwrap();
+                let file = fs::File::options().write(true).open(&file).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        });
+        let backups = world.backups();
+        let failed = backups.restore("a", tab, &backup, what, true).await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{what:?} {late:?} {path}: {failed:?}"
+        );
+        assert_eq!(fs::read(dir.join(path)).unwrap(), b"late edit");
+        assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
+    }
+}
+
 #[tokio::test]
 async fn nothing_goes_for_a_restore_if_the_zip_before_it_may_not_be_on_the_disk() {
     let world = World::new();

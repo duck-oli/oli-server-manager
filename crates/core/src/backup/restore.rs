@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::auto::from_ticks;
+use super::auto::to_ticks;
+use super::full::Marked;
 use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
@@ -36,7 +37,7 @@ use crate::exchange::{
     in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole, recorded, spot,
     unwritten,
 };
-use crate::files::handles::{failed, hold, is_link};
+use crate::files::handles::{Marks, failed, hold, is_link, marks_at};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
@@ -497,13 +498,24 @@ enum Kept {
 }
 
 /// What the backup that was just made holds of the folder, by its place: of a file
-/// its size and when it was written, of a folder nothing.
-pub(crate) type Held = HashMap<String, Option<(u64, SystemTime)>>;
+/// its marks, as far as they are known, of a folder nothing.
+pub(crate) type Held = HashMap<String, Option<Marks>>;
 
-pub(crate) fn held_in(contents: &dyn Contents) -> Held {
-    let held = contents.entries().iter().map(|entry| {
+/// `marked` is what is known of the files beside `contents`, which may not say it.
+pub(crate) fn held_in(contents: &dyn Contents, marked: &Marked) -> Held {
+    let held = contents.entries().iter().enumerate().map(|(at, entry)| {
         let file = match entry.kind {
-            EntryKind::File { size, modified } => Some((size, modified)),
+            EntryKind::File { size, modified } => {
+                let read = marked.get(&entry.path);
+                let noted = read.map(|read| (read.number, read.changed));
+                let (number, changed) = noted.unwrap_or_else(|| contents.noted(at));
+                Some(Marks {
+                    size,
+                    modified: to_ticks(modified),
+                    number,
+                    changed,
+                })
+            }
             EntryKind::Dir => None,
         };
         (entry.path.clone(), file)
@@ -511,14 +523,26 @@ pub(crate) fn held_in(contents: &dyn Contents) -> Held {
     held.collect()
 }
 
+/// Whether a file that is as `now` tells is what the backup `held`. Where one of them
+/// does not know all marks, its size and its time have to do. A file that `was_moved`
+/// itself has another time of its last change for that.
+fn is_held(held: Marks, now: Marks, was_moved: bool) -> bool {
+    let knows = |marks: Marks| marks.number != 0 && marks.changed != 0;
+    (held.size, held.modified) == (now.size, now.modified)
+        && (!knows(held)
+            || !knows(now)
+            || held.number == now.number && (was_moved || held.changed == now.changed))
+}
+
 /// Fails unless all that is at the place `at`, which is about to go, is what the
-/// backup holds of it: nothing new, nothing gone, and every file of the size and
-/// the time it has there. Only the lock of the game, which says nothing and is
+/// backup holds of it: nothing new, nothing gone, and every file with the marks it
+/// has there. Only the lock of the game, which says nothing and is
 /// right beside the `level.dat` of a world, may go without being in it. It is
 /// looked at in `from`: the folder of the server `root`, or where it was put
 /// aside.
 pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
+    let is_aside = from != root;
     let (root, place) = (from, path_of(from, at));
     let found = match std::fs::symlink_metadata(&place) {
         Ok(found) => found,
@@ -543,12 +567,21 @@ pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Resu
     if let Some(other) = walked.links.first().or(walked.gone.first()) {
         return Err(changed(other));
     }
-    for (path, seen) in &walked.files {
-        let kept = held.get(path).copied().flatten();
-        // A folder can have a file as it was before: then the file itself is asked.
-        let asked = || std::fs::metadata(path_of(root, path)).ok();
-        let asked = || asked().and_then(|now| Some((now.len(), now.modified().ok()?)));
-        if kept != Some((seen.size, from_ticks(seen.modified))) && kept != asked() {
+    for (path, _) in &walked.files {
+        // A folder can have a file as it was before, so the file itself is asked.
+        let file = path_of(root, path);
+        let plain = || {
+            let now = std::fs::metadata(&file).ok()?;
+            Some(Marks {
+                size: now.len(),
+                modified: now.last_write_time(),
+                number: 0,
+                changed: 0,
+            })
+        };
+        let now = marks_at(&file).ok().flatten().or_else(plain);
+        let kept = held.get(path).copied().flatten().zip(now);
+        if !kept.is_some_and(|(kept, now)| is_held(kept, now, is_aside && path == at)) {
             return Err(changed(path));
         }
     }
@@ -618,8 +651,9 @@ fn prepared(
         check_config(config, &server.dir, new)?;
     }
     let whole = || {
-        let made = this.whole_now(job, id, Cause::BeforeRestore, "")?;
-        Ok((Kept::All, held_in(&*home.full_contents(&made.info.id)?)))
+        let (made, marked) = this.whole_now(job, id, Cause::BeforeRestore, "")?;
+        let contents = home.full_contents(&made.info.id)?;
+        Ok((Kept::All, held_in(&*contents, &marked)))
     };
     let (kept, held, going) = match asked.what {
         What::Whole => {
@@ -636,7 +670,7 @@ fn prepared(
                         let contents = home.auto_contents(&made.id)?;
                         (
                             Kept::Worlds(contents.worlds().to_vec()),
-                            held_in(&*contents),
+                            held_in(&*contents, &Marked::new()),
                         )
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
@@ -1226,9 +1260,33 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_that_does_not_know_all_marks_has_size_and_time_compared() {
+        let marks = |modified, number, changed| Marks {
+            size: 1,
+            modified,
+            number,
+            changed,
+        };
+        let held = marks(1, 2, 3);
+        assert!(is_held(held, held, false));
+        assert!(!is_held(held, marks(1, 2, 4), false) && !is_held(held, marks(1, 4, 3), false));
+        // Moved itself: only the time of the last change is another then.
+        assert!(is_held(held, marks(1, 2, 4), true) && !is_held(held, marks(1, 4, 3), true));
+        for unknown in [marks(1, 0, 0), marks(1, 4, 0), marks(1, 0, 4)] {
+            assert!(is_held(held, unknown, false) && is_held(unknown, held, false));
+        }
+        assert!(!is_held(held, marks(2, 0, 0), false) && !is_held(marks(2, 0, 0), held, false));
+    }
+
+    #[test]
     fn a_lock_beside_a_folder_named_like_a_level_is_not_the_games() {
-        let file = Some((1, SystemTime::UNIX_EPOCH));
-        let held = |level: Option<(u64, SystemTime)>| {
+        let file = Some(Marks {
+            size: 1,
+            modified: 0,
+            number: 0,
+            changed: 0,
+        });
+        let held = |level: Option<Marks>| {
             Held::from([("a".to_string(), None), ("a/Level.dat".to_string(), level)])
         };
         assert!(is_game_lock("a/session.lock", &held(file)));

@@ -1363,10 +1363,10 @@ fn exchanged(
         can_start(server, &ready.launch)?;
     }
     let home = this.home(id)?;
-    let made = this.whole_now(job, id, Cause::BeforePack, "")?;
+    let (made, marked) = this.whole_now(job, id, Cause::BeforePack, "")?;
     let (held, mark) = {
         let contents = home.full_contents(&made.info.id)?;
-        (held_in(&*contents), mark_of(&*contents))
+        (held_in(&*contents, &marked), mark_of(&*contents))
     };
     // The way back is this very backup: it has to hold what starts the server.
     way_back(server, Some(&held))?;

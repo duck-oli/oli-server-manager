@@ -34,7 +34,9 @@ use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
 use crate::content::{CARRIED, MAX_CARRIED};
-use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
+use crate::files::handles::{
+    self, Marks, failed, hold, is_link, marks_of, open_to_delete, stamp_of,
+};
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
@@ -80,6 +82,9 @@ pub struct FullMade {
     /// The files of a running server that it could not take.
     pub left_out: Vec<String>,
 }
+
+/// The marks of the files as a backup read them.
+pub(crate) type Marked = BTreeMap<String, Marks>;
 
 /// What the comment of a whole backup says.
 #[derive(Serialize, Deserialize)]
@@ -187,6 +192,7 @@ impl Home {
         self.back_up_whole_with(
             server, worlds, running, cause, note, at, carried, p, settle, &room,
         )
+        .map(|(made, _)| made)
     }
 
     /// `settle` puts the zip on the disk once it has its name, so that a test can have
@@ -204,7 +210,7 @@ impl Home {
         p: &Progress,
         settle: &(dyn Fn(&File) -> io::Result<()> + Sync),
         room: &Room,
-    ) -> Result<FullMade> {
+    ) -> Result<(FullMade, Marked)> {
         if server.config.id != self.server {
             return Err(Error::BackupPlace(BadPlace::OtherServer));
         }
@@ -532,7 +538,7 @@ fn pack_server(
     p: &Progress,
     settle: &dyn Fn(&File) -> io::Result<()>,
     room: &Room,
-) -> Result<FullMade> {
+) -> Result<(FullMade, Marked)> {
     let part = part_in(folder, UNFINISHED)?;
     let meter = Meter::new(p.on);
     let mut packing = Packing::new(&part, p.cancel, room);
@@ -606,6 +612,7 @@ fn pack_server(
         let too_long = || unwritten(part.path(), ErrorKind::InvalidData.into());
         left.first.take().unwrap_or_else(too_long)
     })?;
+    let marked = std::mem::take(&mut packing.read);
     let put = packing.finish(comment.clone())?;
     let part = read_back(
         part,
@@ -629,11 +636,12 @@ fn pack_server(
         p.cancel,
     )?;
     let left_out = about.left_out.clone();
-    Ok(FullMade {
+    let made = FullMade {
         info: about.info(id, on_disk),
         links_left_out: links.into_iter().collect(),
         left_out,
-    })
+    };
+    Ok((made, marked))
 }
 
 /// The files that a backup goes without.
@@ -791,7 +799,7 @@ struct Packing<'a> {
     /// What was put in: files with their sizes, folders with none.
     put: BTreeMap<String, Option<u64>>,
     /// The files as they were read.
-    read: BTreeMap<String, Seen>,
+    read: Marked,
 }
 
 impl<'a> Packing<'a> {
@@ -878,8 +886,10 @@ impl<'a> Packing<'a> {
         let read = std::mem::take(&mut self.read);
         for (path, read) in read {
             let of_a_world = || worlds.iter().any(|world| is_below(&path, world));
+            let (size, modified) = (read.size, read.modified);
+            let was = Seen { size, modified };
             let stays = there.get(path.as_str()).is_some_and(|now| {
-                !of_a_world() || is_as_read(&world::path_of(root, &path), *now, read)
+                !of_a_world() || is_as_read(&world::path_of(root, &path), *now, was)
             });
             if stays {
                 self.read.insert(path, read);
@@ -925,6 +935,8 @@ impl<'a> Packing<'a> {
             // A folder has taken its place.
             return Err(Untaken::Unread(ErrorKind::NotFound.into()));
         };
+        // Of before it is read: what is written from then on shows in them.
+        let marks = marks_of(&file).map_err(Untaken::Unread)?;
         self.start(path, size, modified)?;
         let mut copy = |packing: &mut Packing| -> Result<bool, Untaken> {
             let mut left = size;
@@ -955,7 +967,8 @@ impl<'a> Packing<'a> {
         match copy(self) {
             Ok(true) => {
                 self.put.insert(path.to_string(), Some(size));
-                self.read.insert(path.to_string(), Seen { size, modified });
+                self.read
+                    .extend(marks.map(|marks| (path.to_string(), marks)));
                 Ok(Some(()))
             }
             Ok(false) => {

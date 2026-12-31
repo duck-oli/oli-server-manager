@@ -140,6 +140,11 @@ pub trait Contents: Send {
     /// What was there and could not be taken, with `/` between the names. When
     /// the backup is put back, what is at these places now is to stay.
     fn left_out(&self) -> &[String];
+    /// What Windows gave as the number of the file `entry` when it was read, and as
+    /// the time of its last change. 0 for what is not noted.
+    fn noted(&self, _entry: usize) -> (u64, u64) {
+        (0, 0)
+    }
     /// Whether it says that the entry [`CARRIED`](crate::content::CARRIED) is
     /// what the app noted of the contents, and no file of the server.
     fn carries(&self) -> bool {
