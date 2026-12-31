@@ -890,6 +890,59 @@ async fn what_was_written_late_survives_whatever_its_time_says() {
     }
 }
 
+/// What was given up for the restore was asked of files that stay then.
+#[tokio::test]
+async fn what_waits_waits_on_if_a_file_was_written_late_or_the_zip_is_not_on_the_disk() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "mods/x.jar", b"x");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let file = world.place.waits("a", "one", "mod", "mods/x.jar");
+    let contents = &world.place.ctx.contents;
+    let known = contents.waiting_as("a");
+    let restore = || {
+        let backups = world.backups();
+        let leave = given_up(false, "one");
+        backups.restore("a", Tab::Manual, &backup, What::Whole, leave)
+    };
+
+    world.unsettled.store(true, Ordering::SeqCst);
+    let failed = restore().await;
+    assert!(
+        matches!(failed, Err(Error::BackupUnsettled(_))),
+        "{failed:?}"
+    );
+    assert_eq!(contents.waiting_as("a"), known);
+    world.unsettled.store(false, Ordering::SeqCst);
+
+    // Before the first look, and after it, right before it is moved aside.
+    for late in [Step::Copied, Step::Moving] {
+        let (jar, mut is_done) = (dir.join("mods/x.jar"), false);
+        world.on_step(move |step| {
+            if step == late && !std::mem::replace(&mut is_done, true) {
+                let time = fs::metadata(&jar).unwrap().modified().unwrap();
+                fs::write(&jar, b"y").unwrap();
+                let jar = File::options().write(true).open(&jar).unwrap();
+                jar.set_modified(time).unwrap();
+            }
+        });
+        let failed = restore().await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{late:?}: {failed:?}"
+        );
+        assert_eq!(fs::read(dir.join("mods/x.jar")).unwrap(), b"y");
+        assert_eq!(contents.waiting_as("a"), known, "{late:?}");
+        assert!(file.is_file(), "{late:?}");
+        write(&dir, "mods/x.jar", b"x");
+    }
+
+    world.on_step(|_| {});
+    restore().await.unwrap();
+    assert!(!file.exists());
+}
+
 #[tokio::test]
 async fn nothing_goes_for_a_restore_if_the_zip_before_it_may_not_be_on_the_disk() {
     let world = World::new();
@@ -914,8 +967,8 @@ async fn nothing_goes_for_a_restore_until_the_backup_of_it_was_read_back() {
         let world = World::new();
         let dir = world.add("a");
         write(&dir, "world/level.dat", b"level");
-        let backup = world.auto("a").await.id;
-        world.backups().all_looked_at().await;
+        // By its stamp, as it is chosen in the list.
+        let backup = world.auto("a").await;
         write(&dir, "world/level.dat", b"played on");
         let before = all_in(&dir);
         let pieces = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();

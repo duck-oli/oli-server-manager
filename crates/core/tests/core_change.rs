@@ -625,6 +625,43 @@ async fn a_changed_file_of_the_old_core_stays() {
     );
 }
 
+/// Some programs put the time of a file back, and the size is often the same.
+#[tokio::test]
+async fn what_is_written_late_keeps_the_core_whatever_its_time_says() {
+    for (late, taken_back) in [(Step::Copied, false), (Step::Copied, true)] {
+        let world = World::new();
+        let dir = world.add("a");
+        if taken_back {
+            world.change("a", ServerKind::Purpur).await.unwrap();
+        }
+        let config = world.config("a");
+        let jar = dir.join("server.jar");
+        let text = vec![b'x'; fs::read(&jar).unwrap().len()];
+        let written = text.clone();
+        world.on_step(move |step| {
+            if step == late {
+                let time = fs::metadata(&jar).unwrap().modified().unwrap();
+                fs::write(&jar, &written).unwrap();
+                let jar = fs::File::options().write(true).open(&jar).unwrap();
+                jar.set_modified(time).unwrap();
+            }
+        });
+        let failed = match taken_back {
+            true => {
+                let undo = world.backups().undo_of_core("a").unwrap();
+                world.backups().undo_core("a", &undo, true).await
+            }
+            false => world.change("a", ServerKind::Purpur).await,
+        };
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{taken_back}: {failed:?}"
+        );
+        assert_eq!(world.config("a"), config);
+        assert_eq!(fs::read(dir.join("server.jar")).unwrap(), text);
+    }
+}
+
 #[tokio::test]
 async fn a_server_without_a_note_loses_only_what_started_it() {
     let world = World::new();
