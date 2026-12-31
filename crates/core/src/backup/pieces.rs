@@ -21,7 +21,7 @@ use super::moment::{Moment, reached};
 use super::past;
 use super::place::BadPlace;
 use super::room::Room;
-use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete};
+use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete, thing_of};
 use crate::http::long_path;
 use crate::store::persist;
 use crate::{Error, Result};
@@ -202,11 +202,28 @@ pub(super) fn remove_seen(
     files: impl Iterator<Item = (PathBuf, Identity)>,
     gone: impl FnMut(&Path, bool),
 ) {
-    let remove = |path: &Path, seen: Identity| {
+    remove_known(files, id_of, gone)
+}
+
+/// As [`remove_seen`], of files that got their names since: each with what
+/// [`thing_of`] told of it.
+pub(super) fn remove_named(
+    files: impl Iterator<Item = (PathBuf, Identity)>,
+    gone: impl FnMut(&Path, bool),
+) {
+    remove_known(files, thing_of, gone)
+}
+
+fn remove_known(
+    files: impl Iterator<Item = (PathBuf, Identity)>,
+    which: impl Fn(&File) -> io::Result<Identity>,
+    gone: impl FnMut(&Path, bool),
+) {
+    let remove = |path: &Path, known: Identity| {
         let Ok(held) = open_to_delete(path) else {
             return false;
         };
-        id_of(&held).is_ok_and(|id| id == seen) && handles::remove(held, path).is_ok()
+        which(&held).is_ok_and(|id| id == known) && handles::remove(held, path).is_ok()
     };
     remove_each(files, remove, gone)
 }

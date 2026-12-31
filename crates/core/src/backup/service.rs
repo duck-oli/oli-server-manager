@@ -22,7 +22,9 @@ use super::keep::{Doomed, Weight, next_after, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::look::{Found as Looked, Looks, Notes, ONCE_MORE, Seen, Unlooked, Way};
 use super::past;
-use super::pieces::{self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_seen, unwritten};
+use super::pieces::{
+    self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_named, remove_seen, unwritten,
+};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
 use super::room::{Room, SPARE};
@@ -30,7 +32,7 @@ use super::world::{self, Worlds, resolved, walk};
 use super::{Auto, BackupInfo, Cause, Listing, Progress};
 use crate::config::{level_name, load};
 use crate::exchange::patiently;
-use crate::files::handles::{Identity, id_of, identity, move_new};
+use crate::files::handles::{Identity, id_of, identity, move_new, thing_of};
 use crate::files::{Recycle, RelPath, runs_elsewhere};
 use crate::http::long_path;
 use crate::install::pings;
@@ -2056,11 +2058,23 @@ impl NewHome {
 
     /// Gives a file that was written its name, unless another has it.
     fn publish(&mut self, staged: NamedTempFile, target: &Path) -> Result<()> {
-        let (staged, to) = (staged.into_temp_path(), long_path(target));
-        let to = to.map_err(|error| unwritten(target, error))?;
+        let failed = |error| unwritten(target, error);
+        let to = long_path(target).map_err(failed)?;
+        // Only this very file goes again if the move fails, and not what another puts in
+        // its place. So it is asked who it is before it has its name.
+        let file = staged.as_file().try_clone().map_err(failed)?;
+        #[cfg(test)]
+        if let Some(error) = crate::files::handles::testing::fails(target) {
+            return Err(failed(error));
+        }
+        let known = thing_of(&file).map_err(failed)?;
+        let staged = staged.into_temp_path();
         patiently(HELD_LIMIT, || move_new(&staged, &to))?;
-        // Only this very file goes again if the move fails.
-        self.files.push((target.to_path_buf(), identity(target)?));
+        self.files.push((target.to_path_buf(), known));
+        // Until here it was open, so that nothing else could get its number.
+        drop(file);
+        #[cfg(test)]
+        tests::published(target);
         Ok(())
     }
 }
@@ -2070,10 +2084,13 @@ impl Drop for NewHome {
         let Some(home) = self.home.take() else {
             return;
         };
-        remove_seen(std::mem::take(&mut self.files).into_iter(), |_, _| ());
+        let mut are_gone = true;
+        let files = std::mem::take(&mut self.files).into_iter();
+        remove_named(files, |_, gone| are_gone &= gone);
         // It holds its record.
         drop(home);
-        if !self.had_record {
+        // Without that what is left would be nobody's, and in the way of the next move.
+        if !self.had_record && are_gone {
             let _ = std::fs::remove_file(self.dir.join(RECORD));
         }
     }
@@ -2718,23 +2735,39 @@ pub(crate) mod tests {
     use crate::rights::testing::{self, Locked};
     use crate::store::Store;
 
-    /// Another program put it there since the move looked.
+    /// The files that another program exchanges as soon as they have their names.
+    static EXCHANGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn published(target: &Path) {
+        if locked(&EXCHANGED).iter().any(|of| of == target) {
+            std::fs::remove_file(target).unwrap();
+            std::fs::write(target, "theirs").unwrap();
+        }
+    }
+
+    /// A folder that was made for backups that are moved.
+    fn new_home(place: &Path, server: &Server) -> NewHome {
+        NewHome {
+            dir: place.to_path_buf(),
+            home: Some(Arc::new(Home::create(place, server).unwrap())),
+            had_record: false,
+            files: Vec::new(),
+            held: HashMap::new(),
+            folders: NewFolders::default(),
+        }
+    }
+
+    /// Another program put something there since the move looked, or in the place of what
+    /// had just got its name. While something of it stays, the folder has an owner:
+    /// otherwise no move to it could be tried again.
     #[test]
     fn a_move_replaces_nothing_and_takes_away_only_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let server = crate::backup::auto::a_server(dir.path());
         let place = dir.path().join("new");
-        let home = Home::create(&place, &server).unwrap();
-        let mut new = NewHome {
-            dir: place.clone(),
-            home: Some(Arc::new(home)),
-            had_record: true,
-            files: Vec::new(),
-            held: HashMap::new(),
-            folders: NewFolders::default(),
-        };
-        let [theirs, ours, exchanged] =
-            ["theirs", "ours", "exchanged"].map(|name| place.join(name));
+        let mut new = new_home(&place, &server);
+        let [theirs, ours, exchanged, at_once] =
+            ["theirs", "ours", "exchanged", "at once"].map(|name| place.join(name));
         std::fs::write(&theirs, "theirs").unwrap();
         let refused = new.put(&theirs, b"ours");
         assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
@@ -2742,13 +2775,52 @@ pub(crate) mod tests {
         new.put(&exchanged, b"ours").unwrap();
         std::fs::remove_file(&exchanged).unwrap();
         std::fs::write(&exchanged, "theirs").unwrap();
+        locked(&EXCHANGED).push(at_once.clone());
+        new.put(&at_once, b"ours").unwrap();
         drop(new);
         assert!(!ours.exists());
-        for path in [theirs, exchanged] {
+        for path in [theirs, exchanged, at_once] {
             assert_eq!(std::fs::read(path).unwrap(), b"theirs");
         }
-        let left = std::fs::read_dir(&place).unwrap().count();
-        assert_eq!(left, 3);
+        // The three and the record.
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_folder_has_its_owner_until_all_that_was_moved_there_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        for is_held in [false, true] {
+            let place = dir.path().join(format!("{is_held}"));
+            let mut new = new_home(&place, &server);
+            let file = place.join("ours");
+            new.put(&file, b"ours").unwrap();
+            let held = is_held.then(|| {
+                use std::os::windows::fs::OpenOptionsExt;
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).share_mode(0).open(&file).unwrap()
+            });
+            drop(new);
+            drop(held);
+            assert_eq!(file.exists(), is_held);
+            assert_eq!(place.join(RECORD).exists(), is_held);
+        }
+    }
+
+    /// Nobody could take it away again.
+    #[test]
+    fn a_file_that_cannot_be_told_from_others_gets_no_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::backup::auto::a_server(dir.path());
+        let place = dir.path().join("new");
+        let mut new = new_home(&place, &server);
+        let file = place.join("ours");
+        crate::files::handles::testing::fail_marks(&file, 1117, 1);
+        assert!(new.put(&file, b"ours").is_err());
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 1);
+        new.put(&file, b"ours").unwrap();
+        drop(new);
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
     }
 
     /// Such as one that was put there by hand while nothing of it was open.

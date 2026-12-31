@@ -606,6 +606,26 @@ pub(crate) fn stamp_for_rename(path: &Path) -> Result<(Stamp, bool)> {
     asked.map_err(|error| failed(path, error))
 }
 
+/// Which file or folder has this stamp, by what moving it within its drive leaves
+/// alone. On NTFS, which `keeps_id`, that is its number, which is not given again as it
+/// was. When it was made is not: a file that gets a name which another gave up just
+/// before gets the time of that one with it. Elsewhere what is moved gets another
+/// number, so there a file is known by its size and when it was last written, and a
+/// folder by when it was made.
+pub(crate) fn thing((Stamp { id, file }, keeps_id): (Stamp, bool)) -> Identity {
+    let (volume, number, made) = id;
+    match file {
+        _ if keeps_id => (volume, number, 0),
+        Some((size, written)) => (volume, size, written),
+        None => (volume, 0, made),
+    }
+}
+
+/// [`thing`] of what `file` is a handle on.
+pub(crate) fn thing_of(file: &File) -> std::io::Result<Identity> {
+    Ok(thing((stamp_of(file)?, keeps_id(file)?)))
+}
+
 fn keeps_id(file: &File) -> std::io::Result<bool> {
     let mut name = [0u16; 32];
     // SAFETY: the handle and the writable name buffer outlive the call.
@@ -657,6 +677,10 @@ pub(crate) fn stamp(path: &Path) -> Result<Stamp> {
 }
 
 pub(crate) fn identity(path: &Path) -> Result<Identity> {
+    #[cfg(test)]
+    if let Some(error) = testing::fails(path) {
+        return Err(failed(path, error));
+    }
     open_attributes(path)
         .and_then(|file| id_of(&file))
         .map_err(|error| failed(path, error))
@@ -919,7 +943,7 @@ pub(crate) mod testing {
         NUMBERS_ANEW.lock().unwrap().iter().any(|of| of == path)
     }
 
-    pub(super) fn fails(path: &Path) -> Option<std::io::Error> {
+    pub(crate) fn fails(path: &Path) -> Option<std::io::Error> {
         let mut fails = FAILS.lock().unwrap();
         let (_, code, left) = fails
             .iter_mut()
@@ -941,6 +965,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(stamp_for_rename(dir.path()).is_ok());
         assert!(stamp_for_rename(&dir.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn a_thing_is_known_by_what_moving_it_leaves() {
+        let stamp = |number, file| Stamp {
+            id: (1, number, 3),
+            file,
+        };
+        let file = Some((4, 5));
+        assert!(thing((stamp(2, file), true)) != thing((stamp(9, file), true)));
+        assert!(thing((stamp(2, file), true)) == thing((stamp(2, Some((6, 5))), true)));
+        assert!(thing((stamp(2, file), false)) == thing((stamp(9, file), false)));
+        assert!(thing((stamp(2, file), false)) != thing((stamp(2, Some((6, 5))), false)));
+        assert!(thing((stamp(2, None), false)) == thing((stamp(9, None), false)));
     }
 
     #[test]
