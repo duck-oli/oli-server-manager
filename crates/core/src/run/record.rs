@@ -539,7 +539,7 @@ impl Queue {
             };
             let dir = waiting.dir.clone();
             drop(waiting);
-            match self.put_row(&dir, &row) {
+            match self.put_row(&dir, &row, number) {
                 Ok(()) => {
                     let mut waiting = self.lock();
                     if let Some(at) = waiting.lines.iter().position(|(of, _)| *of == number) {
@@ -562,7 +562,9 @@ impl Queue {
         }
     }
 
-    fn put_row(&self, dir: &Path, row: &Row) -> io::Result<()> {
+    /// Writes the line `number`, unless it was given up by now, as when its server
+    /// was let go: what is at that place then may be another's.
+    fn put_row(&self, dir: &Path, row: &Row, number: u64) -> io::Result<()> {
         // Never the server folder itself: one that is gone stays gone.
         match fs::create_dir(dir.join(FOLDER)) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
@@ -570,6 +572,10 @@ impl Queue {
         }
         let name = format!("{}.csv", row.day);
         let path = folder_in(dir)?.join(&name);
+        // Last of all: a drive can have held what is above for long.
+        if !self.lock().lines.iter().any(|(of, _)| *of == number) {
+            return Ok(());
+        }
         if append(&path, &row.line, &*self.put)?
             && let Some(day) = day_of(&name)
         {
@@ -1526,6 +1532,29 @@ mod tests {
         let held = record.queue().held_after(Instant::now() + MINUTE);
         assert_eq!(held, None);
         assert_eq!(folder.file(FILE), format!("{HEADER}{LINE}"));
+    }
+
+    #[test]
+    fn a_line_whose_server_was_let_go_is_not_written_any_more() {
+        let folder = Folder::made();
+        let record = Record::with_clock(folder.clock.clone());
+        let queue = record.queue();
+        let line = |minute: &str| Row {
+            day: FILE.trim_end_matches(".csv").to_string(),
+            line: minute.to_string(),
+        };
+        let mut waiting = queue.lock();
+        waiting.add(line("first"));
+        waiting.add(line("second"));
+        let (number, row) = waiting.lines[0].clone();
+        drop(waiting);
+        queue.put_row(&folder.server(), &row, number).unwrap();
+        assert_eq!(folder.file(FILE), format!("{HEADER}first\r\n"));
+        // The drive answers only once the server is gone.
+        let (number, row) = queue.lock().lines[1].clone();
+        queue.give_up(Instant::now());
+        queue.put_row(&folder.server(), &row, number).unwrap();
+        assert_eq!(folder.file(FILE), format!("{HEADER}first\r\n"));
     }
 
     #[test]
