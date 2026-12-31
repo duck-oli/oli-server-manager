@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Cursor, Write};
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
@@ -67,11 +68,31 @@ struct Fake {
     stalls: AtomicBool,
     /// What Modrinth is asked for waits here, while this is set.
     hold: Mutex<Option<Arc<Semaphore>>>,
+    /// What was stopped is held by the disk until there is a permit here.
+    disk: Mutex<Option<Arc<Semaphore>>>,
     /// Every file takes a while.
     slow: AtomicBool,
     /// How many files come at this time, and the most that did.
     coming: Arc<AtomicUsize>,
     most: AtomicUsize,
+}
+
+/// The file that comes, which nobody else can write to. It goes with this.
+struct Part(Option<fs::File>, PathBuf);
+
+impl Part {
+    fn open(path: PathBuf) -> mcsm_core::Result<Part> {
+        let mut open = fs::OpenOptions::new();
+        let file = open.write(true).create(true).share_mode(1).open(&path);
+        Ok(Part(Some(file.map_err(|_| CoreError::Offline)?), path))
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        let _ = fs::remove_file(&self.1);
+    }
 }
 
 /// One file that is coming, as long as this is kept.
@@ -152,13 +173,27 @@ impl Outside for Fake {
         file: &Artifact,
         dest: &Path,
         on: OnBytes<'_>,
-        _: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> mcsm_core::Result<()> {
         self.asked.lock().unwrap().push(file.url.clone());
         let _one = self.one().await;
+        // As the real one, which nobody else can write to meanwhile.
+        let part = Part::open(dest.with_extension("part"))?;
         let hold = self.hold.lock().unwrap().clone();
         if let Some(hold) = hold {
-            drop(hold.acquire().await.unwrap());
+            let went_on = cancel.run_until_cancelled(hold.acquire()).await.is_some();
+            let disk = self.disk.lock().unwrap().clone();
+            if let (false, Some(disk)) = (went_on, disk) {
+                // Also where nobody waits for it any more.
+                let held = tokio::spawn(async move {
+                    drop(disk.acquire().await.unwrap());
+                    drop(part);
+                });
+                held.await.unwrap();
+            }
+            if !went_on {
+                return Err(CoreError::Cancelled);
+            }
         }
         if self.offline.load(Ordering::SeqCst) {
             return Err(CoreError::Offline);
@@ -1928,6 +1963,42 @@ async fn a_fit_is_stopped_while_it_waits() {
     assert!(world.files().is_empty());
     // And the folder is free again.
     timeout(common_long(), turn(&world.folder())).await.unwrap();
+}
+
+/// The stop shows at once, though the disk still has what came of the file. The next start
+/// waits for that, and does not fail by it.
+#[tokio::test]
+async fn a_start_after_a_stop_waits_until_the_disk_has_let_go() {
+    let world = World::new();
+    let mod_a = world.modrinth(Place::Mod, "late.jar", b"what the disk holds");
+    let pack = pack(vec![mod_a]);
+    let disk = Arc::new(Semaphore::new(0));
+    *world.fake.hold.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+    *world.fake.disk.lock().unwrap() = Some(disk.clone());
+    let game = world.game();
+    let planned = plan(&game, &pack, &CancellationToken::new()).await.unwrap();
+    let job = job();
+    {
+        let fitting = fit(&game, &pack, planned, &job);
+        tokio::pin!(fitting);
+        let short = Duration::from_millis(300);
+        assert!(timeout(short, &mut fitting).await.is_err());
+        job.cancel.cancel();
+        let stopped = timeout(common_long(), fitting).await.unwrap();
+        let error = core_error(stopped);
+        assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+    }
+    assert_eq!(world.asked().len(), 1);
+    *world.fake.hold.lock().unwrap() = None;
+
+    let next = world.fit(&pack);
+    tokio::pin!(next);
+    let early = timeout(Duration::from_millis(500), &mut next).await;
+    assert!(early.is_err(), "{:?}", early.map(|done| done.is_ok()));
+    assert!(world.asked().is_empty());
+    disk.add_permits(1);
+    timeout(common_long(), next).await.unwrap().unwrap();
+    assert_eq!(world.files()["mods/late.jar"], b"what the disk holds");
 }
 
 #[tokio::test(start_paused = true)]
