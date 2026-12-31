@@ -14,12 +14,13 @@
 //! A server has one such folder and one record, whatever is exchanged in it: only
 //! one thing is done with a server at a time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read as _, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -291,7 +292,7 @@ impl<'a> Swap<'a> {
             Standing::Whole(Some(record)) => {
                 // It may have failed to get to the disk, and nothing goes before
                 // it is there.
-                flushed(&file, limit).map_err(|error| {
+                done_flushed(&file, limit).map_err(|error| {
                     tracing::warn!(server = %id, kind = error.kind(), "what an exchange left stays for now");
                     unfinished()
                 })?;
@@ -1147,7 +1148,57 @@ fn write_record(file: &Path, record: &Record) -> Result<()> {
     let bytes = record.to_bytes(file)?;
     let folder = file.parent().unwrap_or(file);
     std::fs::create_dir_all(folder).map_err(io)?;
-    write_through(file, &bytes)
+    write_through(file, &bytes)?;
+    if record.done {
+        CAME_THROUGH.is(file, &bytes);
+    }
+    Ok(())
+}
+
+/// The records that say done and are on the disk for certain, by what this run of
+/// the app wrote or flushed: by their file, which says of which server they are,
+/// the hash of all that was in it.
+static CAME_THROUGH: LazyLock<CameThrough> = LazyLock::new(CameThrough::default);
+
+#[derive(Default)]
+struct CameThrough(Mutex<HashMap<PathBuf, [u8; 32]>>);
+
+impl CameThrough {
+    fn is(&self, file: &Path, bytes: &[u8]) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(file.to_path_buf(), Sha256::digest(bytes).into());
+    }
+
+    fn has(&self, file: &Path, bytes: &[u8]) -> bool {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        all.get(file) == Some(&hash)
+    }
+}
+
+/// Has the record at `file`, which says done, on the disk for certain. Once that
+/// came through the file is only read for it, as long as it is that very record:
+/// another program that keeps it from being written opens nothing again.
+fn done_flushed(file: &Path, limit: Duration) -> Result<()> {
+    let unread = |error| failed(file, error);
+    let bytes = read_up_to(file, MAX_RECORD).map_err(unread)?;
+    if CAME_THROUGH.has(file, &bytes) {
+        return Ok(());
+    }
+    patiently(limit, || {
+        let open = OpenOptions::new().read(true).write(true).open(file);
+        let open = open.map_err(unread)?;
+        // What is flushed is what is remembered, and says done itself.
+        let mut bytes = Vec::new();
+        let mut all = (&open).take(MAX_RECORD + 1);
+        all.read_to_end(&mut bytes).map_err(unread)?;
+        if !Record::of(&bytes).is_some_and(|record| record.done) {
+            return Err(Error::ChangedOnDisk(file.to_path_buf()));
+        }
+        flush(&open, file)?;
+        CAME_THROUGH.is(file, &bytes);
+        Ok(())
+    })
 }
 
 /// Has what an earlier try wrote or moved to `file` on the disk for certain: that
@@ -1355,8 +1406,8 @@ pub(crate) fn forget_lists(state: &Path) {
 /// server `id`, or one that cannot be read may say so. What was there may be only
 /// in its backups then, wherever its folder is by now.
 ///
-/// One that says done is flushed for whoever asks, and is open until that comes
-/// through: that it can be read says only that it has its name for now, and after
+/// One that says done is flushed for whoever asks, and is open until that has come
+/// through once in this run of the app: that it can be read says only that it has its name for now, and after
 /// the PC goes off the one before it could be there again. Nothing that goes by
 /// the end of an exchange may be done, or thrown away, before that.
 pub(crate) fn is_open(state: &Path, id: &str) -> bool {
@@ -1367,7 +1418,7 @@ pub(crate) fn is_open(state: &Path, id: &str) -> bool {
         Ok(None) => false,
         Ok(Some(record)) if record.done => {
             let is_gone = || is_there(&file).is_ok_and(|is_there| !is_there);
-            flushed(&file, Duration::ZERO).is_err() && !is_gone()
+            done_flushed(&file, Duration::ZERO).is_err() && !is_gone()
         }
         _ => true,
     }
@@ -4320,6 +4371,42 @@ mod tests {
                     assert_eq!(place.holds(), before);
                 }
             }
+        }
+    }
+
+    /// It is asked of the disk once: whoever keeps the file from being written
+    /// later on opens nothing again. Another record is asked for anew.
+    #[test]
+    fn a_done_record_that_came_through_is_not_flushed_again() {
+        for is_written_here in [true, false] {
+            let place = Place::new();
+            with_list_ended(&place);
+            let file = place.state.join(RECORDS).join("a.json");
+            let mut record = read_record(&file, "a").unwrap().unwrap();
+            record.done = true;
+            if is_written_here {
+                write_record(&file, &record).unwrap();
+            } else {
+                // By an earlier run of the app.
+                std::fs::write(&file, record.to_bytes(&file).unwrap()).unwrap();
+                assert!(!is_open(&place.state, "a"));
+            }
+            at_save::NO_FLUSH.set(Some("a.json"));
+            let mut reading = OpenOptions::new();
+            let reading = reading.read(true).share_mode(1);
+            let held = reading.open(&file).unwrap();
+            assert!(!is_open(&place.state, "a") && !place.is_unfinished());
+            drop(held);
+
+            record.kept.push("a.txt".to_string());
+            std::fs::write(&file, record.to_bytes(&file).unwrap()).unwrap();
+            assert!(is_open(&place.state, "a"));
+            at_save::NO_FLUSH.set(None);
+            assert!(!is_open(&place.state, "a"));
+            at_save::NO_FLUSH.set(Some("a.json"));
+            place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+            assert!(!place.has_rest() && !file.exists());
+            at_save::NO_FLUSH.set(None);
         }
     }
 
