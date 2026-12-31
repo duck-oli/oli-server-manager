@@ -12,6 +12,8 @@ mod port;
 // Not all of the tests want one.
 #[allow(unused_imports)]
 pub use port::free_port;
+mod stand_in;
+pub use stand_in::stand_in;
 
 /// The built `fake_server`. It is built here, because `cargo test --test run`
 /// builds no examples, and in a folder of its own, because another run of these

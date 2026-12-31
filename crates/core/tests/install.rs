@@ -41,6 +41,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+#[path = "fake/stand_in.rs"]
+mod stand_in;
+use stand_in::stand_in;
+
 const GAME: &str = "26.4.1";
 
 /// The built `fake_tool`. It is built here, because `cargo test --test install`
@@ -182,8 +186,7 @@ impl World {
     /// Puts the fake tool where an installed Java would be.
     fn java(&self, folder: &str) {
         let exe = self.paths.java.join(folder).join("bin").join("java.exe");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::copy(fake_tool(), exe).unwrap();
+        stand_in(&exe, &std::fs::read(fake_tool()).unwrap());
     }
 
     async fn serve(&self, at: &str, response: ResponseTemplate) {

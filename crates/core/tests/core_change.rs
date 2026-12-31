@@ -41,7 +41,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
-use fake::{Unwritable, config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe, stand_in};
 use restore::{PATIENCE, Place, Snapshot, all_in, write};
 
 /// How long it is watched that something does not happen.
@@ -163,10 +163,7 @@ impl World {
         // The Java that every core here is said to need: it is never run but
         // by a test that starts a server.
         let exe = java_exe(&place.paths);
-        if !exe.exists() {
-            fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::write(exe, fake_server()).unwrap();
-        }
+        stand_in(&exe, fake_server());
         World {
             place,
             offer,
