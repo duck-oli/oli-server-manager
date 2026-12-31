@@ -1067,6 +1067,10 @@ mod tests {
     /// A server with 64 small files in its world, and its backup folder.
     fn many(root: &Path) -> (crate::model::Server, Home) {
         let server = crate::backup::auto::a_server(root);
+        // No piece has the name of one in another test: what a drive is said to fail with
+        // goes by the names.
+        let level = format!("level in {}", root.display());
+        std::fs::write(server.dir.join("world/level.dat"), level).unwrap();
         for number in 0..64 {
             let path = server.dir.join(format!("world/{number}"));
             std::fs::write(path, format!("the file {number} in {}", root.display())).unwrap();
@@ -1126,6 +1130,11 @@ mod tests {
         })
         .unwrap();
         ids.iter().map(|id| whole.contains(*id)).collect()
+    }
+
+    /// Has the drive fail with this when it is asked for the list or piece of this name.
+    fn fail(home: &Home, name: &str, code: i32, times: usize) {
+        past::tests::fail(&home.dir().join(name), code, times);
     }
 
     fn damage(path: &Path) {
@@ -1263,7 +1272,7 @@ mod tests {
             let name = format!("{first}.json");
             match code {
                 0 => std::fs::write(&list, "{").unwrap(),
-                code => past::tests::fail(&name, code, 2),
+                code => fail(&home, &name, code, 2),
             }
             let (cancel, on) = (CancellationToken::new(), |_, _| {});
             let mut seen = Seen::default();
@@ -1286,11 +1295,11 @@ mod tests {
             // does what it has after all.
             back_up(&server, &home);
             assert_eq!(home.look_at_all().unwrap(), 0);
-            past::tests::fail(&name, 1117, 1);
+            fail(&home, &name, 1117, 1);
             assert!(home.settle().unwrap());
             assert!(list.exists());
             if code != 0 {
-                past::tests::fail(&name, code, 1);
+                fail(&home, &name, code, 1);
             }
             assert!(!home.settle().unwrap());
             assert!(!list.exists());
@@ -1306,7 +1315,7 @@ mod tests {
         let list = home.existing(&id).unwrap();
         std::fs::write(list.with_extension("wrong"), "{").unwrap();
         for (times, expected) in [(1, Found::Whole), (2, Found::Damaged)] {
-            past::tests::fail(&format!("{id}.json"), 0, times);
+            fail(&home, &format!("{id}.json"), 0, times);
             assert_eq!(look(&home, &id, &mut Seen::default()), expected);
         }
     }
@@ -1432,6 +1441,7 @@ mod tests {
             ("wrong bytes", true),
             ("held", false),
             ("another version", false),
+            ("a strange file", false),
             ("one error", false),
             ("the same error for long", true),
             ("wrong bytes before, one error now", false),
@@ -1450,20 +1460,23 @@ mod tests {
                     let text = format!(r#"{{"sha256":"{hash}","list":{body}}}"#);
                     std::fs::write(&list, text).unwrap();
                 }
+                "a strange file" => {
+                    std::fs::write(list.with_extension("txt"), "strange").unwrap();
+                }
                 _ => std::fs::write(&list, "{").unwrap(),
             }
             let look = |seen: &mut Seen| look(&home, &second, seen);
             match what {
-                "one error" => past::tests::fail(&name, 23, 1),
+                "one error" => fail(&home, &name, 23, 1),
                 "the same error for long" => {
-                    past::tests::fail(&name, 23, 3);
+                    fail(&home, &name, 23, 3);
                     let mut seen = Seen::default();
                     assert_eq!(look(&mut seen), Found::Doubtful);
                     assert_eq!(look(&mut seen), Found::Damaged);
                 }
                 "wrong bytes before, one error now" => {
                     assert_eq!(look(&mut Seen::default()), Found::Damaged);
-                    past::tests::fail(&name, 23, 1);
+                    fail(&home, &name, 23, 1);
                 }
                 _ => {}
             }
@@ -1486,10 +1499,20 @@ mod tests {
             assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
             let second = back_up(&server, &home);
             assert_eq!(look(&home, &second, &mut Seen::default()), Found::Whole);
-            past::tests::fail(&format!("{first}.json"), 23, 1);
+            fail(&home, &format!("{first}.json"), 23, 1);
             assert!(!home.settle().unwrap());
             assert!(list.exists());
             assert_eq!(home.is_kept(&first), is_kept);
+            // Nobody has asked for it, so the error is still to come.
+            assert_eq!(look(&home, &first, &mut Seen::default()), Found::Doubtful);
+            // Nor if the list is bad too by then: that is another doubt.
+            damage(&pieces_of(&home, &first)[0].1);
+            assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
+            let third = back_up(&server, &home);
+            assert_eq!(look(&home, &third, &mut Seen::default()), Found::Whole);
+            std::fs::write(&list, "{").unwrap();
+            assert!(!home.settle().unwrap());
+            assert!(list.exists());
         }
     }
 
@@ -1506,12 +1529,12 @@ mod tests {
         let is_over = |code: i32| {
             let next = back_up(&server, &home);
             assert_eq!(look(&home, &next, &mut Seen::default()), Found::Whole);
-            past::tests::fail(&name, code, 1);
+            fail(&home, &name, code, 1);
             !home.settle().unwrap()
         };
         assert!(is_over(23));
         assert!(list.exists());
-        past::tests::fail(&name, 1392, 1);
+        fail(&home, &name, 1392, 1);
         assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
         assert!(is_over(23));
         assert!(!list.exists());
@@ -1601,10 +1624,10 @@ mod tests {
         let one = PieceId::of(b"one");
         let (id, _) = shared.iter().find(|(id, _)| *id != one).unwrap();
         let mut seen = Seen::default();
-        past::tests::fail(&id.to_string(), 23, 1);
+        fail(&home, &id.to_string(), 23, 1);
         assert_eq!(look(&home, &first, &mut seen), Found::Doubtful);
         back_up(&server, &home);
-        past::tests::fail(&id.to_string(), 23, 1);
+        fail(&home, &id.to_string(), 23, 1);
         assert_eq!(look(&home, &first, &mut seen), Found::Doubtful);
         assert_eq!(look(&home, &first, &mut seen), Found::Whole);
     }
@@ -1660,22 +1683,23 @@ mod tests {
 
     /// Two errors of the drive that have nothing to do with each other.
     #[test]
-    fn a_list_that_was_read_since_has_not_failed_twice() {
+    fn what_was_read_since_has_not_failed_twice() {
         let dir = tempfile::tempdir().unwrap();
         let (server, home) = many(dir.path());
         let id = back_up(&server, &home);
         let (cancel, on) = (CancellationToken::new(), |_, _| {});
-        let mut seen = Seen::default();
-        let mut look = || {
+        let look = || {
             let one = Unlooked::just_made(&id);
-            home.look_at(&one, &mut seen, &way(&cancel, &on)).unwrap()
+            let found = home.look_at(&one, &mut Seen::default(), &way(&cancel, &on));
+            found.unwrap()
         };
-        let name = format!("{id}.json");
-        past::tests::fail(&name, 23, 1);
-        assert_eq!(look(), Found::Doubtful);
-        assert_eq!(look(), Found::Whole);
-        past::tests::fail(&name, 23, 1);
-        assert_eq!(look(), Found::Doubtful);
+        for name in [format!("{id}.json"), pieces_of(&home, &id)[3].0.to_string()] {
+            for _ in 0..2 {
+                fail(&home, &name, 23, 1);
+                assert_eq!(look(), Found::Doubtful, "{name}");
+                assert_eq!(look(), Found::Whole, "{name}");
+            }
+        }
     }
 
     /// Nor is a look worth anything during which that happened.
@@ -1745,7 +1769,7 @@ mod tests {
                     true => format!("{id}.json"),
                     false => pieces_of(&home, &id)[3].0.to_string(),
                 };
-                past::tests::fail(&name, code, times);
+                fail(&home, &name, code, times);
                 assert_eq!(home.look_at_all().unwrap(), expected, "{code} {times}");
                 // A list is read by what Windows has of it after all.
                 assert_eq!(whole(&home, &[&id]), [is_list || expected == 0]);
@@ -1756,7 +1780,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (server, home) = many(dir.path());
         let id = back_up(&server, &home);
-        past::tests::fail(&pieces_of(&home, &id)[3].0.to_string(), 32, 1);
+        fail(&home, &pieces_of(&home, &id)[3].0.to_string(), 32, 1);
         assert!(home.look_at_all().is_err());
         assert_eq!(home.look_at_all().unwrap(), 0);
     }
@@ -1768,7 +1792,7 @@ mod tests {
         let (server, home) = many(dir.path());
         let id = back_up(&server, &home);
         let name = pieces_of(&home, &id)[3].0.to_string();
-        past::tests::fail(&name, 1117, 3);
+        fail(&home, &name, 1117, 3);
         let cancel = CancellationToken::new();
         let way = Way {
             once_more: Duration::from_secs(3600),

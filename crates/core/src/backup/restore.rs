@@ -1384,6 +1384,20 @@ mod tests {
         let link = look(&of(&target));
         assert!(matches!(link, Err(Error::ChangedOnDisk(_))), "{link:?}");
         std::fs::remove_dir(&place).unwrap();
+        // Not everybody may make a link to a file.
+        let file = target.join("file");
+        std::fs::write(&file, "").unwrap();
+        if std::os::windows::fs::symlink_file(&file, &place).is_ok() {
+            let itself = std::fs::symlink_metadata(&place).unwrap();
+            let unknown = holding(Marks {
+                size: itself.len(),
+                modified: itself.last_write_time(),
+                number: 0,
+                changed: 0,
+            });
+            let link = look(&unknown);
+            assert!(matches!(link, Err(Error::ChangedOnDisk(_))), "{link:?}");
+        }
     }
 
     /// As the exchange itself knows by what it can tell a thing that it moved.

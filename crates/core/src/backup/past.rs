@@ -163,6 +163,7 @@ fn is_unknown_way(error: &io::Error) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -170,21 +171,31 @@ pub(super) mod tests {
 
     /// The files that a drive was asked for so.
     static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    /// What asking for a file of this name fails with, and how often. With 0 it does not
+    /// What asking for a file fails with that has the name of this one and is in the same
+    /// folder of a test, and how often. With 0 it does not
     /// fail but gives other bytes.
-    static FAILS: Mutex<Vec<(String, i32, usize)>> = Mutex::new(Vec::new());
+    static FAILS: Mutex<Vec<(PathBuf, i32, usize)>> = Mutex::new(Vec::new());
 
-    pub(in crate::backup) fn fail(name: &str, code: i32, times: usize) {
-        FAILS.lock().unwrap().push((name.to_string(), code, times));
+    pub(in crate::backup) fn fail(path: &Path, code: i32, times: usize) {
+        FAILS
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), code, times));
+    }
+
+    /// The name of the file and of the folder of the test it is in. The way to that may
+    /// be written in another way, and backups of two tests can have the same name.
+    fn place(path: &Path) -> (Option<&OsStr>, Option<&OsStr>) {
+        let is_of_test = |part: &&OsStr| part.to_string_lossy().starts_with(".tmp");
+        (path.iter().find(is_of_test), path.file_name())
     }
 
     pub(super) fn fails(path: &Path) -> Option<io::Error> {
         ASKED.lock().unwrap().push(path.to_path_buf());
         let mut fails = FAILS.lock().unwrap();
-        let name = path.file_name()?.to_str()?;
         let (_, code, left) = fails
             .iter_mut()
-            .find(|(of, _, left)| of == name && *left > 0)?;
+            .find(|(of, _, left)| place(of) == place(path) && *left > 0)?;
         *left -= 1;
         Some(io::Error::from_raw_os_error(*code))
     }
@@ -250,7 +261,7 @@ pub(super) mod tests {
             let name = format!("past-{code}");
             let path = dir.path().join(&name);
             std::fs::write(&path, b"it").unwrap();
-            fail(&name, code, 2);
+            fail(&path, code, 2);
             assert_eq!(read_within(&path, 9).is_ok(), is_read, "{code}");
             assert_eq!(Past::open(&path).is_ok(), is_read, "{code}");
             assert_eq!(read_within(&path, 9).unwrap(), b"it");
