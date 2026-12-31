@@ -3493,7 +3493,10 @@ mod updating {
         /// as a server does.
         async fn run(&self, id: &str) {
             let exe = fake::java_exe(&self.paths);
-            std::fs::write(&exe, fake::fake_server()).unwrap();
+            // Once: Windows can hold the file for a moment after the run before.
+            if std::fs::read(&exe).ok().as_deref() != Some(fake::fake_server()) {
+                std::fs::write(&exe, fake::fake_server()).unwrap();
+            }
             self.runs.store(true, Ordering::SeqCst);
             // On a port of its own: the tests run beside each other.
             let dir = self.dir(id);
