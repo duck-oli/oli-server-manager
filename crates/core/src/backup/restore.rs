@@ -37,7 +37,7 @@ use crate::exchange::{
     again_while, in_place, is_own, is_there, last, name_of, patiently, purpose_of, read_whole,
     recorded, spot, unwritten,
 };
-use crate::files::handles::{Marks, failed, hold, is_link, marks_of_any};
+use crate::files::handles::{Marks, failed, hold, is_link, marks_of_any, stamp_for_rename};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
@@ -524,15 +524,22 @@ pub(crate) fn held_in(contents: &dyn Contents, marked: &Marked) -> Held {
     held.collect()
 }
 
-/// Whether a file that is as `now` tells is what the backup `held`. Where one of them
-/// says that it does not know all marks, its size and its time have to do. A file that `was_moved`
-/// itself has another time of its last change for that.
-fn is_held(held: Marks, now: Marks, was_moved: bool) -> bool {
+/// Which marks of a file count beside its size and its time.
+#[derive(Clone, Copy)]
+struct Counts {
+    number: bool,
+    changed: bool,
+}
+
+/// Whether a file that is as `now` tells is what the backup `held`. Where the drive of
+/// one of them says that it does not know all marks, its size and its time have to do.
+fn is_held(held: Marks, now: Marks, counts: Counts) -> bool {
     let knows = |marks: Marks| marks.number != 0 && marks.changed != 0;
     (held.size, held.modified) == (now.size, now.modified)
         && (!knows(held)
             || !knows(now)
-            || held.number == now.number && (was_moved || held.changed == now.changed))
+            || (!counts.number || held.number == now.number)
+                && (!counts.changed || held.changed == now.changed))
 }
 
 /// Fails unless all that is at the place `at`, which is about to go, is what the
@@ -574,6 +581,11 @@ pub(crate) fn unchanged(
     if let Some(other) = walked.links.first().or(walked.gone.first()) {
         return Err(changed(other));
     }
+    // Some volumes give another number to what is moved.
+    let keeps_number = match is_aside {
+        true => again_while(|_| true, limit, || stamp_for_rename(&place))?.1,
+        false => true,
+    };
     for (path, _) in &walked.files {
         // A folder can have a file as it was before, so the file itself is asked.
         let file = path_of(root, path);
@@ -587,7 +599,12 @@ pub(crate) fn unchanged(
             },
         )?;
         let kept = held.get(path).copied().flatten().zip(now);
-        if !kept.is_some_and(|(kept, now)| is_held(kept, now, is_aside && path == at)) {
+        let counts = Counts {
+            number: keeps_number,
+            // The moving is a change of what is moved, and not of what is in that.
+            changed: !(is_aside && path == at),
+        };
+        if !kept.is_some_and(|(kept, now)| is_held(kept, now, counts)) {
             return Err(changed(path));
         }
     }
@@ -1234,7 +1251,7 @@ fn exchanged(
 mod tests {
     use super::*;
     use crate::files::handles::marks_at;
-    use crate::files::handles::testing::fail_marks;
+    use crate::files::handles::testing::{fail_marks, number_anew};
 
     #[test]
     fn what_was_unpacked_is_moved_as_patiently_as_all_else() {
@@ -1276,14 +1293,17 @@ mod tests {
             changed,
         };
         let held = marks(1, 2, 3);
-        assert!(is_held(held, held, false));
-        assert!(!is_held(held, marks(1, 2, 4), false) && !is_held(held, marks(1, 4, 3), false));
+        let counts = |number, changed| Counts { number, changed };
+        let all = counts(true, true);
+        assert!(is_held(held, held, all));
+        assert!(!is_held(held, marks(1, 2, 4), all) && !is_held(held, marks(1, 4, 3), all));
         // Moved itself: only the time of the last change is another then.
-        assert!(is_held(held, marks(1, 2, 4), true) && !is_held(held, marks(1, 4, 3), true));
+        let moved = counts(true, false);
+        assert!(is_held(held, marks(1, 2, 4), moved) && !is_held(held, marks(1, 4, 3), moved));
         for unknown in [marks(1, 0, 0), marks(1, 4, 0), marks(1, 0, 4)] {
-            assert!(is_held(held, unknown, false) && is_held(unknown, held, false));
+            assert!(is_held(held, unknown, all) && is_held(unknown, held, all));
         }
-        assert!(!is_held(held, marks(2, 0, 0), false) && !is_held(marks(2, 0, 0), held, false));
+        assert!(!is_held(held, marks(2, 0, 0), all) && !is_held(marks(2, 0, 0), held, all));
     }
 
     /// The file `a.dat` in the folder, and its marks.
@@ -1364,6 +1384,34 @@ mod tests {
         let link = look(&of(&target));
         assert!(matches!(link, Err(Error::ChangedOnDisk(_))), "{link:?}");
         std::fs::remove_dir(&place).unwrap();
+    }
+
+    /// As the exchange itself knows by what it can tell a thing that it moved.
+    #[test]
+    fn the_number_of_a_moved_file_counts_only_where_it_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, old) = (dir.path().join("server"), dir.path().join("old"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let (file, marks) = one_file(&old);
+        let numbered = holding(Marks {
+            number: marks.number + 1,
+            ..marks
+        });
+        let look = |held: &Held| unchanged(&old, &root, "a.dat", held, Duration::ZERO);
+        let is_changed = |looked: Result<()>| matches!(looked, Err(Error::ChangedOnDisk(_)));
+        assert!(is_changed(look(&numbered)));
+        number_anew(&file);
+        look(&numbered).unwrap();
+        // Its size and its time count wherever it is.
+        let written = holding(Marks {
+            modified: marks.modified + 1,
+            ..marks
+        });
+        assert!(is_changed(look(&written)));
+        // Where it was, all of them do.
+        let there = unchanged(&old, &old, "a.dat", &numbered, Duration::ZERO);
+        assert!(is_changed(there));
     }
 
     #[test]

@@ -598,6 +598,10 @@ pub(crate) fn keeps_id_on_rename(path: &Path) -> bool {
 /// error, and not one that gives another number: whoever compares two answers
 /// has to get them the same way.
 pub(crate) fn stamp_for_rename(path: &Path) -> Result<(Stamp, bool)> {
+    #[cfg(test)]
+    if testing::numbers_anew(path) {
+        return Ok((stamp(path)?, false));
+    }
     let asked = open_attributes(path).and_then(|file| Ok((stamp_of(&file)?, keeps_id(&file)?)));
     asked.map_err(|error| failed(path, error))
 }
@@ -902,6 +906,17 @@ pub(crate) mod testing {
             .lock()
             .unwrap()
             .push((path.to_path_buf(), code, times));
+    }
+
+    /// The files and folders on a volume that numbers anew what is moved.
+    static NUMBERS_ANEW: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn number_anew(path: &Path) {
+        NUMBERS_ANEW.lock().unwrap().push(path.to_path_buf());
+    }
+
+    pub(super) fn numbers_anew(path: &Path) -> bool {
+        NUMBERS_ANEW.lock().unwrap().iter().any(|of| of == path)
     }
 
     pub(super) fn fails(path: &Path) -> Option<std::io::Error> {
