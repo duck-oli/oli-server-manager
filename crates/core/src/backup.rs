@@ -78,6 +78,43 @@ pub struct BackupInfo {
     pub left_out: usize,
     /// Not removed for its age or for the room it takes.
     pub kept: bool,
+    /// What tells it from another one under its name: of a whole one the size of
+    /// its file and when that was last written, of an automatic one the hash of
+    /// its list. Empty if that is not known.
+    pub stamp: String,
+}
+
+/// The backup that someone chose to put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    pub id: String,
+    /// [`BackupInfo::stamp`] as it was shown: another one under that name is
+    /// none then. `None` for whichever has the name.
+    pub stamp: Option<String>,
+}
+
+impl From<&BackupInfo> for Chosen {
+    fn from(info: &BackupInfo) -> Chosen {
+        Chosen {
+            id: info.id.clone(),
+            stamp: Some(info.stamp.clone()).filter(|stamp| !stamp.is_empty()),
+        }
+    }
+}
+
+impl From<&str> for Chosen {
+    fn from(id: &str) -> Chosen {
+        Chosen {
+            id: id.to_string(),
+            stamp: None,
+        }
+    }
+}
+
+impl From<&String> for Chosen {
+    fn from(id: &String) -> Chosen {
+        id.as_str().into()
+    }
 }
 
 /// What came of asking for an automatic backup.
@@ -141,6 +178,10 @@ pub trait Contents: Send {
     /// what the app noted of the contents, and no file of the server.
     fn carries(&self) -> bool {
         false
+    }
+    /// [`BackupInfo::stamp`] of what was opened.
+    fn stamp(&self) -> &str {
+        ""
     }
     /// Writes out the file that is `entry` of `entries`; of a folder nothing is
     /// written. [`Error::BackupDamaged`](crate::Error::BackupDamaged) if it is not

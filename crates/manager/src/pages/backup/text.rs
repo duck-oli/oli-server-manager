@@ -278,6 +278,7 @@ mod tests {
             whole_bytes: 0,
             left_out: 2,
             kept: false,
+            stamp: String::new(),
         };
         assert_eq!(format_manual_caption(&info), "네더 원정 전 · 파일 2개 제외");
         info.note.clear();

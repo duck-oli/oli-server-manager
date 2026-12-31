@@ -974,9 +974,13 @@ fn a_file_on_its_way_to_a_friend_does_not_keep_a_backup_from_being_put_back() {
     });
     has_begun.recv_timeout(LONG).unwrap();
 
-    let back = world
-        .backend
-        .restore_backup("a", Tab::Manual, &backup, What::Whole, false.into());
+    let back = world.backend.restore_backup(
+        "a",
+        Tab::Manual,
+        (&backup).into(),
+        What::Whole,
+        false.into(),
+    );
     let done = world.block(back);
 
     over.store(true, Ordering::SeqCst);
@@ -1018,10 +1022,13 @@ fn a_file_comes_from_another_server_that_has_it_while_one_is_put_back() {
     let backup = made.unwrap().info.id;
     held.store(true, Ordering::SeqCst);
 
-    let back =
-        world
-            .backend
-            .restore_backup(&first, Tab::Manual, &backup, What::Whole, false.into());
+    let back = world.backend.restore_backup(
+        &first,
+        Tab::Manual,
+        (&backup).into(),
+        What::Whole,
+        false.into(),
+    );
     let back = world.runtime.spawn(back);
     is_reached.recv_timeout(LONG).unwrap();
     let given = door.bytes(mod_file).map(|(_, id)| id);

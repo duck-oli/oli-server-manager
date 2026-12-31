@@ -145,12 +145,9 @@ pub(crate) fn restore(
     let home = this.home(id)?;
     let contents = match tab {
         Tab::Auto => home.auto_contents(backup)?,
-        Tab::Manual => {
-            let contents = home.full_contents(backup)?;
-            asked.is_the_one(&*contents)?;
-            contents
-        }
+        Tab::Manual => home.full_contents(backup)?,
     };
+    asked.is_the_one(&*contents)?;
     // Nor is it stopped for worlds that the kind it has now never takes.
     if what == What::World {
         let now = this
@@ -456,6 +453,8 @@ pub(crate) fn stopped<'a>(
 pub(crate) struct Asked<'a> {
     pub(crate) tab: Tab,
     pub(crate) backup: &'a str,
+    /// [`Chosen::stamp`](super::Chosen::stamp).
+    pub(crate) stamp: Option<&'a str>,
     pub(crate) what: What,
     /// It is put back to take a change of the core back.
     pub(crate) of_core: Option<OfCore<'a>>,
@@ -488,11 +487,11 @@ impl Asked<'_> {
 
     /// Fails unless the backup that was opened is the one that is meant.
     fn is_the_one(&self, contents: &dyn Contents) -> Result<()> {
-        match &self.of_core {
-            Some(of_core) if mark_of(contents) != of_core.mark => {
-                Err(Error::UnknownBackup(self.backup.to_string()))
-            }
-            _ => Ok(()),
+        let is_other = self.stamp.is_some_and(|stamp| stamp != contents.stamp())
+            || (self.of_core.as_ref()).is_some_and(|of_core| mark_of(contents) != of_core.mark);
+        match is_other {
+            true => Err(Error::UnknownBackup(self.backup.to_string())),
+            false => Ok(()),
         }
     }
 }

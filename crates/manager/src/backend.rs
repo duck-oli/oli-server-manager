@@ -40,8 +40,8 @@ use mcsm_core::friends::{Added, AskFirst, Asked as Unlisted, Defaults, Friends, 
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
-        self, Auto, BackupJob, Backups, Cause, MayStop, Tab, TakenBack, What, full::FullMade,
-        keep::Doomed, place::BadPlace,
+        self, Auto, BackupJob, Backups, Cause, Chosen, MayStop, Tab, TakenBack, What,
+        full::FullMade, keep::Doomed, place::BadPlace,
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
@@ -846,7 +846,7 @@ pub trait Backend: 'static {
         &self,
         id: &str,
         tab: Tab,
-        backup: &str,
+        backup: Chosen,
         what: What,
         leave: Leave,
     ) -> Fut<Result<()>>;
@@ -3372,15 +3372,15 @@ impl Backend for CoreBackend {
         &self,
         id: &str,
         tab: Tab,
-        backup: &str,
+        backup: Chosen,
         what: What,
         leave: Leave,
     ) -> Fut<Result<()>> {
-        let (id, backup) = (id.to_string(), backup.to_string());
+        let id = id.to_string();
         let joined = self.joined.clone();
         let restoring = Restoring::new(&joined, &id);
         self.with_backups(move |backups| async move {
-            let restored = backups.restore(&id, tab, &backup, what, leave).await;
+            let restored = backups.restore(&id, tab, backup, what, leave).await;
             restoring.over(restored.is_ok());
             restored
         })
@@ -6818,7 +6818,7 @@ mod tests {
         let seen = backend.joined.followed_by("a").unwrap();
         seen.send_replace(Some(9));
         let restore =
-            |id: &str| backend.restore_backup("a", Tab::Auto, id, What::World, true.into());
+            |id: &str| backend.restore_backup("a", Tab::Auto, id.into(), What::World, true.into());
         let start = |run| {
             let joined = backend.joined.clone();
             runtime.spawn(async move { joined.start_after_crash("a", run, 0).await })
@@ -7172,7 +7172,8 @@ mod tests {
         // The copying is held by another server.
         let other = backend.back_up("a", String::new());
         is_reached.recv_timeout(PATIENCE).unwrap();
-        let restoring = backend.restore_backup("b", Tab::Auto, &made.id, What::World, true.into());
+        let restoring =
+            backend.restore_backup("b", Tab::Auto, (&made).into(), What::World, true.into());
         let restore = || {
             let jobs = backend.backup_jobs().borrow().clone();
             let of = |job: &&BackupJob| job.server_id == "b" && job.work == Work::Restore;

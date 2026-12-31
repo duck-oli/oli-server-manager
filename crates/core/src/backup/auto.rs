@@ -240,6 +240,7 @@ impl Head {
             whole_bytes: self.whole_bytes,
             left_out: 0,
             kept,
+            stamp: self.hash.clone(),
         }
     }
 
@@ -489,7 +490,11 @@ impl Home {
                 }
                 list.new_bytes = writer.new_bytes(&list.pieces().collect());
                 reached(Moment::ListUnwritten);
-                let staged = stage(&path, &list.to_bytes(&path)?).map_err(|error| match error {
+                let bytes = list.to_bytes(&path)?;
+                // As it is read from now on.
+                let hash = bytes.get(START.len()..START.len() + 64);
+                list.hash = String::from_utf8_lossy(hash.unwrap_or_default()).into_owned();
+                let staged = stage(&path, &bytes).map_err(|error| match error {
                     Error::Io { path, source } => unwritten(&path, source),
                     error => error,
                 })?;
@@ -718,6 +723,7 @@ impl Home {
             kind: list.kind,
             entries,
             pieces,
+            hash: list.hash,
         }))
     }
 
@@ -1860,6 +1866,8 @@ struct AutoContents {
     entries: Vec<Entry>,
     /// The pieces of each entry.
     pieces: Vec<Vec<PieceId>>,
+    /// As `List::hash`.
+    hash: String,
 }
 
 impl Contents for AutoContents {
@@ -1881,6 +1889,10 @@ impl Contents for AutoContents {
 
     fn left_out(&self) -> &[String] {
         &[]
+    }
+
+    fn stamp(&self) -> &str {
+        &self.hash
     }
 
     fn copy(&mut self, entry: usize, to: &mut dyn Write) -> Result<()> {

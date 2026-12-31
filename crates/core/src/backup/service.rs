@@ -23,7 +23,7 @@ use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwri
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
-use super::{Auto, BackupInfo, Cause, Listing, Progress};
+use super::{Auto, BackupInfo, Cause, Chosen, Listing, Progress};
 use crate::config::{level_name, load};
 use crate::files::handles::{Identity, id_of, identity};
 use crate::files::{Recycle, RelPath, runs_elsewhere};
@@ -687,6 +687,9 @@ impl Backups {
     /// that is [`Error::AlreadyRunning`], and nothing is changed. With leave to
     /// stop one run, another one is left on too: that is [`Error::RunSince`].
     ///
+    /// Another backup that has the name of the [`Chosen`] one by the time it is
+    /// opened is none: that is [`Error::UnknownBackup`], and nothing is changed.
+    ///
     /// What waits for the next start was asked of the files there are. It goes with
     /// them, also with worlds if data packs are of it, but only if the user said so
     /// of that very change, see [`Leave`]: else nothing is changed, and it is
@@ -695,11 +698,12 @@ impl Backups {
         self: &Arc<Self>,
         id: &str,
         tab: Tab,
-        backup: &str,
+        backup: impl Into<Chosen>,
         what: What,
         leave: impl Into<Leave>,
     ) -> Result<()> {
-        let leave = leave.into();
+        let (leave, chosen) = (leave.into(), backup.into());
+        let Chosen { id: backup, stamp } = chosen;
         // The backup from before the last update of the modpack is the way
         // back of that: what is noted of the contents goes back with it.
         if (tab, what) == (Tab::Manual, What::Whole) {
@@ -709,7 +713,7 @@ impl Backups {
                 return self.undo_pack(id, &undo, leave).await;
             }
         }
-        let (server, backup) = (id.to_string(), backup.to_string());
+        let server = id.to_string();
         self.run(id, Work::Restore, move |this, job| {
             let is_bad = tab == Tab::Auto && !this.is_clean(&server, &backup);
             restore::restore(
@@ -719,6 +723,7 @@ impl Backups {
                 Asked {
                     tab,
                     backup: &backup,
+                    stamp: stamp.as_deref(),
                     what,
                     of_core: None,
                 },

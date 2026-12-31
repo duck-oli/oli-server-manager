@@ -846,6 +846,7 @@ fn undone(
     let asked = Asked {
         tab: Tab::Manual,
         backup: &note.backup,
+        stamp: None,
         what: What::Whole,
         of_core: Some(OfCore {
             mark: &note.mark,

@@ -8,9 +8,9 @@
 //! Nothing that is read from a zip is trusted.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -134,7 +134,7 @@ impl About {
         sound.then_some(about)
     }
 
-    fn info(self, id: String, on_disk: u64) -> BackupInfo {
+    fn info(self, id: String, on_disk: u64, stamp: String) -> BackupInfo {
         BackupInfo {
             id,
             at: from_millis(self.at),
@@ -146,6 +146,7 @@ impl About {
             whole_bytes: self.bytes,
             left_out: self.left_out.len(),
             kept: false,
+            stamp,
         }
     }
 }
@@ -221,7 +222,9 @@ impl Home {
             let name = name_of(&path);
             if is_zip(&name) {
                 match self.about(&path) {
-                    Ok(Some(about)) => listing.backups.push(about.info(name, bytes)),
+                    Ok(Some((about, stamp))) => {
+                        listing.backups.push(about.info(name, bytes, stamp));
+                    }
                     _ => listing.unreadable += 1,
                 }
             } else if !is_unfinished(&name) {
@@ -270,6 +273,8 @@ impl Home {
         let file = open(&path).map_err(|error| unopened(id, &path, error))?;
         let about = ours(id, &path, self.about_in(&file))?;
         let made = from_millis(about.at);
+        let stamp = file.metadata().map_err(|error| failed(&path, error))?;
+        let stamp = shown_as(&stamp);
         let mut contents = ZipContents::read(file, id, made, about.left_out)?;
         // Putting back a world that is not there would only take the one away.
         if !about.worlds.iter().all(|world| contents.has_folder(world)) {
@@ -279,6 +284,7 @@ impl Home {
         contents.level_name = about.level_name;
         contents.kind = Some(about.kind);
         contents.carries = about.carried;
+        contents.stamp = stamp;
         Ok(Box::new(contents))
     }
 
@@ -315,7 +321,7 @@ impl Home {
             Ok(None)
         } else if is_link(&meta) {
             // What OneDrive has to fetch first cannot be read through `held`.
-            self.about(&path)
+            open(&path).and_then(|file| self.about_in(&file))
         } else {
             self.about_in(&held)
         };
@@ -403,8 +409,11 @@ impl Home {
             .filter(|about| about.server == self.server))
     }
 
-    fn about(&self, path: &Path) -> io::Result<Option<About>> {
-        self.about_in(&open(path)?)
+    /// The same of the zip at `path`, with its [`BackupInfo::stamp`].
+    fn about(&self, path: &Path) -> io::Result<Option<(About, String)>> {
+        let file = open(path)?;
+        let stamp = shown_as(&file.metadata()?);
+        Ok(self.about_in(&file)?.map(|about| (about, stamp)))
     }
 
     /// Where the zip with this id, which comes from outside, would be.
@@ -414,6 +423,11 @@ impl Home {
         }
         Ok(self.manual().join(id))
     }
+}
+
+/// See [`BackupInfo::stamp`].
+fn shown_as(meta: &Metadata) -> String {
+    format!("{} {}", meta.file_size(), meta.last_write_time())
 }
 
 /// Why the zip `id` at `path` could not be opened.
@@ -583,8 +597,9 @@ fn pack_server(
         .len();
     let id = publish(part, folder, from_millis(about.at), p.cancel)?;
     let left_out = about.left_out.clone();
+    let stamp = std::fs::metadata(folder.join(&id)).map(|meta| shown_as(&meta));
     Ok(FullMade {
-        info: about.info(id, on_disk),
+        info: about.info(id, on_disk, stamp.unwrap_or_default()),
         links_left_out: links.into_iter().collect(),
         left_out,
     })
@@ -950,6 +965,8 @@ struct ZipContents {
     left_out: Vec<String>,
     /// It says that it holds what the app noted of the contents.
     carries: bool,
+    /// As `BackupInfo::stamp`, if whoever read it knows.
+    stamp: String,
 }
 
 impl ZipContents {
@@ -1019,6 +1036,7 @@ impl ZipContents {
             places,
             left_out,
             carries: false,
+            stamp: String::new(),
         })
     }
 
@@ -1051,6 +1069,10 @@ impl Contents for ZipContents {
 
     fn carries(&self) -> bool {
         self.carries
+    }
+
+    fn stamp(&self) -> &str {
+        &self.stamp
     }
 
     fn copy(&mut self, entry: usize, to: &mut dyn Write) -> Result<()> {

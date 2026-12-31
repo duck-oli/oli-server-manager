@@ -20,7 +20,8 @@ use mcsm_core::friends::{Added, AskFirst, Asked as Unlisted, Defaults};
 use mcsm_core::{
     Error, Result,
     backup::{
-        self, Auto, BackupInfo, BackupJob, Cause, MayStop, Tab, What, full::FullMade, keep::Doomed,
+        self, Auto, BackupInfo, BackupJob, Cause, Chosen, MayStop, Tab, What, full::FullMade,
+        keep::Doomed,
     },
     catalog::Cached,
     config::{Change, ConfigFile, Document},
@@ -371,6 +372,8 @@ struct DemoBackups {
     plan_deletes: Vec<Doomed>,
     /// The game versions that are said to be newer than the server's.
     newer_games: Vec<String>,
+    /// What was asked to be put back.
+    chosen: Vec<Chosen>,
     /// How many links a whole backup is said to have gone without.
     links_left_out: usize,
     /// Holds back the list of the backups.
@@ -1878,6 +1881,11 @@ impl DemoBackend {
     }
 
     /// The game versions whose backups are said to be from a later one.
+    /// Which backups were asked to be put back, as they were chosen.
+    pub fn chosen_backups(&self) -> Vec<Chosen> {
+        self.lock().backups.chosen.clone()
+    }
+
     pub fn set_newer_games(&self, games: &[&str]) {
         self.lock().backups.newer_games = games.iter().map(|game| game.to_string()).collect();
     }
@@ -3971,14 +3979,15 @@ impl Backend for DemoBackend {
         &self,
         id: &str,
         tab: Tab,
-        backup: &str,
+        backup: Chosen,
         what: What,
         leave: Leave,
     ) -> Fut<Result<()>> {
         let may_stop = leave.may_stop;
         let stops = self.stops(may_stop);
-        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what, stops);
+        let call = Call::RestoreBackup(id.to_string(), tab, backup.id.clone(), what, stops);
         self.call(call);
+        self.lock().backups.chosen.push(backup);
         let on = self
             .lock()
             .servers
@@ -4298,6 +4307,7 @@ fn made_up(number: u64, cause: Cause, note: String) -> BackupInfo {
         whole_bytes: 0,
         left_out: 0,
         kept: false,
+        stamp: number.to_string(),
     }
 }
 
@@ -4488,6 +4498,7 @@ fn mockup_backups() -> backup::Overview {
                 whole_bytes: (1.5 * GIB as f64) as u64,
                 left_out: 0,
                 kept,
+                stamp: String::new(),
             }
         };
     let manual_item =
@@ -4502,6 +4513,7 @@ fn mockup_backups() -> backup::Overview {
             whole_bytes: bytes,
             left_out: 0,
             kept: false,
+            stamp: String::new(),
         };
     let every_3h = || Cause::Every { minutes: 180 };
     backup::Overview {

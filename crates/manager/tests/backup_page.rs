@@ -22,8 +22,8 @@ use gpui_kit::{
 use mcsm_core::{
     Error,
     backup::{
-        BackupInfo, BackupJob, Cause, Listing, MayStop, Overview as BackupOverview, Stage, Tab,
-        What, Work, keep::Doomed, place::BadPlace,
+        BackupInfo, BackupJob, Cause, Chosen, Listing, MayStop, Overview as BackupOverview, Stage,
+        Tab, What, Work, keep::Doomed, place::BadPlace,
     },
     jobs::JobState,
     model::ServerKind,
@@ -362,6 +362,7 @@ fn auto_info(id: &str, at: SystemTime, cause: Cause, bytes: u64, kept: bool) -> 
         whole_bytes: 1_500 * MIB,
         left_out: 0,
         kept,
+        stamp: format!("stamp of {id}"),
     }
 }
 
@@ -377,6 +378,7 @@ fn manual_info(id: &str, at: SystemTime, note: &str, bytes: u64, game: &str) -> 
         whole_bytes: bytes,
         left_out: 0,
         kept: false,
+        stamp: format!("stamp of {id}"),
     }
 }
 
@@ -2673,6 +2675,10 @@ fn what_waits_is_asked_about_before_a_restore(cx: &mut TestAppContext) {
     refused(cx);
     run.answer(cx, "버리고 되살리기");
     assert_eq!(restores(&run).len(), 3);
+    // Each time that very one, not whichever has its name by then.
+    let chosen = Chosen::from(&sample_overview().auto.backups[0]);
+    assert!(chosen.stamp.is_some());
+    assert_eq!(run.backend.chosen_backups(), vec![chosen; 3]);
     assert!(!run.shows(cx, question));
     assert!(!run.shows(cx, "되살리지 못했습니다"), "{:?}", run.names(cx));
 }

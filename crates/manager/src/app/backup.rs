@@ -15,7 +15,7 @@ use std::{
 use gpui_kit::{App, Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Cause, Overview, Stage, Tab, What, Work},
+    backup::{BackupJob, Cause, Chosen, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
     packs::Leave,
@@ -749,7 +749,7 @@ impl AppModel {
     pub fn restore_backup(
         &mut self,
         id: &str,
-        (tab, backup): (Tab, &str),
+        (tab, backup): (Tab, impl Into<Chosen>),
         what: What,
         leave: impl Into<Leave>,
         stands: impl Fn(&App) -> bool + 'static,
@@ -762,11 +762,13 @@ impl AppModel {
         let origin = self.page_in_front();
         let mut leave = leave.into();
         let stands: Stands = Rc::new(stands);
-        let backup = backup.to_string();
+        let backup = backup.into();
         let ask =
             move |model: &mut Self, id: &str, leave: Leave, cx: &mut Context<Self>| -> Fut<_> {
                 cx.notify();
-                model.backend.restore_backup(id, tab, &backup, what, leave)
+                model
+                    .backend
+                    .restore_backup(id, tab, backup.clone(), what, leave)
             };
         let mut done = ask(self, id, leave.clone(), cx);
         let of = id.to_string();

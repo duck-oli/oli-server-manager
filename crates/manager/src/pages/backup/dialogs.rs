@@ -400,7 +400,8 @@ impl BackupPage {
                     }
                 };
                 let done = model.update(cx, |model, cx| {
-                    let backup = (tab, &*backup_id);
+                    // As it was shown, wherever the list is by now.
+                    let backup = (tab, &backup_for_reopen);
                     model.restore_backup(&server, backup, what, shown.leave(), stands, cx)
                 });
                 let again = Restore {

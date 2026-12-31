@@ -2689,3 +2689,66 @@ async fn nothing_is_put_back_while_a_drive_holds_the_record_of_the_performance()
     restore().await.unwrap();
     assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
 }
+
+/// Another backup got the name of the one that was chosen: it is not put back.
+#[tokio::test]
+async fn only_the_backup_that_was_chosen_is_put_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    for tab in [Tab::Manual, Tab::Auto] {
+        let mut made = Vec::new();
+        for text in ["level", "of another day"] {
+            write(&dir, "world/level.dat", text.as_bytes());
+            made.push(match tab {
+                Tab::Manual => world.backups().manual("a", "").await.unwrap().info,
+                Tab::Auto => world.auto("a").await,
+            });
+        }
+        write(&dir, "world/level.dat", b"now");
+        let listed = world.listed("a", tab).await;
+        let chosen = listed.iter().find(|one| one.id == made[0].id).unwrap();
+        assert_eq!(chosen, &made[0]);
+        // Chosen for it with the first backup.
+        let folder = world.place.ctx.plans.get("a").unwrap().backup.dir;
+        let file_of = |id: &str| {
+            let name = match tab {
+                Tab::Manual => id.to_string(),
+                Tab::Auto => format!("{id}.json"),
+            };
+            let found = walk_for(folder.as_ref().unwrap(), &name);
+            found.unwrap_or_else(|| panic!("no {name}"))
+        };
+        let (file, other) = (file_of(&made[0].id), file_of(&made[1].id));
+        let kept = file.with_extension("kept");
+        fs::rename(&file, &kept).unwrap();
+        fs::copy(&other, &file).unwrap();
+
+        let before = all_in(&dir);
+        let restored = world.backups().restore("a", tab, chosen, What::World, true);
+        let restored = restored.await;
+        assert!(
+            matches!(&restored, Err(Error::UnknownBackup(id)) if *id == chosen.id),
+            "{tab:?}: {restored:?}"
+        );
+        assert_same(&all_in(&dir), &before);
+        assert_eq!(world.listed("a", tab).await.len(), listed.len());
+
+        // It is back, as it was.
+        fs::remove_file(&file).unwrap();
+        fs::rename(&kept, &file).unwrap();
+        let restored = world.backups().restore("a", tab, chosen, What::World, true);
+        restored.await.unwrap();
+        assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    }
+}
+
+/// The file of this name below `folder`.
+fn walk_for(folder: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(folder).unwrap().find_map(|entry| {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => walk_for(&path, name),
+            false => (path.file_name().unwrap() == name).then_some(path),
+        }
+    })
+}
