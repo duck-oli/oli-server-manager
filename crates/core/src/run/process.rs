@@ -229,16 +229,16 @@ impl Process {
         if let Some((.., pid)) = there.next() {
             return whose(pid);
         }
-        // It is closed already: whoever listens could have been it.
+        // It is closed already: whoever listens could have been it, and nothing says that
+        // it was. One that listened before can be gone by now.
         let listeners = listeners().into_iter();
         let could = listeners.filter(|&(listener, _)| gets(listener, theirs));
-        let could: Vec<Whose> = could.map(|(_, pid)| whose(pid)).collect();
-        if could.contains(&Whose::Other) {
-            Whose::Other
-        } else if could.is_empty() || could.contains(&Whose::Unknown) {
-            Whose::Unknown
-        } else {
-            Whose::Own
+        match could
+            .map(|(_, pid)| whose(pid))
+            .any(|of| of == Whose::Other)
+        {
+            true => Whose::Other,
+            false => Whose::Unknown,
         }
     }
 
@@ -1043,7 +1043,8 @@ mod tests {
         let from = stream.local_addr().unwrap();
         assert_eq!(server.whose(address, Some(from)), Whose::Own);
         assert_eq!(this.whose(address, Some(from)), Whose::Own);
-        assert_eq!(server.whose(address, None), Whose::Own);
+        // Once that is gone nothing says that it was not another one before.
+        assert_eq!(server.whose(address, None), Whose::Unknown);
         drop(stream);
         drop(stdin);
         // To the end: it cannot finish if no one takes what it still prints.
