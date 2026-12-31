@@ -5,11 +5,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
+use super::look::Notes;
 use crate::files::handles::{hold, is_link, is_sharing_violation, move_new};
 use crate::http::long_path;
 use crate::model::Server;
@@ -237,6 +238,9 @@ pub struct Home {
     /// Held while the automatic backups are changed: pieces that a new one has
     /// stored are nobody's until its list is there, and tidying up would remove them.
     pub(super) changing: Mutex<()>,
+    /// What is known of the automatic backups, for as long as the app runs if whoever
+    /// opens the folder keeps it.
+    pub(super) notes: Arc<Mutex<Notes>>,
 }
 
 impl Home {
@@ -320,6 +324,7 @@ impl Home {
             _folder: folder,
             _record: file,
             changing: Mutex::new(()),
+            notes: Arc::default(),
         })
     }
 }

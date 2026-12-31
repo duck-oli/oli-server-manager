@@ -64,14 +64,14 @@ fn backups_of_earlier_versions_are_read_and_no_file_is_taken_over_from_them() {
         unnoticed(&level, || fs::write(&level, b"change").unwrap());
         let made = world.back_up(&home, day(0) + 2 * HOUR);
         assert_holds(&home, &made.info.id, &world.now(&["world"]));
-        // None of them was read back until now, and all are whole.
+        // None of them was read back until now, and only the last one is.
         let looked = |home: &Home| {
             let all = home.weigh_readable().unwrap();
             all.iter().filter(|one| one.looked).count()
         };
         assert_eq!(looked(&home), 0, "{version}");
         assert_eq!(home.look_at_all().unwrap(), 0, "{version}");
-        assert_eq!(looked(&home), 3, "{version}");
+        assert_eq!(looked(&home), 1, "{version}");
     }
 }
 

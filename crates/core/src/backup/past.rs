@@ -21,7 +21,12 @@ fn open(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(FILE_FLAG_NO_BUFFERING);
     #[cfg(test)]
-    let opened = tests::fails(path).map_or_else(|| options.open(path), Err);
+    let opened = match tests::fails(path) {
+        // What lies beside it as `.wrong` is what is read this time.
+        Some(error) if error.raw_os_error() == Some(0) => File::open(path.with_extension("wrong")),
+        Some(error) => Err(error),
+        None => options.open(path),
+    };
     #[cfg(not(test))]
     let opened = options.open(path);
     match opened {
@@ -165,7 +170,8 @@ pub(super) mod tests {
 
     /// The files that a drive was asked for so.
     static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    /// What asking for a file of this name fails with, and how often.
+    /// What asking for a file of this name fails with, and how often. With 0 it does not
+    /// fail but gives other bytes.
     static FAILS: Mutex<Vec<(String, i32, usize)>> = Mutex::new(Vec::new());
 
     pub(in crate::backup) fn fail(name: &str, code: i32, times: usize) {

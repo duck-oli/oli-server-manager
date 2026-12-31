@@ -1777,14 +1777,11 @@ fn one_that_was_not_read_back_neither_goes_nor_lets_another_go() {
         if what == "nothing" {
             assert_eq!(home.look_at_all().unwrap(), 0);
             assert_eq!(weigh(), [first, second]);
-            // The note is of this very list, and one that is lost is no harm.
-            let notes = home.dir().join("auto").join("looked.json");
-            fs::write(&notes, "{").unwrap();
-            assert!(weigh().is_empty());
-            assert_eq!(home.look_at_all().unwrap(), 0);
-            assert_eq!(weigh().len(), 2);
+            // That is known of this very list.
             forge(&list, "26.4.1", "26.4.2");
             assert_eq!(weigh().len(), 1);
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert_eq!(weigh().len(), 2);
             continue;
         }
         assert_eq!(home.look_at_all().unwrap(), 1);
@@ -1926,10 +1923,11 @@ fn a_piece_that_many_share_takes_none_of_them_along() {
         holds.push(all_of(&mut *home.auto_contents(id).unwrap()).unwrap());
     }
     fs::write(piece.unwrap(), b"\0another").unwrap();
-    // Those that were looked at are asked again once one is found.
+    // In the next run of the app, which knows nothing of any.
+    drop(home);
+    let home = world.home();
     let last = back_up_new(&world, &home, 7, day(6));
-    fs::remove_file(home.dir().join("auto/looked.json")).unwrap();
-    assert_eq!(home.look_at_all().unwrap(), 6);
+    assert_eq!(home.look_at_all().unwrap(), 1);
     let next = back_up_new(&world, &home, 8, day(7));
     assert_eq!(home.look_at_all().unwrap(), 0);
     home.sweep().unwrap();

@@ -5,18 +5,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a backup leaves free.
 pub(super) const SPARE: u64 = 256 * 1024 * 1024;
-/// A file takes whole ones of these.
-const CLUSTER: u64 = 4096;
+/// A file takes whole ones of what its drive gives out. As large as that is on most
+/// drives where it is large, if the drive does not say it.
+const UNIT: u64 = 64 * 1024;
 
 type Free<'a> = dyn Fn() -> Option<u64> + Sync + 'a;
 
 /// Asked before anything is written, however much a server has taken since.
-#[derive(Default)]
 pub(super) struct Room<'a> {
     /// What the drive has left. Without it nothing is asked.
     free: Option<Box<Free<'a>>>,
     /// What all threads together are about to write.
     about: AtomicU64,
+    unit: u64,
+}
+
+impl Default for Room<'_> {
+    fn default() -> Self {
+        Room {
+            free: None,
+            about: AtomicU64::new(0),
+            unit: UNIT,
+        }
+    }
 }
 
 /// What somebody is writing, until this is dropped.
@@ -32,17 +43,19 @@ impl Drop for Taken<'_> {
 }
 
 impl<'a> Room<'a> {
-    pub(super) fn of(free: impl Fn() -> Option<u64> + Sync + 'a) -> Room<'a> {
+    /// `unit` is what the drive gives out at once.
+    pub(super) fn of(free: impl Fn() -> Option<u64> + Sync + 'a, unit: Option<u64>) -> Room<'a> {
         Room {
             free: Some(Box::new(free)),
-            about: AtomicU64::new(0),
+            unit: unit.filter(|unit| *unit > 0).unwrap_or(UNIT),
+            ..Room::default()
         }
     }
 
     /// Before `bytes` are written. As when the drive is full if less than [`SPARE`]
     /// would be left then.
     pub(super) fn take(&self, bytes: u64) -> io::Result<Taken<'_>> {
-        let bytes = bytes.next_multiple_of(CLUSTER);
+        let bytes = bytes.next_multiple_of(self.unit);
         let about = self.about.fetch_add(bytes, Ordering::AcqRel) + bytes;
         let taken = Taken { room: self, bytes };
         let free = self.free.as_ref().and_then(|free| free());
@@ -82,8 +95,9 @@ mod tests {
 
     #[test]
     fn what_all_are_about_to_write_is_reckoned_before_it_is_written() {
+        const CLUSTER: u64 = 32 * 1024;
         let free = AtomicU64::new(SPARE + 3 * CLUSTER);
-        let room = Room::of(|| Some(free.load(Ordering::Relaxed)));
+        let room = Room::of(|| Some(free.load(Ordering::Relaxed)), Some(CLUSTER));
         let first = room.take(1).unwrap();
         let second = room.take(CLUSTER + 1).unwrap();
         assert!(room.take(1).is_err());

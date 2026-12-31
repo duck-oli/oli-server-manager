@@ -16,7 +16,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::auto::locked;
 use super::look::is_broken;
 use super::moment::{Moment, reached};
 use super::past;
@@ -370,9 +369,8 @@ pub(super) struct Writer<'a> {
     uses: Uses,
     /// What of the pieces that are there is read before it is used again.
     trust: Trust,
-    /// Called before the first piece is written again that may be another's.
-    raise: Box<dyn Fn() -> Result<()> + Sync + 'a>,
-    is_raised: Mutex<bool>,
+    /// Called before and after a piece is written again that may be another's.
+    raise: Box<dyn Fn() + Sync + 'a>,
     room: &'a Room<'a>,
     state: Mutex<Stored>,
 }
@@ -384,8 +382,6 @@ pub(super) struct Uses {
     /// Something held a list just now, so what it uses is not among them. It can have
     /// been looked at.
     pub(super) misses_some: bool,
-    /// All lists could be read, and none of the backups is in doubt.
-    pub(super) are_all: bool,
 }
 
 /// How far the pieces that are there are trusted.
@@ -405,19 +401,19 @@ struct Stored {
     /// Those one thread has seen to, or is seeing to. If it fails, so does the
     /// whole backup.
     claimed: HashSet<PieceId>,
-    /// Those that were not there before and that no list misses.
+    /// Those that were not there before.
     new: Vec<PieceId>,
 }
 
 impl<'a> Writer<'a> {
-    /// `raise` is called before the first piece is written again that may be of
+    /// `raise` is called before and after a piece is written again that may be of
     /// another backup too.
     pub(super) fn new(
         dir: PathBuf,
         uses: Uses,
         trust: Trust,
         room: &'a Room<'a>,
-        raise: impl Fn() -> Result<()> + Sync + 'a,
+        raise: impl Fn() + Sync + 'a,
     ) -> Result<Writer<'a>> {
         let there = look(&dir)?.pieces;
         Ok(Writer {
@@ -425,7 +421,6 @@ impl<'a> Writer<'a> {
             uses,
             trust,
             raise: Box::new(raise),
-            is_raised: Mutex::default(),
             room,
             state: Mutex::new(Stored {
                 bytes: there
@@ -476,18 +471,18 @@ impl<'a> Writer<'a> {
             Some(packed) => (DEFLATED, packed),
             None => (PLAIN, content),
         };
-        if self.uses.pieces.contains(&id) || self.uses.misses_some {
-            // Held until it is noted, so that no other thread writes one before that.
-            let mut is_raised = locked(&self.is_raised);
-            if !*is_raised {
-                (self.raise)()?;
-                *is_raised = true;
-            }
+        let is_of_another = self.uses.pieces.contains(&id) || self.uses.misses_some;
+        if is_of_another {
+            (self.raise)();
         }
-        self.write(id, how, bytes)?;
+        let written = self.write(id, how, bytes);
+        if is_of_another {
+            (self.raise)();
+        }
+        written?;
         let mut state = self.state();
         state.bytes.insert(id, bytes.len() as u64 + 1);
-        if there.is_none() && !self.uses.pieces.contains(&id) {
+        if there.is_none() {
             state.new.push(id);
         }
         Ok(id)
@@ -520,20 +515,10 @@ impl<'a> Writer<'a> {
             .sum()
     }
 
-    /// Removes what was stored for a backup that is not to be. It can be much, on
-    /// the disk that the server needs to save its world. Nothing goes while a list
-    /// that cannot be read may be missing it.
-    pub(super) fn take_back(self) {
-        if !self.uses.are_all {
-            return;
-        }
+    /// What was stored where nothing was before.
+    pub(super) fn new_ones(self) -> Vec<PieceId> {
         let state = self.state.into_inner();
-        let mut new = state.unwrap_or_else(PoisonError::into_inner).new;
-        // Those of one folder together.
-        new.sort_unstable();
-        let paths = new.into_iter().map(|id| path_of(&self.dir, id));
-        // What stays is removed when tidying up.
-        remove_held(paths, |_, _| {});
+        state.unwrap_or_else(PoisonError::into_inner).new
     }
 }
 
@@ -563,7 +548,7 @@ mod tests {
 
     fn writer<'a>(dir: &Path, room: &'a Room<'a>) -> Writer<'a> {
         let uses = Uses::default();
-        Writer::new(dir.to_path_buf(), uses, Trust::Used, room, || Ok(())).unwrap()
+        Writer::new(dir.to_path_buf(), uses, Trust::Used, room, || ()).unwrap()
     }
 
     #[test]
@@ -587,6 +572,33 @@ mod tests {
             assert!(stored.len() <= content.len() + 1);
             assert_eq!(read(dir.path(), id).unwrap(), Some(content));
         }
+    }
+
+    /// Neither a look that began before it is written nor one that saw only a part of that
+    /// may count: what the others that use it have is another thing by then.
+    #[test]
+    fn the_number_goes_up_before_a_shared_piece_is_written_and_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Room::default();
+        let id = PieceId::of(b"one");
+        let path = path_of(dir.path(), id);
+        let seen = Mutex::new(Vec::new());
+        let raise = || seen.lock().unwrap().push(std::fs::read(&path).ok());
+        let put = |is_used: bool| {
+            let mut uses = Uses::default();
+            if is_used {
+                uses.pieces.insert(id);
+            }
+            let pieces = Writer::new(dir.path().to_path_buf(), uses, Trust::Drive, &room, raise);
+            pieces.unwrap().put(b"one", &mut Packer::new()).unwrap();
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+        assert_eq!(put(false), []);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"\0two").unwrap();
+        assert_eq!(put(true), [Some(b"\0two".to_vec()), Some(whole)]);
+        // It is whole, so nothing is written.
+        assert_eq!(put(true), []);
     }
 
     #[test]

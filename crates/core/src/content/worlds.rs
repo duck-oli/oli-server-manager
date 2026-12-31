@@ -272,7 +272,7 @@ impl Backups {
             })
             .await?;
         if backed_up {
-            self.tidy_all().await;
+            self.tidy_all(true).await;
         }
         Ok(())
     }
