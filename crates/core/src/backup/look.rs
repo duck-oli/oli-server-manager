@@ -1059,6 +1059,23 @@ mod tests {
         assert!(past::tests::asked_in(dir.path()) >= before + 64);
     }
 
+    /// Or the next backup there would take away what only the damaged one names.
+    #[test]
+    fn what_is_in_doubt_is_so_where_all_was_moved_to_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let first = back_up(&server, &home);
+        damage(&pieces_of(&home, &first)[0].1);
+        assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
+        let other = Home::create(&dir.path().join("other"), &server).unwrap();
+        std::fs::create_dir_all(other.pieces_dir()).unwrap();
+        std::fs::create_dir_all(other.notes_path().with_file_name("lists")).unwrap();
+        assert!(!other.is_in_doubt().unwrap());
+        other.take_notes_of(&home).unwrap();
+        assert!(other.is_in_doubt().unwrap() && other.settle().unwrap());
+        assert_eq!(other.notes().unwrap().doubts, home.notes().unwrap().doubts);
+    }
+
     /// Nor is a look worth anything during which that happened.
     #[test]
     fn a_look_that_ends_under_another_number_notes_nothing() {

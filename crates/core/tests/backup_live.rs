@@ -861,10 +861,11 @@ async fn a_bad_one_is_told_only_once() {
 #[tokio::test]
 async fn what_is_looked_at_behind_rests_while_a_backup_is_waited_for() {
     let world = World::new();
+    // This one comes first, so it does not wait for the turn of the other.
     world.add_off("a");
     world.add_off("b");
-    let id = world.make("b", EVERY).await.id;
-    let notes = world.plan("b").dir.unwrap().join("auto/looked.json");
+    let id = world.make("a", EVERY).await.id;
+    let notes = world.plan("a").dir.unwrap().join("auto/looked.json");
     fs::remove_file(&notes).unwrap();
     let (reached, is_there) = tokio::sync::oneshot::channel();
     let (go, waits) = mpsc::channel::<()>();
@@ -878,7 +879,7 @@ async fn what_is_looked_at_behind_rests_while_a_backup_is_waited_for() {
         }
     });
     let backups = world.backups.clone();
-    let made = tokio::spawn(async move { backups.auto("a", Cause::BeforeWorld).await });
+    let made = tokio::spawn(async move { backups.auto("b", Cause::BeforeWorld).await });
     is_there.await.unwrap();
     world.backups.look_again().await;
     tokio::time::sleep(WHILE).await;
@@ -1345,6 +1346,14 @@ async fn nobody_online_since_the_last_one_means_no_backup() {
     assert!(world.supervisor.seen_online("a").unwrap() < SystemTime::now());
     world.make("a", EVERY).await;
     nobody().await;
+
+    // While one is in doubt there may be none that is whole.
+    let notes = world.plan("a").dir.unwrap().join("auto/looked.json");
+    let text = fs::read_to_string(&notes).unwrap();
+    let doubts = r#"{"doubts":{"1-1":[]},"#;
+    fs::write(&notes, text.replacen('{', doubts, 1)).unwrap();
+    seen(0).await;
+    world.make("a", EVERY).await;
 
     // An answer that is old says nothing of who came since: the server is slow
     // to say, or its turn to be asked has not come.
