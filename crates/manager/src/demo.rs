@@ -1880,12 +1880,12 @@ impl DemoBackend {
         self.lock().backups.plan_deletes = doomed;
     }
 
-    /// The game versions whose backups are said to be from a later one.
     /// Which backups were asked to be put back, as they were chosen.
     pub fn chosen_backups(&self) -> Vec<Chosen> {
         self.lock().backups.chosen.clone()
     }
 
+    /// The game versions whose backups are said to be from a later one.
     pub fn set_newer_games(&self, games: &[&str]) {
         self.lock().backups.newer_games = games.iter().map(|game| game.to_string()).collect();
     }
