@@ -341,16 +341,15 @@ fn forget_let_in(manager: &mut Manager) {
     }
 }
 
-/// Has `show` show a server again that was taken out, unless its manager is being removed.
+/// Has `show` show servers of a manager again that were taken out, unless it is being removed.
 /// Decided and done under one lock, which [`is_going`] takes as well: whichever is first
 /// holds, and the other sees it.
-fn take_back(state: &Mutex<State>, id: &Id, show: impl FnOnce()) -> bool {
+fn take_back(state: &Mutex<State>, host: [u8; 32], show: impl FnOnce(&mut State)) -> bool {
     let mut state = lock(state);
-    if state.going == Some(id.host) {
+    if state.going == Some(host) {
         return false;
     }
-    show();
-    state.leaving.remove(id);
+    show(&mut state);
     true
 }
 
@@ -2603,22 +2602,49 @@ impl Inner {
         }
     }
 
-    /// Shows a server again that was taken out. `false` if its manager is being removed,
-    /// which is too late.
-    fn show_again(self: &Arc<Self>, id: &Id) -> bool {
-        let (mut own, mut came) = (Own::default(), false);
-        let taken = take_back(&self.state, id, || {
+    /// Shows servers of a manager again that were taken out, each of which has its place from
+    /// then on. `false` if the manager is being removed, which is too late.
+    fn show_again(
+        self: &Arc<Self>,
+        host: [u8; 32],
+        which: impl FnOnce(&Choices) -> Vec<Id>,
+    ) -> bool {
+        let (mut owns, mut came) = (Vec::new(), false);
+        let taken = take_back(&self.state, host, |state| {
             let mut choices = lock(&self.choices);
-            own = choices.of(id);
-            own.hidden = false;
-            choices.set(id, own.clone());
-            came = lock(&self.order).came(vec![id.key()]);
+            for id in which(&choices) {
+                let mut own = choices.of(&id);
+                own.hidden = false;
+                choices.set(&id, own.clone());
+                state.leaving.remove(&id);
+                owns.push((id, own));
+            }
+            let keys = owns.iter().map(|(id, _)| id.key());
+            came = lock(&self.order).came(keys.collect());
         });
         if came {
             self.write_order_soon();
         }
         if taken {
-            self.show_own(id, own);
+            let folders: Vec<PathBuf> = owns
+                .iter()
+                .map(|(id, own)| {
+                    self.hands.folder(&Site {
+                        id: id.clone(),
+                        own: own.clone(),
+                        others: Vec::new(),
+                    })
+                })
+                .collect();
+            self.change(|shown| {
+                for ((id, own), folder) in owns.into_iter().zip(folders) {
+                    if let Some(of) = shown.of.get_mut(&id) {
+                        of.own = own;
+                        of.folder = folder;
+                    }
+                }
+            });
+            self.save();
             self.merge();
         }
         taken
@@ -2865,24 +2891,32 @@ impl Inner {
             return Ok(true);
         }
         let before: HashSet<Id> = self.now().servers().map(|(id, ..)| id).collect();
-        lock(&self.choices).show_all(&host);
-        self.save();
-        let number = {
-            let mut state = lock(&self.state);
-            state.number += 1;
-            state.number
-        };
-        self.change(|shown| {
-            if added != Added::Same {
+        if added != Added::Same {
+            let number = {
+                let mut state = lock(&self.state);
+                state.number += 1;
+                state.number
+            };
+            self.change(|shown| {
                 shown.links.insert(host, number);
-            }
-            for (id, of) in &mut shown.of {
-                if id.host == host {
-                    of.own.hidden = false;
-                }
-            }
+            });
+        }
+        // Taken before the choices are held, see `clear`.
+        let listed: HashMap<Id, usize> = {
+            let managers = self.backend.managers();
+            let managers = managers.borrow();
+            managers.iter().flat_map(ids).zip(0..).collect()
+        };
+        // Nobody removes it meanwhile, see `members`.
+        self.show_again(host, |choices| {
+            let mut hidden = choices.hidden_of(&host);
+            // As they are listed, and then those that their owner hides now.
+            hidden.sort_by_cached_key(|id| {
+                let at = listed.get(id).copied();
+                (at.unwrap_or(usize::MAX), id.key())
+            });
+            hidden
         });
-        self.merge();
         if added == Added::New {
             // It is told of once its servers are known.
             return Ok(true);
@@ -3250,14 +3284,14 @@ impl Desk for Work {
 
     fn put_back(&self, id: &Id) {
         // At once: whoever forgets or saves something from here on sees it.
-        if self.0.show_again(id) {
+        if self.0.show_again(id.host, |_| vec![id.clone()]) {
             return;
         }
         // Too late, unless its manager stays after all.
         let id = id.clone();
         self.0.goes_on(|inner| async move {
             let _one = inner.members.lock().await;
-            inner.show_again(&id);
+            inner.show_again(id.host, |_| vec![id]);
         });
     }
 
@@ -3758,7 +3792,7 @@ mod tests {
             let (taken, goes) = std::thread::scope(|scope| {
                 if back_is_first {
                     let mut goes = None;
-                    let taken = take_back(&state, &id, || {
+                    let taken = take_back(&state, id.host, |_| {
                         goes = Some(scope.spawn(|| is_going(&state, id.host, |_| is_hidden())));
                         held();
                         show();
@@ -3768,7 +3802,7 @@ mod tests {
                     let mut taken = None;
                     let goes = is_going(&state, id.host, |_| {
                         let goes = is_hidden();
-                        taken = Some(scope.spawn(|| take_back(&state, &id, show)));
+                        taken = Some(scope.spawn(|| take_back(&state, id.host, |_| show())));
                         held();
                         goes
                     });

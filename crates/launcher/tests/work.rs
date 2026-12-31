@@ -2168,6 +2168,35 @@ async fn a_server_that_the_first_list_leaves_out_is_not_lost() {
     assert!(removed(&world));
 }
 
+/// The link is put in again, which takes back what was deleted, while the owner hides one of
+/// that.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_server_that_the_link_brings_back_has_a_place_again() {
+    for added in [Added::Same, Added::Changed, Added::Later] {
+        let world = world_with(three(), |_| {}).await;
+        let list = world.managers.list.borrow().clone();
+        world.managers.took();
+        for one in ["lab", "oak"] {
+            world.work.take_out(&id(one), None);
+        }
+        sleep(Duration::from_secs(12)).await;
+        once_written(&world, "elm").await;
+        unlist(&world, "oak");
+        *world.managers.added.lock().unwrap() = added;
+        world.work.add(invite(1, 2)).await.unwrap();
+        assert_eq!(order(&world), "elm lab", "{added:?}");
+        once_written(&world, "elm lab oak").await;
+        for one in ["lab", "elm"] {
+            world.work.take_out(&id(one), None);
+        }
+        sleep(Duration::from_secs(60)).await;
+        assert!(!removed(&world), "{added:?}");
+        world.managers.list.send_replace(list);
+        world.rest().await;
+        assert_eq!(order(&world), "oak", "{added:?}");
+    }
+}
+
 /// The press comes as the time is over and its place goes, while its owner hides it.
 #[tokio::test(start_paused = true)]
 async fn a_server_that_is_put_back_late_has_a_place_again() {

@@ -131,6 +131,13 @@ impl Choices {
         own.filter_map(|(id, own)| Some((id, own.folder.as_ref()?)))
     }
 
+    /// The servers of a manager that the friend took out.
+    pub fn hidden_of(&self, host: &[u8; 32]) -> Vec<Id> {
+        let own = self.own.iter();
+        let hidden = own.filter(|(id, own)| id.host == *host && own.hidden);
+        hidden.map(|(id, _)| id.clone()).collect()
+    }
+
     /// Shows all servers of a manager again.
     pub fn show_all(&mut self, host: &[u8; 32]) {
         self.own.retain(|id, own| {
