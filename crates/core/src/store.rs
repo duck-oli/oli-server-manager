@@ -58,6 +58,8 @@ pub enum Listed {
         reason: String,
         /// There is another server.
         other: bool,
+        /// Nothing is known of it, as it could not be read just now.
+        unread: bool,
     },
 }
 
@@ -1750,6 +1752,29 @@ fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
     })
 }
 
+/// `None` when the file does not exist. One that is longer than `limit` is not read.
+pub(crate) fn read_json_up_to<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<Option<T>> {
+    found(path, read_up_to(path, limit))?
+        .map(|bytes| parse_json(path, &bytes))
+        .transpose()
+}
+
+/// Without its spaces if it would be longer than `limit` with them, and not at all if it
+/// is so still: it could not be read again.
+pub(crate) fn write_json_up_to<T: Serialize>(path: &Path, value: &T, limit: u64) -> Result<()> {
+    let mut bytes = to_json(path, value)?;
+    if bytes.len() as u64 > limit {
+        bytes = serde_json::to_vec(value).map_err(|source| Error::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    if bytes.len() as u64 > limit {
+        return Err(io_error(path)(ErrorKind::FileTooLarge.into()));
+    }
+    write_atomic(path, &bytes)
+}
+
 /// `None` when the file does not exist.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     found(path, std::fs::read(path))?
@@ -1785,8 +1810,23 @@ fn load(entry: Entry) -> Listed {
             id,
             dir,
             other: matches!(error, Error::OtherServer(_)),
+            unread: is_unread(&error),
             reason: error.to_string(),
         },
+    }
+}
+
+/// Whether a file could not be read just now, as one that is held or whose drive is out. One
+/// that is broken, too long or not there says something.
+pub(crate) fn is_unread(error: &Error) -> bool {
+    let Error::Io { path, source } = error else {
+        return false;
+    };
+    match source.kind() {
+        // Without its drive nothing can be said to be gone.
+        ErrorKind::NotFound => !path.ancestors().last().is_some_and(Path::exists),
+        ErrorKind::FileTooLarge => false,
+        _ => true,
     }
 }
 
@@ -2076,6 +2116,28 @@ mod tests {
             },
             color: 0,
             settings_ready: false,
+        }
+    }
+
+    #[test]
+    fn what_is_broken_or_gone_is_told_from_what_cannot_be_read_now() {
+        let temp = tempfile::tempdir().unwrap();
+        let read = |path: &Path| {
+            let bytes = read_server_json(path)?;
+            bytes.ok_or_else(|| io_error(path)(ErrorKind::NotFound.into()))
+        };
+        let unread = |path: &Path| is_unread(&read(path).unwrap_err());
+        let gone = temp.path().join("gone").join(SERVER_FILE);
+        assert!(!unread(&gone));
+        let long = temp.path().join("long");
+        std::fs::write(&long, vec![b' '; MAX_CONFIG as usize + 1]).unwrap();
+        assert!(!unread(&long));
+        assert!(!is_unread(&parse_json::<u8>(&long, b"{").unwrap_err()));
+        // A folder in its place is as one without the right to read it.
+        assert!(unread(temp.path()));
+        let mut drives = ('A'..='Z').map(|letter| PathBuf::from(format!("{letter}:\\")));
+        if let Some(out) = drives.find(|drive| !drive.exists()) {
+            assert!(unread(&out.join("server").join(SERVER_FILE)));
         }
     }
 

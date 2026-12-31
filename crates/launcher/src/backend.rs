@@ -111,6 +111,9 @@ pub enum Added {
 pub trait Backend: Send + Sync + 'static {
     /// The managers in the order they were added, as they are now.
     fn managers(&self) -> watch::Receiver<Vec<Manager>>;
+    /// The managers as they were kept when this began, in whose place there can be others by
+    /// now.
+    fn kept(&self) -> Vec<Manager>;
     /// Whether the list that was kept could not be read, and was put aside.
     fn list_set_aside(&self) -> bool;
     /// Adds the manager of a link, or takes a new link of one that is there once that has
@@ -139,6 +142,7 @@ pub trait Backend: Send + Sync + 'static {
 /// The managers kept in [`crate::servers::Servers`], each with a connection of its own.
 pub struct Real {
     handle: Handle,
+    kept: Vec<Manager>,
     inner: Arc<Inner>,
 }
 
@@ -226,9 +230,10 @@ impl Real {
         let state = paths.state.clone();
         let servers = Servers::open(paths)?;
         let kept = servers.all().to_vec();
+        let began: Vec<Manager> = kept.iter().map(waiting).collect();
         let inner = Arc::new(Inner {
             way: Way::new(key(&state)?, net),
-            shown: watch::Sender::new(kept.iter().map(waiting).collect()),
+            shown: watch::Sender::new(began.clone()),
             set_aside: servers.set_aside(),
             servers: Mutex::new(servers),
             links: tokio::sync::Mutex::default(),
@@ -241,6 +246,7 @@ impl Real {
         *inner.links.lock().await = Some(follows.collect());
         Ok(Real {
             handle: Handle::current(),
+            kept: began,
             inner,
         })
     }
@@ -283,6 +289,10 @@ impl Inner {
 impl Backend for Real {
     fn managers(&self) -> watch::Receiver<Vec<Manager>> {
         self.inner.shown.subscribe()
+    }
+
+    fn kept(&self) -> Vec<Manager> {
+        self.kept.clone()
     }
 
     fn list_set_aside(&self) -> bool {
@@ -837,6 +847,19 @@ mod tests {
         tell.send_replace(Some(common::told(Vec::new())));
         assert!(lists.read().is_some());
         assert_eq!(lists.told_for, player("oli_other"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_managers_as_they_were_kept_stay_known_whatever_comes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, real) = launcher(&temp).await;
+        assert!(real.kept().is_empty());
+        real.add(invite(1, 2)).await.unwrap();
+        real.close().await;
+        let (_, real) = launcher(&temp).await;
+        real.remove(invite(1, 2).host).await.unwrap();
+        assert!(real.managers().borrow().is_empty());
+        assert_eq!(real.kept().len(), 1);
     }
 
     /// A link from outside is no yes to have back what is just being taken out.

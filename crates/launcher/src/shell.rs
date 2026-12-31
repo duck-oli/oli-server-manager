@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use mcsm_link::Invite;
 use mcsm_ui::{
-    BtnStyle, Guard, InputState, Surface, WindowButtons, arriving, card, dialog,
+    BtnStyle, Guard, InputState, ServerRow as _, Surface, WindowButtons, arriving, card, dialog,
     fields::InputEvent,
     layer_open, reveal, text_input,
     title_bar::TitleActions,
@@ -93,8 +93,9 @@ impl Shell {
                     }
                     launcher.desk().fronted(front);
                 });
-                if front {
-                    shell.look_for_folders(cx);
+                match front {
+                    true => shell.look_for_folders(cx),
+                    false => shell.give_up_drag(cx),
                 }
             }),
         ];
@@ -423,6 +424,12 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Nothing of a drag stays over a window that asks, and none of one whose server is
+        // gone.
+        if window.has_active_dialog(cx) {
+            self.give_up_drag(cx);
+        }
+        self.forget_what_is_gone(cx);
         let launcher = self.launcher.clone();
         let actions = TitleActions {
             close: Rc::new(move |window, cx| {

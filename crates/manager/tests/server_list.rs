@@ -574,6 +574,29 @@ fn running_for(minutes: u64) -> RunState {
     }
 }
 
+/// At the start it is not found out at once whether one was left on.
+#[gpui_kit::test]
+fn what_is_on_is_counted_only_if_all_is_known(cx: &mut TestAppContext) {
+    let run = launch(
+        cx,
+        rowed(&[("g", "지난 시즌", false, &["a", "b"]), alone("c")]),
+    );
+    run.click(cx, "홈");
+    let counted = |cx: &mut TestAppContext| {
+        let names = run.names(cx);
+        names.into_iter().find(|name| name.starts_with("3개"))
+    };
+    run.set_state(cx, "a", running_for(3));
+    assert_eq!(counted(cx).as_deref(), Some("3개, 켜짐 1"));
+    run.set_state(cx, "b", RunState::Unknown);
+    assert_eq!(counted(cx).as_deref(), Some("3개"));
+    assert!(run.has_label(cx, "지난 시즌 폴더, 서버 2개"));
+    let since = SystemTime::now();
+    run.set_state(cx, "b", RunState::Left { since });
+    assert_eq!(counted(cx).as_deref(), Some("3개, 켜짐 2"));
+    assert!(run.has_label(cx, "지난 시즌 폴더, 서버 2개, 켜짐 2"));
+}
+
 #[gpui_kit::test]
 fn home_lists_all_servers_in_the_order_of_the_layout(cx: &mut TestAppContext) {
     let backend = DemoBackend::new()
@@ -2155,10 +2178,10 @@ fn a_list_that_changes_during_a_drag_loses_no_server(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_closed_folder_shows_the_most_urgent_state(cx: &mut TestAppContext) {
+fn a_closed_folder_shows_no_state(cx: &mut TestAppContext) {
     let run = launch(cx, rowed(&[("g", "지난 시즌", false, &["a", "b", "c"])]));
     let dot = |cx: &mut TestAppContext| {
-        let of = ["run", "wait", "fail"];
+        let of = ["run", "wait", "fail", "off"];
         of.into_iter()
             .filter(|kind| run.has_id(cx, &format!("folder-g-dot-{kind}")))
             .collect::<Vec<_>>()
@@ -2167,33 +2190,33 @@ fn a_closed_folder_shows_the_most_urgent_state(cx: &mut TestAppContext) {
     assert!(run.has_label(cx, "지난 시즌 폴더, 서버 3개, 켜짐 0"));
 
     run.set_state(cx, "a", running_for(3));
-    assert_eq!(dot(cx), ["run"]);
+    assert!(dot(cx).is_empty());
     assert!(run.has_label(cx, "지난 시즌 폴더, 서버 3개, 켜짐 1"));
 
     let since = SystemTime::now();
     run.set_state(cx, "b", RunState::Starting { since });
-    assert_eq!(dot(cx), ["wait"]);
+    assert!(dot(cx).is_empty());
     let crashed = RunState::Crashed {
         code: Some(1),
         report: None,
     };
     run.set_state(cx, "c", crashed);
-    assert_eq!(dot(cx), ["fail"]);
+    assert!(dot(cx).is_empty());
     run.set_state(cx, "c", RunState::Stopped);
     let stopping = RunState::Stopping {
         since,
         overdue: false,
     };
     run.set_state(cx, "b", stopping);
-    assert_eq!(dot(cx), ["wait"]);
+    assert!(dot(cx).is_empty());
     run.set_state(cx, "b", RunState::Stopped);
-    assert_eq!(dot(cx), ["run"]);
+    assert!(dot(cx).is_empty());
 
     // A press opens it, which is remembered, and closes it again.
     assert!(!run.has_id(cx, "server-a"));
     run.click_id(cx, "folder-g");
     assert!(run.has_id(cx, "server-a"));
-    assert!(dot(cx).is_empty(), "the servers have their own");
+    assert!(dot(cx).is_empty());
     assert!(matches!(&run.backend.layout_now().items[0], Item::Group(g) if g.open));
     run.click_id(cx, "folder-g");
     assert!(!run.has_id(cx, "server-a"));
@@ -2499,6 +2522,128 @@ fn a_folder_tile_has_its_menu_and_the_field_of_its_name(cx: &mut TestAppContext)
     run.press(cx, "shift-f10");
     run.click(cx, "폴더 풀기");
     assert_eq!(run.shape(cx), "a b");
+}
+
+#[gpui_kit::test]
+fn the_focus_goes_from_an_undone_folder_to_its_first_server(cx: &mut TestAppContext) {
+    let of_folder: &[&str] = &["a", "b"];
+    let folders = [alone("c"), ("g", "지난 시즌", false, of_folder), alone("d")];
+    let run = launch(cx, rowed(&folders));
+    let undo = |cx: &mut TestAppContext| {
+        run.press(cx, "shift-f10");
+        run.press(cx, "end");
+        run.press(cx, "enter");
+        assert_eq!(run.shape(cx), "c a b d");
+    };
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| {
+            window.try_find(id).and_then(|part| part.focused()) == Some(true)
+        })
+    };
+    run.tab_to(cx, "지난 시즌 폴더, 서버 2개, 켜짐 0");
+    undo(cx);
+    assert!(focused(cx, "server-a"));
+
+    // From its heading on home.
+    let run = launch(cx, rowed(&folders));
+    run.click(cx, "홈");
+    let undo = |cx: &mut TestAppContext| {
+        run.press(cx, "shift-f10");
+        run.press(cx, "end");
+        run.press(cx, "enter");
+        assert_eq!(run.shape(cx), "c a b d");
+    };
+    run.tab_to_id(cx, "home-group-g");
+    undo(cx);
+    let row = run.step(cx, |window, _| window.find("home-row-a").focused());
+    assert_eq!(row, Some(true));
+}
+
+/// All in the folder go from the page while its menu is open.
+#[gpui_kit::test]
+fn the_focus_goes_to_the_neighbour_of_a_folder_with_nothing_shown(cx: &mut TestAppContext) {
+    let of_folder: &[&str] = &["g1", "g2"];
+    let folders = [
+        alone("a"),
+        alone("b"),
+        ("g", "폴더", true, of_folder),
+        alone("c"),
+    ];
+    let run = launch(cx, rowed(&folders));
+    for id in ["a", "b", "g1", "g2", "c"] {
+        run.set_state(cx, id, running_for(3));
+    }
+    run.click(cx, "홈");
+    run.click(cx, "켜짐");
+    run.tab_to_id(cx, "home-group-g");
+    run.press(cx, "shift-f10");
+    run.press(cx, "end");
+    run.set_state(cx, "g1", RunState::Stopped);
+    run.set_state(cx, "g2", RunState::Stopped);
+    assert!(!run.has_id(cx, "home-group-g"));
+    run.press(cx, "enter");
+    assert_eq!(run.shape(cx), "a b g1 g2 c");
+    let row = run.step(cx, |window, _| window.find("home-row-c").focused());
+    assert_eq!(row, Some(true));
+}
+
+/// The one that is shown of it leaves the list while the menu is open. Another stays in the
+/// folder, which is not shown.
+#[gpui_kit::test]
+fn the_focus_goes_to_the_neighbour_of_a_folder_that_lost_what_was_shown(cx: &mut TestAppContext) {
+    let folders = [
+        alone("a"),
+        alone("b"),
+        ("g", "폴더", true, &["g1", "g2"] as &[&str]),
+        alone("c"),
+        alone("d"),
+    ];
+    let run = launch(cx, rowed(&folders));
+    for id in ["a", "b", "g1", "c", "d"] {
+        run.set_state(cx, id, running_for(3));
+    }
+    run.click(cx, "홈");
+    run.click(cx, "켜짐");
+    run.tab_to_id(cx, "home-group-g");
+    run.press(cx, "shift-f10");
+    run.press(cx, "end");
+    // One that runs stays in the list.
+    run.set_state(cx, "g1", RunState::Stopped);
+    run.backend.forget_quietly("g1");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    assert!(!run.has_id(cx, "home-group-g"));
+    run.press(cx, "enter");
+    assert_eq!(run.shape(cx), "a b g2 c d");
+    let row = run.step(cx, |window, _| window.find("home-row-c").focused());
+    assert_eq!(row, Some(true));
+}
+
+/// The mouse can be let go where it was not heard of before.
+#[gpui_kit::test]
+fn a_drop_is_where_the_button_is_let_go(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[alone("a"), alone("b"), alone("c"), alone("d")]));
+    let to = run.on(cx, "server-a", UPPER);
+    run.hold(cx, "server-d", to);
+    run.let_go(cx, point(px(64. + 91.), to.y));
+    assert_eq!(run.shape(cx), "a b c d");
+    run.hold(cx, "server-d", to);
+    let other = run.on(cx, "server-b", LOWER);
+    run.let_go(cx, other);
+    assert_eq!(run.shape(cx), "a b d c");
+}
+
+#[gpui_kit::test]
+fn a_folder_name_with_a_line_break_is_told_in_its_field(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[("g", "지난 시즌", false, &["a", "b"])]));
+    run.right_click(cx, "folder-g");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "두\u{2028}줄");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "줄 바꿈 없이 64자까지 적어 주세요"));
+    assert!(run.focused(cx, "폴더 이름"));
+    run.press(cx, "escape");
+    assert_eq!(run.shape(cx), "-지난 시즌[a b]");
 }
 
 #[gpui_kit::test]

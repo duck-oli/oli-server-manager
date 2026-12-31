@@ -58,6 +58,11 @@ pub(crate) fn state_of(
     }
 }
 
+/// How many of the servers with these dots are on. Nobody can say while one is not known.
+pub(crate) fn how_many_on(mut dots: impl Iterator<Item = Option<Dot>>) -> Option<usize> {
+    dots.try_fold(0, |on, dot| Some(on + usize::from(dot? == Dot::Run)))
+}
+
 /// The ground of the tile of the server that is so far down the rail.
 pub(crate) fn colour_of(number: usize, server: &Server) -> Rgba {
     let place = server.color.map_or(number, usize::from);

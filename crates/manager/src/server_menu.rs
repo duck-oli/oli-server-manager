@@ -4,32 +4,28 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Render, Styled as _, Subscription, Window, component::input::InputEvent,
-    div, point,
-};
+use gpui_kit::{App, ClipboardItem, Entity, ParentElement as _, Styled as _, Window, div};
 use mcsm_core::{
     files::RelPath,
-    layout::{Item, LayoutChange, Spot},
+    layout::{Group, Item, LayoutChange, Spot},
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, MenuAt, MenuEntry, Surface, asks_for_menu, close_panel,
-    context_menu, dialog, menu_entry, open_panel, text_input, toast,
-    tokens::{StyledText as _, color, radius, size, text},
+    BtnStyle, IconName, MenuAt, MenuEntry, NameField, NameOf, context_menu, dialog, folder,
+    menu_entry, toast,
+    tokens::{StyledText as _, color, text},
+    wrong_folder_name, wrong_name,
 };
 
 use crate::{
     address::copied_words,
-    app::{AppModel, Content, Page},
+    app::{AppModel, Content},
     backend::ServerChanges,
     messages::{explain, explain_no_address, kind_of},
     open::Place,
     pages::{
         Left, object,
-        settings::{self, AskFirst, wrong_name},
+        settings::{self, AskFirst},
     },
     put_off,
     shell::line,
@@ -295,12 +291,16 @@ fn folder_name(model: &AppModel, group: &str) -> Option<String> {
     })
 }
 
+/// Told of a folder that was undone, for the focus.
+pub type Undone = Rc<dyn Fn(&Group, &mut Window, &mut App)>;
+
 /// The menu of the folder `group`.
 pub fn group_menu(
     model: &Entity<AppModel>,
     group: &str,
     at: MenuAt,
     rename: Rename,
+    undone: Undone,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -322,10 +322,16 @@ pub fn group_menu(
         "menu-ungroup",
         "폴더 풀기",
         IconName::Folder,
-        move |_, cx| {
+        move |window, cx| {
+            let gone = folder(ungrouped.read(cx).layout(), &id).cloned();
             ungrouped.update(cx, |model, cx| {
                 model.change_layout(LayoutChange::Ungroup { group: id.clone() }, cx);
             });
+            // It is not done while the app ends, say.
+            let stands = folder(ungrouped.read(cx).layout(), &id).is_some();
+            if let Some(gone) = gone.filter(|_| !stands) {
+                undone(&gone, window, cx);
+            }
         },
     );
     context_menu(format!("{name} 메뉴"))
@@ -355,72 +361,46 @@ fn name_of(model: &AppModel, of: &Named) -> Option<String> {
     }
 }
 
-/// The field is done with: it is to be taken away.
-pub struct Ended;
-
-/// The field both places change a name in. Enter and leaving it save, Escape
-/// does not. It saves nothing for a server that is gone, or once another page
-/// is shown.
-pub struct NameField {
-    model: Entity<AppModel>,
-    of: Named,
-    was: String,
-    /// The page it was opened on.
-    page: Page,
-    input: Entity<InputState>,
-    wrong: Option<&'static str>,
-    done: bool,
-    /// Beside a tile, with a box of its own.
-    boxed: bool,
-    /// What had the focus before.
-    before: Option<FocusHandle>,
-    _heard: [Subscription; 2],
+/// The name of `of` as the field of it has it. It cannot be changed for a server that is
+/// gone, nor once another page is shown. `None` if it cannot be renamed now.
+fn to_name(model: &Entity<AppModel>, of: &Named, cx: &App) -> Option<NameOf> {
+    let read = model.read(cx);
+    if read.quitting() {
+        return None;
+    }
+    let page = read.page();
+    let (standing, stands_of) = (model.downgrade(), of.clone());
+    let (written, write_of) = (model.clone(), of.clone());
+    Some(NameOf {
+        label: match of {
+            Named::Server(_) => "서버 이름",
+            Named::Folder(_) => "폴더 이름",
+        },
+        was: name_of(read, of)?,
+        wrong: match of {
+            Named::Server(_) => wrong_name,
+            Named::Folder(_) => wrong_folder_name,
+        },
+        stands: Rc::new(move |cx| {
+            let model = standing.upgrade();
+            model.is_some_and(|model| {
+                let model = model.read(cx);
+                !model.quitting() && model.page() == page && name_of(model, &stands_of).is_some()
+            })
+        }),
+        write: Rc::new(move |name, cx| write(&written, &write_of, name, cx)),
+    })
 }
 
-impl EventEmitter<Ended> for NameField {}
-
-/// A field for the name of `of`, which has the focus and all of it chosen.
-/// `None` if it cannot be renamed now.
+/// A field for the name of `of`. `None` if it cannot be renamed now.
 pub fn name_field(
     model: &Entity<AppModel>,
-    of: Named,
-    boxed: bool,
+    of: &Named,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<NameField>> {
-    if model.read(cx).quitting() {
-        return None;
-    }
-    let was = name_of(model.read(cx), &of)?;
-    let before = window.focused(cx);
-    let page = model.read(cx).page();
-    let field = cx.new(|cx| {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(was.clone()));
-        let heard = cx.subscribe_in(&input, window, NameField::heard);
-        let watched = cx.observe_in(model, window, |field: &mut NameField, model, window, cx| {
-            if !field.stands(model.read(cx)) {
-                field.end(window, cx);
-            }
-        });
-        NameField {
-            model: model.clone(),
-            of,
-            was,
-            page,
-            input,
-            wrong: None,
-            done: false,
-            boxed,
-            before,
-            _heard: [heard, watched],
-        }
-    });
-    let input = field.read(cx).input.clone();
-    input.update(cx, |input, cx| {
-        input.focus(window, cx);
-        input.select_all(window, cx);
-    });
-    Some(field)
+    let of = to_name(model, of, cx)?;
+    Some(mcsm_ui::name_field(of, model, false, window, cx))
 }
 
 /// Opens the field beside the tile.
@@ -431,87 +411,8 @@ pub(crate) fn name_beside(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(field) = name_field(model, of, true, window, cx) else {
-        return;
-    };
-    window
-        .subscribe(&field, cx, |field, _: &Ended, window, cx| {
-            close_panel(field.entity_id(), window, cx);
-        })
-        .detach();
-    let at = point(at.of.right() + size::BESIDE_GAP, at.of.top());
-    open_panel(field, at, window, cx);
-}
-
-impl NameField {
-    pub fn of(&self) -> &Named {
-        &self.of
-    }
-
-    fn stands(&self, model: &AppModel) -> bool {
-        !model.quitting() && model.page() == self.page && name_of(model, &self.of).is_some()
-    }
-
-    fn heard(
-        &mut self,
-        input: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            InputEvent::PressEnter { .. } => self.save(false, window, cx),
-            // Another window that comes to the front leaves the focus here.
-            InputEvent::Blur if !input.focus_handle(cx).is_focused(window) => {
-                self.save(true, window, cx);
-            }
-            InputEvent::Change => {
-                if self.wrong.take().is_some() {
-                    cx.notify();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Saves what is typed, if it is a name and another one. `left`: the user
-    /// went elsewhere, so nothing is asked of them again.
-    fn save(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.done {
-            return;
-        }
-        if !self.stands(self.model.read(cx)) {
-            self.end(window, cx);
-            return;
-        }
-        let name = self.input.read(cx).value().trim().to_string();
-        if let Some(wrong) = wrong_name(&name) {
-            if left {
-                self.end(window, cx);
-            } else {
-                self.wrong = Some(wrong);
-                cx.notify();
-            }
-            return;
-        }
-        if name != self.was {
-            write(&self.model, &self.of, name, cx);
-        }
-        self.end(window, cx);
-    }
-
-    fn end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.done, true) {
-            return;
-        }
-        // Where the focus was, unless the user has taken it elsewhere.
-        if self.input.focus_handle(cx).is_focused(window)
-            && let Some(before) = &self.before
-        {
-            before.focus(window, cx);
-        }
-        cx.emit(Ended);
-        cx.notify();
+    if let Some(of) = to_name(model, &of, cx) {
+        mcsm_ui::name_beside(of, model, at, window, cx);
     }
 }
 
@@ -550,53 +451,6 @@ fn write(model: &Entity<AppModel>, of: &Named, name: String, cx: &mut App) {
                 .detach();
             });
         }
-    }
-}
-
-impl Render for NameField {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = match self.of {
-            Named::Server(_) => "서버 이름",
-            Named::Folder(_) => "폴더 이름",
-        };
-        let field = text_input(&self.input, label, Surface::Card);
-        let field = match self.wrong {
-            Some(wrong) => field.invalid(wrong),
-            None => field,
-        };
-        let body = div()
-            .w_full()
-            .capture_key_down(cx.listener(|field, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    cx.stop_propagation();
-                    field.end(window, cx);
-                }
-            }))
-            // The menu of the row it is in would take the focus, which saves.
-            .on_key_down(|event, _, cx| {
-                if asks_for_menu(event) {
-                    cx.stop_propagation();
-                }
-            })
-            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            // A press on what takes no focus is leaving the field as well.
-            .on_mouse_down_out(cx.listener(|field, _, window, cx| {
-                if field.input.focus_handle(cx).is_focused(window) {
-                    field.save(true, window, cx);
-                }
-            }))
-            .child(field);
-        if !self.boxed {
-            return body.into_any_element();
-        }
-        div()
-            .occlude()
-            .w(size::CONTEXT_MENU)
-            .p(size::CONTEXT_PAD)
-            .rounded(radius::CONTROL)
-            .bg(color::RAISED)
-            .child(body)
-            .into_any_element()
     }
 }
 

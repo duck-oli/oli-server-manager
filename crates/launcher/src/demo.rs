@@ -17,12 +17,14 @@ use gpui_kit::Context;
 use mcsm_core::{
     Error as CoreError,
     content::modrinth::{Found, Page as Results, Query},
+    layout::{Group, Item, Layout, LayoutChange},
     web_files::WebFile,
 };
 use mcsm_link::{
     File, Invite, Kind, Loader, LoaderKind, Pack, Place, Secret, ServerCard, Source, State, Who,
 };
 use mcsm_ui::{
+    RowState,
     find::{Finds, Fut},
     web::Downloads,
 };
@@ -31,7 +33,7 @@ use tokio::sync::watch;
 use crate::{
     Result,
     account::{Out, Player},
-    app::{Find, Launcher, Page, ShowsMenu, Tab},
+    app::{Find, Launcher, Page, ShowsMenu, ShowsOrder, Tab},
     backend::{Manager, Reach, Server},
     desk::{Desk, Moved, OnDisk, Seen},
     fit::{Ask, Lacks, Plan, Web},
@@ -46,6 +48,7 @@ use crate::{
 
 const MB: u64 = 1 << 20;
 const HOST: [u8; 32] = [1; 32];
+const OPEN_FOLDER: &str = "group-mods";
 
 pub struct Demo {
     shown: watch::Sender<Shown>,
@@ -385,6 +388,43 @@ fn many(shown: &mut Shown) {
         }
         shown.of.insert(id(&place), of);
     }
+}
+
+/// Three folders among the forty, one of them open.
+fn folders(shown: &mut Shown) {
+    many(shown);
+    let place = |at: usize| id(&format!("s{at}")).key();
+    let alone = |from: std::ops::Range<usize>| from.map(move |at| Item::Server(place(at)));
+    let folder = |id: &str, name: &str, open, servers: std::ops::Range<usize>| {
+        Item::Group(Group {
+            id: id.into(),
+            name: name.into(),
+            open,
+            servers: servers.map(place).collect(),
+        })
+    };
+    let mut items = vec![Item::Server(id("lab").key()), Item::Server(id("oak").key())];
+    items.push(folder("group-past", "지난 시즌", false, 0..5));
+    items.extend(alone(5..7));
+    items.push(folder(OPEN_FOLDER, "모드팩", true, 7..12));
+    items.extend(alone(12..16));
+    items.push(folder("group-test", "시험", false, 16..20));
+    items.extend(alone(20..38));
+    shown.order = Layout { items };
+}
+
+/// What of the rail is shown once it is drawn.
+fn shows_order(variant: &str) -> Option<ShowsOrder> {
+    let drags = |row: &mut RowState, into| {
+        let (held, over) = (id("s5").key(), id("oak").key());
+        row.show_drag(&held, &over, into)
+    };
+    Some(match variant {
+        "folder-open" => Box::new(|row| row.show_folder(OPEN_FOLDER)),
+        "folder-drag" => Box::new(move |row| drags(row, false)),
+        "folder-make" => Box::new(move |row| drags(row, true)),
+        _ => return None,
+    })
 }
 
 fn long_names(shown: &mut Shown) {
@@ -862,6 +902,7 @@ fn of_variant(variant: &str) -> Shown {
         "none-visible" => it.managers[0].servers.clear(),
         "1" => it.managers[0].servers.truncate(1),
         "40" => many(it),
+        "folders" | "folder-open" | "folder-drag" | "folder-make" => folders(it),
         "long" | "long-home" => long_names(it),
         "long-line" => {
             long_names(it);
@@ -913,9 +954,11 @@ impl Demo {
             _ => None,
         };
         launcher.shows_menu = shows.map(|shows| (id("lab"), shows));
+        launcher.show_order(shows_order(&self.variant));
         match self.variant.as_str() {
             _ if shows.is_some() => launcher.open(Page::Home, cx),
-            "home" | "0" | "1" | "40" | "long-home" | "set-aside" => {
+            "home" | "0" | "1" | "40" | "folders" | "folder-open" | "folder-drag"
+            | "folder-make" | "long-home" | "set-aside" => {
                 launcher.open(Page::Home, cx);
             }
             none if none.starts_with("none-") => launcher.open(Page::Home, cx),
@@ -1180,6 +1223,14 @@ impl Desk for Demo {
             self.tell("게임 폴더를 휴지통으로 보냈습니다", false, None);
         }
         true
+    }
+
+    fn change_order(&self, change: LayoutChange) {
+        self.change(|shown| {
+            let mut order = shown.layout();
+            order.apply(&change);
+            shown.order = order;
+        });
     }
 
     fn put_back(&self, _: &Id) {

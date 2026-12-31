@@ -102,6 +102,8 @@ pub trait Door: Send + Sync {
     /// with each is their own. `connection` is larger for each that is let in
     /// later, and each begins with nobody said to play.
     fn servers(&self, friend: [u8; 32], connection: u64) -> watch::Receiver<Told>;
+    /// Waits until there is a first list at all. Until then a friend is told none.
+    async fn looked(&self) {}
     /// Who `friend` says on this connection plays on their launcher, or that
     /// nobody does.
     /// `number` is larger for each that is said on a connection, and they can
@@ -769,8 +771,7 @@ impl Guest {
 
     async fn answer(self: Arc<Self>, ask: Ask, stream: Stream) {
         let done = match ask {
-            Ask::Servers => self.servers(stream).await,
-            Ask::Watch => self.watch(stream).await,
+            Ask::Servers | Ask::Watch => self.list(ask, stream).await,
             Ask::Pack { id } => self.pack(stream, &id).await,
             Ask::Bytes { sha512, from } => self.bytes(stream, sha512, from).await,
             Ask::Game { id, port } => self.game(stream, &id, port).await,
@@ -803,6 +804,18 @@ impl Guest {
         let to = (way.at, way.port.number).into();
         let reaches = door.reaches(&way.id, way.run, from, to, way.port.proto);
         reaches.await.then_some(()).ok_or(NetError::NotThere)
+    }
+
+    async fn list(&self, ask: Ask, stream: Stream) -> NetResult<()> {
+        let stopped = stream.send.stopped();
+        tokio::select! {
+            () = self.house.door.looked() => {}
+            _ = stopped => return Ok(()),
+        }
+        match ask {
+            Ask::Watch => self.watch(stream).await,
+            _ => self.servers(stream).await,
+        }
     }
 
     async fn servers(&self, mut stream: Stream) -> NetResult<()> {

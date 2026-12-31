@@ -22,8 +22,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, Reveal, Rise as _, WindowButtons, arriving, button, card,
-    dialog, glide, icon_button, nav_item, nav_menu, reveal, spinner, status_dot,
+    Badge, BtnStyle, Dot, IconName, Reveal, Rise as _, ServerRow as _, WindowButtons, arriving,
+    button, card, dialog, glide, icon_button, nav_item, nav_menu, reveal, spinner, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
@@ -745,16 +745,10 @@ impl Shell {
         let is_home = model.page() == Page::Home;
         let chip = if is_home {
             let total = model.servers().len();
-            let running = model
-                .servers()
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        model.status(item),
-                        Some(RunState::Running { .. } | RunState::Left { .. })
-                    )
-                })
-                .count();
+            let count = match model.how_many_on(model.servers().iter()) {
+                Some(on) => format!("{total}개, 켜짐 {on}"),
+                None => format!("{total}개"),
+            };
             Some(
                 div()
                     .h(size::CHIP)
@@ -767,7 +761,7 @@ impl Shell {
                     .bg(color::CARD)
                     .whitespace_nowrap()
                     .tabular()
-                    .child(line("home-count", format!("{total}개, 켜짐 {running}"))),
+                    .child(line("home-count", count)),
             )
         } else {
             server.as_ref().map(|(id, state)| {

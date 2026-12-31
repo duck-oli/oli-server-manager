@@ -540,6 +540,197 @@ fn a_friend_with_the_link_is_told_of_the_servers_but_not_of_hidden_ones() {
     world.block(friend.close());
 }
 
+fn as_state(state: RunState) -> RunSnapshot {
+    RunSnapshot {
+        state,
+        ..RunSnapshot::STOPPED
+    }
+}
+
+/// At the start it is not known at once whether a server was left on.
+#[test]
+fn a_friend_is_not_told_that_a_server_is_off_before_that_is_known() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let states = watch::Sender::new(as_state(RunState::Unknown));
+    world.backend.stand_in("a", states.subscribe());
+    let is_known = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        states.send_replace(left());
+        states
+    });
+    let friend = world.join(2, &world.invite());
+    let seen = Mutex::new(Vec::new());
+    world.told(&friend, |told| {
+        let state = card(told, "a").map(|a| a.state);
+        seen.lock().unwrap().extend(state);
+        state == Some(State::On)
+    });
+    assert!(!seen.lock().unwrap().contains(&State::Off));
+    is_known.join().unwrap();
+    world.block(friend.close());
+}
+
+/// The link does not wait for it without end.
+#[test]
+fn the_link_opens_soon_also_where_it_is_not_known_what_runs() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let states = watch::Sender::new(as_state(RunState::Unknown));
+    world.backend.stand_in("a", states.subscribe());
+    let friend = world.join(2, &world.invite());
+    world.told(&friend, |told| card(told, "a").is_some());
+    states.send_replace(left());
+    world.told(&friend, |told| {
+        card(told, "a").is_some_and(|a| a.state == State::On)
+    });
+    world.block(friend.close());
+}
+
+/// How long the link takes to open, and who is let in then.
+fn opened(world: &World) -> (Duration, Friend) {
+    let began = Instant::now();
+    let invite = world.invite();
+    let took = began.elapsed();
+    let _within = world.runtime.enter();
+    (took, world.dial(2, &invite))
+}
+
+/// Nor does it where it cannot be read which servers friends see.
+#[test]
+fn the_link_opens_without_what_hangs() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let slow = Arc::new(Mutex::new(()));
+    world.backend.link().slow_scan(slow.clone());
+    let held = slow.lock().unwrap();
+    let (took, friend) = opened(&world);
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    world.told(&friend, |told| card(told, "a").is_some());
+    drop(held);
+    world.block(friend.close());
+}
+
+/// Nor for the first look at the servers. Until that is through a friend is told nothing at
+/// all, and never that there are none.
+#[test]
+fn a_friend_is_told_no_list_before_the_first_look_is_through() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    let link = world.backend.link();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_look(slow.clone());
+    let held = slow.lock().unwrap();
+    let (took, friend) = opened(&world);
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(friend.servers().borrow().is_none());
+    assert_eq!(*friend.state().borrow(), Linked::Away, "it is connecting");
+    drop(held);
+    assert_eq!(first_list(&world, &friend), ["a", "b"]);
+    world.state(&friend, Linked::Direct);
+    world.block(friend.close());
+}
+
+/// Nobody else can read the file until this is dropped.
+fn hold_file(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).share_mode(0).open(path).unwrap()
+}
+
+/// The first list that the friend is told at all.
+fn first_list(world: &World, friend: &Friend) -> Vec<String> {
+    let mut servers = friend.servers();
+    let told = world.block(async {
+        let told = servers.wait_for(|told| told.is_some()).await.unwrap();
+        told.clone().unwrap()
+    });
+    told.servers.into_iter().map(|card| card.id).collect()
+}
+
+/// Its settings, or whether friends see it.
+#[test]
+fn a_friend_is_told_no_list_while_a_server_cannot_be_read() {
+    for of_settings in [true, false] {
+        let world = World::new();
+        world.add("a", "vanilla", "");
+        let dir = world.add("b", "vanilla", "");
+        Friends::open(&world.paths).show("b", true).unwrap();
+        let held = hold_file(&match of_settings {
+            true => dir.join("server.json"),
+            false => world.paths.state.join("friends").join("b.json"),
+        });
+        let (took, friend) = opened(&world);
+        assert!(took < Duration::from_millis(3500), "{took:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(friend.servers().borrow().is_none(), "{of_settings}");
+        drop(held);
+        assert_eq!(first_list(&world, &friend), ["a", "b"], "{of_settings}");
+        world.block(friend.close());
+    }
+}
+
+/// Its drive is out, say. It comes as soon as it can be read.
+#[test]
+fn a_server_that_cannot_be_read_does_not_keep_the_others_from_a_friend_for_ever() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let dir = world.add("b", "vanilla", "");
+    let held = hold_file(&dir.join("server.json"));
+    let began = Instant::now();
+    let (_, friend) = opened(&world);
+    assert_eq!(first_list(&world, &friend), ["a"]);
+    let took = began.elapsed();
+    let range = Duration::from_secs(10)..Duration::from_secs(20);
+    assert!(range.contains(&took), "{took:?}");
+    drop(held);
+    world.told(&friend, |told| card(told, "b").is_some());
+    world.block(friend.close());
+}
+
+/// What is known of a server need not be good: nothing is waited for then.
+#[test]
+fn a_server_that_is_broken_gone_or_hidden_does_not_hold_up_the_list() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let broken = world.add("b", "vanilla", "");
+    std::fs::write(broken.join("server.json"), "{").unwrap();
+    std::fs::remove_dir_all(world.add("c", "vanilla", "")).unwrap();
+    let hidden = world.add("d", "vanilla", "");
+    Friends::open(&world.paths).show("d", false).unwrap();
+    let _held = hold_file(&hidden.join("server.json"));
+    let began = Instant::now();
+    let (_, friend) = opened(&world);
+    assert_eq!(first_list(&world, &friend), ["a"]);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    world.block(friend.close());
+}
+
+/// It is two seconds for all of it: here the reading alone takes most of them.
+#[test]
+fn what_the_link_waits_for_has_one_end() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let states = watch::Sender::new(as_state(RunState::Unknown));
+    world.backend.stand_in("a", states.subscribe());
+    let link = world.backend.link();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_scan(slow.clone());
+    let held = slow.lock().unwrap();
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| world.block(link.until_known()));
+        std::thread::sleep(Duration::from_millis(1900));
+        drop(held);
+    });
+    let took = began.elapsed();
+    let range = Duration::from_millis(1950)..Duration::from_millis(3500);
+    assert!(range.contains(&took), "{took:?}");
+}
+
 #[test]
 fn a_new_link_puts_out_who_came_by_the_old_one() {
     let world = World::new();

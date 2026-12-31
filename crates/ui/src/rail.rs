@@ -3,16 +3,17 @@
 use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    App, ClickEvent, Div, ElementId, FocusHandle, Image, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, RenderOnce, Rgba, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, TestSupportExt as _, Window, base::Button, div, img,
-    prelude::FluentBuilder as _,
+    App, ClickEvent, Div, ElementId, Entity, FocusHandle, Image, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, RenderOnce, Rgba, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
+    base::Button, div, img, prelude::FluentBuilder as _,
 };
 
 use crate::{
     controls::{ClickHandler, Dot, expandable, focus_mark, keyed_focus, status_dot_sized},
     icons::{IconName, icon},
     motion::{Glide, glide},
+    names::NameField,
     tips::{Tip, tipped},
     tokens::{self, StyledText as _, color, radius, size, text},
 };
@@ -127,7 +128,7 @@ pub fn server_face(
     letter: impl Into<SharedString>,
     color: Rgba,
     image: Option<Arc<Image>>,
-    dot: Dot,
+    dot: impl Into<Option<Dot>>,
 ) -> Div {
     div()
         .relative()
@@ -140,7 +141,7 @@ pub fn server_face(
         .text(text::SERVER_LETTER)
         .text_color(color::NAV)
         .child(letter_or_picture(letter.into(), image))
-        .child(dot_on_ring(dot, color::RAIL))
+        .children(dot.into().map(|dot| dot_on_ring(dot, color::RAIL)))
 }
 
 fn letter_or_picture(letter: SharedString, image: Option<Arc<Image>>) -> gpui_kit::AnyElement {
@@ -275,18 +276,19 @@ pub struct FolderTile {
     tip: SharedString,
     open: bool,
     minis: Vec<Mini>,
-    dot: Option<Dot>,
     chosen: bool,
     dragged: bool,
     quiet: bool,
     mark: Option<Glide>,
+    stops: bool,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
 
 /// A folder of the row of servers. `name` is read aloud and says what is in it,
 /// `tip` is what shows under the mouse. Closed, it shows the first four of
-/// `minis`; open, the icon of a folder, and its servers are drawn after it.
+/// `minis`, and no state: which of them it is about could not be told. Open, the
+/// icon of a folder, and its servers are drawn after it.
 pub fn folder_tile(
     id: impl Into<SharedString>,
     name: impl Into<SharedString>,
@@ -300,20 +302,20 @@ pub fn folder_tile(
         tip: tip.into(),
         open,
         minis,
-        dot: None,
         chosen: false,
         dragged: false,
         quiet: false,
         mark: None,
+        stops: true,
         focus: None,
         on_click: None,
     }
 }
 
 impl FolderTile {
-    /// The most urgent state of what is in it, unless all of them are off.
-    pub fn dot(mut self, dot: Option<Dot>) -> Self {
-        self.dot = dot;
+    /// Whether Tab stops at it, as for a server.
+    pub fn tab_stop(mut self, stops: bool) -> Self {
+        self.stops = stops;
         self
     }
 
@@ -393,7 +395,7 @@ fn head_height(open: bool) -> Pixels {
 }
 
 /// The square of a folder, without anything to press.
-pub fn folder_face(open: bool, minis: Vec<Mini>, dot: Option<Dot>) -> Div {
+pub fn folder_face(open: bool, minis: Vec<Mini>) -> Div {
     div()
         .relative()
         .w(size::SERVER_TILE)
@@ -405,10 +407,44 @@ pub fn folder_face(open: bool, minis: Vec<Mini>, dot: Option<Dot>) -> Div {
         .bg(color::RAISED)
         .map(|this| match open {
             true => this.child(icon(IconName::FolderOpen, size::NAV_ICON, color::DIM)),
-            false => this
-                .child(minis_of(minis))
-                .children(dot.map(|dot| dot_on_ring(dot, color::RAIL))),
+            false => this.child(minis_of(minis)),
         })
+}
+
+/// The name of a folder over its servers in a list, with a stop of the keyboard for its
+/// menu. While the name is changed `field` has its place.
+pub fn folder_heading(
+    id: impl Into<SharedString>,
+    name: impl Into<SharedString>,
+    field: Option<Entity<NameField>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let (id, name) = (id.into(), name.into());
+    let focus = keyed_focus(&id.clone().into(), window, cx);
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(size::CONTROL_GAP)
+        .px(size::HOME_GROUP_PAD_X)
+        .mb(size::HOME_GROUP_BELOW)
+        .text(text::BADGE)
+        .text_color(color::DIM)
+        .child(icon(IconName::Folder, size::HOME_GROUP_ICON, color::DIM));
+    if let Some(field) = field {
+        return head.child(div().w(size::CONTEXT_MENU).child(field));
+    }
+    let named = div()
+        .id(id)
+        .test_support()
+        .role(Role::Heading)
+        .aria_label(name.clone())
+        .track_focus(&focus.clone().tab_stop(true))
+        .relative()
+        .rounded(radius::BADGE)
+        .child(name)
+        .children(focus_mark(&focus, radius::BADGE, window));
+    head.child(named)
 }
 
 impl RenderOnce for FolderTile {
@@ -426,6 +462,7 @@ impl RenderOnce for FolderTile {
         let handler = self.on_click;
         let button = Button::new(element.clone())
             .track_focus(&focus)
+            .tab_stop(self.stops)
             .accessibility_label(self.name)
             .when(self.chosen, |this| this.aria_description("고른 서버"))
             .map(|this| match handler.clone() {
@@ -451,7 +488,6 @@ impl RenderOnce for FolderTile {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
         let button = tipped(button, &element, wanted, window, cx);
-        let dot = self.dot.filter(|_| !open);
 
         row(&self.id, height, self.chosen, self.mark)
             .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
@@ -460,19 +496,7 @@ impl RenderOnce for FolderTile {
                     .relative()
                     .w(size::SERVER_TILE)
                     .h(height)
-                    .child(button)
-                    .children(dot.map(|dot| {
-                        let kind = match dot {
-                            Dot::Run => "run",
-                            Dot::Wait => "wait",
-                            Dot::Fail => "fail",
-                            Dot::Off => "off",
-                            Dot::New => "new",
-                        };
-                        dot_on_ring(dot, color::RAIL)
-                            .id(SharedString::from(format!("{}-dot-{kind}", self.id)))
-                            .test_support()
-                    })),
+                    .child(button),
             )
     }
 }

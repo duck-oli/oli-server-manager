@@ -15,7 +15,9 @@
 use std::{io::ErrorKind, panic::Location, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{AppContext as _, Context, QuitMode};
-use mcsm_core::{elevated, handover, http::Http, installed::note_version, logfile::LogFile};
+use mcsm_core::{
+    elevated, handover, http::Http, installed::note_version, layout::LayoutStore, logfile::LogFile,
+};
 use mcsm_launcher::{
     Error,
     account::{Account, Ends},
@@ -134,6 +136,7 @@ fn real(link: Option<Invite>, came: Came) {
         let account = Arc::new(Account::open(&paths.state, Ends::real()));
         let hands = hands::Real::new(account.clone(), backend.friends(), &paths)?;
         let choices = Choices::open(&paths)?;
+        let order = LayoutStore::open(&paths.core());
         // All that it begins runs on the runtime.
         let _within = runtime.enter();
         let (shown, hands) = (backend.clone(), Arc::new(hands));
@@ -156,7 +159,7 @@ fn real(link: Option<Invite>, came: Came) {
         };
         let updating = updater.clone().map(|one| one as Arc<dyn Updates>);
         let memory = win::memory_mb();
-        let work = Arc::new(Work::open(shown, hands, updating, choices, memory));
+        let work = Arc::new(Work::open(shown, hands, updating, choices, order, memory));
         if let Some(updater) = &updater {
             updater.follow(updates::DAILY);
         }

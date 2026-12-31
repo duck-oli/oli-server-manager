@@ -59,7 +59,6 @@ pub enum SettingsDemo {
 pub(crate) use copy::{not_copyable, open_copy};
 pub use remove::{AskFirst, broken_buttons};
 pub(crate) use remove::{forget, held, no_inline, once, removable, trash};
-pub(crate) use run::wrong_name;
 
 use file::{FileTab, Lost, tab_label};
 use side::Open;
