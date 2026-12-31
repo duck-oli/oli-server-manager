@@ -290,8 +290,10 @@ fn is_record_file(path: &Path) -> bool {
 }
 
 /// Appends the line to the file at `path`, which is open for no longer than
-/// that. Tells whether the file was begun by it.
-fn append(path: &Path, line: &str, put: &Put) -> io::Result<bool> {
+/// that. Tells whether the file was begun by it. Before each try to open it
+/// `is_wanted` is asked, and if not nothing is opened: a drive can have held what
+/// was before for long.
+fn append(path: &Path, line: &str, put: &Put, is_wanted: &dyn Fn() -> bool) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(found) if !found.is_file() => return Err(ErrorKind::InvalidInput.into()),
         Ok(_) => {}
@@ -305,9 +307,17 @@ fn append(path: &Path, line: &str, put: &Put) -> io::Result<bool> {
         .read(true)
         .write(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    if !is_wanted() {
+        return Ok(false);
+    }
     let (mut file, is_new) = match options.clone().create_new(true).open(path) {
         Ok(file) => (file, true),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => (options.open(path)?, false),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            if !is_wanted() {
+                return Ok(false);
+            }
+            (options.open(path)?, false)
+        }
         Err(error) => return Err(error),
     };
     if is_new && let Ok(id) = identity(path) {
@@ -572,11 +582,8 @@ impl Queue {
         }
         let name = format!("{}.csv", row.day);
         let path = folder_in(dir)?.join(&name);
-        // Last of all: a drive can have held what is above for long.
-        if !self.lock().lines.iter().any(|(of, _)| *of == number) {
-            return Ok(());
-        }
-        if append(&path, &row.line, &*self.put)?
+        let is_wanted = || self.lock().lines.iter().any(|(of, _)| *of == number);
+        if append(&path, &row.line, &*self.put, &is_wanted)?
             && let Some(day) = day_of(&name)
         {
             prune(dir, &*self.clock, day);
@@ -1555,6 +1562,30 @@ mod tests {
         queue.give_up(Instant::now());
         queue.put_row(&folder.server(), &row, number).unwrap();
         assert_eq!(folder.file(FILE), format!("{HEADER}first\r\n"));
+    }
+
+    #[test]
+    fn whether_a_line_is_wanted_is_asked_right_before_each_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(FILE);
+        let put: &Put = &|file, bytes| file.write_all(bytes);
+        for (is_there, asks) in [(false, 1), (true, 1), (true, 2)] {
+            if is_there {
+                fs::write(&path, "another's").unwrap();
+            }
+            let left = std::cell::Cell::new(asks);
+            // It is let go between two of the looks.
+            let is_wanted = || {
+                left.set(left.get() - 1);
+                left.get() > 0
+            };
+            assert!(!append(&path, "line", put, &is_wanted).unwrap());
+            assert_eq!(left.get(), 0);
+            match is_there {
+                true => assert_eq!(fs::read_to_string(&path).unwrap(), "another's"),
+                false => assert!(!path.exists()),
+            }
+        }
     }
 
     #[test]
