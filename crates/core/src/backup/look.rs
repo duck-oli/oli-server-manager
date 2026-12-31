@@ -1752,6 +1752,49 @@ mod tests {
         }
     }
 
+    /// The folder is changed while its backups are looked at, and somebody works with
+    /// the new one: that is not taken from them by whoever still knows only the old one.
+    #[tokio::test]
+    async fn a_look_at_the_folder_of_before_is_in_the_way_of_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let Ok(Auto::Made(made)) = backups.auto("a", EVERY).await else {
+            panic!("nothing was made");
+        };
+        at_rest(&backups).await;
+        let plan = backups.ctx.plans.get("a").unwrap().backup;
+        let place = plan.dir.clone().unwrap();
+        let other = dir.path().join("other");
+        let moved = crate::plans::BackupPlan {
+            dir: Some(other.clone()),
+            ..plan
+        };
+        // As if it was still to be looked at, which takes a while.
+        backups.open("a", &place).unwrap().noted().whole.clear();
+        let list = place.join(format!("auto/lists/{}.json", made.id));
+        let (is_read, reads) = std::sync::mpsc::channel();
+        let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = is_done.clone();
+        past::tests::meanwhile(&list, move || {
+            is_read.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            done.store(true, Ordering::SeqCst);
+        });
+        backups.look_behind("a");
+        let begun = tokio::task::spawn_blocking(move || {
+            reads.recv_timeout(Duration::from_secs(60)).unwrap();
+        });
+        begun.await.unwrap();
+        backups.set_plan("a", moved, false).await.unwrap();
+        assert!(is_done.load(Ordering::SeqCst), "it is still looked at");
+        at_rest(&backups).await;
+
+        let used = backups.open("a", &other).unwrap();
+        let old = backups.open("a", &place).unwrap();
+        assert!(Arc::ptr_eq(&backups.open("a", &other).unwrap(), &used));
+        drop(old);
+    }
+
     /// There is no room for another backup until an old one went, and that waited for
     /// another backup.
     #[tokio::test]

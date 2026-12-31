@@ -1463,9 +1463,17 @@ impl Backups {
                 Err(Error::InUse { .. }) if Instant::now() < end => std::thread::sleep(POLL),
                 opened => {
                     let mut home = opened?;
-                    desk.remember(&mut home);
+                    let mut kept = locked(&desk.home);
+                    // Who asks by an older plan does not take the place of the folder
+                    // that the server has by now, which may be in use.
+                    let is_its = self.ctx.plans.get(id)?.backup.dir.as_deref() == Some(dir);
+                    if is_its {
+                        desk.remember(&mut home);
+                    }
                     let home = Arc::new(home);
-                    *locked(&desk.home) = Arc::downgrade(&home);
+                    if is_its {
+                        *kept = Arc::downgrade(&home);
+                    }
                     return Ok(home);
                 }
             }
@@ -1580,6 +1588,7 @@ impl Backups {
         if now.as_ref().is_some_and(|now| is_same_folder(to, now)) {
             return self.write_plan(id, plan, None);
         }
+        self.stop_looking(id);
         let from = match now {
             Some(dir) if take_along => Some(self.open(id, &dir)?),
             _ => None,
@@ -1595,7 +1604,6 @@ impl Backups {
             self.move_in(id, plan, new)?;
             return Ok(());
         };
-        self.stop_looking(id);
         // What no backup uses need not go along.
         sweep(&from);
         // The folders of both places stay what they are until all is moved.
