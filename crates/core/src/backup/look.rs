@@ -85,7 +85,8 @@ enum Bad {
     Pieces,
     /// The bytes of its list are not what was written.
     Bytes,
-    /// Its list is on a place that the drive has lost, as it said twice.
+    /// Its list is on a place that the drive has lost, as it said twice, and it could
+    /// not be read since.
     Lost,
 }
 
@@ -148,10 +149,16 @@ impl Notes {
         !is_new && unread.first.elapsed() >= once_more
     }
 
-    /// This was read from the drive itself: an error of before has passed. What Windows
-    /// still has in its memory says nothing of the drive.
+    /// This was read from the drive itself: an error of before has passed, and a list is
+    /// not lost, whatever is wrong with its backup. What Windows still has in its memory
+    /// says nothing of the drive.
     pub(super) fn was_read(&mut self, name: &str) {
         self.unread.remove(name);
+        if let Some(doubt) = self.doubts.get_mut(name)
+            && doubt.bad == Bad::Lost
+        {
+            doubt.bad = Bad::Pieces;
+        }
     }
 
     /// Forgets the errors of what nobody asked for again since `begin`.
@@ -586,8 +593,14 @@ impl Home {
     fn is_list_damaged(&self, path: &Path, id: &str, bad: Bad) -> Result<bool> {
         match list_on_drive(path) {
             Ok((list, _)) => {
-                self.noted().was_read(id);
-                Ok(matches!(list, Readable::Damaged))
+                let is_damaged = matches!(list, Readable::Damaged);
+                let mut notes = self.noted();
+                notes.was_read(id);
+                if let (true, Bad::Lost, Some(doubt)) = (is_damaged, bad, notes.doubts.get_mut(id))
+                {
+                    doubt.bad = Bad::Bytes;
+                }
+                Ok(is_damaged)
             }
             Err(error) if is_lost(&error) && bad == Bad::Lost => Ok(true),
             Err(error) if is_lost(&error) => {
@@ -1538,6 +1551,52 @@ mod tests {
         assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
         assert!(is_over(23));
         assert!(!list.exists());
+    }
+
+    /// It was lost, as the drive said twice, and then could be read: one more error is
+    /// the first of two again.
+    #[test]
+    fn a_list_that_was_lost_and_read_since_is_not_lost() {
+        for by_look in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let ids = each_with(&server, &home, ["shared", "shared", "later"]);
+            let list = home.existing(&ids[0]).unwrap();
+            let name = format!("{}.json", ids[0]);
+            let bytes = std::fs::read(&list).unwrap();
+            let look = |id: &str| look(&home, id, &mut Seen::default());
+            fail(&home, &name, 23, 2);
+            assert_eq!(look(&ids[0]), Found::Doubtful);
+            assert_eq!(look(&ids[0]), Found::Damaged);
+            match by_look {
+                true => assert_eq!(look(&ids[0]), Found::Whole),
+                // It is asked while the memory of Windows has it otherwise.
+                false => {
+                    std::fs::write(&list, "{").unwrap();
+                    std::fs::write(list.with_extension("wrong"), &bytes).unwrap();
+                    fail(&home, &name, 0, 1);
+                    assert!(!home.is_known_damaged(&ids[0]));
+                    std::fs::remove_file(list.with_extension("wrong")).unwrap();
+                }
+            }
+            // The user deletes another one while this cannot be read.
+            std::fs::write(&list, "{").unwrap();
+            fail(&home, &name, 23, 1);
+            home.delete_for_user(&ids[1]).unwrap();
+            assert!(has(&home, "shared"));
+            // Nor does it go for a newer one.
+            let next = back_up(&server, &home);
+            assert_eq!(look(&next), Found::Whole);
+            fail(&home, &name, 23, 1);
+            home.settle().unwrap();
+            assert!(list.exists());
+            std::fs::write(&list, bytes).unwrap();
+            let mut left = 0;
+            while look(&ids[0]) != Found::Whole {
+                left += 1;
+                assert!(left < 3);
+            }
+        }
     }
 
     /// Two errors with hours between them, and nobody asked meanwhile.
