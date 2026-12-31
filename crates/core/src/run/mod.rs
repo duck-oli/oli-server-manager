@@ -19,7 +19,7 @@ mod slot;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -207,6 +207,9 @@ pub struct Options {
     pub free_disk: Arc<FreeDisk>,
     /// The folder all users of the PC share, if there is one.
     pub program_data: Option<PathBuf>,
+    /// How long a server is given to say who is there, with the time it takes to tell
+    /// whose the answer is.
+    pub answer_limit: Duration,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
     /// Runs what waits for a server that was left on a thread of its own, or says why
@@ -231,6 +234,15 @@ pub enum Step {
     Ended,
     /// The folder of a server is about to be counted.
     Counting,
+    /// A server is ready, which is about to be noted in its `server.json`.
+    Noting,
+    /// Windows is about to be asked whether a server that starts listens already.
+    Looking,
+    /// Who was asked who is there has answered, and Windows is about to be asked whose
+    /// the answer is.
+    Answered,
+    /// All that followed of asking who is there is done, or nothing did.
+    Asked,
 }
 
 impl Default for Options {
@@ -245,6 +257,7 @@ impl Default for Options {
             late_limit: LATE_LIMIT,
             free_disk: Arc::new(metrics::drive_free),
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
+            answer_limit: ping::LIMIT,
             on_step: Arc::new(|_| {}),
             on_thread: Arc::new(|work| {
                 let name = "servers left".to_string();
@@ -695,11 +708,9 @@ impl Supervisor {
     }
 
     /// What a running server says of who is there, asked now. `None` if it does
-    /// not say.
+    /// not say, also where another program has its port.
     pub(crate) async fn answer_of(&self, id: &str) -> Option<Players> {
-        let (port, address) = self.slot(id).meter.listening()?;
-        let address = meter::reachable(SocketAddr::new(address?, port));
-        ping::answer(address).await.ok().flatten()
+        meter::answer_of(&self.slot(id)).await
     }
 
     /// How a server stands and which run it describes, now and from now on.

@@ -194,6 +194,15 @@ impl Http {
         self
     }
 
+    /// Replaces how a file is put on the disk, so that tests can hold that up.
+    pub fn with_settle(
+        mut self,
+        settle: impl Fn(&File) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Http {
+        self.settle = Settling(Arc::new(settle));
+        self
+    }
+
     /// Downloads to `dest`, which appears only once the whole file is there and
     /// matches the artifact. Data goes to `<dest>.part` until then. While one
     /// call has that file, another for the same `dest` fails with `Error::Io`.
