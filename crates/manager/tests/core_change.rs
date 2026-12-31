@@ -403,6 +403,7 @@ fn concerns_of(wish: &CoreWish) -> CanChange {
 }
 
 fn undo_to_vanilla(reachable: bool) -> Undo {
+    common::stay_within_a_day();
     Undo {
         kind: ServerKind::Vanilla,
         loader: None,
