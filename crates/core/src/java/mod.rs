@@ -27,8 +27,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use crate::backup::place::holds_backups;
+use crate::files::handles::is_link;
 use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
@@ -1257,16 +1259,21 @@ fn remove_stage(stage: &Path, let_go: impl FnOnce()) -> Result<()> {
 }
 
 /// Whether nobody holds the file of the folder a Java is made in. `None` where it
-/// has none: it ended before it had one, or is about to get it, or it is not ours.
+/// has none: it ended before it had one, or is about to get it, or it is not ours. A link
+/// in its place is not the app's, wherever it leads.
 fn is_let_go(stage: &Path) -> Option<bool> {
     use std::os::windows::fs::OpenOptionsExt as _;
     // Shared with nobody: it opens only if nobody else has it.
     match OpenOptions::new()
         .write(true)
         .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(stage.join(HELD))
     {
-        Ok(_) => Some(true),
+        Ok(held) => {
+            let found = held.metadata();
+            Some(found.is_ok_and(|found| found.is_file() && !is_link(&found)))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => Some(false),
     }
@@ -1947,6 +1954,53 @@ mod tests {
         }
         assert!(server.join("world").join("level.dat").exists());
         assert_eq!(std::fs::read(outside.join("kept.txt")).unwrap(), b"kept");
+    }
+
+    /// The folder is taken away, and what a link in it leads to stays.
+    #[test]
+    fn a_sweep_follows_no_link_that_is_in_a_stage() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("kept.txt"), b"kept").unwrap();
+        let mut stage = std::mem::ManuallyDrop::new(half(&paths, "mojang-17-jre"));
+        for link in [stage.dir.path.join("a"), stage.home.join("lib")] {
+            let linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &outside])
+                .output()
+                .unwrap();
+            assert!(linked.status.success(), "{linked:?}");
+        }
+        drop(stage.dir.held.take());
+
+        let _store = JavaStore::new(&paths);
+
+        assert!(!stage.dir.path.exists());
+        assert_eq!(std::fs::read(outside.join("kept.txt")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_the_held_file_proves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let outside = home.path().join("outside");
+        std::fs::write(&outside, b"kept").unwrap();
+        let folder = format!("mojang-21-jre{STAGE}{}", "0".repeat(32));
+        let folder = paths.java.join(folder);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("photo.jpg"), b"the only one").unwrap();
+        if let Err(error) = std::os::windows::fs::symlink_file(&outside, folder.join(HELD)) {
+            // Windows lets only some users make one.
+            println!("not tried: {error}");
+            return;
+        }
+
+        let _store = JavaStore::new(&paths);
+
+        assert!(folder.join("photo.jpg").exists());
+        assert_eq!(std::fs::read(outside).unwrap(), b"kept");
     }
 
     /// Once another one could have begun, this one takes no name any more; and while it
