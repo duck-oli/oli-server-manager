@@ -422,10 +422,19 @@ impl JavaStore {
     ) -> Result<u64> {
         match &mut package.source {
             Source::Mojang(manifest, known) => {
-                let failed = |source| file_error(&self.root, source);
-                std::fs::create_dir_all(&self.root).map_err(failed)?;
-                let folder = tempfile::tempdir_in(&self.root).map_err(failed)?;
-                let tree = mojang::read(http, manifest, folder.path(), cancel).await?;
+                // As a Java itself: by a task that sees to its end, whoever goes.
+                let folder = StageDir::new(&self.root, &self.state, &package.folder)?;
+                let failed = folder.path.clone();
+                let (http, manifest) = (http.clone(), manifest.clone());
+                let stop = cancel.child_token();
+                let _stop_when_dropped = stop.clone().drop_guard();
+                let reading = tokio::spawn(async move {
+                    let tree = mojang::read(&http, &manifest, &folder.path, &stop).await;
+                    let _ = tokio::task::spawn_blocking(move || drop(folder)).await;
+                    tree
+                });
+                let read = reading.await;
+                let tree = read.map_err(|error| file_error(&failed, io::Error::other(error)))??;
                 Ok(known.insert(tree).total)
             }
             Source::Adoptium(zip) => Ok(zip.size.unwrap_or(0)),
@@ -729,7 +738,7 @@ impl Making {
                     let tree = match known {
                         Some(tree) => tree,
                         None => {
-                            read = mojang::read(http, manifest, &stage.tmp, cancel).await?;
+                            read = mojang::read(http, manifest, &stage.dir.path, cancel).await?;
                             &read
                         }
                     };
@@ -1277,32 +1286,25 @@ fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The folder a Java is made in. Dropping it removes what is left there.
-struct Stage {
-    tmp: PathBuf,
-    /// Where the Java's own files go, inside `tmp`.
-    home: PathBuf,
-    target: PathBuf,
+/// A folder something of a Java is made in. Dropping it removes what is left there.
+struct StageDir {
+    path: PathBuf,
     state: PathBuf,
-    /// Open and shared with nobody while the Java is made: by it another program
+    /// Open and shared with nobody while the folder is needed: by it another program
     /// with the same folder of Javas knows that this one is not left over.
     held: Option<std::fs::File>,
-    /// Whether it may still have the name.
-    lead: Arc<Lead>,
 }
 
-impl Stage {
-    fn new(root: &Path, state: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
+impl StageDir {
+    /// For the Java that is to have the name `folder`.
+    fn new(root: &Path, state: &Path, folder: &str) -> Result<StageDir> {
         use std::os::windows::fs::OpenOptionsExt as _;
         // A name that nobody else makes, and no two installs alike.
         let number = uuid::Uuid::new_v4().simple();
-        let tmp = root.join(format!("{folder}{STAGE}{number}"));
-        let target = root.join(folder);
-        // It is to be removed. Known now rather than after the download.
-        refuse_server(state, &target)?;
-        let path = tmp.join(HELD);
+        let dir = root.join(format!("{folder}{STAGE}{number}"));
+        let path = dir.join(HELD);
         let hold = || {
-            std::fs::create_dir_all(&tmp)?;
+            std::fs::create_dir_all(&dir)?;
             let mut file = OpenOptions::new();
             file.write(true).create_new(true).share_mode(0).open(&path)
         };
@@ -1313,19 +1315,41 @@ impl Stage {
         });
         let held = held.map_err(|source| {
             // Nothing is in it.
-            let _ = std::fs::remove_dir(&tmp);
+            let _ = std::fs::remove_dir(&dir);
             file_error(&path, source)
         })?;
-        let stage = Stage {
-            home: tmp.join("home"),
-            target,
-            tmp,
+        Ok(StageDir {
+            path: dir,
             state: state.to_path_buf(),
             held: Some(held),
+        })
+    }
+}
+
+/// Where a Java is made, and the name it is to have.
+struct Stage {
+    dir: StageDir,
+    /// Where the Java's own files go, inside `dir`.
+    home: PathBuf,
+    target: PathBuf,
+    /// Whether it may still have the name.
+    lead: Arc<Lead>,
+}
+
+impl Stage {
+    fn new(root: &Path, state: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
+        let target = root.join(folder);
+        // It is to be removed. Known now rather than after the download.
+        refuse_server(state, &target)?;
+        let dir = StageDir::new(root, state, folder)?;
+        let home = dir.path.join("home");
+        std::fs::create_dir(&home).map_err(|source| file_error(&home, source))?;
+        Ok(Stage {
+            dir,
+            home,
+            target,
             lead,
-        };
-        std::fs::create_dir(&stage.home).map_err(|source| file_error(&stage.home, source))?;
-        Ok(stage)
+        })
     }
 
     /// Writes down which files the Java has and how long each is, see
@@ -1359,7 +1383,7 @@ impl Stage {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        refuse_server(&self.state, &self.target)?;
+        refuse_server(&self.dir.state, &self.target)?;
         if !self.target.exists() {
             return self.take_name(cancel).await;
         }
@@ -1385,7 +1409,7 @@ impl Stage {
     async fn take_place(self) -> Result<()> {
         let aside = aside_of(&self.target);
         // Left by an earlier exchange.
-        refuse_server(&self.state, &aside)?;
+        refuse_server(&self.dir.state, &aside)?;
         remove(&aside)?;
         std::fs::rename(&self.target, &aside).map_err(|_| self.busy())?;
         let named = self.take_name(&CancellationToken::new()).await;
@@ -1427,13 +1451,13 @@ impl Stage {
     }
 }
 
-impl Drop for Stage {
+impl Drop for StageDir {
     fn drop(&mut self) {
-        if refuse_server(&self.state, &self.tmp).is_err() {
+        if refuse_server(&self.state, &self.path).is_err() {
             return;
         }
         let mut held = self.held.take();
-        let mut remove = || remove_stage(&self.tmp, || drop(held.take()));
+        let mut remove = || remove_stage(&self.path, || drop(held.take()));
         // A file that a virus scanner looks at is let go in a moment. What stays
         // then goes at the next start.
         let mut removed = remove();
@@ -1446,7 +1470,7 @@ impl Drop for Stage {
         }
         if removed.is_err() {
             // The name only: the folders can hold the user's name.
-            let name = self.tmp.file_name().unwrap_or_default();
+            let name = self.path.file_name().unwrap_or_default();
             tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
         }
     }
@@ -1807,15 +1831,15 @@ mod tests {
         old_java(&paths.java, "mojang-25-jre");
         // As a program that was ended: nothing is removed, and its file is let go.
         let mut stage = std::mem::ManuallyDrop::new(half(&paths, "mojang-17-jre"));
-        drop(stage.held.take());
-        assert!(stage.tmp.is_dir());
+        drop(stage.dir.held.take());
+        assert!(stage.dir.path.is_dir());
         // One that ended before it had its file.
         let empty = format!("mojang-21-jre{STAGE}{}", "0".repeat(32));
         std::fs::create_dir(paths.java.join(&empty)).unwrap();
 
         let store = JavaStore::new(&paths);
 
-        assert!(!stage.tmp.exists());
+        assert!(!stage.dir.path.exists());
         assert!(!paths.java.join(&empty).exists());
         assert!(java_exe(&paths.java.join("mojang-25-jre")).exists());
         assert_eq!(store.find(JavaVendor::Mojang, 17, JavaNeed::Run), None);
@@ -1828,7 +1852,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (paths, _) = store_at(home.path());
         let stage = half(&paths, "mojang-17-jre");
-        let tmp = stage.tmp.clone();
+        let tmp = stage.dir.path.clone();
         let file = OpenOptions::new()
             .read(true)
             .share_mode(1) // others may read, not delete
@@ -1851,12 +1875,15 @@ mod tests {
         let (paths, _) = store_at(home.path());
         let stage = half(&paths, "mojang-17-jre");
         // Whatever lies in it, also what would go before the file that is held.
-        std::fs::write(stage.tmp.join("a.zip"), b"packed").unwrap();
+        std::fs::write(stage.dir.path.join("a.zip"), b"packed").unwrap();
 
         let _other = JavaStore::new(&paths);
 
         assert_eq!(std::fs::read(java_exe(&stage.home)).unwrap(), b"half");
-        assert_eq!(std::fs::read(stage.tmp.join("a.zip")).unwrap(), b"packed");
+        assert_eq!(
+            std::fs::read(stage.dir.path.join("a.zip")).unwrap(),
+            b"packed"
+        );
     }
 
     /// A folder is the app's to remove only if that is proved, by its name and its file.

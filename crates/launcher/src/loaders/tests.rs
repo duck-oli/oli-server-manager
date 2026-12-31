@@ -1995,10 +1995,11 @@ async fn java_publishers() -> wiremock::MockServer {
 #[tokio::test]
 async fn a_java_that_is_stopped_while_a_file_is_written_leaves_nothing() {
     let publishers = java_publishers().await;
-    // The files of Mojang one by one, the zip of the other, and what is in it.
+    // The list of Mojang and its files one by one, the zip of the other, and what is in it.
     for (major, folder, held_at) in [
         (25, "mojang-25-jre", 1),
         (25, "mojang-25-jre", 2),
+        (25, "mojang-25-jre", 3),
         (8, "adoptium-8-jre", 1),
         (8, "adoptium-8-jre", 2),
     ] {
@@ -2013,9 +2014,7 @@ async fn a_java_that_is_stopped_while_a_file_is_written_leaves_nothing() {
             std::fs::create_dir_all(old.parent().unwrap()).unwrap();
             std::fs::write(&old, "the old one").unwrap();
 
-            // The list of files, which is got first, is not what is held.
             let count = std::sync::atomic::AtomicU32::new(0);
-            let held_at = if major == 25 { held_at + 1 } else { held_at };
             let (tell, mut writes) = unbounded_channel();
             let (open, opened) = std::sync::mpsc::channel::<()>();
             let opened = Mutex::new(opened);
