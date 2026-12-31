@@ -392,7 +392,14 @@ impl ServerFiles {
             if is_hidden(&key) {
                 continue;
             }
-            found.push(describe(&guards, &entry.path(), &key, name, &meta));
+            let mut described = describe(&guards, &entry.path(), &key, name, &meta);
+            // The folder it is in tells of a change of this one a moment late.
+            if described.kind == EntryKind::Dir
+                && let Some(written) = handles::written_at(&entry.path())
+            {
+                described.modified = written;
+            }
+            found.push(described);
         }
         found.sort_by_cached_key(|entry| {
             (

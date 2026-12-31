@@ -3604,6 +3604,14 @@ fn sized(other: u64, logs: u64) -> impl FnMut(&Overview) -> bool {
     move |now| (now.space.folder.other, now.space.folder.logs) == (other, logs)
 }
 
+/// Much more than the record of the performance takes, which is among the logs too: a
+/// server that runs gets a line there whenever a minute of the clock ends.
+const LOG: usize = 10_000;
+
+fn logs(now: &Overview) -> u64 {
+    now.space.folder.logs / LOG as u64
+}
+
 /// Puts files of a known size in place of all that is there.
 fn fill(dir: &Path, other: usize) {
     let settings = "level-name=maps/seoul\n";
@@ -3711,8 +3719,8 @@ async fn a_running_server_is_counted_again_and_again() {
     world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
     std::fs::create_dir(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
-    world.seen("a", |now| now.space.folder.logs == 2).await;
+    std::fs::write(dir.join("logs/latest.log"), [0; LOG]).unwrap();
+    world.seen("a", |now| logs(now) == 1).await;
 }
 
 /// `options` that count how often a folder is counted.
@@ -3755,22 +3763,22 @@ async fn a_folder_is_counted_only_while_its_room_is_looked_at() {
     world.supervisor.look_at_room(Some("a"));
     world.seen("a", |now| now.space.folder.other != 0).await;
     std::fs::create_dir(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
-    world.seen("a", |now| now.space.folder.logs == 2).await;
+    std::fs::write(dir.join("logs/latest.log"), [0; LOG]).unwrap();
+    world.seen("a", |now| logs(now) == 1).await;
     assert_eq!(other.borrow().space.folder, FolderSize::default());
 
     // Another page, or no window: what is under way ends, and nothing follows.
     world.supervisor.look_at_room(None);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let before = counts.load(Ordering::SeqCst);
-    std::fs::write(dir.join("logs/latest.log"), "1234").unwrap();
+    std::fs::write(dir.join("logs/latest.log"), [0; 2 * LOG]).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(counts.load(Ordering::SeqCst), before);
 
     // Back on it the last size is there at once, and it is counted anew.
     world.supervisor.look_at_room(Some("a"));
-    assert_eq!(overview.borrow().space.folder.logs, 2);
-    world.seen("a", |now| now.space.folder.logs == 4).await;
+    assert_eq!(logs(&overview.borrow()), 1);
+    world.seen("a", |now| logs(now) == 2).await;
 }
 
 #[tokio::test]

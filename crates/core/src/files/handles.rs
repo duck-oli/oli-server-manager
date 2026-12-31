@@ -10,6 +10,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -17,15 +18,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileIdType, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW,
-    GetVolumeInformationByHandleW, MoveFileExW, OpenFileById, VOLUME_NAME_DOS,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileIdType, GetFileAttributesExW, GetFileExInfoStandard,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetLongPathNameW, GetVolumeInformationByHandleW, MoveFileExW, OpenFileById, VOLUME_NAME_DOS,
+    WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
 use super::text::MAX_TEXT_BYTES;
+use crate::backup::auto::from_ticks;
 use crate::http::{handle, long_path};
 use crate::{Error, Result};
 
@@ -396,6 +399,21 @@ pub(crate) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
             )
         }),
     })
+}
+
+/// When what is at `path` was written last, asked of itself and not of the folder it is
+/// in. Nothing is opened for it, as a folder can hold thousands.
+pub(super) fn written_at(path: &Path) -> Option<SystemTime> {
+    let path = path.as_os_str().encode_wide();
+    let path: Vec<u16> = path.chain([0]).collect();
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let to = (&raw mut data).cast();
+    // SAFETY: the path ends in a zero, and `data` outlives the call, which fills it.
+    let done = unsafe { GetFileAttributesExW(path.as_ptr(), GetFileExInfoStandard, to) };
+    let written = data.ftLastWriteTime;
+    let ticks = u64::from(written.dwHighDateTime) << 32 | u64::from(written.dwLowDateTime);
+    (done != 0).then(|| from_ticks(ticks))
 }
 
 /// The marks of the file that `file` is a handle on. `None` for a folder.
