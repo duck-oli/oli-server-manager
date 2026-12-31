@@ -1932,3 +1932,151 @@ async fn mended(kind: LoaderKind) {
     let left = std::fs::read_dir(&paths.tmp).map(Iterator::count);
     assert_eq!(left.unwrap_or(0), 0);
 }
+
+// Stopping while a Java comes, by the way the launcher goes.
+
+/// Publishers with a small Java of each kind, which runs nowhere.
+async fn java_publishers() -> wiremock::MockServer {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let serve = async |at: &str, body: &[u8]| {
+        let answer = ResponseTemplate::new(200).set_body_bytes(body.to_vec());
+        Mock::given(path(at))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+    };
+    let hex = |sum: &[u8]| -> String { sum.iter().map(|byte| format!("{byte:02x}")).collect() };
+    let file = |at: &str, body: &[u8]| {
+        let sha1 = hex(&Sha1::digest(body));
+        json!({ "url": format!("{}{at}", server.uri()), "sha1": sha1, "size": body.len() })
+    };
+    let mut files = serde_json::Map::new();
+    for name in ["bin/java.exe", "lib/a", "lib/b", "release"] {
+        let at = format!("/files/{name}");
+        serve(&at, name.as_bytes()).await;
+        let raw = file(&at, name.as_bytes());
+        files.insert(
+            name.to_owned(),
+            json!({ "type": "file", "downloads": { "raw": raw } }),
+        );
+    }
+    let manifest = json!({ "files": files }).to_string();
+    serve("/manifest", manifest.as_bytes()).await;
+    let all = json!({ "windows-x64": { "java-runtime-epsilon": [{
+        "manifest": file("/manifest", manifest.as_bytes()),
+        "version": { "name": "25.0.5", "released": "2026-10-01T00:00:00+00:00" },
+    }] } });
+    serve("/all.json", all.to_string().as_bytes()).await;
+
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for name in ["jdk/bin/java.exe", "jdk/release"] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(name.as_bytes()).unwrap();
+    }
+    let zip = zip.finish().unwrap().into_inner();
+    serve("/zip/java.zip", &zip).await;
+    let asset = json!([{ "binary": { "package": {
+        "checksum": hex(&sha2::Sha256::digest(&zip)),
+        "link": format!("{}/zip/java.zip", server.uri()),
+        "name": "java.zip",
+        "size": zip.len(),
+    } } }]);
+    let assets = "/adoptium/v3/assets/latest/8/hotspot";
+    serve(assets, asset.to_string().as_bytes()).await;
+    server
+}
+
+/// Stop drops what is waited for, in the middle of a file that is being put on the disk.
+/// The launcher goes on at once, also with the next start, and once the disk is done
+/// nothing is left of the first; the Java that was there is as it was.
+#[tokio::test]
+async fn a_java_that_is_stopped_while_a_file_is_written_leaves_nothing() {
+    let publishers = java_publishers().await;
+    // The files of Mojang one by one, the zip of the other, and what is in it.
+    for (major, folder, held_at) in [
+        (25, "mojang-25-jre", 1),
+        (25, "mojang-25-jre", 2),
+        (8, "adoptium-8-jre", 1),
+        (8, "adoptium-8-jre", 2),
+    ] {
+        for starts_again in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let paths = mcsm_core::paths::Paths::with_roots(
+                &root.path().join("home"),
+                &root.path().join("local"),
+            );
+            // Broken: it has no `java.exe`.
+            let old = paths.java.join(folder).join("release");
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::fs::write(&old, "the old one").unwrap();
+
+            // The list of files, which is got first, is not what is held.
+            let count = std::sync::atomic::AtomicU32::new(0);
+            let held_at = if major == 25 { held_at + 1 } else { held_at };
+            let (tell, mut writes) = unbounded_channel();
+            let (open, opened) = std::sync::mpsc::channel::<()>();
+            let opened = Mutex::new(opened);
+            let http = mcsm_core::http::Http::new(&paths).unwrap();
+            let http = http.with_settle(move |file| {
+                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == held_at {
+                    let _ = tell.send(());
+                    // Also when the test fails and lets go of it.
+                    let _ = opened.lock().unwrap().recv();
+                }
+                file.sync_all()
+            });
+            let java = mcsm_core::java::JavaStore::new(&paths).with_sources(
+                &format!("{}/all.json", publishers.uri()),
+                &format!("{}/adoptium", publishers.uri()),
+            );
+            let mut pc = Pc::new();
+            let mut job = pc.job();
+            job.outside = Arc::new(super::Web::new(Arc::new(http), Arc::new(java)));
+            let folders = || {
+                let entries = std::fs::read_dir(&paths.java).unwrap();
+                entries.count()
+            };
+
+            let fetched = job
+                .stoppable(async { Ok(job.outside.java(major, &|_, _| {}, &job.cancel).await?) });
+            let stop = async {
+                writes.recv().await.unwrap();
+                job.cancel.cancel();
+            };
+            let limit = Duration::from_secs(30);
+            let both = async { tokio::join!(fetched, stop).0 };
+            let stopped = tokio::time::timeout(limit, both).await;
+            let stopped = stopped.expect("it does not wait for the disk");
+            assert!(
+                matches!(stopped, Err(Error::Core(mcsm_core::Error::Cancelled))),
+                "{stopped:?}"
+            );
+            assert_eq!(std::fs::read(&old).unwrap(), b"the old one");
+            assert_eq!(folders(), 2, "it is still written to");
+
+            if starts_again {
+                let again = CancellationToken::new();
+                let next = job.outside.java(major, &|_, _| {}, &again);
+                let next = tokio::time::timeout(limit, next).await;
+                let exe = next.expect("it is not held up").unwrap();
+                assert!(exe.is_file());
+            }
+            drop(open);
+            let start = std::time::Instant::now();
+            while folders() > 1 {
+                assert!(
+                    start.elapsed() < limit,
+                    "{major}, {held_at}: it is still there"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(old.with_file_name("bin").exists(), starts_again);
+            if !starts_again {
+                assert_eq!(std::fs::read(&old).unwrap(), b"the old one");
+            }
+        }
+    }
+}

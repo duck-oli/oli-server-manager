@@ -130,6 +130,7 @@ struct Downloads {
 }
 
 /// What a manifest asks for, every path checked.
+#[derive(Clone)]
 pub(super) struct Tree {
     folders: Vec<PathBuf>,
     files: Vec<(PathBuf, Artifact)>,

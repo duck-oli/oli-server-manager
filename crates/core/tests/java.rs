@@ -929,14 +929,13 @@ async fn an_installed_java_is_not_asked_for_again() {
 }
 
 #[tokio::test]
-async fn a_java_without_its_exe_is_made_again_and_a_leftover_of_today_is_left_alone() {
+async fn a_java_without_its_exe_is_made_again_and_a_folder_of_a_version_before_is_left_alone() {
     let world = World::new().await;
     world.mojang_files("java-runtime-epsilon", None).await;
     let home = world.paths.java.join("mojang-25-jre");
     write(&home.join("release"), b"half a java");
     write(&home.join("stale"), b"half a java");
-    // Of a version before, which made a Java there. It may still be at it: only a
-    // start takes it away, and only once it is a day old.
+    // Of a version before, which made a Java there, or of someone's own.
     let tmp = world.paths.java.join("mojang-25-jre.tmp");
     write(&tmp.join("home/bin/java.exe"), b"from a crash");
     assert!(world.store.find(Mojang, 25, Run).is_none());
