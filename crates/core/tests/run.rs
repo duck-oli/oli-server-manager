@@ -3066,7 +3066,13 @@ impl Drop for Answering {
 #[tokio::test]
 async fn the_answer_of_another_program_does_not_mean_running() {
     for (args, runs) in [("--silent", false), ("", true)] {
-        let world = World::with(quick()).await;
+        // However busy the PC is, it is told whose the answer is.
+        let answer_limit = PATIENCE;
+        let world = World::with(Options {
+            answer_limit,
+            ..quick()
+        })
+        .await;
         let port = free_port();
         world.add_with("a", args, port);
         world.start("a").await.unwrap();
@@ -3117,8 +3123,13 @@ async fn the_answer_of_another_program_that_went_away_does_not_mean_running() {
             _ => {}
         }
     };
-    let on_step = Arc::new(on_step);
-    let world = World::with(Options { on_step, ..quick() }).await;
+    let options = Options {
+        on_step: Arc::new(on_step),
+        // The gate counts to it.
+        answer_limit: 2 * PATIENCE,
+        ..quick()
+    };
+    let world = World::with(options).await;
     let port = free_port();
     let args = format!("--silent --ready-when go --port {port} --answer-when never");
     let dir = world.add_with("a", &args, port);
@@ -3167,6 +3178,77 @@ async fn a_server_says_who_is_there_wherever_it_listens() {
         world.run("a").await;
         world.seen("a", |now| now.players.online == 5).await;
     }
+}
+
+/// Options whose first `at` hangs until what is given is dropped, with how often there
+/// was one and how often a question was done with.
+fn hanging(at: Step) -> (Options, mpsc::Sender<()>, [Arc<AtomicU32>; 2]) {
+    let (open, opened) = mpsc::channel::<()>();
+    let opened = Mutex::new(opened);
+    let counts = [Arc::default(), Arc::default()];
+    let [looks, done]: [Arc<AtomicU32>; 2] = counts.clone();
+    let on_step = move |step| {
+        if step == at && looks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = opened.lock().unwrap().recv();
+        }
+        if step == Step::Asked {
+            done.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let options = Options {
+        on_step: Arc::new(on_step),
+        answer_limit: Duration::from_millis(500),
+        ..quick()
+    };
+    (options, open, counts)
+}
+
+async fn reaches(count: &AtomicU32, at_least: u32) {
+    let start = Instant::now();
+    while count.load(Ordering::SeqCst) < at_least {
+        assert!(start.elapsed() < PATIENCE, "there are {count:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Windows does not say whose the answer is. The question ends in its time all the same,
+/// the answer counts, and no second thread waits for Windows.
+#[tokio::test]
+async fn an_answer_counts_where_windows_does_not_say_in_time_whose_it_is() {
+    let (options, open, [looks, done]) = hanging(Step::Answered);
+    let world = World::with(options).await;
+    let port = free_port();
+    let dir = world.add_with("a", &format!("--port {port} --answer-when who"), port);
+    std::fs::write(dir.join("who"), r#"{"players":{"max":20,"online":5}}"#).unwrap();
+    world.run("a").await;
+    world.seen("a", |now| now.players.online == 5).await;
+    let before = done.load(Ordering::SeqCst);
+    reaches(&done, before + 3).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    // Once it says so again, it is asked again.
+    drop(open);
+    reaches(&looks, 3).await;
+}
+
+/// Nor is another server asked later because Windows does not say whether one that
+/// starts listens.
+#[tokio::test]
+async fn a_look_whether_a_server_listens_holds_up_no_other_when_it_hangs() {
+    let (options, _open, [looks, done]) = hanging(Step::Looking);
+    let world = World::with(options).await;
+    let port = free_port();
+    world.add_with("a", "--silent", port);
+    world.start("a").await.unwrap();
+    let _shown = world.supervisor.overview("a");
+    reaches(&looks, 1).await;
+    // Its own question ends, and so does the next.
+    reaches(&done, 2).await;
+    let port = free_port();
+    let dir = world.add_with("b", &format!("--port {port} --answer-when who"), port);
+    std::fs::write(dir.join("who"), r#"{"players":{"max":20,"online":5}}"#).unwrap();
+    world.run("b").await;
+    world.seen("b", |now| now.players.online == 5).await;
+    assert!(matches!(world.now("a"), RunState::Starting { .. }));
 }
 
 /// A server that takes the question and says nothing is given three seconds, and then

@@ -11,7 +11,7 @@ use crate::run::is_name;
 use crate::{Error, Result};
 
 /// How long a server is given to answer.
-const LIMIT: Duration = Duration::from_secs(3);
+pub(crate) const LIMIT: Duration = Duration::from_secs(3);
 /// Longest answer that is read, in bytes. Icons and lists of mods can be long.
 const MAX_ANSWER: usize = 1024 * 1024;
 /// How many names of an answer are taken. A server gives 12 unless it was changed.
@@ -40,8 +40,11 @@ pub async fn ping(address: SocketAddr) -> Result<Players> {
 /// `ping` that takes any answer of Minecraft. `None` in it if the answer does not
 /// say who is there, which some servers leave out. With the connection it came by, which
 /// is still open.
-pub(crate) async fn answer(address: SocketAddr) -> Result<(Option<Players>, TcpStream)> {
-    let (status, stream) = status_within(address, LIMIT).await?;
+pub(crate) async fn answer(
+    address: SocketAddr,
+    limit: Duration,
+) -> Result<(Option<Players>, TcpStream)> {
+    let (status, stream) = status_within(address, limit).await?;
     Ok((players_of(&status).ok(), stream))
 }
 

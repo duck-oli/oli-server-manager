@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
+use tokio::time::Instant as Until;
 
 use super::Step;
 use super::counter::count_for_look;
@@ -822,11 +823,20 @@ async fn ask_who_is_there(
     address: SocketAddr,
     asking: Asking,
 ) {
-    let listened = slot.starts_at(process, address);
+    let until = Until::now() + slot.shared.answer_limit;
+    let listened = slot.is_starting_now(process) && {
+        let (of, starting) = (slot.clone(), process.clone());
+        let listens = look(process, until, move || {
+            (of.shared.on_step)(Step::Looking);
+            of.starts_at(&starting, address)
+        });
+        // It is looked again soon.
+        listens.await.unwrap_or(false)
+    };
     if process.has_ended() {
         return;
     }
-    let answer = asked(slot, process, address).await;
+    let answer = asked(slot, process, address, until).await;
     // It was there before, and still has to be.
     let Some(answer) = while_there(process, || answer) else {
         return;
@@ -849,7 +859,8 @@ async fn ask_who_is_there(
 /// What the server itself says of who is there, asked now. `None` if it does not say.
 pub(super) async fn answer_of(slot: &Slot) -> Option<Players> {
     let (process, _, address) = slot.meter.target()?;
-    let answer = asked(slot, &process, address?).await;
+    let until = Until::now() + slot.shared.answer_limit;
+    let answer = asked(slot, &process, address?, until).await;
     while_there(&process, || answer)??
 }
 
@@ -909,7 +920,9 @@ pub(super) fn ask(
     process: &Arc<Process>,
     address: SocketAddr,
 ) -> Option<Option<Players>> {
-    slot.shared.asks.wait_for(asked(slot, process, address))?
+    let until = Until::now() + slot.shared.answer_limit;
+    let asked = asked(slot, process, address, until);
+    slot.shared.asks.wait_for(asked)?
 }
 
 /// What the server of `process`, which listens at `address`, says of who is there. `None`
@@ -917,22 +930,44 @@ pub(super) fn ask(
 ///
 /// Another program can have the port, and be a server too: what that says is no answer.
 /// Who has the other end of the very connection is asked of Windows while that is open.
-/// Where it does not tell, the answer counts.
+/// Where it does not tell, or not by `until`, the answer counts.
 async fn asked(
     slot: &Slot,
     process: &Arc<Process>,
     address: SocketAddr,
+    until: Until,
 ) -> Option<Option<Players>> {
     let address = reachable(address);
+    let limit = until.saturating_duration_since(Until::now());
     // Why there is no answer does not matter, and it says nothing of the server.
-    let (answer, stream) = ping::answer(address).await.ok()?;
-    let (process, on_step) = (process.clone(), slot.shared.on_step.clone());
-    // Not in the thread that asks all servers, which is to wait for nothing.
-    let is_own = tokio::task::spawn_blocking(move || {
+    let (answer, stream) = ping::answer(address, limit).await.ok()?;
+    let (of, on_step) = (process.clone(), slot.shared.on_step.clone());
+    let is_own = look(process, until, move || {
         on_step(Step::Answered);
-        process.can_be_at(address, stream.local_addr().ok())
+        of.can_be_at(address, stream.local_addr().ok())
     });
     is_own.await.unwrap_or(true).then_some(answer)
+}
+
+/// What `asks` says, which asks Windows about `process`. `None` if that is not known by
+/// `until`. Not in the thread that asks all servers, which is to wait for nothing, and one
+/// at a time for each process: however long Windows takes, no more threads wait for it.
+async fn look<T: Send + 'static>(
+    process: &Process,
+    until: Until,
+    asks: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let looks = process.looks.clone();
+    let said = async {
+        let turn = looks.lock_owned().await;
+        let said = tokio::task::spawn_blocking(move || {
+            // Until it is done, also when nobody waits for it any more.
+            let _turn = turn;
+            asks()
+        });
+        said.await.ok()
+    };
+    tokio::time::timeout_at(until, said).await.ok()?
 }
 
 /// Where someone on this PC reaches a server that listens at `address`.

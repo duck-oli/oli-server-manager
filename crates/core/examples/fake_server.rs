@@ -343,20 +343,23 @@ fn left_behind() -> ! {
 }
 
 /// Before there is the file it lets go of whoever asks, as a real server does that
-/// still loads its world.
+/// still loads its world. One that stays holds up no other.
 fn answer(listener: &TcpListener, file: &str) {
     for mut stream in listener.incoming().flatten() {
-        while std::fs::read(file).is_ok_and(|own| own == b"wait") {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if let Ok(own) = std::fs::read(file) {
-            let usual = br#"{"players":{"max":20,"online":0}}"#;
-            let json = if own.is_empty() { &usual[..] } else { &own };
-            let head = [json.len() as u8 + 2, 0, json.len() as u8];
-            let _ = stream.write_all(&[&head[..], json].concat());
-            // Until it has read that and goes.
-            let _ = stream.take(1000).read_to_end(&mut Vec::new());
-        }
+        let file = file.to_owned();
+        std::thread::spawn(move || {
+            while std::fs::read(&file).is_ok_and(|own| own == b"wait") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Ok(own) = std::fs::read(&file) {
+                let usual = br#"{"players":{"max":20,"online":0}}"#;
+                let json = if own.is_empty() { &usual[..] } else { &own };
+                let head = [json.len() as u8 + 2, 0, json.len() as u8];
+                let _ = stream.write_all(&[&head[..], json].concat());
+                // Until it has read that and goes.
+                let _ = stream.take(1000).read_to_end(&mut Vec::new());
+            }
+        });
     }
 }
 

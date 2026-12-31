@@ -37,7 +37,7 @@ use crate::metrics::{self, Overview};
 use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::people::live::Watched;
-use crate::ping::Players;
+use crate::ping::{self, Players};
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
@@ -207,6 +207,9 @@ pub struct Options {
     pub free_disk: Arc<FreeDisk>,
     /// The folder all users of the PC share, if there is one.
     pub program_data: Option<PathBuf>,
+    /// How long a server is given to say who is there, with the time it takes to tell
+    /// whose the answer is.
+    pub answer_limit: Duration,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
     /// Runs what waits for a server that was left on a thread of its own, or says why
@@ -233,7 +236,10 @@ pub enum Step {
     Counting,
     /// A server is ready, which is about to be noted in its `server.json`.
     Noting,
-    /// Who was asked who is there has answered, and nothing is done with it yet.
+    /// Windows is about to be asked whether a server that starts listens already.
+    Looking,
+    /// Who was asked who is there has answered, and Windows is about to be asked whose
+    /// the answer is.
     Answered,
     /// All that followed of asking who is there is done, or nothing did.
     Asked,
@@ -251,6 +257,7 @@ impl Default for Options {
             late_limit: LATE_LIMIT,
             free_disk: Arc::new(metrics::drive_free),
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
+            answer_limit: ping::LIMIT,
             on_step: Arc::new(|_| {}),
             on_thread: Arc::new(|work| {
                 let name = "servers left".to_string();

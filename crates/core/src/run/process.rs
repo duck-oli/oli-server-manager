@@ -10,7 +10,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,8 @@ enum Waited {
 pub(crate) struct Process {
     handle: OwnedHandle,
     pid: u32,
+    /// Had by the one look at its connections that waits for Windows.
+    pub(super) looks: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl From<Child> for Process {
@@ -93,6 +95,7 @@ impl From<Child> for Process {
         Process {
             pid: child.id(),
             handle: child.into(),
+            looks: Arc::default(),
         }
     }
 }
@@ -116,7 +119,11 @@ impl Process {
         }
         // SAFETY: the handle is new and belongs to no one else.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Ok(Some(Process { handle, pid }))
+        Ok(Some(Process {
+            handle,
+            pid,
+            looks: Arc::default(),
+        }))
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -892,6 +899,7 @@ mod tests {
             // SAFETY: the handle is new and belongs to no one else.
             handle: unsafe { OwnedHandle::from_raw_handle(handle) },
             pid: child.id(),
+            looks: Arc::default(),
         };
         let nobody = GiveUp::new().unwrap();
         assert_eq!(blind.wait_or(&nobody), Waited::Failed);

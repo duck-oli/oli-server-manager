@@ -79,6 +79,7 @@ pub(super) struct Shared {
     pub(super) free_disk: Arc<FreeDisk>,
     pub(super) program_data: Option<PathBuf>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
+    pub(super) answer_limit: Duration,
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
     pub(super) counter: Counter,
@@ -114,6 +115,7 @@ impl Shared {
             free_disk: options.free_disk,
             program_data: options.program_data,
             on_step: options.on_step,
+            answer_limit: options.answer_limit,
             store,
             counter: Counter::default(),
             asks: Asks::default(),
@@ -597,9 +599,13 @@ impl Slot {
     /// Whether the process is starting and, itself or by way of one it started,
     /// listens at `address`.
     pub(super) fn starts_at(&self, process: &Arc<Process>, address: SocketAddr) -> bool {
-        let is_starting = self.is_starting(&self.lock(), process);
         // Asking Windows takes a while, which is not for the lock.
-        is_starting && process.listens_at(address)
+        self.is_starting_now(process) && process.listens_at(address)
+    }
+
+    /// Whether the process is starting at this moment.
+    pub(super) fn is_starting_now(&self, process: &Arc<Process>) -> bool {
+        self.is_starting(&self.lock(), process)
     }
 
     /// Looks whether a server that did not say that it is ready is, once it was
