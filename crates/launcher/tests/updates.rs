@@ -383,9 +383,12 @@ fn while_it_is_looked_for_that_is_told_and_what_was_found_stays() {
     updater.look();
     let new = Update::New("1.2.0".into());
     until("it is there", || now(&updater) == new);
-    // The next look, of which nobody is told, takes nothing away.
+    // The next look, of which nobody is told, takes nothing away while it goes on.
     site.reset();
+    let late = Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_delay(LONG));
+    site.runtime.block_on(late.mount(&site.server));
     updater.follow(Duration::from_secs(3600));
+    until("it looks again", || !site.asked().is_empty());
     assert_eq!(now(&updater), new);
     updater.close();
 }
