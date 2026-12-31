@@ -28,7 +28,7 @@ use super::console::Console;
 use super::counter::Counter;
 use super::ends::{End, Ends};
 use super::log::{LogEvent, event_of};
-use super::meter::{Meter, ask, look_after};
+use super::meter::{Meter, look_after, surely_answers};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, PaceInterval, RunSnapshot, RunState, Step};
@@ -696,7 +696,7 @@ impl Slot {
                         let listens = self.starts_at(process, address);
                         if listens {
                             let answered =
-                                self.meter.answers() && ask(self, process, address).is_some();
+                                self.meter.answers() && surely_answers(self, process, address);
                             self.look_if_ready(process, address, answered);
                         }
                         next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };

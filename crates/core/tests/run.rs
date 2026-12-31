@@ -3230,6 +3230,29 @@ async fn an_answer_counts_where_windows_does_not_say_in_time_whose_it_is() {
     reaches(&looks, 3).await;
 }
 
+/// That one answers is no proof that the server is ready as long as it is not known who
+/// it was.
+#[tokio::test]
+async fn an_answer_of_which_it_is_not_known_whose_it_is_does_not_mean_running() {
+    let (options, open, [_, done]) = hanging(Step::Answered);
+    let world = World::with(options).await;
+    let port = free_port();
+    let args = format!("--silent --port {port} --answer-when loaded");
+    let dir = world.add_with("a", &args, port);
+    std::fs::write(dir.join("loaded"), "").unwrap();
+    world.start("a").await.unwrap();
+    let _shown = world.supervisor.overview("a");
+    listens(port).await;
+    let before = done.load(Ordering::SeqCst);
+    reaches(&done, before + 4).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+    drop(open);
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+}
+
 /// Nor is another server asked later because Windows does not say whether one that
 /// starts listens.
 #[tokio::test]

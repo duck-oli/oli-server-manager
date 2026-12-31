@@ -80,6 +80,16 @@ enum Waited {
     Failed,
 }
 
+/// Whose an answer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// Of the process, or of one it started.
+    Own,
+    Other,
+    /// Windows did not say, or not in time.
+    Unknown,
+}
+
 /// An open process. Its number cannot go to another one meanwhile. Dropping this
 /// leaves the process alone.
 #[derive(Debug)]
@@ -201,25 +211,35 @@ impl Process {
         })
     }
 
-    /// Whether it can be this process, or one it started, that has the end `theirs` of a
-    /// connection from `ours` on this PC. `false` only where that is known to be another
-    /// program. To be asked while the connection is open.
-    pub(super) fn can_be_at(&self, theirs: SocketAddr, ours: Option<SocketAddr>) -> bool {
+    /// Whose the end `theirs` of a connection from `ours` on this PC is. To be asked while
+    /// the connection is open.
+    pub(super) fn whose(&self, theirs: SocketAddr, ours: Option<SocketAddr>) -> Whose {
         // Seldom needed: a server is mostly the process itself.
         let parents = LazyCell::new(parents);
-        let is_other = |pid: u32| pid != self.pid && self.has_started(pid, &parents) == Some(false);
+        let whose = |pid: u32| match pid == self.pid || self.has_started(pid, &parents)? {
+            true => Some(Whose::Own),
+            false => Some(Whose::Other),
+        };
+        let whose = |pid| whose(pid).unwrap_or(Whose::Unknown);
         let connections = connection_tables().into_iter().flatten().flatten();
         let mut there = connections.filter(|&(at, from, pid)| {
             // One that is closed is nobody's.
             pid != 0 && same_end(at, theirs) && ours.is_some_and(|ours| same_end(from, ours))
         });
         if let Some((.., pid)) = there.next() {
-            return !is_other(pid);
+            return whose(pid);
         }
         // It is closed already: whoever listens could have been it.
         let listeners = listeners().into_iter();
-        let mut could = listeners.filter(|&(listener, _)| gets(listener, theirs));
-        could.all(|(_, pid)| !is_other(pid))
+        let could = listeners.filter(|&(listener, _)| gets(listener, theirs));
+        let could: Vec<Whose> = could.map(|(_, pid)| whose(pid)).collect();
+        if could.contains(&Whose::Other) {
+            Whose::Other
+        } else if could.is_empty() || could.contains(&Whose::Unknown) {
+            Whose::Unknown
+        } else {
+            Whose::Own
+        }
     }
 
     /// Whether this process started the one with this number, itself or by way of
@@ -1012,25 +1032,25 @@ mod tests {
         let taken = tokio::time::timeout(limit, ours.accept()).await;
         let (taken, _) = taken.unwrap().unwrap();
         assert!(server.listens_at(address));
-        assert!(!server.can_be_at(address, Some(from)));
-        assert!(this.can_be_at(address, Some(from)));
+        assert_eq!(server.whose(address, Some(from)), Whose::Other);
+        assert_eq!(this.whose(address, Some(from)), Whose::Own);
         // Once the connection is gone, one of the two is not the server.
-        assert!(!server.can_be_at(address, None));
+        assert_eq!(server.whose(address, None), Whose::Other);
         drop((stream, taken, ours));
 
         // Then it is the server that is there alone, which this one has started.
         let stream = connect().await.unwrap();
         let from = stream.local_addr().unwrap();
-        assert!(server.can_be_at(address, Some(from)));
-        assert!(this.can_be_at(address, Some(from)));
-        assert!(server.can_be_at(address, None));
+        assert_eq!(server.whose(address, Some(from)), Whose::Own);
+        assert_eq!(this.whose(address, Some(from)), Whose::Own);
+        assert_eq!(server.whose(address, None), Whose::Own);
         drop(stream);
         drop(stdin);
         // To the end: it cannot finish if no one takes what it still prints.
         printed.for_each(drop);
         child.wait().unwrap();
-        // Nobody is there any more: nothing speaks against it.
-        assert!(this.can_be_at(address, None));
+        // Nobody is there any more: nothing speaks for it or against it.
+        assert_eq!(this.whose(address, None), Whose::Unknown);
     }
 
     const LISTEN: &str = "MCSM_TEST_LISTEN";

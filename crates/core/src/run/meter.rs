@@ -24,7 +24,7 @@ use super::Step;
 use super::counter::count_for_look;
 use super::log::LogEvent;
 use super::preflight::AtStart;
-use super::process::{Process, awake, processors};
+use super::process::{Process, Whose, awake, processors};
 use super::record::{Queue, Record};
 use super::slot::{Shared, Slot};
 use crate::metrics::{
@@ -302,12 +302,13 @@ impl Meter {
         self.publish(&mut state);
     }
 
-    /// The process was asked who is there. `None` if it gave no answer.
-    fn answered(&self, process: &Arc<Process>, answer: Option<Players>) {
+    /// The process was asked who is there. `None` if it gave no answer. One that is not
+    /// surely its `own` counts for what is shown, and proves nothing.
+    fn answered(&self, process: &Arc<Process>, answer: Option<Players>, own: bool) {
         let mut state = self.lock();
         if state.run_of(process).is_some() {
             state.note_who_left(|run| {
-                run.answered = answer.is_some().then(Instant::now);
+                run.answered = (own && answer.is_some()).then(Instant::now);
                 run.attendance.answer = answer;
             });
             self.publish(&mut state);
@@ -841,27 +842,31 @@ async fn ask_who_is_there(
     let Some(answer) = while_there(process, || answer) else {
         return;
     };
-    slot.meter.answered(process, answer.clone().flatten());
+    let is_own = answer.as_ref().is_some_and(|answer| answer.is_own);
+    let players = answer.and_then(|answer| answer.players);
+    slot.meter.answered(process, players, is_own);
     // It may have gone unnoticed that it is ready. Seeing to that reads and
     // writes its settings, on a drive that can be slow or while another program
     // has the file: in a thread of its own, as the one that asks all servers
     // is to wait for nothing. Only a server that is starting comes here, and
     // it is not asked again until this is done.
     if listened {
-        let (of, process, answered) = (slot.clone(), process.clone(), answer.is_some());
+        let (of, process) = (slot.clone(), process.clone());
         spawn(format!("ready {}", slot.id), move || {
-            of.look_if_ready(&process, address, answered);
+            of.look_if_ready(&process, address, is_own);
             drop(asking);
         });
     }
 }
 
-/// What the server itself says of who is there, asked now. `None` if it does not say.
+/// What the server itself says of who is there, asked now. `None` if it does not say, or
+/// if it is not sure that it was the server: things are done and confirmed by this.
 pub(super) async fn answer_of(slot: &Slot) -> Option<Players> {
     let (process, _, address) = slot.meter.target()?;
     let until = Until::now() + slot.shared.answer_limit;
     let answer = asked(slot, &process, address?, until).await;
-    while_there(&process, || answer)??
+    let answer = while_there(&process, || answer)??;
+    answer.is_own.then_some(answer.players)?
 }
 
 /// What `ask` gives, if the process is there before and after: another one may listen
@@ -913,40 +918,50 @@ impl Look {
     }
 }
 
-/// Asks the server that listens at `address` who is there, and waits for it in this
-/// thread. `None` if it does not answer, and in it if the answer does not say who.
-pub(super) fn ask(
-    slot: &Slot,
-    process: &Arc<Process>,
-    address: SocketAddr,
-) -> Option<Option<Players>> {
+/// Whether the server that listens at `address` surely answers who asks who is there.
+/// Waits for it in this thread.
+pub(super) fn surely_answers(slot: &Slot, process: &Arc<Process>, address: SocketAddr) -> bool {
     let until = Until::now() + slot.shared.answer_limit;
     let asked = asked(slot, process, address, until);
-    slot.shared.asks.wait_for(asked)?
+    let answer = slot.shared.asks.wait_for(asked).flatten();
+    answer.is_some_and(|answer| answer.is_own)
+}
+
+/// What was said to who asked who is there.
+struct Answer {
+    /// `None` if it does not say who.
+    players: Option<Players>,
+    /// Whether the server surely said it. Else that is not known.
+    is_own: bool,
 }
 
 /// What the server of `process`, which listens at `address`, says of who is there. `None`
-/// if it does not answer, and in it if the answer does not say who.
+/// if it does not answer.
 ///
 /// Another program can have the port, and be a server too: what that says is no answer.
 /// Who has the other end of the very connection is asked of Windows while that is open.
-/// Where it does not tell, or not by `until`, the answer counts.
+/// Where it does not tell, or not by `until`, the answer says so.
 async fn asked(
     slot: &Slot,
     process: &Arc<Process>,
     address: SocketAddr,
     until: Until,
-) -> Option<Option<Players>> {
+) -> Option<Answer> {
     let address = reachable(address);
     let limit = until.saturating_duration_since(Until::now());
     // Why there is no answer does not matter, and it says nothing of the server.
-    let (answer, stream) = ping::answer(address, limit).await.ok()?;
+    let (players, stream) = ping::answer(address, limit).await.ok()?;
     let (of, on_step) = (process.clone(), slot.shared.on_step.clone());
-    let is_own = look(process, until, move || {
+    let whose = look(process, until, move || {
         on_step(Step::Answered);
-        of.can_be_at(address, stream.local_addr().ok())
+        of.whose(address, stream.local_addr().ok())
     });
-    is_own.await.unwrap_or(true).then_some(answer)
+    let is_own = match whose.await.unwrap_or(Whose::Unknown) {
+        Whose::Own => true,
+        Whose::Unknown => false,
+        Whose::Other => return None,
+    };
+    Some(Answer { players, is_own })
 }
 
 /// What `asks` says, which asks Windows about `process`. `None` if that is not known by
@@ -1145,6 +1160,20 @@ mod tests {
 
     fn own_process() -> Arc<Process> {
         Arc::new(Process::open(std::process::id(), false).unwrap().unwrap())
+    }
+
+    /// A backup is left out only if the server itself says that nobody was there.
+    #[test]
+    fn an_answer_that_is_not_surely_the_servers_is_shown_and_proves_nothing() {
+        let (meter, process) = (Meter::new(), own_process());
+        let dir = tempfile::tempdir().unwrap();
+        meter.begin(&process, dir.path(), settings(), Err(NoNet::Failed));
+        let long = Duration::from_secs(60);
+        for own in [true, false] {
+            meter.answered(&process, Some(players(3, 20, &["a"])), own);
+            assert_eq!(meter.tells_who_is_there(long), own);
+            assert_eq!(shown(&meter).players, players(3, 20, &["a"]));
+        }
     }
 
     fn usage(cpu: f32) -> Usage {
