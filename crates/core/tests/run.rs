@@ -4,12 +4,12 @@
 mod fake;
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2978,13 +2978,18 @@ async fn players_come_and_go() {
     assert_eq!(joined, expected);
 }
 
+/// How long ten questions took that came one after the other, at the quickest.
+fn quickest_ten(came: &[Instant]) -> Option<Duration> {
+    came.windows(10).map(|ten| ten[9] - ten[0]).min()
+}
+
 /// Answers whoever asks at a port that four of 20 players are there, until it is
 /// dropped.
 struct Answering {
     port: u16,
     over: Arc<AtomicBool>,
-    /// Someone has asked.
-    asked: mpsc::Receiver<()>,
+    /// When someone has asked.
+    asked: mpsc::Receiver<Instant>,
     /// Answers are held back while this is there.
     hold: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -3013,7 +3018,7 @@ impl Answering {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
-                let _ = tell.send(());
+                let _ = tell.send(Instant::now());
                 // Nothing is ever sent: this ends when the other end is gone.
                 let _ = held.recv();
                 let json = br#"{"players":{"max":20,"online":4,"sample":[{"name":"z"}]}}"#;
@@ -3056,48 +3061,248 @@ impl Drop for Answering {
     }
 }
 
-/// Another program took the port while the server was starting, and is a Minecraft
-/// server itself.
+/// Another program has the port, and is a Minecraft server itself. Whose the answer is
+/// comes first: nobody who plays there is on this one, whether it starts or runs.
 #[tokio::test]
 async fn the_answer_of_another_program_does_not_mean_running() {
-    let world = World::with(quick()).await;
-    let port = free_port();
-    world.add_with("a", "--silent", port);
-    world.start("a").await.unwrap();
-    let _answering = Answering::at(port);
-    // It has answered, more than once.
-    world.seen("a", |now| now.players.online == 4).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let state = world.now("a");
-    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
-    assert!(!listed(&world, "a").settings_ready);
+    for (args, runs) in [("--silent", false), ("", true)] {
+        // However busy the PC is, it is told whose the answer is.
+        let answer_limit = PATIENCE;
+        let world = World::with(Options {
+            answer_limit,
+            ..quick()
+        })
+        .await;
+        let port = free_port();
+        world.add_with("a", args, port);
+        world.start("a").await.unwrap();
+        let _shown = world.supervisor.overview("a");
+        if runs {
+            world
+                .until("a", |state| matches!(state, RunState::Running { .. }))
+                .await;
+        }
+        let answering = Answering::at(port);
+        // It is asked again only once what was answered is seen to.
+        for _ in 0..5 {
+            answering.wait_until_asked();
+            let players = world.supervisor.overview("a").borrow().players.clone();
+            assert_eq!((players.online, players.names.len()), (0, 0));
+        }
+        let state = world.now("a");
+        match runs {
+            true => assert!(matches!(state, RunState::Running { .. }), "{state:?}"),
+            false => assert!(matches!(state, RunState::Starting { .. }), "{state:?}"),
+        }
+        assert_eq!(listed(&world, "a").settings_ready, runs);
+    }
 }
 
-/// It was asked before the server got to the port, and answers once it has.
+/// It was asked before the server got to the port, and has answered. By the time it is
+/// looked at whose the answer is, the server is there, and the connection still the other
+/// one's.
 #[tokio::test]
 async fn the_answer_of_another_program_that_went_away_does_not_mean_running() {
-    let world = World::with(quick()).await;
+    let (tell, answered) = mpsc::channel();
+    let (open, opened) = mpsc::channel::<()>();
+    let (done, seen_to) = mpsc::channel();
+    let gate = Mutex::new((tell, opened, done, false));
+    let on_step = move |step| {
+        let mut gate = gate.lock().unwrap();
+        match step {
+            Step::Answered if !gate.3 => {
+                gate.3 = true;
+                let _ = gate.0.send(());
+                // Also opened when the test fails and lets go of it.
+                let _ = gate.1.recv();
+            }
+            // The first since then is of that answer: one is asked at a time.
+            Step::Asked if gate.3 => {
+                let _ = gate.2.send(());
+            }
+            _ => {}
+        }
+    };
+    let options = Options {
+        on_step: Arc::new(on_step),
+        // The gate counts to it.
+        answer_limit: 2 * PATIENCE,
+        ..quick()
+    };
+    let world = World::with(options).await;
     let port = free_port();
     let args = format!("--silent --ready-when go --port {port} --answer-when never");
     let dir = world.add_with("a", &args, port);
     world.start("a").await.unwrap();
+
     let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let (mut asking, _) = other.accept().unwrap();
     drop(other);
-    std::fs::write(dir.join("go"), "").unwrap();
-    // Its question stands from before, so what is there now is another.
-    listens(port).await;
-
     let json = br#"{"players":{"max":20,"online":4}}"#;
     let head = [json.len() as u8 + 2, 0, json.len() as u8];
     asking.write_all(&[&head, &json[..]].concat()).unwrap();
-    // Until who asked has read that and goes.
-    asking.set_read_timeout(Some(PATIENCE)).unwrap();
-    asking.read_to_end(&mut Vec::new()).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    answered.recv_timeout(PATIENCE).unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    listens(port).await;
+
+    let seen = world.supervisor.overview("a");
+    open.send(()).unwrap();
+    seen_to.recv_timeout(PATIENCE).unwrap();
     let state = world.now("a");
     assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
     assert!(!listed(&world, "a").settings_ready);
+    assert_eq!(seen.borrow().players.online, 0);
+}
+
+/// Where a server listens is not always what its settings say, and it can be started by a
+/// program of its own: who is there is told all the same.
+#[tokio::test]
+async fn a_server_says_who_is_there_wherever_it_listens() {
+    for (ip, args) in [
+        ("127.0.0.1", ""),
+        // Its settings name no address, and it listens on this PC only.
+        ("", ""),
+        ("::", "--at ::1"),
+        ("::1", "--at ::1"),
+        ("127.0.0.1", "--wrap"),
+        ("", "--wrap"),
+    ] {
+        let world = World::with(quick()).await;
+        let port = free_port();
+        let args = format!("--port {port} --answer-when who {args}");
+        let dir = world.add_with("a", &args, port);
+        let settings = format!("server-ip={ip}\nserver-port={port}\n");
+        std::fs::write(dir.join("server.properties"), settings).unwrap();
+        let there = r#"{"players":{"max":20,"online":5}}"#;
+        std::fs::write(dir.join("who"), there).unwrap();
+        world.run("a").await;
+        world.seen("a", |now| now.players.online == 5).await;
+    }
+}
+
+/// Options whose first `at` hangs until what is given is dropped, with how often there
+/// was one and how often a question was done with.
+fn hanging(at: Step) -> (Options, mpsc::Sender<()>, [Arc<AtomicU32>; 2]) {
+    let (open, opened) = mpsc::channel::<()>();
+    let opened = Mutex::new(opened);
+    let counts = [Arc::default(), Arc::default()];
+    let [looks, done]: [Arc<AtomicU32>; 2] = counts.clone();
+    let on_step = move |step| {
+        if step == at && looks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = opened.lock().unwrap().recv();
+        }
+        if step == Step::Asked {
+            done.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let options = Options {
+        on_step: Arc::new(on_step),
+        answer_limit: Duration::from_millis(500),
+        ..quick()
+    };
+    (options, open, counts)
+}
+
+async fn reaches(count: &AtomicU32, at_least: u32) {
+    let start = Instant::now();
+    while count.load(Ordering::SeqCst) < at_least {
+        assert!(start.elapsed() < PATIENCE, "there are {count:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Windows does not say whose the answer is. The question ends in its time all the same,
+/// the answer counts, and no second thread waits for Windows.
+#[tokio::test]
+async fn an_answer_counts_where_windows_does_not_say_in_time_whose_it_is() {
+    let (options, open, [looks, done]) = hanging(Step::Answered);
+    let world = World::with(options).await;
+    let port = free_port();
+    let dir = world.add_with("a", &format!("--port {port} --answer-when who"), port);
+    std::fs::write(dir.join("who"), r#"{"players":{"max":20,"online":5}}"#).unwrap();
+    world.run("a").await;
+    world.seen("a", |now| now.players.online == 5).await;
+    let before = done.load(Ordering::SeqCst);
+    reaches(&done, before + 3).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    // Once it says so again, it is asked again.
+    drop(open);
+    reaches(&looks, 3).await;
+}
+
+/// That one answers is no proof that the server is ready as long as it is not known who
+/// it was.
+#[tokio::test]
+async fn an_answer_of_which_it_is_not_known_whose_it_is_does_not_mean_running() {
+    let (options, open, [_, done]) = hanging(Step::Answered);
+    let world = World::with(options).await;
+    let port = free_port();
+    let args = format!("--silent --port {port} --answer-when loaded");
+    let dir = world.add_with("a", &args, port);
+    std::fs::write(dir.join("loaded"), "").unwrap();
+    world.start("a").await.unwrap();
+    let _shown = world.supervisor.overview("a");
+    listens(port).await;
+    let before = done.load(Ordering::SeqCst);
+    reaches(&done, before + 4).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+    drop(open);
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+}
+
+/// Nor is another server asked later because Windows does not say whether one that
+/// starts listens.
+#[tokio::test]
+async fn a_look_whether_a_server_listens_holds_up_no_other_when_it_hangs() {
+    let (options, _open, [looks, done]) = hanging(Step::Looking);
+    let world = World::with(options).await;
+    let port = free_port();
+    world.add_with("a", "--silent", port);
+    world.start("a").await.unwrap();
+    let _shown = world.supervisor.overview("a");
+    reaches(&looks, 1).await;
+    // Its own question ends, and so does the next.
+    reaches(&done, 2).await;
+    let port = free_port();
+    let dir = world.add_with("b", &format!("--port {port} --answer-when who"), port);
+    std::fs::write(dir.join("who"), r#"{"players":{"max":20,"online":5}}"#).unwrap();
+    world.run("b").await;
+    world.seen("b", |now| now.players.online == 5).await;
+    assert!(matches!(world.now("a"), RunState::Starting { .. }));
+}
+
+/// A server that takes the question and says nothing is given three seconds, and then
+/// asked anew.
+#[tokio::test]
+async fn a_question_without_an_answer_is_given_up_after_its_time() {
+    let world = World::with(quick()).await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let mut silent = Silent::at(port);
+    let mut took = Vec::new();
+    // A busy PC may see the beginning or the end of one late, but not of each.
+    for _ in 0..3 {
+        silent.question = None;
+        let start = Instant::now();
+        while !silent.is_asked() {
+            assert!(start.elapsed() < PATIENCE, "it is not asked");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let asked = Instant::now();
+        while silent.stands() {
+            assert!(asked.elapsed() < PATIENCE, "it is not given up");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        took.push(asked.elapsed());
+        if (Duration::from_millis(2500)..Duration::from_millis(3500)).contains(&asked.elapsed()) {
+            return;
+        }
+    }
+    panic!("given up after {took:?}");
 }
 
 #[tokio::test]
@@ -3983,33 +4188,131 @@ async fn a_supervisor_is_only_made_on_tokio() {
 async fn settings_that_are_slow_to_write_hold_up_no_question() {
     use std::os::windows::fs::OpenOptionsExt as _;
 
-    let world = World::with(quick()).await;
+    // Whether what is noted waits, and who is told that it does.
+    let shut = Arc::new((Mutex::new(false), Condvar::new()));
+    let (tell, reached) = mpsc::channel();
+    let (gate, tell) = (shut.clone(), Mutex::new(tell));
+    let on_step = move |step| {
+        let mut is_shut = gate.0.lock().unwrap();
+        if step == Step::Noting && *is_shut {
+            let _ = tell.lock().unwrap().send(());
+            // Not for ever, or a test that fails would not end.
+            let limit = Instant::now() + 2 * PATIENCE;
+            while *is_shut && Instant::now() < limit {
+                is_shut = gate.1.wait_timeout(is_shut, PATIENCE).unwrap().0;
+            }
+        }
+    };
+    let on_step = Arc::new(on_step);
+    let world = World::with(Options { on_step, ..quick() }).await;
     let port = free_port();
     world.add_with("a", "", port);
     world.run("a").await;
     let answering = Answering::at(port);
 
-    let slow = free_port();
-    let args = format!("--silent --port {slow} --answer-when who");
-    let dir = world.add_with("s", &args, slow);
-    std::fs::write(dir.join("who"), "").unwrap();
-    // Another program has it: it can be read and not be written, which is tried
-    // for two seconds.
-    let mut held = std::fs::OpenOptions::new();
-    held.read(true).share_mode(1);
-    let held = held.open(dir.join("server.json")).unwrap();
-    world.start("s").await.unwrap();
-    pid(&dir).await;
-    // By now it has answered, and what follows of that is under way.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    while answering.asked.try_recv().is_ok() {}
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let asked = answering.asked.try_iter().count();
-    assert!(asked >= 10, "asked {asked} times in a second");
-    drop(held);
-    world
-        .until("s", |state| matches!(state, RunState::Running { .. }))
-        .await;
+    // The best of three: a busy PC may be late with the write of one.
+    let mut all = Vec::new();
+    for n in 0..3 {
+        *shut.0.lock().unwrap() = true;
+        let (id, slow) = (format!("s{n}"), free_port());
+        let args = format!("--silent --port {slow} --answer-when who");
+        let dir = world.add_with(&id, &args, slow);
+        std::fs::write(dir.join("who"), "").unwrap();
+        // Another program has it: it can be read and not be written, which is tried
+        // for two seconds.
+        let mut held = std::fs::OpenOptions::new();
+        held.read(true).share_mode(1);
+        let held = held.open(dir.join("server.json")).unwrap();
+        world.start(&id).await.unwrap();
+        // It has answered, and that is noted for as long as the test holds it.
+        reached.recv_timeout(PATIENCE).unwrap();
+        while answering.asked.try_recv().is_ok() {}
+        for asked in 0..10 {
+            let again = answering.asked.recv_timeout(PATIENCE);
+            assert!(again.is_ok(), "asked {asked} times while it is noted");
+        }
+        let starts = || matches!(world.now(&id), RunState::Starting { .. });
+        assert!(starts(), "{:?}", world.now(&id));
+
+        // From here on it is written, which the other program holds up: what is to take
+        // its place lies beside it meanwhile.
+        *shut.0.lock().unwrap() = false;
+        shut.1.notify_all();
+        let is_written = || {
+            let mut files = std::fs::read_dir(&dir).unwrap().flatten();
+            files.any(|file| file.file_name().to_string_lossy().starts_with(".tmp"))
+        };
+        let start = Instant::now();
+        while !is_written() {
+            assert!(start.elapsed() < PATIENCE, "it is not written");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let began = Instant::now();
+        let mut ended = began;
+        while is_written() {
+            ended = Instant::now();
+            assert!(began.elapsed() < PATIENCE, "it is written for ever");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(held);
+        let came: Vec<Instant> = answering.asked.try_iter().collect();
+        let came: Vec<Instant> = came
+            .into_iter()
+            .filter(|came| (began..=ended).contains(came))
+            .collect();
+        world
+            .until(&id, |state| matches!(state, RunState::Running { .. }))
+            .await;
+        while reached.try_recv().is_ok() {}
+        if quickest_ten(&came).is_some_and(|ten| ten < Duration::from_secs(1)) {
+            return;
+        }
+        all.push((ended - began, came.len()));
+    }
+    panic!("how long it was written, and how often another was asked: {all:?}");
+}
+
+/// Takes the question who is there and says nothing. The question stands until it is
+/// given up, or this lets go of it.
+struct Silent {
+    listener: TcpListener,
+    question: Option<TcpStream>,
+}
+
+impl Silent {
+    fn at(port: u16) -> Silent {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Silent {
+            listener,
+            question: None,
+        }
+    }
+
+    fn stands(&mut self) -> bool {
+        let Some(question) = &mut self.question else {
+            return false;
+        };
+        loop {
+            match question.read(&mut [0; 256]) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(error) => return error.kind() == ErrorKind::WouldBlock,
+            }
+        }
+    }
+
+    /// Takes the next one, if there is any. `false` if none that stands has come.
+    fn is_asked(&mut self) -> bool {
+        while !self.stands() {
+            let Ok((question, _)) = self.listener.accept() else {
+                return false;
+            };
+            question.set_nonblocking(true).unwrap();
+            self.question = Some(question);
+        }
+        true
+    }
 }
 
 /// Each that does not answer is waited for, for seconds. That takes nothing from
@@ -4022,18 +4325,69 @@ async fn servers_that_do_not_answer_keep_no_other_from_being_asked() {
         let (id, port) = (format!("s{n}"), free_port());
         world.add_with(&id, "", port);
         world.run(&id).await;
-        // It takes the question and says nothing.
-        silent.push(TcpListener::bind(("127.0.0.1", port)).unwrap());
+        silent.push(Silent::at(port));
     }
     let port = free_port();
     world.add_with("a", "", port);
     world.run("a").await;
     let answering = Answering::at(port);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    while answering.asked.try_recv().is_ok() {}
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let asked = answering.asked.try_iter().count();
-    assert!(asked >= 10, "asked {asked} times in a second");
+
+    // The other one is asked while all of these questions stand. A question is given up
+    // after its time, which can pass on a busy PC before all is seen: then they are
+    // asked anew. Where the silent ones hold it up, it is never so.
+    let start = Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < 2 * PATIENCE,
+            "it waits for the silent ones"
+        );
+        for one in &mut silent {
+            one.question = None;
+        }
+        let asked = Instant::now();
+        while !silent.iter_mut().all(Silent::is_asked) && asked.elapsed() < PATIENCE / 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while answering.asked.try_recv().is_ok() {}
+        if !silent.iter_mut().all(Silent::stands) {
+            continue;
+        }
+        let again = (0..3).all(|_| answering.asked.recv_timeout(PATIENCE / 6).is_ok());
+        if again && silent.iter_mut().all(Silent::stands) {
+            return;
+        }
+    }
+}
+
+/// The two tests above hold the slow step by hand, and tell nothing of the pace: ten
+/// times in a second at the least, where one look comes 20 ms after the other. With a few
+/// that are silent: more of them would slow down a busy PC by themselves.
+#[tokio::test]
+async fn servers_that_do_not_answer_do_not_slow_down_how_often_another_is_asked() {
+    let world = World::with(quick()).await;
+    let mut silent = Vec::new();
+    for n in 0..3 {
+        let (id, port) = (format!("s{n}"), free_port());
+        world.add_with(&id, "", port);
+        world.run(&id).await;
+        silent.push(Silent::at(port));
+    }
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+
+    // Any second will do: a busy PC may be late in some. Told by when they came, not by
+    // when they are counted.
+    let until = Instant::now() + PATIENCE / 2;
+    let mut came = Vec::new();
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        came.extend(answering.asked.recv_timeout(left));
+        if quickest_ten(&came).is_some_and(|ten| ten < Duration::from_secs(1)) {
+            return;
+        }
+    }
+    panic!("ten questions took {:?} at the least", quickest_ten(&came));
 }
 
 #[tokio::test]

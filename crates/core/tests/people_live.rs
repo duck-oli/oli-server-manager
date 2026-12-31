@@ -21,10 +21,11 @@ use mcsm_core::people::lists::{Edit, Undo};
 use mcsm_core::people::live::Told;
 use mcsm_core::people::{Account, offline_uuid};
 use mcsm_core::plans::PlanStore;
-use mcsm_core::run::{Level, Options, RunState, Supervisor};
+use mcsm_core::run::{Level, Options, RunState, Step, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -70,6 +71,16 @@ impl World {
 
     /// `{port}` in the arguments stands for the port of the server.
     fn build(kind: ServerKind, args: &str, limit: Duration, late: Duration) -> World {
+        World::build_with(kind, args, limit, late, Options::default())
+    }
+
+    fn build_with(
+        kind: ServerKind,
+        args: &str,
+        limit: Duration,
+        late: Duration,
+        options: Options,
+    ) -> World {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
         let http = Arc::new(Http::new(&paths).unwrap());
@@ -106,7 +117,7 @@ impl World {
                 true => Duration::from_millis(100),
                 false => Options::default().look_interval,
             },
-            ..Options::default()
+            ..options
         };
         let supervisor = Supervisor::with_options(ctx.clone(), options);
         let folder = paths.servers.join("a");
@@ -143,6 +154,23 @@ impl World {
     async fn answering(limit: Duration) -> World {
         let args = "--port {port} --answer-when answers";
         let world = World::new(ServerKind::Paper, args, limit);
+        world.with_lists().await
+    }
+
+    /// The same, where Windows never says in time whose the answer is.
+    async fn answering_unknown(limit: Duration) -> World {
+        let on_step = |step| {
+            if step == Step::Answered {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        };
+        let options = Options {
+            answer_limit: Duration::from_millis(200),
+            on_step: Arc::new(on_step),
+            ..Options::default()
+        };
+        let args = "--port {port} --answer-when answers";
+        let world = World::build_with(ServerKind::Paper, args, limit, LONG, options);
         world.with_lists().await
     }
 
@@ -1493,6 +1521,45 @@ async fn a_kick_of_one_only_the_answer_names_is_done_by_the_answer() {
     assert!(!asked.is_finished());
     world.write("answers", "");
     assert_eq!(answer(asked).await, Told::Done(None));
+}
+
+/// What another program says that has the port is no answer: neither before the kick is
+/// sent nor after it.
+#[tokio::test]
+async fn nobody_is_missing_because_another_program_at_the_port_says_so() {
+    for is_named in [false, true] {
+        let world = World::running(SHORT).await;
+        if is_named {
+            world.log("Steve joined the game");
+            world.there(&["Steve"]).await;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", world.port)).await.unwrap();
+        let (tell, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let other = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let json = br#"{"players":{"max":20,"online":0}}"#;
+                let head = [json.len() as u8 + 2, 0, json.len() as u8];
+                let _ = stream.write_all(&[&head, &json[..]].concat()).await;
+                // Until who asked has read that and goes.
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+                let _ = tell.send(());
+            }
+        });
+        not_taken(world.kick("Steve", None)).await;
+        assert_eq!(world.typed(), ["minecraft:kick Steve"], "{is_named}");
+        assert!(asked.try_recv().is_ok(), "it was not asked");
+        other.abort();
+    }
+}
+
+/// Nor what somebody says of whom it is not known who it is: it could be another program.
+#[tokio::test]
+async fn nobody_is_missing_where_it_is_not_known_who_says_so() {
+    let world = World::answering_unknown(SHORT).await;
+    world.write("answers", "");
+    not_taken(world.kick("Steve", None)).await;
+    assert_eq!(world.typed(), ["minecraft:kick Steve"]);
 }
 
 // What is nothing a command takes is not said to be done either.

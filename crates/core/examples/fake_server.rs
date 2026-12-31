@@ -6,7 +6,8 @@
 //!
 //! - `--ready-after <ms>` waits before it is ready.
 //! - `--ready-when <file>` waits for a file in the current folder before that.
-//! - `--port <n>` listens on `127.0.0.1` once it is ready.
+//! - `--port <n>` listens on `127.0.0.1` once it is ready, or on the address that
+//!   `--at <ip>` names.
 //! - `--answer-when <file>` answers there who is on it, once there is this file, or
 //!   with what the file holds. While it holds `wait`, whoever asks is kept waiting.
 //! - `--wrap` only starts the real server, itself without this, and waits for it.
@@ -193,7 +194,8 @@ fn main() {
         wait_for(&file);
     }
     let listener = number("--port").map(|port| {
-        TcpListener::bind(("127.0.0.1", port as u16)).unwrap_or_else(|_| {
+        let at = value("--at").unwrap_or("127.0.0.1".to_string());
+        TcpListener::bind((&*at, port as u16)).unwrap_or_else(|_| {
             info("**** FAILED TO BIND TO PORT!");
             end(1)
         })
@@ -341,20 +343,23 @@ fn left_behind() -> ! {
 }
 
 /// Before there is the file it lets go of whoever asks, as a real server does that
-/// still loads its world.
+/// still loads its world. One that stays holds up no other.
 fn answer(listener: &TcpListener, file: &str) {
     for mut stream in listener.incoming().flatten() {
-        while std::fs::read(file).is_ok_and(|own| own == b"wait") {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if let Ok(own) = std::fs::read(file) {
-            let usual = br#"{"players":{"max":20,"online":0}}"#;
-            let json = if own.is_empty() { &usual[..] } else { &own };
-            let head = [json.len() as u8 + 2, 0, json.len() as u8];
-            let _ = stream.write_all(&[&head[..], json].concat());
-            // Until it has read that and goes.
-            let _ = stream.take(1000).read_to_end(&mut Vec::new());
-        }
+        let file = file.to_owned();
+        std::thread::spawn(move || {
+            while std::fs::read(&file).is_ok_and(|own| own == b"wait") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Ok(own) = std::fs::read(&file) {
+                let usual = br#"{"players":{"max":20,"online":0}}"#;
+                let json = if own.is_empty() { &usual[..] } else { &own };
+                let head = [json.len() as u8 + 2, 0, json.len() as u8];
+                let _ = stream.write_all(&[&head[..], json].concat());
+                // Until it has read that and goes.
+                let _ = stream.take(1000).read_to_end(&mut Vec::new());
+            }
+        });
     }
 }
 

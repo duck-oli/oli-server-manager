@@ -1,9 +1,8 @@
 //! A supervisor in a temporary folder.
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +18,10 @@ use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{Options, RunState, Supervisor};
 use mcsm_core::store::Store;
 use tempfile::TempDir;
+
+#[path = "../fake/port.rs"]
+mod port;
+use port::free_port;
 
 /// How long a test waits for what has to happen.
 pub const PATIENCE: Duration = Duration::from_secs(60);
@@ -40,19 +43,6 @@ fn fake_server() -> &'static [u8] {
         folder.close().unwrap();
         program
     })
-}
-
-/// A port of 127.0.0.1 no program uses and no other test was given.
-fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = std::process::id() % 200 * 100;
-    loop {
-        let next = u32::from(NEXT.fetch_add(1, Ordering::SeqCst));
-        let port = 20_000 + ((first + next) % 25_000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 pub fn java_exe(paths: &Paths) -> PathBuf {

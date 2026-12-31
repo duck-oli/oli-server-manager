@@ -1,10 +1,13 @@
 //! Java the app downloads and keeps for itself, from Mojang or Adoptium. The PC's
 //! own Java, `JAVA_HOME` and `PATH` are neither read nor changed.
 //!
-//! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in
-//! `<name>.tmp` beside it and gets its name only once it is whole. One that does
-//! not run when a server is to have it, or says that it is of another version, is
-//! made again the same way.
+//! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in a
+//! folder beside it that has a name nobody else makes, and gets its name only once
+//! it is whole. While it is made a file in that folder is held open, shared with
+//! nobody: what is left of an install that ended is told by that, across programs. It is
+//! made by a task of its own, which whoever waits for it can leave: the task then ends
+//! what is being written and takes the folder away. One that does not run when a server
+//! is to have it, or says that it is of another version, is made again the same way.
 
 mod adoptium;
 mod arg_file;
@@ -16,15 +19,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use crate::backup::place::holds_backups;
+use crate::files::handles::is_link;
 use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
@@ -53,6 +58,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// again. Virus scanners hold new programs open for a while.
 const RENAME_TRIES: u32 = 50;
 const RENAME_WAIT: Duration = Duration::from_millis(100);
+/// What follows the name of a Java in the name of the folder it is made in, before
+/// a number of its own.
+const STAGE: &str = ".mcsm-stage-";
+/// The file in that folder that is held open while the Java is made. It comes first and
+/// goes last: what is left of the folder is known by it.
+const HELD: &str = "held";
+/// How long a Java has to be in use to be taken for that, and how often it is looked at.
+const IN_USE_LIMIT: Duration = Duration::from_millis(500);
+const IN_USE_WAIT: Duration = Duration::from_millis(10);
+/// How often and how long the folder a Java was made in is tried to be removed.
+const REMOVE_TRIES: u32 = 10;
+const REMOVE_WAIT: Duration = Duration::from_millis(50);
 /// What the PC's own Java is set up with, which is not for ours.
 const FOREIGN: [&str; 4] = [
     "CLASSPATH",
@@ -102,12 +119,14 @@ impl Image {
 }
 
 /// A Java a publisher has: the folder it goes to and the file it starts from.
+#[derive(Clone)]
 struct Package {
     folder: String,
     major: u32,
     source: Source,
 }
 
+#[derive(Clone)]
 enum Source {
     /// The list of Mojang's files, and what is in it once it was read.
     Mojang(Artifact, Option<mojang::Tree>),
@@ -161,22 +180,23 @@ pub struct JavaStore {
     downloads: Downloads,
     /// The folders whose Java was got anew and did not run either: something of
     /// this PC is in the way, which the next download would meet too.
-    hopeless: Mutex<HashSet<String>>,
+    hopeless: Arc<Mutex<HashSet<String>>>,
     /// The folders whose publisher sent a Java of another version. It is not
     /// asked again.
-    others: Mutex<HashSet<String>>,
+    others: Arc<Mutex<HashSet<String>>>,
 }
 
 impl JavaStore {
     pub fn new(paths: &Paths) -> JavaStore {
+        clear_leftovers(&paths.java, &paths.state);
         JavaStore {
             root: paths.java.clone(),
             state: paths.state.clone(),
             mojang_list: mojang::LIST.to_string(),
             adoptium_api: ADOPTIUM_API.to_string(),
             downloads: Downloads::default(),
-            hopeless: Mutex::default(),
-            others: Mutex::default(),
+            hopeless: Arc::default(),
+            others: Arc::default(),
         }
     }
 
@@ -222,10 +242,11 @@ impl JavaStore {
         if !aside.is_dir() || refuse_server(&self.state, &aside).is_err() {
             return;
         }
-        // Held, so that no exchange begins meanwhile. One that is under way
-        // moves them itself.
-        let running = lock(&self.downloads.0);
-        if running.contains_key(name) || target.exists() {
+        // So that no exchange begins meanwhile. One that is under way moves them itself.
+        let Turn::Lead(_lead) = self.downloads.join(name) else {
+            return;
+        };
+        if target.exists() {
             return;
         }
         if let Err(error) = std::fs::rename(&aside, &target) {
@@ -363,7 +384,11 @@ impl JavaStore {
         };
         let home = self.root.join(&name);
         let known = lock(&self.hopeless).contains(&name) || lock(&self.others).contains(&name);
-        if known || in_use(&home) {
+        if known {
+            return Ok(None);
+        }
+        let in_use = cancel.run_until_cancelled(stays_in_use(&home)).await;
+        if in_use.ok_or(Error::Cancelled)? {
             return Ok(None);
         }
         tracing::warn!(folder = %name, "a Java is of no use and is got anew");
@@ -399,10 +424,19 @@ impl JavaStore {
     ) -> Result<u64> {
         match &mut package.source {
             Source::Mojang(manifest, known) => {
-                let failed = |source| file_error(&self.root, source);
-                std::fs::create_dir_all(&self.root).map_err(failed)?;
-                let folder = tempfile::tempdir_in(&self.root).map_err(failed)?;
-                let tree = mojang::read(http, manifest, folder.path(), cancel).await?;
+                // As a Java itself: by a task that sees to its end, whoever goes.
+                let folder = StageDir::new(&self.root, &self.state, &package.folder)?;
+                let failed = folder.path.clone();
+                let (http, manifest) = (http.clone(), manifest.clone());
+                let stop = cancel.child_token();
+                let _stop_when_dropped = stop.clone().drop_guard();
+                let reading = tokio::spawn(async move {
+                    let tree = mojang::read(&http, &manifest, &folder.path, &stop).await;
+                    let _ = tokio::task::spawn_blocking(move || drop(folder)).await;
+                    tree
+                });
+                let read = reading.await;
+                let tree = read.map_err(|error| file_error(&failed, io::Error::other(error)))??;
                 Ok(known.insert(tree).total)
             }
             Source::Adoptium(zip) => Ok(zip.size.unwrap_or(0)),
@@ -576,7 +610,17 @@ impl JavaStore {
                     let result = if there {
                         Ok(())
                     } else {
-                        self.make(http, package, anew, &lead, &on, cancel).await
+                        let making = Making {
+                            http: http.clone(),
+                            root: self.root.clone(),
+                            state: self.state.clone(),
+                            package: package.clone(),
+                            anew,
+                            hopeless: self.hopeless.clone(),
+                            others: self.others.clone(),
+                            lead: lead.clone(),
+                        };
+                        making.wait(&on, cancel).await
                     };
                     // A cancelled download says nothing to the callers waiting:
                     // letting go without a result makes one of them start anew.
@@ -593,6 +637,7 @@ impl JavaStore {
                     match now.end {
                         Some(Ok(())) => return Ok(()),
                         Some(Err(error)) => return Err(again(&error)),
+                        None if now.is_left => break,
                         None => {}
                     }
                     let changed = cancel
@@ -606,28 +651,107 @@ impl JavaStore {
             }
         }
     }
+}
 
-    async fn make(
-        &self,
-        http: &Http,
-        package: &Package,
-        anew: bool,
-        lead: &Arc<Lead>,
+/// All that a Java is made with, by a task of its own.
+struct Making {
+    http: Http,
+    root: PathBuf,
+    state: PathBuf,
+    package: Package,
+    /// In place of an installed one that is of no use.
+    anew: bool,
+    hopeless: Arc<Mutex<HashSet<String>>>,
+    others: Arc<Mutex<HashSet<String>>>,
+    lead: Arc<Lead>,
+}
+
+/// Dropped with whoever waits for a Java that is being made: that is stopped then, and
+/// the next one who wants it need not wait until it has ended.
+struct Leaving {
+    stop: CancellationToken,
+    lead: Arc<Lead>,
+    /// The task has ended, and its end is for all who wait.
+    is_over: bool,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if !self.is_over {
+            self.stop.cancel();
+            self.lead.let_go();
+        }
+    }
+}
+
+impl Making {
+    /// Has a task make the Java, and waits for it. Whoever cancels waits until nothing is
+    /// left of it; whoever drops this does not, and the task sees to that alone.
+    async fn wait(
+        self,
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let stage = Stage::new(&self.root, &self.state, &package.folder, lead.clone())?;
+        let failed = self.root.join(&self.package.folder);
+        let (tell, mut told) = mpsc::unbounded_channel();
+        let mut leaving = Leaving {
+            stop: cancel.child_token(),
+            lead: self.lead.clone(),
+            is_over: false,
+        };
+        let stop = leaving.stop.clone();
+        let mut making = tokio::spawn(async move {
+            // No one may be listening any more.
+            let on = |done, total| {
+                let _ = tell.send((done, total));
+            };
+            self.make(&on, &stop).await
+        });
+        let mut is_cancelled = false;
+        let made = loop {
+            tokio::select! {
+                biased;
+                Some((done, total)) = told.recv() => on(done, total),
+                () = cancel.cancelled(), if !is_cancelled => {
+                    is_cancelled = true;
+                    leaving.lead.let_go();
+                }
+                made = &mut making => break made,
+            }
+        };
+        leaving.is_over = true;
+        while let Ok((done, total)) = told.try_recv() {
+            on(done, total);
+        }
+        made.map_err(|error| file_error(&failed, io::Error::other(error)))?
+    }
+
+    async fn make(
+        self,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let (http, package) = (&self.http, &self.package);
+        let stage = Stage::new(&self.root, &self.state, &package.folder, self.lead.clone())?;
         let (stage, url) = match &package.source {
             Source::Mojang(manifest, known) => {
-                let read;
-                let tree = match known {
-                    Some(tree) => tree,
-                    None => {
-                        read = mojang::read(http, manifest, &stage.tmp, cancel).await?;
-                        &read
-                    }
+                let filled = async {
+                    let read;
+                    let tree = match known {
+                        Some(tree) => tree,
+                        None => {
+                            read = mojang::read(http, manifest, &stage.dir.path, cancel).await?;
+                            &read
+                        }
+                    };
+                    mojang::install(http, tree, &stage, on, cancel).await
                 };
-                mojang::install(http, tree, &stage, on, cancel).await?;
+                if let Err(error) = filled.await {
+                    // Many files go with it, and one that is held is waited for: not on
+                    // a thread of the network.
+                    let _ = tokio::task::spawn_blocking(move || drop(stage)).await;
+                    return Err(error);
+                }
                 (stage, &manifest.url)
             }
             Source::Adoptium(zip) => (
@@ -642,7 +766,7 @@ impl JavaStore {
         let known = match version_of(&java_exe(&stage.home)).await {
             Ok(Answer::Version(major)) if major == package.major => None,
             Ok(Answer::Version(_)) => Some(&self.others),
-            _ if anew => Some(&self.hopeless),
+            _ if self.anew => Some(&self.hopeless),
             _ => None,
         };
         if let Some(known) = known {
@@ -735,6 +859,19 @@ fn aside_of(target: &Path) -> PathBuf {
 /// be opened to be written to. Nothing is written.
 fn in_use(home: &Path) -> bool {
     in_use_with(home, |_| {})
+}
+
+/// `in_use`, believed only if it stays so. Windows has the `java.exe` that was just asked
+/// for its version for some milliseconds after that has ended.
+async fn stays_in_use(home: &Path) -> bool {
+    let start = Instant::now();
+    while in_use(home) {
+        if start.elapsed() >= IN_USE_LIMIT {
+            return true;
+        }
+        tokio::time::sleep(IN_USE_WAIT).await;
+    }
+    false
 }
 
 /// `in_use`, with `before` called with each folder before it is looked through,
@@ -1044,6 +1181,104 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
+/// Takes away the folders in which a Java was being made when the app ended or
+/// could not remove them. None of them is ever taken for a Java: one has its
+/// name only when it is whole.
+///
+/// Only a folder that is surely such a one, and that nobody makes a Java in any
+/// more, also no other program with the same folder of Javas: one with exactly the
+/// name this app gives, whose file can be opened alone. One without that file goes only
+/// if nothing at all is in it. A link is never followed, and anything else that lies
+/// there is not the app's to remove, nor are the `<name>.tmp` of versions before: nothing
+/// tells whose those are.
+fn clear_leftovers(root: &Path, state: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // The entry's own type: a link is no folder of ours.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if !is_stage(&name.to_string_lossy()) {
+            continue;
+        }
+        let dir = entry.path();
+        match is_let_go(&dir) {
+            Some(true) if refuse_server(state, &dir).is_ok() => {
+                if remove_stage(&dir, || {}).is_err() {
+                    tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
+                }
+            }
+            Some(_) => {}
+            // Windows removes only one that is empty.
+            None => drop(std::fs::remove_dir(&dir)),
+        }
+    }
+}
+
+/// Whether a folder of this name is one a Java is made in: the name of a Java of this
+/// app, and what it puts behind.
+fn is_stage(name: &str) -> bool {
+    let is_java = |name: &str| {
+        let mut parts = name.split('-');
+        let vendor = parts
+            .next()
+            .is_some_and(|it| it == "mojang" || it == "adoptium");
+        let major = parts.next().is_some_and(|it| {
+            (1..=3).contains(&it.len()) && it.bytes().all(|digit| digit.is_ascii_digit())
+        });
+        let image = parts.next().is_some_and(|it| it == "jre" || it == "jdk");
+        vendor && major && image && parts.next().is_none()
+    };
+    let Some((java, number)) = name.split_once(STAGE) else {
+        return false;
+    };
+    let is_digit = |it| matches!(it, b'0'..=b'9' | b'a'..=b'f');
+    is_java(java) && number.len() == 32 && number.bytes().all(is_digit)
+}
+
+/// Removes the folder a Java was made in, with its file last: as long as anything is
+/// left, the next start knows it by that. `let_go` is called before the file goes.
+fn remove_stage(stage: &Path, let_go: impl FnOnce()) -> Result<()> {
+    let failed = |source| file_error(stage, source);
+    let entries = match std::fs::read_dir(stage) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(failed)?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        if entry.file_name() != HELD {
+            remove(&entry.path())?;
+        }
+    }
+    let_go();
+    remove(&stage.join(HELD))?;
+    std::fs::remove_dir(stage).map_err(failed)
+}
+
+/// Whether nobody holds the file of the folder a Java is made in. `None` where it
+/// has none: it ended before it had one, or is about to get it, or it is not ours. A link
+/// in its place is not the app's, wherever it leads.
+fn is_let_go(stage: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Shared with nobody: it opens only if nobody else has it.
+    match OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(stage.join(HELD))
+    {
+        Ok(held) => {
+            let found = held.metadata();
+            Some(found.is_ok_and(|found| found.is_file() && !is_link(&found)))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(false),
+    }
+}
+
 /// Fails if a server is in the folder at `dir`, which is to be removed, or the
 /// backups of one: as for every folder of the app that goes with all in it.
 fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
@@ -1058,36 +1293,70 @@ fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The folder a Java is made in. Dropping it removes what is left there.
+/// A folder something of a Java is made in. Dropping it removes what is left there.
+struct StageDir {
+    path: PathBuf,
+    state: PathBuf,
+    /// Open and shared with nobody while the folder is needed: by it another program
+    /// with the same folder of Javas knows that this one is not left over.
+    held: Option<std::fs::File>,
+}
+
+impl StageDir {
+    /// For the Java that is to have the name `folder`.
+    fn new(root: &Path, state: &Path, folder: &str) -> Result<StageDir> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // A name that nobody else makes, and no two installs alike.
+        let number = uuid::Uuid::new_v4().simple();
+        let dir = root.join(format!("{folder}{STAGE}{number}"));
+        let path = dir.join(HELD);
+        let hold = || {
+            std::fs::create_dir_all(&dir)?;
+            let mut file = OpenOptions::new();
+            file.write(true).create_new(true).share_mode(0).open(&path)
+        };
+        let held = hold().or_else(|error| match error.kind() {
+            // Another program has just started, and swept the folder while it was empty.
+            io::ErrorKind::NotFound => hold(),
+            _ => Err(error),
+        });
+        let held = held.map_err(|source| {
+            // Nothing is in it.
+            let _ = std::fs::remove_dir(&dir);
+            file_error(&path, source)
+        })?;
+        Ok(StageDir {
+            path: dir,
+            state: state.to_path_buf(),
+            held: Some(held),
+        })
+    }
+}
+
+/// Where a Java is made, and the name it is to have.
 struct Stage {
-    tmp: PathBuf,
-    /// Where the Java's own files go, inside `tmp`.
+    dir: StageDir,
+    /// Where the Java's own files go, inside `dir`.
     home: PathBuf,
     target: PathBuf,
-    state: PathBuf,
-    /// Kept until the folder is gone, so that no one else starts on it.
-    _lead: Arc<Lead>,
+    /// Whether it may still have the name.
+    lead: Arc<Lead>,
 }
 
 impl Stage {
     fn new(root: &Path, state: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
-        let tmp = root.join(format!("{folder}.tmp"));
         let target = root.join(folder);
-        // Both are to be removed. Known now rather than after the download.
-        for dir in [&tmp, &target] {
-            refuse_server(state, dir)?;
-        }
-        // Left by a crash.
-        remove(&tmp)?;
-        let stage = Stage {
-            home: tmp.join("home"),
+        // It is to be removed. Known now rather than after the download.
+        refuse_server(state, &target)?;
+        let dir = StageDir::new(root, state, folder)?;
+        let home = dir.path.join("home");
+        std::fs::create_dir(&home).map_err(|source| file_error(&home, source))?;
+        Ok(Stage {
+            dir,
+            home,
             target,
-            tmp,
-            state: state.to_path_buf(),
-            _lead: lead,
-        };
-        std::fs::create_dir_all(&stage.home).map_err(|source| file_error(&stage.home, source))?;
-        Ok(stage)
+            lead,
+        })
     }
 
     /// Writes down which files the Java has and how long each is, see
@@ -1121,17 +1390,24 @@ impl Stage {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        refuse_server(&self.state, &self.target)?;
+        refuse_server(&self.dir.state, &self.target)?;
         if !self.target.exists() {
             return self.take_name(cancel).await;
         }
-        if in_use(&self.target) {
+        let in_use = cancel.run_until_cancelled(stays_in_use(&self.target)).await;
+        if in_use.ok_or(Error::Cancelled)? {
             return Err(self.busy());
         }
+        // From here on nobody else may begin before this has ended.
+        let staying = self.lead.stay().ok_or(Error::Cancelled)?;
         // A task of its own: once the old one is out of the way, this goes on to
         // its end also when whoever asked for it gives up.
         let target = self.target.clone();
-        tokio::spawn(self.take_place())
+        let exchange = async move {
+            let _staying = staying;
+            self.take_place().await
+        };
+        tokio::spawn(exchange)
             .await
             .map_err(|error| file_error(&target, io::Error::other(error)))?
     }
@@ -1142,7 +1418,7 @@ impl Stage {
     async fn take_place(self) -> Result<()> {
         let aside = aside_of(&self.target);
         // Left by an earlier exchange.
-        refuse_server(&self.state, &aside)?;
+        refuse_server(&self.dir.state, &aside)?;
         remove(&aside)?;
         std::fs::rename(&self.target, &aside).map_err(|_| self.busy())?;
         let named = self.take_name(&CancellationToken::new()).await;
@@ -1166,7 +1442,11 @@ impl Stage {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match std::fs::rename(&self.home, &self.target) {
+            // Not once the next one has begun, which would find this one in its way.
+            let staying = self.lead.stay().ok_or(Error::Cancelled)?;
+            let renamed = std::fs::rename(&self.home, &self.target);
+            drop(staying);
+            match renamed {
                 Err(error)
                     if error.kind() == io::ErrorKind::PermissionDenied && tries < RENAME_TRIES =>
                 {
@@ -1182,15 +1462,26 @@ impl Stage {
     }
 }
 
-impl Drop for Stage {
+impl Drop for StageDir {
     fn drop(&mut self) {
-        if refuse_server(&self.state, &self.tmp).is_err() {
+        if refuse_server(&self.state, &self.path).is_err() {
             return;
         }
-        // What stays is replaced the next time.
-        if remove(&self.tmp).is_err() {
+        let mut held = self.held.take();
+        let mut remove = || remove_stage(&self.path, || drop(held.take()));
+        // A file that a virus scanner looks at is let go in a moment. What stays
+        // then goes at the next start.
+        let mut removed = remove();
+        for _ in 0..REMOVE_TRIES {
+            if removed.is_ok() {
+                break;
+            }
+            std::thread::sleep(REMOVE_WAIT);
+            removed = remove();
+        }
+        if removed.is_err() {
             // The name only: the folders can hold the user's name.
-            let name = self.tmp.file_name().unwrap_or_default();
+            let name = self.path.file_name().unwrap_or_default();
             tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
         }
     }
@@ -1224,6 +1515,8 @@ impl<'a> Progress<'a> {
 struct State {
     progress: Option<(u64, Option<u64>)>,
     end: Option<Result<(), Arc<Error>>>,
+    /// Whoever led it has gone, and what is on its way is only taken away again.
+    is_left: bool,
 }
 
 type Running = Arc<Mutex<HashMap<String, watch::Receiver<State>>>>;
@@ -1250,6 +1543,7 @@ impl Downloads {
             running: self.0.clone(),
             folder: folder.to_string(),
             state,
+            stays: Mutex::default(),
         })
     }
 }
@@ -1259,9 +1553,64 @@ struct Lead {
     running: Running,
     folder: String,
     state: watch::Sender<State>,
+    stays: Mutex<Stays>,
+}
+
+/// Whether a download can be let go of.
+#[derive(Debug, Default)]
+struct Stays {
+    /// How many things are being done with the name that nobody may come between.
+    count: u32,
+    /// It was let go of meanwhile, which is done after them.
+    is_left: bool,
+}
+
+/// Dropped, also by an error or a panic, when the name is as it is to be.
+struct Staying(Arc<Lead>);
+
+impl Drop for Staying {
+    fn drop(&mut self) {
+        let mut stays = lock(&self.0.stays);
+        stays.count -= 1;
+        let goes = stays.count == 0 && stays.is_left;
+        drop(stays);
+        if goes {
+            self.0.let_go();
+        }
+    }
 }
 
 impl Lead {
+    /// Whether `running` still has this one for the folder.
+    fn leads(&self, running: &HashMap<String, watch::Receiver<State>>) -> bool {
+        let mine = self.state.subscribe();
+        let there = running.get(&self.folder);
+        there.is_some_and(|state| state.same_channel(&mine))
+    }
+
+    /// Keeps others from starting on the folder until what is given is dropped. `None` if
+    /// one could have. No lock is held meanwhile: a drive can take long.
+    fn stay(self: &Arc<Self>) -> Option<Staying> {
+        let running = lock(&self.running);
+        if !self.leads(&running) {
+            return None;
+        }
+        lock(&self.stays).count += 1;
+        Some(Staying(self.clone()))
+    }
+
+    /// Lets another one start though this one has not ended yet, or as soon as it does
+    /// not have to stay any more.
+    fn let_go(&self) {
+        let mut running = lock(&self.running);
+        let mut stays = lock(&self.stays);
+        stays.is_left = true;
+        if stays.count == 0 && self.leads(&running) {
+            running.remove(&self.folder);
+            self.state.send_modify(|state| state.is_left = true);
+        }
+    }
+
     fn report(&self, done: u64, total: Option<u64>) {
         self.state
             .send_modify(|state| state.progress = Some((done, total)));
@@ -1276,12 +1625,8 @@ impl Lead {
     }
 
     fn leave(&self) {
-        let mine = self.state.subscribe();
         let mut running = lock(&self.running);
-        if running
-            .get(&self.folder)
-            .is_some_and(|state| state.same_channel(&mine))
-        {
+        if self.leads(&running) {
             running.remove(&self.folder);
         }
     }
@@ -1434,6 +1779,38 @@ mod tests {
         std::fs::write(exe, b"old").unwrap();
     }
 
+    /// As Windows does for a moment with a program that has just ended.
+    #[tokio::test]
+    async fn an_old_java_that_is_held_for_a_moment_makes_way_and_one_that_stays_held_does_not() {
+        for is_let_go in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            old_java(root.path(), "java");
+            let exe = java_exe(&root.path().join("java"));
+            let stage = made(root.path());
+            let program = OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 4) // others may read and delete, not write
+                .open(&exe)
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
+            // It waits only after a look that found it held.
+            let first = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(publishing.as_mut().poll(context))
+            })
+            .await;
+            assert!(first.is_pending(), "{first:?}");
+            let program = (!is_let_go).then_some(program);
+
+            let result = publishing.await;
+
+            assert_eq!(result.is_ok(), is_let_go, "{result:?}");
+            let expected: &[u8] = if is_let_go { b"new" } else { b"old" };
+            assert_eq!(std::fs::read(&exe).unwrap(), expected);
+            drop(program);
+        }
+    }
+
     /// A start or an install that is given up drops what it waits for.
     #[tokio::test]
     async fn an_exchange_goes_on_when_whoever_asked_for_it_gives_up() {
@@ -1460,6 +1837,238 @@ mod tests {
         }
 
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    }
+
+    fn store_at(home: &Path) -> (Paths, JavaStore) {
+        let paths = Paths::with_roots(&home.join("home"), &home.join("local"));
+        std::fs::create_dir_all(&paths.java).unwrap();
+        let store = JavaStore::new(&paths);
+        (paths, store)
+    }
+
+    /// A stage for `folder` with half a Java in it.
+    fn half(paths: &Paths, folder: &str) -> Stage {
+        let Turn::Lead(lead) = Downloads::default().join(folder) else {
+            panic!("nothing else is downloading");
+        };
+        let stage = Stage::new(&paths.java, &paths.state, folder, Arc::new(lead)).unwrap();
+        std::fs::create_dir(stage.home.join("bin")).unwrap();
+        std::fs::write(java_exe(&stage.home), b"half").unwrap();
+        stage
+    }
+
+    #[test]
+    fn what_a_broken_download_left_goes_at_the_next_start_and_is_no_java() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        old_java(&paths.java, "mojang-25-jre");
+        // As a program that was ended: nothing is removed, and its file is let go.
+        let mut stage = std::mem::ManuallyDrop::new(half(&paths, "mojang-17-jre"));
+        drop(stage.dir.held.take());
+        assert!(stage.dir.path.is_dir());
+        // One that ended before it had its file.
+        let empty = format!("mojang-21-jre{STAGE}{}", "0".repeat(32));
+        std::fs::create_dir(paths.java.join(&empty)).unwrap();
+
+        let store = JavaStore::new(&paths);
+
+        assert!(!stage.dir.path.exists());
+        assert!(!paths.java.join(&empty).exists());
+        assert!(java_exe(&paths.java.join("mojang-25-jre")).exists());
+        assert_eq!(store.find(JavaVendor::Mojang, 17, JavaNeed::Run), None);
+    }
+
+    /// What holds a file longer than is waited for leaves the folder there, and the next
+    /// start still knows whose it is.
+    #[test]
+    fn a_stage_that_cannot_go_at_once_goes_at_the_next_start() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let stage = half(&paths, "mojang-17-jre");
+        let tmp = stage.dir.path.clone();
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(1) // others may read, not delete
+            .open(java_exe(&stage.home))
+            .unwrap();
+        drop(stage);
+        assert!(tmp.join(HELD).exists());
+        drop(file);
+
+        let _store = JavaStore::new(&paths);
+
+        assert!(!tmp.exists());
+    }
+
+    /// Another program, as the manager beside the launcher, can make a Java in the
+    /// same folder at this very moment.
+    #[test]
+    fn a_java_that_another_is_making_is_not_taken_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let stage = half(&paths, "mojang-17-jre");
+        // Whatever lies in it, also what would go before the file that is held.
+        std::fs::write(stage.dir.path.join("a.zip"), b"packed").unwrap();
+
+        let _other = JavaStore::new(&paths);
+
+        assert_eq!(std::fs::read(java_exe(&stage.home)).unwrap(), b"half");
+        assert_eq!(
+            std::fs::read(stage.dir.path.join("a.zip")).unwrap(),
+            b"packed"
+        );
+    }
+
+    /// A folder is the app's to remove only if that is proved, by its name and its file.
+    /// How old it is says nothing.
+    #[test]
+    fn a_folder_that_is_not_known_to_be_the_apps_stays_however_old() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let number = "0123456789abcdef0123456789abcdef";
+        let theirs = [
+            "holiday.tmp".to_owned(),
+            // As versions before named theirs, and as someone may name a copy.
+            "mojang-21-jre.tmp".to_owned(),
+            // Without the file that is held.
+            format!("mojang-21-jre{STAGE}{}", "1".repeat(32)),
+            // With one, and of another name.
+            format!("holiday{STAGE}{number}"),
+            format!("mojang-21-jre{STAGE}short"),
+            format!("mojang-21-jre{STAGE}{}", number.to_uppercase()),
+            format!("my-mojang-21-jre{STAGE}{number}"),
+        ];
+        for (at, name) in theirs.iter().enumerate() {
+            let folder = paths.java.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("photo.jpg"), b"the only one").unwrap();
+            if at > 2 {
+                std::fs::write(folder.join(HELD), b"").unwrap();
+            }
+            let folder = OpenOptions::new()
+                .write(true)
+                .custom_flags(0x0200_0000) // a folder is opened so
+                .open(&folder)
+                .unwrap();
+            let long_ago = std::time::SystemTime::now() - Duration::from_secs(1_000_000);
+            folder.set_modified(long_ago).unwrap();
+        }
+        // One that holds a server, with all that makes it one of the app's.
+        let server = paths.java.join(format!("adoptium-21-jdk{STAGE}{number}"));
+        std::fs::create_dir_all(server.join("world")).unwrap();
+        std::fs::write(server.join(HELD), b"").unwrap();
+        std::fs::write(server.join("server.json"), b"{}").unwrap();
+        std::fs::write(server.join("world").join("level.dat"), b"the only one").unwrap();
+        // A link to a folder is never followed.
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(HELD), b"").unwrap();
+        std::fs::write(outside.join("kept.txt"), b"kept").unwrap();
+        let link = paths.java.join(format!("mojang-8-jre{STAGE}{number}"));
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+
+        let _store = JavaStore::new(&paths);
+
+        for name in &theirs {
+            assert!(paths.java.join(name).join("photo.jpg").exists(), "{name}");
+        }
+        assert!(server.join("world").join("level.dat").exists());
+        assert_eq!(std::fs::read(outside.join("kept.txt")).unwrap(), b"kept");
+    }
+
+    /// The folder is taken away, and what a link in it leads to stays.
+    #[test]
+    fn a_sweep_follows_no_link_that_is_in_a_stage() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("kept.txt"), b"kept").unwrap();
+        let mut stage = std::mem::ManuallyDrop::new(half(&paths, "mojang-17-jre"));
+        for link in [stage.dir.path.join("a"), stage.home.join("lib")] {
+            let linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &outside])
+                .output()
+                .unwrap();
+            assert!(linked.status.success(), "{linked:?}");
+        }
+        drop(stage.dir.held.take());
+
+        let _store = JavaStore::new(&paths);
+
+        assert!(!stage.dir.path.exists());
+        assert_eq!(std::fs::read(outside.join("kept.txt")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_the_held_file_proves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let outside = home.path().join("outside");
+        std::fs::write(&outside, b"kept").unwrap();
+        let folder = format!("mojang-21-jre{STAGE}{}", "0".repeat(32));
+        let folder = paths.java.join(folder);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("photo.jpg"), b"the only one").unwrap();
+        if let Err(error) = std::os::windows::fs::symlink_file(&outside, folder.join(HELD)) {
+            // Windows lets only some users make one.
+            println!("not tried: {error}");
+            return;
+        }
+
+        let _store = JavaStore::new(&paths);
+
+        assert!(folder.join("photo.jpg").exists());
+        assert_eq!(std::fs::read(outside).unwrap(), b"kept");
+    }
+
+    /// Once another one could have begun, this one takes no name any more; and while it
+    /// exchanges the installed one, no other begins.
+    #[tokio::test]
+    async fn a_java_that_was_left_takes_no_name_and_one_that_is_exchanged_is_not_left() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = Downloads::default();
+        let lead = |folder| match downloads.join(folder) {
+            Turn::Lead(lead) => Some(Arc::new(lead)),
+            Turn::Follow(_) => None,
+        };
+        let cancel = CancellationToken::new();
+        for old in [false, true] {
+            let first = lead("java").unwrap();
+            let stage = Stage::new(root.path(), root.path(), "java", first.clone()).unwrap();
+            std::fs::create_dir(stage.home.join("bin")).unwrap();
+            std::fs::write(java_exe(&stage.home), b"new").unwrap();
+            if old {
+                old_java(root.path(), "java");
+            }
+            first.let_go();
+            let next = lead("java").expect("the next one can begin");
+            let result = stage.publish("url", &cancel).await;
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            assert_eq!(java_exe(&root.path().join("java")).exists(), old);
+            // Nor does the first take the place of the next with it.
+            drop(first);
+            assert!(lead("java").is_none());
+            // Meanwhile nobody waits: neither who lets go nor who wants another one.
+            let staying = next.stay().unwrap();
+            next.let_go();
+            assert!(lead("java").is_none());
+            assert!(lead("another").is_some());
+            // Also when that ends with a panic.
+            let ended = std::thread::spawn(move || {
+                let _staying = staying;
+                panic!("as is to be");
+            });
+            assert!(ended.join().is_err());
+            assert!(lead("java").is_some());
+        }
     }
 
     #[tokio::test]

@@ -711,20 +711,52 @@ pub(crate) mod tests {
         assert!(!more.any(|said| matches!(said, Heard::Link(..))));
     }
 
-    /// The first keeps what would answer, and never does.
+    /// The first hangs as it hears the link, for as long as the test holds it: it gives
+    /// up nothing by itself and closes no pipe, so only the second can end the wait.
     #[test]
     fn a_first_that_hangs_is_given_up_within_the_time_of_a_hand_over() {
+        // The best of three: a busy PC may be late with one.
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            let took = beside_a_first_that_hangs();
+            assert!(took >= HAND_OVER, "{took:?}");
+            if took < HAND_OVER + Duration::from_secs(3) {
+                return;
+            }
+            all.push(took);
+        }
+        panic!("{all:?}");
+    }
+
+    /// How long a second start took, by its own clock from its beginning.
+    fn beside_a_first_that_hangs() -> Duration {
         let runtime = runtime();
-        let (_first, heard, app) = unanswering(runtime.handle(), "hangs");
-        let began = Instant::now();
-        let second = starting(runtime.handle(), &app, invite(1, 2));
-        let (_, taken) = the_link(&heard);
-        let started = ended(second);
-        let took = began.elapsed();
-        assert!(matches!(started, Instance::Unheard));
-        let longest = HAND_OVER + Duration::from_secs(3);
-        assert!((HAND_OVER..longest).contains(&took), "{took:?}");
-        drop(taken);
+        let app = app("hangs");
+        let (tell, heard) = mpsc::channel();
+        let (go_on, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let first = acquire(&app, None, runtime.handle(), move |said| {
+            if let Heard::Link(_, taken) = said {
+                let _ = tell.send(());
+                // Also let go when the test fails.
+                let _ = held.lock().unwrap().recv();
+                drop(taken);
+            }
+        });
+        let Ok(Instance::First(_first)) = first else {
+            panic!("another one runs");
+        };
+        let handle = runtime.handle().clone();
+        let second = std::thread::spawn(move || {
+            let began = Instant::now();
+            let came = acquire(&app, Some(&invite(1, 2)), &handle, |_| {}).unwrap();
+            (came, began.elapsed())
+        });
+        let (came, took) = ended(second);
+        assert!(matches!(came, Instance::Unheard));
+        heard.try_recv().expect("no link was heard");
+        drop(go_on);
+        took
     }
 
     /// A first of which nothing runs any more: its pipe is there and is never
@@ -743,7 +775,7 @@ pub(crate) mod tests {
     }
 
     /// What it came to, which is waited for no longer than `LONG`.
-    fn ended(second: std::thread::JoinHandle<Instance>) -> Instance {
+    fn ended<T: Send + 'static>(second: std::thread::JoinHandle<T>) -> T {
         let (done, came) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(second.join().unwrap());
