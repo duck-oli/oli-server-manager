@@ -548,8 +548,8 @@ impl Home {
         Ok(good)
     }
 
-    /// Whether one is in doubt and none was begun after it that is whole. A doubt can stay
-    /// longer than that, and then only keeps all that is there.
+    /// Whether another backup is to be made: one is in doubt and none was begun after it
+    /// that is whole. The doubt can stay longer than that.
     pub(super) fn needs_another(&self) -> Result<bool> {
         if !self.is_in_doubt() {
             return Ok(false);
@@ -560,10 +560,11 @@ impl Home {
         Ok(doubts.any(|doubt| good.is_none_or(|begun| begun <= doubt.found)))
     }
 
-    /// Ends the doubt about those after which a backup was begun that is whole, and tells
-    /// whether some are still in doubt: then nothing of any backup is to go. One with a
-    /// list that cannot be read now stays so. A damaged list, of which nothing can be read,
-    /// is deleted. The caller keeps the backups as they are.
+    /// Ends the doubts that are over and tells whether some are still there: then nothing of
+    /// any backup is to go. One about pieces is over once a backup is whole that was begun
+    /// after it. A list is asked for anew each time: with one that can be read, or is gone,
+    /// the doubt about it is over. A damaged one, of which nothing can be read, is deleted
+    /// for such a backup. The caller keeps the backups as they are.
     pub(super) fn settle_doubts(&self) -> Result<bool> {
         if !self.is_in_doubt() {
             return Ok(false);
@@ -571,41 +572,58 @@ impl Home {
         let good = self.last_good()?;
         let doubts = self.noted().doubts.clone();
         for (id, doubt) in doubts {
-            let is_over = good.is_some_and(|begun| begun > doubt.found);
-            if is_over && self.release(&id, doubt.bad).is_ok() {
+            let has_good = good.is_some_and(|begun| begun > doubt.found);
+            let is_over = match doubt.bad {
+                Bad::Pieces => has_good,
+                Bad::List => self.is_list_settled(&id, has_good).unwrap_or(false),
+            };
+            if is_over {
                 self.noted().doubts.remove(&id);
             }
         }
         Ok(self.is_in_doubt())
     }
 
-    /// Deletes the list of this backup if that was what is `bad`, and is damaged now.
-    fn release(&self, id: &str, bad: Bad) -> Result<()> {
-        if bad == Bad::Pieces {
-            return Ok(());
-        }
+    /// Whether the list of this backup is no longer in doubt, as it can be read or is gone.
+    /// If it is damaged now and there is a good backup after it, it is deleted.
+    fn is_list_settled(&self, id: &str, has_good: bool) -> Result<bool> {
         let path = match self.existing(id) {
-            Err(Error::UnknownBackup(_)) => return Ok(()),
+            // With the drive away nothing is there.
+            Err(Error::UnknownBackup(_)) => return Ok(self.is_there()),
             path => path?,
         };
         if !self.is_list_damaged(&path, id)? {
-            return Ok(());
+            return Ok(true);
+        }
+        if !has_good {
+            return Ok(false);
         }
         std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
         self.noted().forget(id);
         if self.is_kept(id) {
             let _ = std::fs::remove_file(self.mark_path(id));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the list at `path` is damaged as it is now: read twice from the drive
-    /// itself, its bytes are wrong. Nothing that was found before counts, and with any
-    /// error it cannot be told.
+    /// itself, its bytes are wrong. Nothing that was found before counts. It cannot be told
+    /// with any error, of one that is too long to be read whole, nor where a drive can only
+    /// be read through the memory of Windows.
     fn is_list_damaged(&self, path: &Path, id: &str) -> Result<bool> {
         let (list, _) = list_on_drive(path).map_err(|error| failed(path, error))?;
         self.noted().was_read(id);
-        Ok(matches!(list, Readable::Damaged))
+        if !matches!(list, Readable::Damaged) {
+            return Ok(false);
+        }
+        for _ in 0..2 {
+            let bytes = past::read_within_or_fail(path, MAX_LIST);
+            let bytes = bytes.map_err(|error| failed(path, error))?;
+            if !matches!(List::read(&bytes), Readable::Damaged) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether nothing of this backup can be put back, as its list is damaged now.
@@ -921,6 +939,10 @@ impl Backups {
         let Some(dir) = self.ctx.plans.get(id)?.backup.dir else {
             return Ok(left);
         };
+        // Once in a pass: a list that can be read again is looked at in this one.
+        if self.has_doubts(id) {
+            until(cancel, self.tidy_behind(id, reads)).await?;
+        }
         let begin = Instant::now();
         let mut seen = Seen::default();
         let mut waiting: Option<Vec<Unlooked>> = None;
@@ -1143,6 +1165,9 @@ mod tests {
     fn fail(home: &Home, name: &str, code: i32, times: usize) {
         past::tests::fail(&home.dir().join(name), code, times);
     }
+
+    /// `ERROR_FILE_TOO_LARGE`, as if the file was longer than it may be.
+    const TOO_LONG: i32 = 223;
 
     fn damage(path: &Path) {
         std::fs::write(path, b"\0another").unwrap();
@@ -1455,6 +1480,8 @@ mod tests {
             ("one error", false),
             ("the same error for long", false),
             ("wrong bytes before, one error now", false),
+            ("longer than any list", false),
+            ("a drive that is read only through Windows", false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (server, home) = many(dir.path());
@@ -1478,15 +1505,18 @@ mod tests {
             let look = |seen: &mut Seen| look(&home, &second, seen);
             match what {
                 "one error" => fail(&home, &name, 23, 1),
+                "longer than any list" => fail(&home, &name, TOO_LONG, 50),
+                "a drive that is read only through Windows" => fail(&home, &name, 50, 50),
                 "the same error for long" => {
-                    fail(&home, &name, 23, 3);
+                    fail(&home, &name, 23, 4);
                     let mut seen = Seen::default();
                     assert_eq!(look(&mut seen), Found::Doubtful);
                     assert_eq!(look(&mut seen), Found::Damaged);
                 }
+                // Both the settling and the sweep ask for it.
                 "wrong bytes before, one error now" => {
                     assert_eq!(look(&mut Seen::default()), Found::Damaged);
-                    fail(&home, &name, 23, 1);
+                    fail(&home, &name, 23, 2);
                 }
                 _ => {}
             }
@@ -1639,68 +1669,197 @@ mod tests {
         assert_eq!(found.unwrap(), Found::Whole);
     }
 
-    /// The user hears of it once and gets one new backup.
+    /// Waits until nothing is looked at any more, and nothing begins anew.
+    async fn at_rest(backups: &Arc<Backups>) {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let looked = backups.all_looked_at();
+            let looked = tokio::time::timeout(Duration::from_secs(60), looked);
+            looked.await.unwrap();
+        }
+    }
+
+    const EVERY: Cause = Cause::Every { minutes: 180 };
+
+    /// The user hears of it once and gets one new backup. After that the server can be
+    /// idle, and all is as ever once the list can be read again, without another backup.
     #[tokio::test]
-    async fn a_list_that_is_never_read_again_brings_one_new_backup() {
-        const EVERY: Cause = Cause::Every { minutes: 180 };
-        for is_wrong_first in [false, true] {
+    async fn a_list_that_nothing_can_be_told_of_brings_one_new_backup() {
+        for what in [
+            "an error",
+            "wrong bytes, then an error",
+            "too long",
+            "no such reading",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let backups = super::super::service::tests::one_server_quick(dir.path());
-            let looked = async || {
-                let looked = backups.all_looked_at();
-                tokio::time::timeout(Duration::from_secs(60), looked)
-                    .await
-                    .unwrap();
-            };
             backups.auto("a", EVERY).await.unwrap();
-            looked().await;
+            at_rest(&backups).await;
             let Ok(Auto::Made(last)) = backups.auto("a", EVERY).await else {
                 panic!("nothing was made");
             };
-            looked().await;
+            at_rest(&backups).await;
             let place = backups.ctx.plans.get("a").unwrap().backup.dir.unwrap();
             let list = place.join(format!("auto/lists/{}.json", last.id));
             let bytes = std::fs::read(&list).unwrap();
             let home = backups.open("a", &place).unwrap();
             // As if it was still to be looked at.
             home.noted().whole.clear();
-            if is_wrong_first {
-                std::fs::write(&list, "{").unwrap();
-                // Once for each of the two readings of the look.
-                let path = list.clone();
-                past::tests::meanwhile(&list, move || {
-                    let again = path.clone();
-                    past::tests::meanwhile(&path, move || past::tests::fail(&again, 23, 200));
-                });
-            } else {
-                past::tests::fail(&list, 23, 200);
+            match what {
+                "an error" => past::tests::fail(&list, 23, 500),
+                "wrong bytes, then an error" => {
+                    std::fs::write(&list, "{").unwrap();
+                    // Once for each of the two readings of the look.
+                    let path = list.clone();
+                    past::tests::meanwhile(&list, move || {
+                        let again = path.clone();
+                        past::tests::meanwhile(&path, move || past::tests::fail(&again, 23, 500));
+                    });
+                }
+                "too long" => past::tests::fail(&list, TOO_LONG, 500),
+                _ => {
+                    std::fs::write(&list, "{").unwrap();
+                    past::tests::fail(&list, 50, 500);
+                }
             }
             backups.look_behind("a");
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                looked().await;
-            }
+            at_rest(&backups).await;
             let count = || {
                 let lists = std::fs::read_dir(list.parent().unwrap()).unwrap();
                 lists.count()
             };
-            assert_eq!(count(), 3, "{is_wrong_first}");
-            assert_eq!(backups.take_failed().len(), 1, "{is_wrong_first}");
-            assert!(home.is_in_doubt() && list.exists());
-            // So the backups after that are made as ever.
-            assert!(!home.needs_another().unwrap());
+            assert_eq!(count(), 3, "{what}");
+            assert_eq!(backups.take_failed().len(), 1, "{what}");
+            assert!(home.is_in_doubt() && list.exists(), "{what}");
 
-            // It is as ever once the drive gives it again.
+            super::super::service::tests::say_nobody_comes(&backups);
+            for _ in 0..2 {
+                assert_eq!(backups.auto("a", EVERY).await.unwrap(), Auto::Nobody);
+                let asked = past::tests::asked_in(dir.path());
+                at_rest(&backups).await;
+                assert!(past::tests::asked_in(dir.path()) < asked + 20, "{what}");
+            }
+            assert_eq!(count(), 3, "{what}");
+            assert!(backups.take_failed().is_empty(), "{what}");
+            assert!(home.is_in_doubt() && list.exists(), "{what}");
+
             past::tests::mend(&list);
             std::fs::write(&list, bytes).unwrap();
-            assert!(matches!(
-                backups.auto("a", Cause::Manual).await,
-                Ok(Auto::Made(_))
-            ));
-            looked().await;
-            assert!(!home.is_in_doubt());
-            assert!(list.exists());
+            assert_eq!(backups.auto("a", EVERY).await.unwrap(), Auto::Nobody);
+            at_rest(&backups).await;
+            assert!(!home.is_in_doubt(), "{what}");
+            assert_eq!(count(), 3, "{what}");
         }
+    }
+
+    /// There is no room for another backup until an old one went, and that waited for
+    /// another backup.
+    #[tokio::test]
+    async fn a_full_drive_comes_out_of_a_doubt_that_is_over() {
+        for is_gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lists = dir.path().join("backups/auto/lists");
+            let old = Arc::new(Mutex::new(None::<PathBuf>));
+            let is_full = old.clone();
+            let free = move |_: &Path| match &*locked(&is_full) {
+                Some(old) if old.exists() => Some(0),
+                _ => Some(u64::MAX),
+            };
+            let backups = super::super::service::tests::one_server_with_room(dir.path(), free);
+            let place = dir.path().join("backups");
+            let home = backups.open("a", &place).unwrap();
+            let server = backups.ctx.store.with_server("a", |one| Ok(one.clone()));
+            let server = server.unwrap();
+            let worlds = world::find(&server.dir, "world").unwrap();
+            let progress = Progress {
+                on: &|_, _| {},
+                cancel: &CancellationToken::new(),
+            };
+            let now = SystemTime::now();
+            let [first, _, last] = [9, 1, 0].map(|days| {
+                let at = now - Duration::from_secs(days * 24 * 3600);
+                let made = home.back_up(&server, &worlds, EVERY, at, &progress);
+                lists.join(format!("{}.json", made.unwrap().info.id))
+            });
+            let planned = backups.ctx.plans.change("a", |plans| {
+                plans.backup.keep_days = Some(3);
+                Ok(())
+            });
+            planned.unwrap();
+            *locked(&old) = Some(first.clone());
+            past::tests::fail(&last, 23, 500);
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(home.is_in_doubt() && first.exists());
+
+            past::tests::mend(&last);
+            if is_gone {
+                std::fs::remove_file(&last).unwrap();
+            }
+            let refused = backups.auto("a", EVERY).await;
+            assert!(matches!(refused, Err(Error::NoRoom { .. })), "{refused:?}");
+            at_rest(&backups).await;
+            assert!(!home.is_in_doubt(), "{is_gone}");
+            assert!(!first.exists(), "{is_gone}");
+            let made = backups.auto("a", EVERY).await;
+            assert!(matches!(made, Ok(Auto::Made(_))), "{made:?}");
+            at_rest(&backups).await;
+        }
+    }
+
+    /// Each tidying asks for the list in doubt, also while no good backup came after it.
+    #[test]
+    fn a_doubt_about_a_list_ends_with_that() {
+        for (what, is_over) in [
+            ("read well", true),
+            ("gone", true),
+            ("all is away", false),
+            ("an error", false),
+            ("wrong bytes", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let id = back_up(&server, &home);
+            let list = home.existing(&id).unwrap();
+            fail(&home, &format!("{id}.json"), 23, 2);
+            for expected in [Found::Doubtful, Found::Damaged] {
+                assert_eq!(look(&home, &id, &mut Seen::default()), expected);
+            }
+            let (auto, away) = (home.auto(), dir.path().join("away"));
+            match what {
+                "gone" => std::fs::remove_file(&list).unwrap(),
+                "all is away" => std::fs::rename(&auto, &away).unwrap(),
+                "an error" => fail(&home, &format!("{id}.json"), 1392, 1),
+                "wrong bytes" => std::fs::write(&list, "{").unwrap(),
+                _ => {}
+            }
+            assert_eq!(home.settle().unwrap(), !is_over, "{what}");
+            if away.exists() {
+                std::fs::rename(&away, &auto).unwrap();
+            }
+            assert_eq!(list.exists(), what != "gone", "{what}");
+        }
+    }
+
+    /// One list is in doubt for good, and a good backup came after it. What only the list
+    /// in doubt names was not read by that.
+    #[test]
+    fn while_a_doubt_lasts_every_backup_takes_only_what_the_drive_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let ids = each_with(&server, &home, ["shared"]);
+        fail(&home, &format!("{}.json", ids[0]), 23, 500);
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        each_with(&server, &home, ["later"]);
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        assert!(!home.needs_another().unwrap());
+        let piece = path_of(&home, "shared");
+        let mut bytes = std::fs::read(&piece).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&piece, bytes).unwrap();
+        let last = each_with(&server, &home, ["shared"]);
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        assert_eq!(whole(&home, &[&last[0]]), [true]);
     }
 
     /// Two errors with hours between them, and nobody asked meanwhile.

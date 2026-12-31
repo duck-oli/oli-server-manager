@@ -470,8 +470,22 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "모드 바꾸기 전"));
     assert!(!run.shows(cx, "오늘 18:00"));
 
-    // Edit note of an existing manual backup.
-    run.of_menu(cx, "오늘 13:20", "메모");
+    // Create a manual backup with a note.
+    run.click(cx, "지금 백업");
+    run.type_in(cx, "메모 입력", "엔더 드래곤 전");
+    run.click(cx, "백업하기");
+    assert_eq!(
+        run.count(&Call::BackUp(OAK.into(), "엔더 드래곤 전".into())),
+        1
+    );
+    assert!(run.shows(cx, "엔더 드래곤 전"));
+
+    // Edit note of the older one. If the new one is of the same minute, both say the second.
+    let older = ["오늘 13:20", "오늘 13:20:00"];
+    let older = older
+        .into_iter()
+        .find(|at| run.has(cx, &format!("{at} 메뉴")));
+    run.of_menu(cx, older.expect("the older one has a line"), "메모");
     run.type_in(cx, "메모 입력", "네더 요새 찾은 뒤");
     run.click(cx, "저장");
     assert_eq!(
@@ -483,17 +497,6 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
         1
     );
     assert!(run.shows(cx, "네더 요새 찾은 뒤"));
-
-    // Create a manual backup with a note. After the other, whose line is called by its
-    // minute: this one may be of the same.
-    run.click(cx, "지금 백업");
-    run.type_in(cx, "메모 입력", "엔더 드래곤 전");
-    run.click(cx, "백업하기");
-    assert_eq!(
-        run.count(&Call::BackUp(OAK.into(), "엔더 드래곤 전".into())),
-        1
-    );
-    assert!(run.shows(cx, "엔더 드래곤 전"));
 
     // Without a limit, no progress bar is shown.
     let mut no_limit = sample_overview();
