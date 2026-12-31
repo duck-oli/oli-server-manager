@@ -20,7 +20,7 @@ use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked}
 use super::full::{self, FullMade, Marked, in_background, part_in};
 use super::keep::{Doomed, Weight, next_after, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::look::{Found as Looked, Looks, Notes, Seen, Unlooked, Way};
+use super::look::{Found as Looked, Looks, Notes, ONCE_MORE, Seen, Unlooked, Way};
 use super::past;
 use super::pieces::{self, PieceFile, PieceId, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
@@ -190,7 +190,7 @@ impl Default for Options {
             look_after: [1, 5, 30]
                 .map(|after| Duration::from_secs(after * 60))
                 .to_vec(),
-            once_more: Duration::from_secs(60),
+            once_more: ONCE_MORE,
             held_limit: HELD_LIMIT,
             turn_limit: TURN_LIMIT,
             bin: None,

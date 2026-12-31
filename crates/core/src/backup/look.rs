@@ -44,6 +44,8 @@ use crate::http::hex;
 use crate::together::{each, quietly};
 use crate::{Error, Result, exchange};
 
+/// How long after a drive said that something is lost it has to say so again.
+pub(super) const ONCE_MORE: Duration = Duration::from_secs(60);
 /// How long whoever needs the folder waits for the looking to let go of it.
 const LET_GO: Duration = Duration::from_secs(5);
 
@@ -587,9 +589,9 @@ impl Home {
         Ok(())
     }
 
-    /// Whether the list at `path` is damaged as it is now: by its bytes, or by an error
-    /// that was `bad` of it for long. Another error that says it is lost is the first of
-    /// two. Fails if it cannot be told.
+    /// Whether the list at `path` is damaged as it is now: by its bytes, or as lost if
+    /// that is what is `bad` of it. One whose bytes were wrong is lost too once the drive
+    /// says so for a while. Fails if it cannot be told.
     fn is_list_damaged(&self, path: &Path, id: &str, bad: Bad) -> Result<bool> {
         match list_on_drive(path) {
             Ok((list, _)) => {
@@ -604,8 +606,11 @@ impl Home {
             }
             Err(error) if is_lost(&error) && bad == Bad::Lost => Ok(true),
             Err(error) if is_lost(&error) => {
-                self.noted().is_unread_since(id, Duration::ZERO);
-                Ok(false)
+                let is_lost = self.noted().is_unread_since(id, ONCE_MORE);
+                match is_lost && bad == Bad::Bytes {
+                    true => Ok(true),
+                    false => Err(failed(path, error)),
+                }
             }
             Err(error) => Err(failed(path, error)),
         }
@@ -1529,7 +1534,8 @@ mod tests {
         }
     }
 
-    /// Nor does one whose bytes were wrong go for one error: that is the first of two.
+    /// Nor does one whose bytes were wrong go for one error: that is the first of two, and
+    /// what it waits for stays.
     #[test]
     fn one_error_at_the_end_of_a_doubt_is_the_first_of_two() {
         let dir = tempfile::tempdir().unwrap();
@@ -1539,17 +1545,20 @@ mod tests {
         let name = format!("{first}.json");
         std::fs::write(&list, "{").unwrap();
         assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
-        let is_over = |code: i32| {
-            let next = back_up(&server, &home);
-            assert_eq!(look(&home, &next, &mut Seen::default()), Found::Whole);
+        let next = back_up(&server, &home);
+        assert_eq!(look(&home, &next, &mut Seen::default()), Found::Whole);
+        // As often as it is asked within a minute.
+        for code in [23, 1392, 23] {
             fail(&home, &name, code, 1);
-            !home.settle().unwrap()
-        };
-        assert!(is_over(23));
-        assert!(list.exists());
-        fail(&home, &name, 1392, 1);
-        assert_eq!(look(&home, &first, &mut Seen::default()), Found::Damaged);
-        assert!(is_over(23));
+            assert!(home.settle().unwrap());
+            assert!(list.exists());
+        }
+        let mut notes = home.noted();
+        let since = &mut notes.unread.get_mut(&first).unwrap().first;
+        *since = since.checked_sub(Duration::from_secs(60)).unwrap();
+        drop(notes);
+        fail(&home, &name, 23, 1);
+        assert!(!home.settle().unwrap());
         assert!(!list.exists());
     }
 
