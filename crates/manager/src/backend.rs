@@ -21,7 +21,9 @@ use std::{
 
 use crate::{
     app::friends::RELEASED,
-    autostart, installed,
+    autostart,
+    each::Each,
+    installed,
     lan::{join_address, lan_ip},
     link::{
         Busy, Link, Moves, Processes, States,
@@ -179,6 +181,8 @@ pub enum BrokenWhy {
     Unreadable,
     /// The folder holds another server than the listed one.
     OtherServer,
+    /// Its drive does not answer. That is not for good: it is read again soon.
+    Hangs,
 }
 
 /// Why there is no address to give to friends.
@@ -1007,10 +1011,10 @@ fn keeps_to_this_pc(store: &Store, id: &str, ip: Option<IpAddr>) -> bool {
 }
 
 fn server_of(store: &Store, id: &str) -> Result<Server> {
-    let server = store.servers().into_iter().find_map(|listed| match listed {
-        Listed::Ok(server) if server.config.id == id => Some(server),
+    let server = match store.server(id) {
+        Some(Listed::Ok(server)) => Some(server),
         _ => None,
-    });
+    };
     server.ok_or_else(|| Error::UnknownServer(id.to_string()))
 }
 
@@ -1422,27 +1426,38 @@ fn changed(told: live::Told) -> Changed {
     }
 }
 
-/// Every listed server, as the screens see it.
-fn list(store: &Store) -> Vec<ServerEntry> {
-    store
-        .servers()
-        .into_iter()
-        .map(|listed| match listed {
-            Listed::Ok(server) => ServerEntry::Ok {
-                icon: icon_of(&server.dir),
-                server,
-            },
-            Listed::Broken { id, dir, other, .. } => ServerEntry::Broken {
-                why: match other {
-                    true => BrokenWhy::OtherServer,
-                    false if dir.is_dir() => BrokenWhy::Unreadable,
-                    false => BrokenWhy::Missing,
-                },
-                id,
-                dir,
-            },
+/// Every listed server, as the screens see it. One whose drive does not answer is as it
+/// was read last.
+async fn list(store: Arc<Store>, each: Arc<Each<Option<ServerEntry>>>) -> Vec<ServerEntry> {
+    let reads = store.clone();
+    let read = move |id: &str| Some(entry(reads.server(id)?));
+    let read = each.read(store.ids(), read, || {}).await;
+    let entries = read.into_iter().filter_map(|(id, read)| {
+        read.unwrap_or_else(|| {
+            let dir = store.dir(&id)?;
+            let why = BrokenWhy::Hangs;
+            Some(ServerEntry::Broken { id, dir, why })
         })
-        .collect()
+    });
+    entries.collect()
+}
+
+fn entry(listed: Listed) -> ServerEntry {
+    match listed {
+        Listed::Ok(server) => ServerEntry::Ok {
+            icon: icon_of(&server.dir),
+            server,
+        },
+        Listed::Broken { id, dir, other, .. } => ServerEntry::Broken {
+            why: match other {
+                true => BrokenWhy::OtherServer,
+                false if dir.is_dir() => BrokenWhy::Unreadable,
+                false => BrokenWhy::Missing,
+            },
+            id,
+            dir,
+        },
+    }
 }
 
 /// The icon of a server folder, if it is a plain PNG file of a sensible size.
@@ -1504,6 +1519,8 @@ pub struct CoreBackend {
     feed: Feed,
     /// What friends come through, once a link was made.
     link: Arc<Link>,
+    /// What was read of each server for the list.
+    reads: Arc<Each<Option<ServerEntry>>>,
     /// Gives up the fetching of a new version.
     fetching: Mutex<CancellationToken>,
     /// What is to be done when the app has ended.
@@ -1671,6 +1688,7 @@ impl CoreBackend {
             tasks: vec![work, look, door],
             feed: feed(),
             link,
+            reads: Default::default(),
             fetching: Mutex::default(),
             armed: Arc::default(),
             #[cfg(test)]
@@ -1926,18 +1944,15 @@ impl CoreBackend {
 impl Backend for CoreBackend {
     fn servers(&self) -> Fut<Vec<ServerEntry>> {
         let (store, joined) = (self.ctx.store.clone(), self.joined.clone());
-        let looks_ahead = self.looks_ahead();
+        let (looks_ahead, reads) = (self.looks_ahead(), self.reads.clone());
         let listed = self.runtime.spawn(async move {
             // A folder that is between how it was and a backup is not shown as
             // it is.
             joined.until_ready().await;
-            tokio::task::spawn_blocking(move || {
-                let listed = list(&store);
-                // A new one can have brought schedules along.
-                looks_ahead();
-                listed
-            })
-            .await
+            let listed = list(store, reads).await;
+            // A new one can have brought schedules along.
+            tokio::task::spawn_blocking(looks_ahead).await?;
+            Ok::<_, tokio::task::JoinError>(listed)
         });
         Box::pin(async move { listed.await.ok().and_then(Result::ok).unwrap_or_default() })
     }
@@ -5215,6 +5230,7 @@ mod tests {
         run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
+    use std::time::Instant;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
@@ -5287,6 +5303,57 @@ mod tests {
         let shared = by_no_drive(&dir);
         let own = shared.join("jre/java.exe");
         assert_eq!(java(&shared, &own), Some(own.clone()));
+    }
+
+    #[test]
+    fn a_server_whose_drive_hangs_keeps_no_other_from_the_list() {
+        let (temp, runtime, backend) = core();
+        let servers = temp.path().join("home").join("MinecraftServers");
+        for id in ["a", "b", "c"] {
+            add(&backend, &servers.join(id), id);
+        }
+        let began = Instant::now();
+        let (answers, hangs) = std::sync::mpsc::channel::<()>();
+        let hangs = Mutex::new(hangs);
+        let round = backend.reads.read(
+            vec!["b".to_string()],
+            move |_| {
+                let _ = locked(&hangs).recv();
+                None
+            },
+            || {},
+        );
+        runtime.block_on(round);
+
+        let listed = gpui_kit::block_on(backend.servers());
+
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(
+            matches!(
+                &listed[..],
+                [
+                    ServerEntry::Ok { .. },
+                    ServerEntry::Broken {
+                        why: BrokenWhy::Hangs,
+                        ..
+                    },
+                    ServerEntry::Ok { .. }
+                ]
+            ),
+            "{listed:?}"
+        );
+        drop(answers);
+        let end = Instant::now() + PATIENCE;
+        while backend.reads.hangs("b") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed = gpui_kit::block_on(backend.servers());
+        let is_read = |one: &ServerEntry| matches!(one, ServerEntry::Ok { .. });
+        assert!(
+            listed.len() == 3 && listed.iter().all(is_read),
+            "{listed:?}"
+        );
     }
 
     #[test]

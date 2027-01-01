@@ -482,6 +482,15 @@ impl Store {
         entries.into_iter().map(load).collect()
     }
 
+    /// One of them, without reading any other: each can be on a drive of its own.
+    pub fn server(&self, id: &str) -> Option<Listed> {
+        let entry = {
+            let state = self.lock();
+            state.entries.iter().find(|entry| entry.id == id).cloned()
+        };
+        entry.map(load)
+    }
+
     /// The folders of all listed servers, also of those that cannot be read.
     pub fn dirs(&self) -> Vec<PathBuf> {
         let state = self.lock();

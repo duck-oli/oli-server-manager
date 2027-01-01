@@ -916,15 +916,10 @@ impl Supervisor {
         if let Some(listening) = self.slot(id).meter.listening() {
             return Ok(listening);
         }
-        let server = self.ctx.store.servers().into_iter();
-        let server = server
-            .filter_map(|listed| match listed {
-                Listed::Ok(server) if server.config.id == id => Some(server),
-                _ => None,
-            })
-            .next()
-            .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
-        next_listening(&server.dir)
+        match self.ctx.store.server(id) {
+            Some(Listed::Ok(server)) => next_listening(&server.dir),
+            _ => Err(Error::UnknownServer(id.to_string())),
+        }
     }
 
     /// The process of the run `run` of the server, to ask [`Holders`] about.

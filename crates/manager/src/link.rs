@@ -37,7 +37,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{backend::ports_of, lan::lan_ip};
+use crate::{
+    backend::ports_of,
+    each::{Each, Read},
+    lan::lan_ip,
+};
 use asking::Asking;
 
 mod asking;
@@ -52,6 +56,8 @@ const BETWEEN: Duration = Duration::from_millis(200);
 /// How often the lists of what a friend needs are made anew where nothing was
 /// told to have changed.
 const LISTS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How long one of them is waited for.
+const LISTED: Duration = Duration::from_secs(30);
 /// The same while nobody is on.
 const IDLE_LISTS: Duration = Duration::from_secs(60);
 /// How long the file of an old modpack may take to come, from when it is first asked
@@ -155,6 +161,9 @@ struct Core {
     /// What a test holds while each look at the servers is to be slow.
     #[cfg(test)]
     slow_look: Arc<Mutex<Slow>>,
+    /// The server whose drive does not answer as long as a test holds this.
+    #[cfg(test)]
+    slow_server: Arc<Mutex<Option<SlowServer>>>,
     /// What a test has done before the host is closed.
     #[cfg(test)]
     closing: Arc<Mutex<Option<Hook>>>,
@@ -334,6 +343,8 @@ impl Link {
                 slow_scan: Default::default(),
                 #[cfg(test)]
                 slow_look: Default::default(),
+                #[cfg(test)]
+                slow_server: Default::default(),
                 #[cfg(test)]
                 closing: Default::default(),
                 notes: Default::default(),
@@ -570,6 +581,12 @@ impl Link {
         *locked(&self.core.slow_look) = Some(slow);
     }
 
+    /// This server cannot be read as long as the test holds `slow`.
+    #[cfg(test)]
+    pub(crate) fn slow_server(&self, id: &str, slow: Arc<Mutex<()>>) {
+        *locked(&self.core.slow_server) = Some((id.to_string(), slow));
+    }
+
     #[cfg(test)]
     pub(crate) async fn until_known(&self) {
         self.core.until_known().await;
@@ -611,6 +628,7 @@ impl Link {
             changed: Notify::new(),
             stale: Notify::new(),
             fetches: Fetches::default(),
+            reads: Default::default(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn_on(tell(door.clone(), self.count()), &core.runtime);
@@ -688,12 +706,7 @@ async fn tell(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
     // So that what a friend is told first is right.
     door.core.until_known().await;
     loop {
-        let looking = door.clone();
-        let done = door.core.blocking(move |_| {
-            looking.look();
-            Ok(())
-        });
-        note(done.await);
+        note(door.look().await);
         let waited_for = *count.borrow() > 0 || !*door.looked.borrow();
         let wait = if waited_for { LOOK } else { IDLE };
         tokio::select! {
@@ -710,7 +723,10 @@ async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
     let mut content = door.core.ctx.contents.changed();
     loop {
         for id in door.listed() {
-            door.list(&id).await;
+            // One whose drive does not answer keeps the others from nothing.
+            if !door.reads.hangs(&id) {
+                let _ = timeout(LISTED, door.list(&id)).await;
+            }
         }
         let wait = if *count.borrow() > 0 {
             LISTS
@@ -867,6 +883,13 @@ async fn fetches(door: Arc<ServerDoor>) {
     }
 }
 
+#[cfg(test)]
+type SlowServer = (String, Arc<Mutex<()>>);
+
+/// A server as it was read: `None` where it could not be just now, and `Some(None)` of
+/// one that friends are not told of.
+type Found = Option<Option<Arc<Served>>>;
+
 /// One server as the last look found it.
 struct Served {
     /// Without what is each friend's own, and the number of its list.
@@ -897,7 +920,7 @@ struct Guest {
 
 #[derive(Default)]
 struct Seen {
-    servers: Vec<Served>,
+    servers: Vec<Arc<Served>>,
     /// The number of the last list that was made for each server.
     lists: HashMap<String, u64>,
     /// Servers a friend was refused the list of, which could not be made.
@@ -986,6 +1009,8 @@ struct ServerDoor {
     stale: Notify,
     /// The files of old modpacks, see [`fetches`].
     fetches: Fetches,
+    /// What was read of each server.
+    reads: Arc<Each<Found>>,
 }
 
 impl ServerDoor {
@@ -996,33 +1021,75 @@ impl ServerDoor {
         ids.collect()
     }
 
-    /// Reads how the servers are now and tells each friend. Reads the disk.
-    fn look(&self) {
+    /// Reads how the servers are now and tells each friend. Each server is read for
+    /// itself: of one whose drive does not answer they are told what was read last.
+    async fn look(self: &Arc<Self>) -> Result<()> {
         #[cfg(test)]
         {
-            let slow = locked(&self.core.slow_look).clone();
-            drop(slow.as_ref().map(|slow| slow.lock()));
+            let held = self.core.blocking(|core| {
+                let slow = locked(&core.slow_look).clone();
+                drop(slow.as_ref().map(|slow| slow.lock()));
+                Ok(())
+            });
+            held.await?;
         }
-        let friends = self.core.friends();
         let named = locked(&self.seen)
             .guests
             .values()
             .any(|guest| guest.me.is_some());
-        let mut lan = None;
-        let listed = self.core.ctx.store.servers().into_iter();
-        // One that is broken, gone or hidden is known.
+        let (door, lan) = (self.clone(), Mutex::new(None));
+        let read = move |id: &str| door.read(id, named, &lan);
+        // What it was late with is told at the next look.
+        let door = self.clone();
+        let late = move || door.changed.notify_one();
+        let ids = self.core.ctx.store.ids();
+        let read = self.reads.read(ids, read, late).await;
+        let door = self.clone();
+        let tell = move |_| {
+            door.tell(read);
+            Ok(())
+        };
+        self.core.blocking(tell).await
+    }
+
+    /// One server as friends are told of it, and `None` of one that could not be read
+    /// just now. One that is broken, gone or hidden is known. Reads the disk.
+    fn read(&self, id: &str, named: bool, lan: &Mutex<Option<Option<Ipv4Addr>>>) -> Found {
+        #[cfg(test)]
+        {
+            let slow = locked(&self.core.slow_server).clone();
+            let slow = slow.filter(|(of, _)| of == id);
+            drop(slow.as_ref().map(|(_, slow)| slow.lock()));
+        }
+        let friends = self.core.friends();
+        match self.core.ctx.store.server(id) {
+            Some(Listed::Ok(server)) => {
+                let shown = friends.shown_if_read(id)?;
+                let served = shown.then(|| self.served(&server, named, lan)).flatten();
+                Some(served.map(Arc::new))
+            }
+            Some(Listed::Broken { unread, .. }) => {
+                let known = !unread || friends.shown_if_read(id) == Some(false);
+                known.then_some(None)
+            }
+            None => Some(None),
+        }
+    }
+
+    /// Tells each friend what was read of the servers. Reads the disk of this app alone.
+    fn tell(&self, read: Read<Found>) {
         let mut all_known = true;
-        let servers: Vec<Served> = listed
-            .filter_map(|listed| match listed {
-                Listed::Ok(server) => {
-                    let shown = friends.shown_if_read(&server.config.id);
-                    all_known &= shown.is_some();
-                    shown?.then(|| self.served(&server, named, &mut lan))?
-                }
-                Listed::Broken { id, unread, .. } => {
-                    all_known &= !unread || friends.shown_if_read(&id) == Some(false);
-                    None
-                }
+        let friends = self.core.friends();
+        let servers: Vec<Arc<Served>> = read
+            .into_iter()
+            .filter_map(|(id, found)| {
+                let Some(found) = found.flatten() else {
+                    all_known &= friends.shown_if_read(&id) == Some(false);
+                    return None;
+                };
+                // What was read last may be from before it was hidden.
+                let now = !self.reads.hangs(&id) || friends.shown(&id);
+                found.filter(|_| now)
             })
             .take(MAX_SERVERS)
             .collect();
@@ -1106,7 +1173,7 @@ impl ServerDoor {
         &self,
         server: &Server,
         named: bool,
-        lan: &mut Option<Option<Ipv4Addr>>,
+        lan: &Mutex<Option<Option<Ipv4Addr>>>,
     ) -> Option<Served> {
         let ctx = &self.core.ctx;
         let (config, id) = (&server.config, server.config.id.as_str());
@@ -1415,7 +1482,7 @@ fn address_of(
     server: &Server,
     port: u16,
     ip: Option<IpAddr>,
-    lan: &mut Option<Option<Ipv4Addr>>,
+    lan: &Mutex<Option<Option<Ipv4Addr>>>,
 ) -> Option<String> {
     // Nothing was ever confirmed of one that was never checked.
     kept.last.as_ref()?;
@@ -1427,7 +1494,8 @@ fn address_of(
         return None;
     }
     // Windows is asked once for all servers, and only where it is of use.
-    kept.confirmed(port, *lan.get_or_insert_with(lan_ip))
+    let lan = *locked(lan).get_or_insert_with(lan_ip);
+    kept.confirmed(port, lan)
 }
 
 /// Whether there is a server for friends to go to.
@@ -1436,15 +1504,10 @@ fn runs(state: &RunState) -> bool {
 }
 
 fn gate_of(ctx: &CoreCtx, id: &str) -> Option<Gate> {
-    ctx.store
-        .servers()
-        .into_iter()
-        .find_map(|listed| match listed {
-            Listed::Ok(server) if server.config.id == id => {
-                Gate::read(&server.dir, &server.config.game).ok()
-            }
-            _ => None,
-        })
+    match ctx.store.server(id)? {
+        Listed::Ok(server) => Gate::read(&server.dir, &server.config.game).ok(),
+        Listed::Broken { .. } => None,
+    }
 }
 
 fn proto_of(proto: mcsm_link::Proto) -> Proto {

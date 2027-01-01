@@ -690,6 +690,42 @@ fn a_server_that_cannot_be_read_does_not_keep_the_others_from_a_friend_for_ever(
     world.block(friend.close());
 }
 
+/// Its drive does not even say that it cannot be read.
+#[test]
+fn a_server_that_hangs_does_not_keep_the_others_from_a_friend() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    world.add("c", "vanilla", "");
+    let link = world.backend.link();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_server("b", slow.clone());
+    let held = slow.lock().unwrap();
+    let began = Instant::now();
+    let (_, friend) = opened(&world);
+    assert_eq!(first_list(&world, &friend), ["a", "c"]);
+    let took = began.elapsed();
+    let range = Duration::from_secs(10)..Duration::from_secs(20);
+    assert!(range.contains(&took), "{took:?}");
+    // And what changes of them is told meanwhile.
+    Friends::open(&world.paths).show("c", false).unwrap();
+    link.shows_others();
+    world.told(&friend, |told| card(told, "c").is_none());
+    drop(held);
+    world.told(&friend, |told| card(told, "b").is_some());
+
+    // One that hangs later is told as it was last, until it is hidden.
+    let held = slow.lock().unwrap();
+    Friends::open(&world.paths).show("c", true).unwrap();
+    world.told(&friend, |told| {
+        card(told, "b").is_some() && card(told, "c").is_some()
+    });
+    Friends::open(&world.paths).show("b", false).unwrap();
+    world.told(&friend, |told| card(told, "b").is_none());
+    drop(held);
+    world.block(friend.close());
+}
+
 /// What is known of a server need not be good: nothing is waited for then.
 #[test]
 fn a_server_that_is_broken_gone_or_hidden_does_not_hold_up_the_list() {

@@ -392,7 +392,7 @@ impl Import<'_> {
             memory_mb: self.req.memory_mb,
             jvm_args: String::new(),
             launch,
-            color: (store.servers().len() % TILE_COLORS) as u8,
+            color: (store.ids().len() % TILE_COLORS) as u8,
             settings_ready: entries >= ENOUGH,
         };
         let writes = Writes {

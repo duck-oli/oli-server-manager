@@ -936,6 +936,30 @@ fn a_row_starts_and_stops_its_own_server(cx: &mut TestAppContext) {
     );
 }
 
+/// It comes by itself once its drive answers.
+#[gpui_kit::test]
+fn a_server_whose_drive_hangs_is_read_again_until_it_answers(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("ok", "참나무 마을")
+        .with_server("far", "먼 서버");
+    backend.break_server("far", BrokenWhy::Hangs);
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    assert!(run.shows(cx, "참나무 마을"));
+    assert!(run.shows(cx, "서버 폴더가 응답하지 않습니다."));
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    wait(cx);
+    assert!(run.shows(cx, "서버 폴더가 응답하지 않습니다."));
+    run.backend.mend_server("far");
+    wait(cx);
+    assert!(!run.shows(cx, "서버 폴더가 응답하지 않습니다."));
+    assert!(run.shows(cx, "먼 서버"));
+}
+
 #[gpui_kit::test]
 fn an_unreadable_server_has_a_row_with_the_reason(cx: &mut TestAppContext) {
     let backend = DemoBackend::new()

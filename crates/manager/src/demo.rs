@@ -3065,7 +3065,7 @@ impl Backend for DemoBackend {
             Some((why, server.dir.clone()))
         });
         match broken {
-            Some((BrokenWhy::Unreadable, dir)) => {
+            Some((BrokenWhy::Unreadable | BrokenWhy::Hangs, dir)) => {
                 let path = dir.join("server.json");
                 let source = std::io::ErrorKind::InvalidData.into();
                 return ready(Err(Error::Io { path, source }));

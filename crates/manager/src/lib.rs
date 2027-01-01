@@ -9,6 +9,7 @@ pub mod backend;
 mod command_line;
 pub mod demo;
 mod downloads;
+mod each;
 mod eula;
 mod installed;
 pub mod installer;
