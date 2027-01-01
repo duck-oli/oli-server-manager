@@ -633,6 +633,28 @@ fn a_friend_is_told_no_list_before_the_first_look_is_through() {
     world.block(friend.close());
 }
 
+/// Another program had the port of the link when that was opened: a router that lets it
+/// through brings nobody here.
+#[test]
+fn a_port_that_friends_do_not_come_to_is_not_shown() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let shown = || {
+        let connection = world.block(world.backend.connection("a"));
+        connection.unwrap().friends
+    };
+    assert_eq!(shown(), None, "there is no link");
+    let (_, friend) = opened(&world);
+    let kept = Friends::open(&world.paths);
+    let kept = kept.port(false).unwrap().unwrap();
+    // The link of a test is at any port that is free.
+    assert_ne!(world.backend.link_port(), kept);
+    assert_eq!(shown(), None);
+    world.block(friend.close());
+    world.block(world.backend.close_link());
+    assert_eq!(shown(), Some(kept), "the number stays");
+}
+
 /// Nobody else can read the file until this is dropped.
 fn hold_file(path: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt as _;

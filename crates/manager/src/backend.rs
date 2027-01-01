@@ -2002,8 +2002,12 @@ impl Backend for CoreBackend {
 
     fn connection(&self, id: &str) -> Fut<Result<Connection>> {
         let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
-        let id = id.to_string();
-        result(&self.runtime, move || connection_of(&ctx, &supervisor, &id))
+        let (link, id) = (self.link.clone(), id.to_string());
+        result(&self.runtime, move || {
+            let mut connection = connection_of(&ctx, &supervisor, &id)?;
+            connection.friends = connection.friends.filter(|port| link.listens_at(*port));
+            Ok(connection)
+        })
     }
 
     fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>> {

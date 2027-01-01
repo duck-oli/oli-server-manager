@@ -10,7 +10,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -310,6 +310,8 @@ pub(crate) struct Link {
     started: watch::Sender<bool>,
     /// Why nothing was opened then, until it is asked for.
     trouble: Mutex<Option<Error>>,
+    /// The port that friends come to, 0 while it is shut.
+    listens: AtomicU16,
 }
 
 /// The door while it is open.
@@ -368,6 +370,7 @@ impl Link {
             moves: Default::default(),
             started: watch::Sender::new(false),
             trouble: Mutex::default(),
+            listens: AtomicU16::new(0),
         })
     }
 
@@ -449,6 +452,13 @@ impl Link {
         locked(&self.moves).load(Ordering::SeqCst)
     }
 
+    /// Whether friends come to this port of the PC, as far as is known: another program can
+    /// have had it when the door was opened, which is at another one then.
+    pub(crate) fn listens_at(&self, port: u16) -> bool {
+        let listens = self.listens.load(Ordering::SeqCst);
+        listens == 0 || listens == port
+    }
+
     /// How many friends are on.
     pub(crate) fn count(&self) -> watch::Receiver<usize> {
         self.count.subscribe()
@@ -526,6 +536,7 @@ impl Link {
             let Some(Open { host, .. }) = open else {
                 return;
             };
+            self.listens.store(0, Ordering::SeqCst);
             // First: the leave may take all of the time that is left.
             let written = self.core.blocking(|core| {
                 core.write_noted();
@@ -656,6 +667,7 @@ impl Link {
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         *locked(&self.door) = Arc::downgrade(&door);
         *locked(&self.moves) = host.moves();
+        self.listens.store(host.port(), Ordering::SeqCst);
         let (on, count) = (host.friends(), self.count.clone());
         tasks.spawn_on(counted(on, count, door.clone()), &core.runtime);
         tasks.spawn_on(fetches(door.clone()), &core.runtime);
