@@ -14,6 +14,7 @@ use super::{
 };
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
+use crate::backup::service::PATIENT;
 use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause};
 use crate::content::choose::serves;
@@ -50,9 +51,11 @@ impl Contents {
     /// the next start, change or look.
     pub async fn apply(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<Applied> {
         // What an update of the modpack left to be noted is noted first: the
-        // server is not started with what is noted of another pack.
+        // server is not started with what is noted of another pack. A start that is
+        // given up lets go of this, so it can wait.
         let (keeper, of) = (backups.clone(), id.to_string());
-        self.blocking(move |_| keeper.settle_pack(&of)).await?;
+        self.blocking(move |_| keeper.settle_pack(&of, PATIENT))
+            .await?;
         let waits = self.next_file(id).is_some_and(|file| file.exists());
         if !waits && !self.is_left_open(backups, id).await {
             return Ok(Applied::default());

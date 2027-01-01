@@ -231,13 +231,15 @@ impl List {
         (self.number, from_millis(self.at))
     }
 
-    fn to_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+    /// What its file is to hold, whose hash this then has.
+    fn sealed(&mut self, path: &Path) -> Result<Vec<u8>> {
         let body = serde_json::to_vec(self).map_err(|source| Error::Json {
             path: path.to_path_buf(),
             source,
         })?;
         let hash = hex(&Sha256::digest(&body));
         let bytes = [START, hash.as_bytes(), MIDDLE, &body, END].concat();
+        self.hash = hash;
         // Such a list would not be read again, the whole backup with it.
         if bytes.len() as u64 > MAX_LIST {
             return Err(failed(path, ErrorKind::FileTooLarge.into()));
@@ -343,6 +345,8 @@ pub struct Made {
     /// The files that had to be read more than once, because something wrote to
     /// them. What is in the backup of them is from the last time.
     pub changed_while_read: Vec<String>,
+    /// The hash of its list.
+    pub(super) hash: String,
 }
 
 /// What is in the folder of the lists.
@@ -645,7 +649,7 @@ impl Home {
                 }
                 list.new_bytes = writer.new_bytes(&list.pieces().collect());
                 reached(Moment::ListUnwritten);
-                let bytes = list.to_bytes(&path)?;
+                let bytes = list.sealed(&path)?;
                 let _taken = room.take(bytes.len() as u64);
                 let _taken = _taken.map_err(|error| unwritten(&path, error))?;
                 // As it is read from now on.
@@ -671,11 +675,12 @@ impl Home {
         // Nothing is taken back from here on: the list may be there even if this
         // fails, such as on a share that went away.
         persist(staged, &path).map_err(|error| unwritten(&path, error))?;
-        self.noted().made(&id, begun);
+        self.noted().made(&id, &list.hash, begun);
         // Old backups may be deleted once this one is there, so its name has to be on
         // the disk too.
         settle(&written).map_err(Error::BackupUnsettled)?;
         Ok(Made {
+            hash: list.hash.clone(),
             info: list.head(id).info(false),
             changed_while_read: changed.into_iter().collect(),
         })
@@ -1012,7 +1017,7 @@ impl Home {
         if lists.unreadable > 0 && !are_damaged() || !self.lists_dir().is_dir() {
             return Ok(());
         }
-        self.remove_unused(&|piece| used.contains(piece), lists.unfinished, freed)
+        self.remove_unused(&used, lists, freed)
     }
 
     /// Whether a list is there still, whatever is in it.
@@ -1031,29 +1036,42 @@ impl Home {
         Ok(())
     }
 
-    /// Removes the pieces that are there now and of which `is_used` says that no
-    /// list uses them, and what unfinished backups left, among the pieces and
-    /// `unfinished` among the lists. Adds what that freed to `freed`.
+    /// Removes the pieces that are there now and are not `used` by the lists that were
+    /// `read`, and what unfinished backups left, among the pieces and among the lists.
+    /// Adds what that freed to `freed`.
     fn remove_unused(
         &self,
-        is_used: &dyn Fn(&PieceId) -> bool,
-        unfinished: Vec<(PathBuf, u64)>,
+        used: &HashSet<PieceId>,
+        mut read: Lists,
         freed: &mut u64,
     ) -> Result<()> {
         let found = pieces::look(&self.pieces_dir())?;
-        let unused = found.pieces.into_iter().filter(|piece| !is_used(&piece.id));
-        let to_go: Vec<(PathBuf, u64)> = unused
-            .map(|piece| (piece.path, piece.bytes))
-            .chain(found.unfinished)
-            .chain(unfinished)
-            .collect();
-        self.remove(&to_go, freed);
+        let unused = found.pieces.into_iter();
+        let unused = unused.filter(|piece| !used.contains(&piece.id)).collect();
+        let unfinished = found.unfinished.into_iter();
+        let unfinished = unfinished.chain(std::mem::take(&mut read.unfinished));
+        self.remove(unused, &read.readable, unfinished.collect(), freed);
         Ok(())
     }
 
-    /// Removes these files, which are of the app's and of no backup, and adds
-    /// what that freed to `freed`.
-    fn remove(&self, to_go: &[(PathBuf, u64)], freed: &mut u64) {
+    /// Removes the pieces `unused` by the lists that were `read` right before, and files
+    /// that never got their names, and adds what that freed to `freed`. All pieces go by
+    /// this, and what speaks for a backup whose list was not read goes before them.
+    fn remove(
+        &self,
+        unused: Vec<PieceFile>,
+        read: &[Head],
+        unfinished: Vec<(PathBuf, u64)>,
+        freed: &mut u64,
+    ) {
+        if !unused.is_empty() {
+            let read = read.iter();
+            let read = read.map(|head| (head.id.as_str(), head.hash.as_str()));
+            let read = read.collect();
+            self.noted().forget_others(&read);
+        }
+        let unused = unused.into_iter().map(|piece| (piece.path, piece.bytes));
+        let to_go: Vec<(PathBuf, u64)> = unused.chain(unfinished).collect();
         let sizes: HashMap<&Path, u64> = to_go
             .iter()
             .map(|(path, bytes)| (path.as_path(), *bytes))
@@ -1094,7 +1112,7 @@ impl Home {
         self.dir().join("auto")
     }
 
-    fn lists_dir(&self) -> PathBuf {
+    pub(super) fn lists_dir(&self) -> PathBuf {
         self.auto().join("lists")
     }
 
@@ -1347,6 +1365,7 @@ impl Home {
         let found = pieces::look(&self.pieces_dir())?;
         let unused = found.pieces.into_iter();
         let mut unused: Vec<PieceFile> = unused.filter(|piece| !is_used(&piece.id)).collect();
+        let mut read_last = Vec::new();
         if !unused.is_empty() {
             // Only of those that may go is it noted who uses them now.
             let asked: HashSet<PieceId> = unused.iter().map(|piece| piece.id).collect();
@@ -1363,14 +1382,10 @@ impl Home {
                 return Ok(freed);
             }
             unused.retain(|piece| !used.contains(&piece.id));
+            read_last = lists.readable;
         }
-        let to_go: Vec<(PathBuf, u64)> = unused
-            .into_iter()
-            .map(|piece| (piece.path, piece.bytes))
-            .chain(found.unfinished)
-            .chain(unfinished)
-            .collect();
-        self.remove(&to_go, &mut freed);
+        let unfinished = found.unfinished.into_iter().chain(unfinished).collect();
+        self.remove(unused, &read_last, unfinished, &mut freed);
         Ok(freed)
     }
 
@@ -2348,7 +2363,7 @@ impl Home {
         }
         let at = to_millis(at);
         let id = format!("{at:013}-1");
-        let list = List {
+        let mut list = List {
             schema: SCHEMA,
             at,
             number: Some(number),
@@ -2378,10 +2393,9 @@ impl Home {
                 .collect(),
         };
         let path = self.list_path(&id);
-        let bytes = list.to_bytes(&path).unwrap();
+        let bytes = list.sealed(&path).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         // Its pieces hold nothing, so it cannot be looked at.
-        let list = List::from_bytes(&bytes).unwrap();
         self.note_whole(&id, &list.hash, list.age());
         id
     }

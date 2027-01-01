@@ -16,7 +16,7 @@ use tempfile::NamedTempFile;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{Known, Newest, THREADS, ToMove, is_mark, list_to_move, locked};
+use super::auto::{Known, Made, Newest, THREADS, ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, Marked, in_background, part_in};
 use super::keep::{Doomed, Weight, next_after, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
@@ -57,6 +57,10 @@ const TRIES: u32 = 5;
 const SHOW: Duration = Duration::from_millis(50);
 /// How long a backup folder is waited for that is just being let go.
 const HOME_LIMIT: Duration = Duration::from_secs(2);
+/// How long a tidying is waited for that has the turn of a server, see
+/// [`Backups::turn_soon`]: by what the end of the app waits for, and by what it does not.
+pub(crate) const SOON: Duration = Duration::from_secs(2);
+pub(crate) const PATIENT: Duration = Duration::from_secs(30);
 /// How long it is waited for what something holds while a backup is put back.
 /// Virus scanners do that for a while with what has just appeared.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
@@ -207,7 +211,8 @@ impl Default for Options {
 struct Desk {
     /// Held by whoever does something with its backups.
     turn: Arc<tokio::sync::Mutex<()>>,
-    /// Its backup folder, which can be open only once, while someone uses it.
+    /// Its backup folder, which can be open only once, while someone uses it. No disk is
+    /// asked while this is held: all that is done with the backups goes by it.
     home: Mutex<Weak<Home>>,
     /// What is known in this run of the app of the automatic backups in its folder, and
     /// which folder that is.
@@ -217,9 +222,9 @@ struct Desk {
 }
 
 impl Desk {
-    /// Gives `home` what is known of its folder. Of another folder nothing is.
-    fn remember(&self, home: &mut Home) {
-        let folder = identity(home.dir()).ok();
+    /// Gives `home`, which is the folder `folder`, what is known of that. Of another folder
+    /// nothing is. Asks no disk.
+    fn remember(&self, home: &mut Home, folder: Option<Identity>) {
         let mut noted = locked(&self.noted);
         match &*noted {
             Some((of, notes)) if Some(*of) == folder => home.notes = notes.clone(),
@@ -434,12 +439,13 @@ impl Backups {
                 Ok(made)
             })
             .await;
-        // What is in doubt is asked for behind this too if none was made: it may be over,
-        // and then there may be room.
+        // What is in doubt is asked for behind this too if none was made as nobody was there
+        // or for lack of room: it may be over, and then there may be room.
         let is_open = match &made {
             Ok(Auto::Made(_)) => true,
             Ok(Auto::Nobody) => self.is_to_look_again(id) || self.has_doubts(id),
-            Err(_) => self.has_doubts(id),
+            Err(Error::NoRoom { .. } | Error::DiskFull { .. }) => self.has_doubts(id),
+            Err(_) => false,
         };
         if tidies && is_open {
             self.look_behind(id);
@@ -704,12 +710,13 @@ impl Backups {
             return Ok(());
         };
         let server = id.to_string();
-        self.run(id, Work::Move, move |this, job| {
+        let changed = self.run(id, Work::Move, move |this, job| {
             this.change_folder(job, &server, &plan, &to, take_along)
-        })
-        .await?;
+        });
+        let changed = changed.await;
+        // Also if that failed: the look at the folder that stays was stopped for it.
         self.look_behind(id);
-        Ok(())
+        changed
     }
 
     /// Puts a backup back into the folder of the server: its worlds in the place of
@@ -1038,9 +1045,9 @@ impl Backups {
         let mut made = make()?;
         // What is damaged of it is in doubt then, so the second one takes nothing over
         // that the drive does not have.
-        if is_relied_on && !self.is_whole(job, &home, &made.info.id)? {
+        if is_relied_on && !self.is_whole(job, &home, &made)? {
             made = make()?;
-            if !self.is_whole(job, &home, &made.info.id)? {
+            if !self.is_whole(job, &home, &made)? {
                 return Err(Error::BackupDamaged(made.info.id));
             }
         }
@@ -1066,7 +1073,7 @@ impl Backups {
     }
 
     /// Reads all of this backup back from the drive. Tells whether it is what was made.
-    fn is_whole(&self, job: &Job, home: &Home, id: &str) -> Result<bool> {
+    fn is_whole(&self, job: &Job, home: &Home, made: &Made) -> Result<bool> {
         job.stage(Stage::Checking);
         let on = |done, total| {
             job.show(done, total, false);
@@ -1078,7 +1085,8 @@ impl Backups {
             once_more: self.options.once_more,
             behind: None,
         };
-        let (one, mut seen) = (Unlooked::just_made(id), Seen::default());
+        let one = Unlooked::just_made(&made.info.id, &made.hash);
+        let mut seen = Seen::default();
         loop {
             match home.look_at(&one, &mut seen, &way)? {
                 Looked::Whole => return Ok(true),
@@ -1411,9 +1419,13 @@ impl Backups {
     }
 
     /// The turn of a server for whoever cannot wait for a job: `None` while one has it.
-    /// What only tidies behind a backup is none, and is soon over.
-    pub(crate) fn turn_soon(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let end = Instant::now() + HOME_LIMIT;
+    /// What only tidies behind a backup is none, and is waited for up to `limit`.
+    pub(crate) fn turn_soon(
+        &self,
+        id: &str,
+        limit: Duration,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let end = Instant::now() + limit;
         loop {
             let turn = self.turn_now(id);
             if turn.is_some() || self.busy(id) || Instant::now() >= end {
@@ -1452,7 +1464,8 @@ impl Backups {
         let desk = self.desk(id);
         let end = Instant::now() + HOME_LIMIT;
         loop {
-            if let Some(home) = locked(&desk.home).upgrade()
+            let now = locked(&desk.home).upgrade();
+            if let Some(home) = now
                 && home.dir() == dir
             {
                 return Ok(home);
@@ -1461,22 +1474,34 @@ impl Backups {
             match Home::open(dir, id) {
                 // Whoever had it last may be just closing it, or has just opened it.
                 Err(Error::InUse { .. }) if Instant::now() < end => std::thread::sleep(POLL),
-                opened => {
-                    let mut home = opened?;
-                    let mut kept = locked(&desk.home);
-                    // Who asks by an older plan does not take the place of the folder
-                    // that the server has by now, which may be in use.
-                    let is_its = self.ctx.plans.get(id)?.backup.dir.as_deref() == Some(dir);
-                    if is_its {
-                        desk.remember(&mut home);
-                    }
-                    let home = Arc::new(home);
-                    if is_its {
-                        *kept = Arc::downgrade(&home);
-                    }
-                    return Ok(home);
-                }
+                opened => return self.publish(id, &desk, opened?),
             }
+        }
+    }
+
+    /// Has `home` be the one that all get who ask for the folder of the server, if that is
+    /// its folder. Who asks by an older plan does not take the place of the folder that the
+    /// server has by now, which may be in use.
+    fn publish(&self, id: &str, desk: &Desk, mut home: Home) -> Result<Arc<Home>> {
+        let folder = identity(home.dir()).ok();
+        loop {
+            let count = self.ctx.plans.count();
+            let is_its = self.ctx.plans.get(id)?.backup.dir.as_deref() == Some(home.dir());
+            #[cfg(test)]
+            tests::asks(home.dir());
+            if !is_its {
+                return Ok(Arc::new(home));
+            }
+            let mut kept = locked(&desk.home);
+            // A plan was written since: it is read again. One that is written from here on
+            // is of somebody who comes after this, see `move_in`.
+            if self.ctx.plans.count() != count {
+                continue;
+            }
+            desk.remember(&mut home, folder);
+            let home = Arc::new(home);
+            *kept = Arc::downgrade(&home);
+            return Ok(home);
         }
     }
 
@@ -1544,19 +1569,23 @@ impl Backups {
 
     /// Makes `new` the folder of the server.
     fn move_in(&self, id: &str, plan: &BackupPlan, mut new: NewHome) -> Result<Arc<Home>> {
-        let desk = self.desk(id);
-        // Whoever reads the new plan waits here and gets this one.
-        let mut kept = locked(&desk.home);
+        let home = new.home.as_ref().expect("it is taken only here");
+        let folder = identity(home.dir()).ok();
         // Checked once more against the folders of the app as they are chosen
         // by now, and published before another can be: the app removes and
         // moves its own with all that is in them.
         crate::places::at_present(&self.ctx.paths, |now| {
             place::check_published(now, &self.ctx.store.dirs(), &new.dir)?;
+            #[cfg(test)]
+            tests::asks(&new.dir);
             self.write_plan(id, plan, Some(&new.dir))
         })?;
         let home = new.home.take().expect("it is taken only here");
+        // Whoever reads the new plan before this finds the folder in use, asks again and
+        // gets this one. Who read the old one before has published by now or does not.
+        let desk = self.desk(id);
+        let mut kept = locked(&desk.home);
         *kept = Arc::downgrade(&home);
-        let folder = identity(home.dir()).ok();
         *locked(&desk.noted) = folder.map(|folder| (folder, home.notes.clone()));
         Ok(home)
     }
@@ -2683,7 +2712,7 @@ impl Job {
     }
 
     /// There was nothing to do, so nobody need see it.
-    fn forget(&self) {
+    pub(super) fn forget(&self) {
         self.board
             .views
             .send_modify(|jobs| jobs.retain(|job| job.id != self.id));
@@ -2943,7 +2972,8 @@ pub(crate) mod tests {
         let desk = Desk::default();
         let open = |name: &str| {
             let mut home = Home::create(&dir.path().join(name), &server).unwrap();
-            desk.remember(&mut home);
+            let folder = identity(home.dir()).ok();
+            desk.remember(&mut home, folder);
             home.notes.clone()
         };
         let first = open("one");
@@ -3045,6 +3075,68 @@ pub(crate) mod tests {
         backups
     }
 
+    /// What happens the next time a disk is asked whether this is the folder of a server.
+    type Deed = Box<dyn FnOnce() + Send>;
+    static ASKS: Mutex<Vec<(PathBuf, Deed)>> = Mutex::new(Vec::new());
+
+    pub(super) fn asks(dir: &Path) {
+        let deed = {
+            let mut deeds = locked(&ASKS);
+            let at = deeds.iter().position(|(of, _)| of == dir);
+            at.map(|at| deeds.remove(at).1)
+        };
+        if let Some(deed) = deed {
+            deed();
+        }
+    }
+
+    /// Who works with the backups waits for the lock, and with it a copy of any server.
+    #[tokio::test]
+    async fn no_disk_is_asked_while_all_wait_for_the_folder_of_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server_quick(dir.path());
+        let (place, other) = (dir.path().join("backups"), dir.path().join("other"));
+        let (is_free, frees) = std::sync::mpsc::channel();
+        for asked in [&place, &other] {
+            let (this, is_free) = (backups.clone(), is_free.clone());
+            let deed = move || {
+                let desk = this.desk("a");
+                is_free.send(desk.home.try_lock().is_ok()).unwrap();
+            };
+            locked(&ASKS).push((asked.clone(), Box::new(deed)));
+        }
+        drop(backups.open("a", &place).unwrap());
+        assert_eq!(frees.try_recv(), Ok(true));
+        let plan = backups.ctx.plans.get("a").unwrap().backup;
+        let moved = BackupPlan {
+            dir: Some(other.clone()),
+            ..plan
+        };
+        backups.set_plan("a", moved, false).await.unwrap();
+        assert_eq!(frees.try_recv(), Ok(true));
+        backups.all_looked_at().await;
+    }
+
+    /// The plan is written after it was read and before the folder is published.
+    #[test]
+    fn a_folder_that_is_not_the_plans_any_more_is_not_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server_quick(dir.path());
+        let (place, other) = (dir.path().join("backups"), dir.path().join("other"));
+        let plans = backups.ctx.plans.clone();
+        let deed = move || {
+            let changed = plans.change("a", |plans| {
+                plans.backup.dir = Some(other);
+                Ok(())
+            });
+            changed.unwrap();
+        };
+        locked(&ASKS).push((place.clone(), Box::new(deed)));
+        let _home = backups.open("a", &place).unwrap();
+        assert!(locked(&backups.desk("a").home).upgrade().is_none());
+        assert!(!backups.has_doubts("a") && locked(&backups.desk("a").noted).is_none());
+    }
+
     /// The server `a` with an empty backup folder, and a copy of a modpack that
     /// nothing noted names.
     fn with_a_spare_copy(root: &Path) -> (Arc<Backups>, PathBuf, Server, PathBuf) {
@@ -3111,15 +3203,41 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(200));
             drop(turn);
         });
-        assert!(backups.turn_soon("a").is_some());
+        assert!(backups.turn_soon("a", PATIENT).is_some());
         soon.join().unwrap();
 
         // A job can take long, and is seen.
         let _turn = backups.turn_now("a").unwrap();
         let _job = Job::begin(&backups.board, "a", Work::Restore);
         let start = Instant::now();
-        assert!(backups.turn_soon("a").is_none());
-        assert!(start.elapsed() < HOME_LIMIT);
+        assert!(backups.turn_soon("a", PATIENT).is_none());
+        assert!(start.elapsed() < SOON);
+    }
+
+    /// A tidying of many backups, or on a slow drive, takes longer than [`SOON`].
+    #[tokio::test]
+    async fn a_start_and_an_update_of_the_modpack_wait_for_a_long_tidying() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server(dir.path());
+        let pending = crate::core_change::pending_file(&backups.ctx.paths.state, "a").unwrap();
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(pending, "no note").unwrap();
+        let turn = backups.turn_now("a").unwrap();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(SOON + Duration::from_secs(1));
+            drop(turn);
+        });
+        let to = crate::packs::Source::File(dir.path().join("none.mrpack"));
+        let (started, updated) = tokio::join!(
+            backups.ctx.contents.apply(&backups, "a"),
+            backups.can_update_pack("a", &to, None)
+        );
+        later.join().unwrap();
+        assert!(!matches!(started, Err(Error::Changing(_))), "{started:?}");
+        let crate::packs::CanUpdate::No(why) = updated else {
+            panic!("it has no modpack");
+        };
+        assert!(!matches!(why, Error::Changing(_)), "{why:?}");
     }
 
     /// What an automatic backup of a server with four backups reads of their

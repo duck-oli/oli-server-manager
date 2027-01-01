@@ -376,6 +376,11 @@ impl PlanStore {
         Ok(plans)
     }
 
+    /// Goes up with each record that is written, once it is there. Asks no disk.
+    pub(crate) fn count(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
     /// Changes whenever a record was written.
     pub fn changed(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()

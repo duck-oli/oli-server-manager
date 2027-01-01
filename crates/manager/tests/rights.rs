@@ -20,13 +20,15 @@ use mcsm_core::{
     backup::{BackupJob, Cause, Stage, Work},
     core_change::CanChange,
     import::{Folder, Found},
-    jobs::JobState,
+    install::Step,
+    jobs::{JobState, JobView},
     model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind},
     packs::{Inside, Pack, Read},
     places::Kind,
     plans::{Plans, When},
     rights::{Need, Never, Use},
     run::{Problem, RunState, StartError},
+    store::CloseBehavior,
 };
 use mcsm_manager::{
     AppModel, Backend as _, CoreSeen, Desktop, Notification, Page, ParentFolder, Part,
@@ -1368,6 +1370,116 @@ fn ending_the_app_by_its_word_does_not_wait_for_windows(cx: &mut TestAppContext)
     cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
     cx.run_until_parked();
     assert_eq!(run.desktop.quits.get(), 1);
+}
+
+/// The question of an update of a modpack, whose file is still looked at. No server is
+/// on unless `is_on`.
+fn looking_at_a_pack(cx: &mut TestAppContext, is_on: bool) -> Run {
+    let run = launch(cx, DemoBackend::pack_mockup());
+    run.backend.set_jobs(Vec::new());
+    cx.run_until_parked();
+    if !is_on {
+        let ids: Vec<String> = cx.read(|cx| run.model.read(cx).live());
+        for id in ids {
+            run.backend.set_state(&id, RunState::Stopped);
+        }
+        cx.run_until_parked();
+    }
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select("cobble", cx)));
+    cx.run_until_parked();
+    run.click(cx, "콘텐츠");
+    run.backend.hold_pack_asks();
+    run
+}
+
+fn look(run: &Run, cx: &mut TestAppContext) {
+    run.click(cx, "Cobblemon 업데이트");
+    assert_eq!(run.backend.pack_asks(), (1, 0));
+}
+
+/// Nobody has agreed to anything yet, and the look can take long.
+#[gpui_kit::test]
+fn the_end_of_the_app_does_not_wait_for_a_pack_that_is_only_looked_at(cx: &mut TestAppContext) {
+    let run = looking_at_a_pack(cx, false);
+    look(&run, cx);
+
+    close_window(&run, cx);
+
+    assert_eq!(run.desktop.quits.get(), 1);
+    assert_eq!(run.backend.pack_asks(), (1, 1));
+}
+
+#[gpui_kit::test]
+fn the_servers_are_stopped_at_once_while_a_pack_is_only_looked_at(cx: &mut TestAppContext) {
+    let run = looking_at_a_pack(cx, true);
+    run.model.update(cx, |model, cx| {
+        model.change_settings(|settings| settings.close = CloseBehavior::StopServers, cx);
+    });
+    cx.run_until_parked();
+    look(&run, cx);
+
+    close_window(&run, cx);
+
+    assert_eq!(
+        run.count(|call| matches!(call, Call::Stop(id) if id == "cobble")),
+        1
+    );
+    assert_eq!(run.backend.pack_asks(), (1, 1));
+}
+
+/// It ends once the download is through, and not later for the look.
+#[gpui_kit::test]
+fn an_app_that_ends_after_a_download_does_not_wait_for_a_look_at_a_pack(cx: &mut TestAppContext) {
+    let run = looking_at_a_pack(cx, false);
+    run.backend.set_jobs(vec![JobView {
+        id: 77,
+        title: "겨울 서버".to_string(),
+        step: Step::Download,
+        done: 1,
+        total: Some(2),
+        state: JobState::Active,
+        server_id: None,
+        warnings: Vec::new(),
+    }]);
+    cx.run_until_parked();
+    look(&run, cx);
+
+    close_window(&run, cx);
+
+    assert_eq!(run.backend.pack_asks(), (1, 1));
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.finish_job(77, Vec::new());
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn another_press_is_waited_for_beside_the_look_at_a_pack(cx: &mut TestAppContext) {
+    let run = looking_at_a_pack(cx, false);
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+    run.backend.hold_rights();
+    back_up(&run, cx, OAK);
+    assert_eq!(run.backend.prompts().len(), 1);
+    look(&run, cx);
+
+    close_window(&run, cx);
+
+    assert_eq!(run.backend.pack_asks(), (1, 1));
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.release_rights();
+    cx.run_until_parked();
+    assert_eq!(backups_of(&run, OAK), 1);
+}
+
+#[gpui_kit::test]
+fn a_window_that_only_goes_to_the_tray_gives_up_no_look_at_a_pack(cx: &mut TestAppContext) {
+    let run = looking_at_a_pack(cx, true);
+    look(&run, cx);
+
+    close_window(&run, cx);
+
+    assert_eq!(run.backend.pack_asks(), (1, 0));
+    assert_eq!(run.desktop.quits.get(), 0);
 }
 
 // A restart and a start

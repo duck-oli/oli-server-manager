@@ -277,7 +277,7 @@ mod tests {
     /// files that are still being put on the disk, each on a thread of its own.
     #[tokio::test]
     async fn what_is_on_its_way_ends_before_a_stopped_download_does() {
-        use wiremock::matchers::method;
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         use super::super::{Downloads, Turn};
@@ -285,6 +285,13 @@ mod tests {
         use crate::paths::Paths;
 
         let server = MockServer::start().await;
+        // One that is still awaited when the others are put on the disk: it ends as
+        // soon as all is stopped.
+        let late = std::time::Duration::from_secs(60);
+        Mock::given(path("/0"))
+            .respond_with(ResponseTemplate::new(200).set_delay(late))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc"))
             .mount(&server)
@@ -307,19 +314,16 @@ mod tests {
         let stage = Stage::new(root.path(), root.path(), "java", std::sync::Arc::new(lead));
         let stage = stage.unwrap();
         let mut http = Http::new(&Paths::with_roots(root.path(), root.path())).unwrap();
-        // As a disk that is busy.
-        http.settle = Settling(std::sync::Arc::new(|file: &std::fs::File| {
+        let cancel = CancellationToken::new();
+        let stopped = cancel.clone();
+        // As a disk that is busy, and it is stopped just then.
+        http.settle = Settling(std::sync::Arc::new(move |file: &std::fs::File| {
+            stopped.cancel();
             std::thread::sleep(std::time::Duration::from_millis(300));
             file.sync_all()
         }));
-        let cancel = CancellationToken::new();
-        let on = |done: u64, _: Option<u64>| {
-            if done == tree.total {
-                cancel.cancel();
-            }
-        };
 
-        let result = install(&http, &tree, &stage, &on, &cancel).await;
+        let result = install(&http, &tree, &stage, &|_, _| {}, &cancel).await;
 
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         // None is written any more: its folder can go at once.
