@@ -1961,10 +1961,8 @@ impl AppModel {
     fn writes(&self, cx: &App) -> bool {
         match self.page {
             Page::AddServer => {
-                let add = self.add.read(cx);
-                let is_begun = !add.new.name.trim().is_empty() || add.folder.is_some();
                 let is_form = self.watching.is_none();
-                is_form && (is_begun || self.pack_form.read(cx).is_begun())
+                is_form && (self.add.read(cx).is_begun() || self.pack_form.read(cx).is_begun())
             }
             Page::Overview => {
                 let line = self.selected.as_ref().and_then(|id| self.command_line(id));

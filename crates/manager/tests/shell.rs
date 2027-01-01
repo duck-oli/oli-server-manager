@@ -23,7 +23,7 @@ use mcsm_core::{
     install::{InstallWarning, Step},
     jobs::{JobState, JobView},
     metrics::{Overview, Usage},
-    model::JavaVendor,
+    model::{ArclightLoader, JavaChoice, JavaVendor, ServerKind},
     places::{Kind, Refused, Spot},
     plans::BadSchedule,
     reach::NotAllowed,
@@ -37,6 +37,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
     open_main_window, open_main_window_then,
+    pages::add_server::{AddForm, Java},
 };
 use mcsm_ui::{
     Dot,
@@ -448,6 +449,57 @@ fn what_is_begun_on_a_page_is_there_when_the_window_opens_again(cx: &mut TestApp
     run.close(cx);
     update(&run, cx, |model, cx| model.open_again(cx));
     assert_eq!(run.page(cx), Page::AddServer);
+}
+
+#[gpui_kit::test]
+fn whatever_was_changed_in_the_form_for_a_server_counts_as_begun(cx: &mut TestAppContext) {
+    type Change = fn(&mut AddForm, &mut Context<AddForm>);
+    let changes: [(&str, Change); 9] = [
+        ("name", |form, cx| form.set_name("겨울 서버", cx)),
+        ("kind", |form, cx| form.set_kind(ServerKind::Fabric, cx)),
+        ("loader", |form, cx| {
+            form.set_loader(ArclightLoader::Fabric, cx)
+        }),
+        ("version", |form, cx| form.set_game("1.20.1".into(), cx)),
+        ("build", |form, cx| form.set_build("89".into(), cx)),
+        ("test versions", |form, cx| form.set_test_versions(true, cx)),
+        ("memory", |form, cx| form.set_memory(2048, cx)),
+        ("java", |form, cx| {
+            let choice = JavaChoice::Vendor(JavaVendor::Adoptium);
+            form.set_java(
+                Java {
+                    choice,
+                    major: None,
+                },
+                cx,
+            );
+        }),
+        ("folder", |form, cx| {
+            form.set_parent(PathBuf::from("elsewhere"), None, cx)
+        }),
+    ];
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    let form = cx.read(|cx| run.model.read(cx).add_form().clone());
+    for (what, change) in changes {
+        // What the page fills in by itself is nothing of the user's.
+        update(&run, cx, |model, cx| model.open(Page::AddServer, cx));
+        run.step(cx, |_, _| {});
+        assert!(cx.read(|cx| form.read(cx).new.game.is_some()));
+        run.close(cx);
+        update(&run, cx, |model, cx| model.open_again(cx));
+        assert_eq!(run.page(cx), Page::Home, "before the {what}");
+
+        update(&run, cx, |model, cx| model.open(Page::AddServer, cx));
+        cx.update(|cx| form.update(cx, change));
+        cx.run_until_parked();
+        let made = cx.read(|cx| form.read(cx).new.clone());
+        run.close(cx);
+        update(&run, cx, |model, cx| model.open_again(cx));
+        assert_eq!(run.page(cx), Page::AddServer, "{what}");
+        assert!(cx.read(|cx| form.read(cx).new == made), "{what}");
+        cx.update(|cx| form.update(cx, |form, _| form.new = Default::default()));
+    }
 }
 
 #[gpui_kit::test]
