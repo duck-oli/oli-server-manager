@@ -119,6 +119,8 @@ pub struct TestDoor {
     pub most: AtomicUsize,
     /// Who is connected to the game's port of each server.
     pub came: Mutex<Option<Comers>>,
+    /// How long Windows takes to tell it.
+    pub slow_table: Mutex<Duration>,
 }
 
 impl TestDoor {
@@ -145,6 +147,7 @@ impl TestDoor {
             looking: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             came: Mutex::default(),
+            slow_table: Mutex::default(),
         })
     }
 
@@ -248,6 +251,10 @@ impl Door for TestDoor {
     }
 
     async fn came(&self, _: &str) -> Option<Comers> {
+        let slow = *self.slow_table.lock().unwrap();
+        if !slow.is_zero() {
+            tokio::time::sleep(slow).await;
+        }
         self.came.lock().unwrap().clone()
     }
 

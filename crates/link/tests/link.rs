@@ -1646,6 +1646,7 @@ async fn who_connects_is_told_apart_from_who_was_there() {
         *door.came.lock().unwrap() = Some(Comers {
             run,
             port: 25565,
+            offer: [None, None],
             from: from.iter().copied().collect(),
         });
     };
@@ -1656,7 +1657,8 @@ async fn who_connects_is_told_apart_from_who_was_there() {
     let looks = friend.sees("one").await.unwrap();
     let began = Instant::now();
     assert!(!looks.came().await.unwrap());
-    assert!((900..3000).contains(&began.elapsed().as_millis()));
+    // The last look is within the second.
+    assert!((600..3000).contains(&began.elapsed().as_millis()));
 
     let looks = friend.sees("one").await.unwrap();
     // One at a time.
@@ -1668,13 +1670,80 @@ async fn who_connects_is_told_apart_from_who_was_there() {
     let looks = friend.sees("one").await.unwrap();
     come(2, &[far(2), far(3)]);
     assert!(looks.came().await.is_err());
+    // Or friends are told of another way there.
+    let looks = friend.sees("one").await.unwrap();
+    come(2, &[far(2), far(3), far(4)]);
+    door.came.lock().unwrap().as_mut().unwrap().offer[1] = Some("198.51.100.7".into());
+    assert!(looks.came().await.is_err());
 
     // And not without end. The one beside another did not count.
-    for _ in 0..4 {
+    for _ in 0..3 {
         let looks = friend.sees("one").await.unwrap();
         come(2, &[]);
         drop(looks);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(friend.sees("one").await.is_err());
+}
+
+/// What is read late is no answer, also where somebody has come by then.
+#[tokio::test]
+async fn a_slow_table_tells_nothing_of_who_connects() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let comers = |from: &[SocketAddr]| Comers {
+        run: 1,
+        port: 25565,
+        offer: [None, None],
+        from: from.iter().copied().collect(),
+    };
+    *door.came.lock().unwrap() = Some(comers(&[]));
+    let looks = friend.sees("one").await.unwrap();
+    *door.slow_table.lock().unwrap() = Duration::from_millis(1500);
+    *door.came.lock().unwrap() = Some(comers(&[([203, 0, 113, 9], 50000).into()]));
+    let began = Instant::now();
+    assert!(looks.came().await.is_err());
+    assert!(began.elapsed() < Duration::from_millis(1400));
+    assert!(friend.sees("one").await.is_err(), "nor before it");
+}
+
+/// The next address of a name is asked about right after the first.
+#[tokio::test]
+async fn one_look_can_follow_the_other_at_once() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        offer: [None, None],
+        from: Default::default(),
+    });
+    for _ in 0..2 {
+        let looks = friend.sees("one").await.expect("the one before is over");
+        assert!(!looks.came().await.unwrap());
+    }
+}
+
+/// Any other byte than those that are agreed on is no word.
+#[tokio::test]
+async fn a_look_that_is_answered_with_anything_else_is_none() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        offer: [None, None],
+        from: Default::default(),
+    });
+    let stranger = Stranger::inside(&host, &door).await;
+    let ask = Ask::Seen { id: "one".into() }.frame().unwrap();
+    for (said, hears) in [(1, true), (0, false), (7, false)] {
+        let (mut send, mut recv) = stranger.say(&ask).await;
+        recv.read_exact(&mut [0; 1]).await.unwrap();
+        send.write_all(&[said]).await.unwrap();
+        let heard = recv.read_exact(&mut [0; 1]).await;
+        assert_eq!(heard.is_ok(), hears, "{said}");
+    }
 }

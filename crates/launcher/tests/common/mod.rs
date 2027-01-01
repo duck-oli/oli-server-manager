@@ -30,6 +30,8 @@ pub struct Manage {
     /// Who is connected to the game's port of each server, one for each look. Where there
     /// is nobody left it is as it was last.
     pub came: Mutex<Vec<Vec<SocketAddr>>>,
+    /// Who is connected to it now, where a server of the test's own says so.
+    pub connected: Mutex<Option<Arc<Mutex<Vec<SocketAddr>>>>>,
 }
 
 impl Manage {
@@ -93,6 +95,14 @@ impl Door for Manage {
     }
 
     async fn came(&self, _: &str) -> Option<Comers> {
+        if let Some(connected) = &*self.connected.lock().unwrap() {
+            return Some(Comers {
+                run: 1,
+                port: 25565,
+                offer: [None, None],
+                from: connected.lock().unwrap().iter().copied().collect(),
+            });
+        }
         let mut came = self.came.lock().unwrap();
         let now = match came.len() {
             0 => return None,
@@ -102,6 +112,7 @@ impl Door for Manage {
         Some(Comers {
             run: 1,
             port: 25565,
+            offer: [None, None],
             from: now.into_iter().collect(),
         })
     }
@@ -151,6 +162,7 @@ pub async fn manager(servers: Vec<ServerCard>) -> (Arc<Manage>, Host, Key) {
         white: Mutex::default(),
         said: Mutex::default(),
         came: Mutex::default(),
+        connected: Mutex::default(),
     });
     let key = Key::generate();
     let host = Host::open(key.clone(), door.clone(), Net::Here { host: 0 });

@@ -1472,6 +1472,11 @@ impl Door for ServerDoor {
         let server = self.core.blocking(move |core| Ok(core.server_of(&of)));
         let (run, server) = server.await.ok().flatten()?;
         let port = self.ports(id)?.game()?;
+        let offer = {
+            let seen = locked(&self.seen);
+            let served = seen.servers.iter().find(|served| served.card.id == id)?;
+            [served.card.address.clone(), served.card.forward.clone()]
+        };
         let core = self.core.clone();
         let asked = self
             .core
@@ -1479,7 +1484,12 @@ impl Door for ServerDoor {
             .ask(&self.core.runtime, move || core.holders());
         let holders = timeout(ANSWER, asked).await.ok().flatten()?;
         let from = holders.come_to(server, port)?.into_iter().collect();
-        Some(Comers { run, port, from })
+        Some(Comers {
+            run,
+            port,
+            offer,
+            from,
+        })
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {

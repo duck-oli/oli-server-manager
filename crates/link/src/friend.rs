@@ -341,9 +341,13 @@ impl Friend {
     pub async fn sees(&self, id: &str) -> NetResult<Seeing> {
         let line = self.line()?;
         let mut stream = line.ask(&Ask::Seen { id: id.into() }).await?;
-        let ready = stream.recv.read_exact(&mut [0; 1]).await;
-        ready.map_err(|_| line.broken())?;
-        Ok(Seeing { stream })
+        let mut ready = [0; 1];
+        let read = stream.recv.read_exact(&mut ready).await;
+        read.map_err(|_| line.broken())?;
+        match ready {
+            [1] => Ok(Seeing { stream }),
+            _ => Err(NetError::NotThere),
+        }
     }
 
     /// Says who plays here, or with `None` that nobody is signed in: now, if the
@@ -402,7 +406,11 @@ impl Seeing {
         let read = self.stream.recv.read_exact(&mut came).await;
         read.map_err(|_| NetError::NotThere)?;
         self.stream.end();
-        Ok(came == [1])
+        match came {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(NetError::NotThere),
+        }
     }
 }
 

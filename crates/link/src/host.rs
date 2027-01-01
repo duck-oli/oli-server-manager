@@ -168,6 +168,9 @@ pub trait Door: Send + Sync {
 pub struct Comers {
     pub run: u64,
     pub port: u16,
+    /// What friends are told now of the ways to it beside this connection: who looks for
+    /// one of them is told nothing once it is another.
+    pub offer: [Option<String>; 2],
     /// The far ends that are not of this PC.
     pub from: HashSet<SocketAddr>,
 }
@@ -870,7 +873,7 @@ impl Guest {
     /// and one whether anybody new is. That can be somebody else who came in that moment.
     /// Where it cannot be told the stream breaks off.
     async fn seen(&self, mut stream: Stream, id: &str) -> NetResult<()> {
-        let _one = self.seeing.try_acquire().map_err(|_| NetError::NotThere)?;
+        let one = self.seeing.try_acquire().map_err(|_| NetError::NotThere)?;
         {
             let mut seen = self.seen.lock().unwrap();
             seen.retain(|at| at.elapsed() < MINUTE);
@@ -880,7 +883,8 @@ impl Guest {
             seen.push_back(Instant::now());
         }
         let door = &self.house.door;
-        let before = door.came(id).await.ok_or(NetError::NotThere)?;
+        let before = timeout(LOOK, door.came(id)).await.ok().flatten();
+        let before = before.ok_or(NetError::NotThere)?;
         send(&mut stream, &[1]).await?;
         let mut said = [0; 1];
         let connected = stream.recv.read_exact(&mut said);
@@ -888,20 +892,27 @@ impl Guest {
         connected
             .map_err(|_| NetError::NotThere)?
             .map_err(|_| NetError::Away)?;
+        if said != [1] {
+            return Err(NetError::NotThere);
+        }
         let end = Instant::now() + LOOK;
         let came = loop {
-            let now = door.came(id).await.ok_or(NetError::NotThere)?;
-            if (now.run, now.port) != (before.run, before.port) {
+            // One that comes too late says nothing, whatever it is.
+            let now = timeout_at(end, door.came(id)).await.ok().flatten();
+            let now = now.ok_or(NetError::NotThere)?;
+            if (now.run, now.port, &now.offer) != (before.run, before.port, &before.offer) {
                 return Err(NetError::NotThere);
             }
             if !now.from.is_subset(&before.from) {
                 break true;
             }
-            if Instant::now() >= end {
+            if Instant::now() + SEEN_AGAIN >= end {
                 break false;
             }
             sleep(SEEN_AGAIN).await;
         };
+        // Who hears it may ask for the next at once.
+        drop(one);
         send(&mut stream, &[u8::from(came)]).await?;
         stream.end();
         stream.send.stopped().await.ok();
