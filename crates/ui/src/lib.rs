@@ -56,8 +56,8 @@ pub use order::{
 };
 pub use overlay::{
     ContextMenu, Dialog, Guard, MenuEntry, ToastId, close_panel, close_toast, context_menu, dialog,
-    dialog_is_open, is_unfinished, layer_open, menu_entry, open_panel, popover, toast,
-    toast_offers, toast_room,
+    dialog_is_open, hold_changes, is_unfinished, layer_open, menu_entry, open_panel, popover,
+    toast, toast_offers, toast_room,
 };
 pub use rail::{
     Mini, folder_face, folder_heading, folder_tile, rail_mark, server_face, server_tile,

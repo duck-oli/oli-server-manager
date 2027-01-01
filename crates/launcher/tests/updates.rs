@@ -885,6 +885,51 @@ fn a_way_back_that_a_notice_offers_holds_the_update(cx: &mut TestAppContext) {
     }
 }
 
+/// None of the looks sees it, and the quiet before it does not count.
+#[gpui_kit::test]
+fn what_begins_and_ends_between_two_looks_holds_the_update(cx: &mut TestAppContext) {
+    for by_name in [true, false] {
+        let site = Site::new();
+        let updater = waiting(&site);
+        let demo = Arc::new(Demo::new("folders"));
+        let desktop = Rc::new(NoDesktop { goes_on: false });
+        let window = launch_over(cx, demo, desktop, updater, Came::of(std::iter::empty()));
+        window.demo.change(|shown| {
+            (shown.playing, shown.doing, shown.login) = (None, None, Login::In);
+        });
+        let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
+        let step = |cx: &mut TestAppContext,
+                    does: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                does(window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        step(cx, &|window, _| window.activate_window());
+        window.wait(cx, 1);
+        if by_name {
+            step(cx, &|window, cx| {
+                window.right_click("folder-group-past", cx)
+            });
+            step(cx, &|window, cx| window.click("menu-rename", cx));
+            step(cx, &|window, cx| window.input("새 시즌", cx));
+            step(cx, &|window, cx| window.press("enter", cx));
+        } else {
+            step(cx, &|window, cx| {
+                let notice = mcsm_ui::toast("삭제했습니다");
+                notice.action("되돌리기", |_, _| {}).show(window, cx);
+                mcsm_ui::toast("저장했습니다").show(window, cx);
+            });
+        }
+        window.wait(cx, 1);
+        assert!(!window.quits(cx), "{by_name}");
+        window.wait(cx, 10);
+        assert!(window.quits(cx), "{by_name}");
+    }
+}
+
 /// The address being typed would be gone with the window.
 #[gpui_kit::test]
 fn an_open_window_of_a_link_holds_the_update(cx: &mut TestAppContext) {

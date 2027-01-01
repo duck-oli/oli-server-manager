@@ -13,7 +13,7 @@ use mcsm_core::layout::{LayoutChange, check_change};
 use crate::{
     fields::{InputEvent, InputState, Surface, text_input},
     menu::{MenuAt, asks_for_menu},
-    overlay::{close_panel, open_panel, unfinished},
+    overlay::{Hold, close_panel, open_panel, unfinished},
     tokens::{color, radius, size},
 };
 
@@ -72,7 +72,7 @@ pub struct NameField {
     /// What had the focus before.
     before: Option<FocusHandle>,
     /// Until it is done.
-    unfinished: Option<Rc<()>>,
+    unfinished: Option<Hold>,
     _heard: [Subscription; 2],
 }
 

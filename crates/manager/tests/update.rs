@@ -467,6 +467,57 @@ fn a_name_that_is_written_is_waited_for(cx: &mut TestAppContext) {
     }
 }
 
+/// A notice with a way back that another takes the place of at once.
+fn offer_for_a_moment(run: &Run, cx: &mut TestAppContext) {
+    run.step(cx, |window, cx| {
+        let notice = mcsm_ui::toast("삭제했습니다");
+        notice.action("되돌리기", |_, _| {}).show(window, cx);
+        mcsm_ui::toast("저장했습니다").show(window, cx);
+    });
+}
+
+/// None of the looks sees it, and the quiet before it does not count.
+#[gpui_kit::test]
+fn what_begins_and_ends_between_two_looks_is_waited_for(cx: &mut TestAppContext) {
+    for by_name in [true, false] {
+        let run = launch(cx, with_update());
+        run.click(cx, DOT);
+        run.click(cx, "업데이트");
+        run.open(cx, Page::Home);
+        run.pass(cx, Duration::from_secs(2));
+        if by_name {
+            run.step(cx, |window, cx| window.right_click("home-row-oak", cx));
+            run.click(cx, "이름 바꾸기");
+            run.step(cx, |window, cx| window.input("새 이름", cx));
+            run.step(cx, |window, cx| window.press("enter", cx));
+        } else {
+            offer_for_a_moment(&run, cx);
+        }
+        run.pass(cx, Duration::from_secs(2));
+        assert!(!run.left(), "{by_name}");
+        run.pass(cx, LONG);
+        assert!(run.left(), "{by_name}");
+    }
+}
+
+#[gpui_kit::test]
+fn what_begins_and_ends_while_the_schedules_are_asked_is_waited_for(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    let asked = run.backend.hold_schedule_due_now();
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    run.open(cx, Page::Home);
+    run.pass(cx, LONG);
+    assert!(!run.left());
+    assert!(!asked.is_closed(), "they are asked");
+    offer_for_a_moment(&run, cx);
+    asked.send(()).unwrap();
+    cx.run_until_parked();
+    assert!(!run.left());
+    run.pass(cx, LONG);
+    assert!(run.left());
+}
+
 /// It goes by itself, and is waited for no longer then.
 #[gpui_kit::test]
 fn a_way_back_that_a_notice_offers_is_waited_for(cx: &mut TestAppContext) {

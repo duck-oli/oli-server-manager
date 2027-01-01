@@ -206,17 +206,22 @@ enum Busy {
 #[derive(Default)]
 struct Quiet {
     of: Option<u64>,
+    /// How often something that holds it had begun or ended.
+    changes: u64,
     looks: u32,
 }
 
 impl Quiet {
-    /// Whether it is long enough with this look. `fetched` is the number of what waits.
-    fn seen(&mut self, fetched: Option<u64>, held: bool) -> bool {
+    /// Whether it is long enough with this look. `fetched` is the number of what waits,
+    /// and `changes` how often something that holds it has begun or ended.
+    fn seen(&mut self, fetched: Option<u64>, changes: u64, held: bool) -> bool {
         // What was quiet before another was fetched is no quiet for that one: a press
-        // has stopped the one before.
-        if self.of != fetched {
+        // has stopped the one before. Nor is what was quiet before something held it, also
+        // if that is over by this look.
+        if (self.of, self.changes) != (fetched, changes) {
             *self = Quiet {
                 of: fetched,
+                changes,
                 looks: 0,
             };
         }
@@ -601,7 +606,7 @@ pub fn attend(
                     || launcher.has_link()
                     || mcsm_ui::dialog_is_open(cx)
                     || mcsm_ui::is_unfinished(cx);
-                if !quiet.seen(updater.fetched(), held) {
+                if !quiet.seen(updater.fetched(), mcsm_ui::hold_changes(cx), held) {
                     return false;
                 }
                 updater.leave(launcher.page());
@@ -699,14 +704,24 @@ mod tests {
     fn what_was_quiet_before_another_was_fetched_does_not_count_for_it() {
         let mut quiet = Quiet::default();
         for _ in 1..QUIET {
-            assert!(!quiet.seen(Some(1), false));
+            assert!(!quiet.seen(Some(1), 0, false));
         }
         for _ in 1..QUIET {
-            assert!(!quiet.seen(Some(2), false), "of the one before");
+            assert!(!quiet.seen(Some(2), 0, false), "of the one before");
         }
-        assert!(quiet.seen(Some(2), false));
-        assert!(!quiet.seen(Some(2), true), "something holds it");
-        assert!(!quiet.seen(None, false), "nothing waits");
+        assert!(quiet.seen(Some(2), 0, false));
+        assert!(!quiet.seen(Some(2), 0, true), "something holds it");
+        assert!(!quiet.seen(None, 0, false), "nothing waits");
+        for _ in 1..QUIET {
+            assert!(!quiet.seen(Some(2), 0, false));
+        }
+        for _ in 1..QUIET {
+            assert!(
+                !quiet.seen(Some(2), 2, false),
+                "something held it in between"
+            );
+        }
+        assert!(quiet.seen(Some(2), 2, false));
     }
 
     #[gpui_kit::test]

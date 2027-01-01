@@ -173,13 +173,19 @@ impl AppModel {
             if !matches!(went, Ok(true)) {
                 return;
             }
-            let mut quiet = 0;
+            let (mut quiet, mut changes) = (0, 0);
             loop {
                 cx.background_executor().timer(SEE).await;
-                let Ok(held) = this.read_with(cx, |model, cx| model.holds_update(cx).is_some())
-                else {
+                let looked = this.read_with(cx, |model, cx| {
+                    (model.holds_update(cx).is_some(), mcsm_ui::hold_changes(cx))
+                });
+                let Ok((held, now)) = looked else {
                     return;
                 };
+                // Also if what held it began and ended since the last look.
+                if std::mem::replace(&mut changes, now) != now {
+                    quiet = 0;
+                }
                 quiet = if held { 0 } else { quiet + 1 };
                 if quiet >= QUIET {
                     // What is known of the schedules can be from before the clock was
@@ -192,7 +198,9 @@ impl AppModel {
                         quiet = 0;
                         continue;
                     }
-                    let left = this.update(cx, |model, cx| model.leave_for_update(&release, cx));
+                    let left = this.update(cx, |model, cx| {
+                        mcsm_ui::hold_changes(cx) == changes && model.leave_for_update(&release, cx)
+                    });
                     if left.unwrap_or(true) {
                         return;
                     }
