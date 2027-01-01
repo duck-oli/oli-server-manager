@@ -703,9 +703,9 @@ impl Link {
         *locked(&self.door) = Arc::downgrade(&door);
         {
             let mut moves = locked(&self.moves);
-            // It never goes back to a number that there was.
+            // Nobody has seen whether the net is the one of before: it counts as another.
             let before = moves.0 + moves.1.load(Ordering::SeqCst);
-            *moves = (before, host.moves());
+            *moves = (before + 1, host.moves());
         }
         self.listens.store(host.port(), Ordering::SeqCst);
         let (on, count) = (host.friends(), self.count.clone());

@@ -660,6 +660,22 @@ fn a_list_that_hangs_is_begun_once_and_holds_up_no_other() {
     world.block(friend.close());
 }
 
+/// What was learned of the net before the link was there may be of another.
+#[test]
+fn a_link_that_is_opened_counts_as_another_net() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let link = world.backend.link();
+    let mut before = link.moves();
+    for _ in 0..2 {
+        world.invite();
+        assert!(link.moves() > before);
+        before = link.moves();
+        world.block(world.backend.close_link());
+        assert_eq!(link.moves(), before);
+    }
+}
+
 /// Another program had the port of the link when that was opened: a router that lets it
 /// through brings nobody here.
 #[test]

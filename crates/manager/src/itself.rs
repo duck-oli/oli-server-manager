@@ -13,7 +13,7 @@ use std::{
 
 use mcsm_core::{
     CoreCtx,
-    reach::{Answer, Kept, Lookout, Started},
+    reach::{Answer, Checked, Kept, Lookout, Started},
     run::{RunState, Supervisor},
     store::Store,
 };
@@ -102,7 +102,14 @@ pub(crate) struct Starts {
 
 impl Starts {
     pub fn add(&self, id: &str, run: u64) {
-        locked(&self.of).insert(id.to_string(), run);
+        {
+            let mut of = locked(&self.of);
+            // Who was slow to read the files of an older run comes after the newer one.
+            if of.get(id).is_some_and(|waits| *waits >= run) {
+                return;
+            }
+            of.insert(id.to_string(), run);
+        }
         self.wake.notify_one();
     }
 
@@ -144,8 +151,8 @@ impl Reads {
     }
 }
 
-/// Says of a look whether it may still go, and be kept: right before each time that somebody
-/// outside is asked, and as it is written down.
+/// Says of a look whether it may still go, and be kept: right before anything leaves this PC
+/// for it, also to look up a name, and as it is written down.
 struct Gate {
     store: Arc<Store>,
     states: States,
@@ -157,6 +164,8 @@ struct Gate {
     now: Now,
     domain: Option<String>,
     domain_port: Option<u16>,
+    /// What the user has checked last.
+    last: Option<Checked>,
 }
 
 pub(crate) type Counted = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -173,6 +182,7 @@ impl Gate {
             && allowed(&self.store, self.start)
             && run_of(&self.states, &self.id, self.start) == Some(self.now.run)
             && (&kept.domain, kept.domain_port) == (&self.domain, self.domain_port)
+            && kept.last == self.last
     }
 }
 
@@ -302,6 +312,7 @@ impl Looks {
             now,
             domain: kept.domain.clone(),
             domain_port: kept.domain_port,
+            last: kept.last.clone(),
         };
         gate.open(&kept, port, lan).then(|| (kept, Arc::new(gate)))
     }
@@ -366,6 +377,10 @@ impl Looks {
             let Some(home) = self.home(&gate).await else {
                 continue;
             };
+            // A domain is looked up for it.
+            if !self.may(&gate).await {
+                continue;
+            }
             if let Some(home) = home {
                 self.compares(home, &gate).await;
             }
@@ -418,6 +433,9 @@ impl Looks {
         };
         let (lookout, domain) = (self.lookout(), asks.domain.as_deref());
         let outside = lookout.outside();
+        if domain.is_some() && !self.may(&gate).await {
+            return;
+        }
         let astray = outside.astray(domain, home).await;
         self.turn().await;
         if !self.may(&gate).await {
@@ -439,8 +457,7 @@ impl Looks {
             let (port, _) = supervisor.listening(id).ok()?;
             let lan = lan_ip();
             let noted = ctx.reach.change(&ctx.store, id, |later| {
-                // Nor has the user asked meanwhile.
-                if later.last == kept.last && gate.open(later, port, lan) {
+                if gate.open(later, port, lan) {
                     later.note_by_itself(&found, lan);
                 }
             });
@@ -456,7 +473,7 @@ impl Looks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcsm_core::reach::{Checked, Found};
+    use mcsm_core::reach::Found;
     use std::{sync::mpsc, time::SystemTime};
 
     const LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 10);
@@ -488,6 +505,21 @@ mod tests {
             lan: Some(LAN),
             moves: 0,
         }
+    }
+
+    /// Who looks first at the files of a server can be slow to do so.
+    #[test]
+    fn a_start_takes_the_place_of_an_older_one_alone() {
+        let starts = Starts::default();
+        let waits = || locked(&starts.of).get("a").copied();
+        starts.add("a", 2);
+        starts.add("a", 1);
+        assert_eq!(waits(), Some(2));
+        starts.add("a", 3);
+        starts.done("a", 2);
+        assert_eq!(waits(), Some(3));
+        starts.done("a", 3);
+        assert_eq!(waits(), None);
     }
 
     /// One thread for a folder that hangs, and none of the others waits for it.

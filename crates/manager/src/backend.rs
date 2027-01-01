@@ -4596,7 +4596,9 @@ impl Joined {
         };
         let (reach, store) = (&self.ctx.reach, &self.ctx.store);
         let started = Started { id, port, lan };
-        if lookout.begins(reach, store, &started, tell).await {
+        let waits = lookout.begins(reach, store, &started, tell).await;
+        // That took a while where the drive is slow.
+        if waits && self.state_of(id).borrow().run == Some(run) {
             self.starts.add(id, run);
         }
     }
@@ -8496,6 +8498,7 @@ mod tests {
     ) -> (Looks, Arc<Starts>) {
         let (http, joined) = (backend.ctx.http.clone(), backend.joined.clone());
         let outside = Outside::new(http).with_sources(&server.uri(), &server.uri());
+        let outside = outside.with_names(names);
         let (moves, starts) = (moves.clone(), Arc::<Starts>::default());
         let looks = Looks::new(Needs {
             ctx: backend.ctx.clone(),
@@ -8584,7 +8587,7 @@ mod tests {
             std::fs::write(dir.join("server.properties"), text).unwrap();
         };
         let runs = |run| state.send_replace(snapshot(RunState::Running { since }, run));
-        let changes: [(&str, &dyn Fn()); 7] = [
+        let changes: [(&str, &dyn Fn()); 8] = [
             ("another run", &|| drop(runs(2))),
             ("it stops", &|| {
                 state.send_replace(snapshot(RunState::Stopped, 1));
@@ -8602,6 +8605,15 @@ mod tests {
             }),
             ("another net", &|| {
                 moves.fetch_add(1, Ordering::SeqCst);
+            }),
+            ("a check by hand", &|| {
+                let checked = Checked {
+                    at: SystemTime::now(),
+                    java: Answer::Closed,
+                    bedrock: None,
+                    again_in: None,
+                };
+                change(&|kept| kept.last = Some(checked.clone()));
             }),
         ];
         let slow = Duration::from_millis(1000);
@@ -8626,23 +8638,52 @@ mod tests {
                 assert!(kept.itself.is_none(), "{what} {asked}");
             }
         }
-        // Nor of what the user has asked meanwhile.
-        change(&|kept| *kept = Kept::default());
-        let outside = finds_open(&runtime, 25570, [Duration::ZERO, slow]);
-        let (mut looks, _) = looks_at(&backend, &outside, &moves);
-        std::thread::scope(|scope| {
-            scope.spawn(|| runtime.block_on(looks.pass()));
-            until("it is asked", || requests(&runtime, &outside) == 2);
-            let checked = Checked {
-                at: SystemTime::now(),
-                java: Answer::Closed,
-                bedrock: None,
-                again_in: None,
-            };
-            change(&|kept| kept.last = Some(checked.clone()));
+    }
+
+    static LOOKED_UP: AtomicU64 = AtomicU64::new(0);
+
+    /// The names of these tests lead to the new address of the home.
+    fn names(domain: &str) -> Option<Vec<Ipv4Addr>> {
+        if domain == "counted.example.com" {
+            LOOKED_UP.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(vec![Ipv4Addr::new(93, 184, 216, 34)])
+    }
+
+    /// Who looks up a name is somebody outside, too.
+    #[test]
+    fn no_name_is_looked_up_once_the_looks_are_turned_off() {
+        let (temp, runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        let since = SystemTime::now();
+        let states = watch::Sender::new(snapshot(RunState::Running { since }, 1));
+        backend.joined.stand_in("a", states.subscribe());
+        let domain = Some(("counted.example.com".to_string(), None));
+        let (reach, store) = (&backend.ctx.reach, &backend.ctx.store);
+        let changed = reach.change(store, "a", |kept| {
+            kept.set_domain(domain);
+            kept.outside = Some(OLD_HOME);
         });
-        let kept = backend.ctx.reach.get("a");
-        assert!(kept.itself.is_none() && kept.last.is_some());
+        changed.unwrap();
+        for start in [false, true] {
+            set(&backend, |settings| {
+                settings.look_at_address = true;
+                settings.looks_itself = !start;
+            });
+            let slow = [Duration::from_millis(1000), Duration::ZERO];
+            let outside = finds_open(&runtime, 25570, slow);
+            let (mut looks, starts) = looks_at(&backend, &outside, &Arc::default());
+            if start {
+                starts.add("a", 1);
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| runtime.block_on(looks.pass()));
+                until("it is asked", || requests(&runtime, &outside) == 1);
+                set(&backend, |settings| settings.look_at_address = false);
+            });
+            assert_eq!(requests(&runtime, &outside), 1);
+            assert_eq!(LOOKED_UP.load(Ordering::SeqCst), 0, "{start}");
+        }
     }
 
     /// The looks at a start wait in the same row, and keep to its limits.
