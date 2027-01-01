@@ -2095,6 +2095,52 @@ async fn a_look_by_itself_brings_no_address_back_that_a_start_found_moved() {
     }
 }
 
+/// Somebody else can have the address that the name of the user still leads to, with a
+/// server that answers as well.
+#[tokio::test]
+async fn a_moved_domain_comes_back_only_once_it_leads_home() {
+    let starts = Starts::new().await;
+    let domain = Some("there.example.com");
+    let lan = Some(LAN);
+    let mut kept = Kept::default();
+    kept.set_domain(domain.map(|domain| (domain.to_string(), None)));
+    kept.note(&found_now(Answer::Open, OLD, domain), lan);
+    starts.change("a", |later| *later = kept);
+    assert_eq!(starts.look("a").await.len(), 1);
+
+    let mut kept = starts.reach.get("a");
+    let open = |at_home, astray| Found {
+        at_home,
+        astray,
+        ..found_now(Answer::Open, NEW, domain)
+    };
+    let there = |kept: &Kept| {
+        let given = kept.confirmed_by_hand(25565, lan);
+        assert_eq!(given, kept.newest().confirmed(25565, lan), "either field");
+        assert_eq!(given.is_none(), kept.newest().moved.is_some());
+        given.is_some()
+    };
+    for found in [
+        open(Some(NEW), Some(Astray::Elsewhere)),
+        open(Some(NEW), Some(Astray::Unfound)),
+        // The address of the home was not to be had.
+        open(None, None),
+    ] {
+        kept.note_by_itself(&found, lan);
+        assert!(!there(&kept), "{found:?}");
+    }
+    kept.note_by_itself(&open(Some(NEW), None), lan);
+    assert!(there(&kept));
+    // It was seen to lead here, and nothing says that it does not any more.
+    kept.note_by_itself(&open(None, None), lan);
+    assert!(there(&kept));
+    kept.note_by_itself(&open(Some(NEW), Some(Astray::Elsewhere)), lan);
+    assert!(!there(&kept));
+    // Or by the button.
+    kept.note(&open(Some(NEW), None), lan);
+    assert!(there(&kept));
+}
+
 /// The address that was learned on another net is not that of the home here.
 #[tokio::test]
 async fn the_address_that_was_learned_goes_with_the_net() {

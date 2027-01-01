@@ -201,7 +201,7 @@ impl Kept {
     /// The address that friends were given and that still holds, by what the user has
     /// checked. What the app finds by itself does not take it back, unless the home is at
     /// another address. Nor does it bring one back that a start found to lead elsewhere:
-    /// only a good answer for just that one does, as by itself a domain can follow.
+    /// only a domain can, once it was seen to lead home and friends get in by it.
     pub fn confirmed_by_hand(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
         let by_hand = self.confirmed(server_port, lan);
         let Some(itself) = &self.itself else {
@@ -223,6 +223,7 @@ impl Kept {
             return;
         }
         let before = self.itself.take();
+        let led_here = before.as_ref().is_some_and(|it| it.leads_here);
         let (outside, was_inside) = before.map_or((None, None), |it| (it.outside, it.inside));
         self.itself = Some(Itself {
             inside: match found.checked.java {
@@ -233,19 +234,29 @@ impl Kept {
             port: found.port,
             outside: found.at_home.or(outside),
             astray: found.astray,
+            // Without the address of the home it stays as it was seen last.
+            leads_here: match found.at_home {
+                Some(_) => found.domain.is_some() && found.astray.is_none(),
+                None => led_here,
+            },
             shut_here: found.shut_here,
         });
     }
 
     /// This with what the app has found by itself since, as the page shows it. That the
     /// address changed is told on: friends still have the one before, unless it is a domain
-    /// that leads here again.
+    /// that leads here again. As long as it was not seen to, whoever answers there may be
+    /// somebody else: what the user has checked is shown then.
     pub fn newest(&self) -> Kept {
         let mut kept = self.clone();
         let Some(itself) = kept.itself.take() else {
             return kept;
         };
         let open = itself.checked.java == Answer::Open;
+        let is_back = itself.leads_here;
+        if open && kept.domain.is_some() && kept.moved.is_some() && !is_back {
+            return kept;
+        }
         kept.last = Some(itself.checked);
         kept.asked_port = Some(itself.port);
         kept.outside = itself.outside.or(kept.outside);
@@ -255,7 +266,7 @@ impl Kept {
         if open {
             kept.fails = 0;
             let since = |moved| kept.last.as_ref().is_some_and(|last| last.at >= moved);
-            kept.moved = kept.moved.filter(|at| kept.domain.is_none() || !since(*at));
+            kept.moved = kept.moved.filter(|at| !is_back || !since(*at));
         }
         kept
     }
