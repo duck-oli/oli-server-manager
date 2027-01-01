@@ -28,7 +28,7 @@ use crate::backup::restore::{
     Asked, OfCore, held_in, mark_of, recover_one, refuse_running, restore, stopped, swap_in, told,
     unchanged,
 };
-use crate::backup::service::{Job, blocking, whole_bytes};
+use crate::backup::service::{Job, SOON, blocking, whole_bytes};
 use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause, Stage, Tab, What, Work, is_newer};
 use crate::config::{level_name, load, world_path};
@@ -451,7 +451,7 @@ impl Backups {
         // What the last change left to be noted is seen to first, or nothing
         // is begun.
         if pends(&self.ctx, id) {
-            let turn = self.turn_soon(id);
+            let turn = self.turn_soon(id, SOON);
             let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
             settle(self, id)?;
             drop(turn);
@@ -548,12 +548,13 @@ impl Backups {
     /// that cannot be read and may be of a modpack,
     /// [`Error::RestoreUnfinished`] while the folder is between two, and
     /// [`Error::Changing`] while a job of the server has its turn: until that
-    /// has noted it, nothing goes by what is noted.
-    pub(crate) fn settle_pack(&self, id: &str) -> Result<()> {
+    /// has noted it, nothing goes by what is noted. A tidying that has the turn is
+    /// waited for up to `limit`.
+    pub(crate) fn settle_pack(&self, id: &str, limit: Duration) -> Result<()> {
         if !pends(&self.ctx, id) {
             return Ok(());
         }
-        let turn = self.turn_soon(id);
+        let turn = self.turn_soon(id, limit);
         let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         match settle(self, id) {
             // What is noted of the core alone keeps the server from nothing.
@@ -1656,7 +1657,7 @@ fn undo_file(state: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// Where that is written down before the change has come about.
-fn pending_file(state: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn pending_file(state: &Path, id: &str) -> Option<PathBuf> {
     is_file_name(id).then(|| state.join(UNDOS).join(format!("{id}.next")))
 }
 

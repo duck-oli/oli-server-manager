@@ -56,6 +56,10 @@ const TRIES: u32 = 5;
 const SHOW: Duration = Duration::from_millis(50);
 /// How long a backup folder is waited for that is just being let go.
 const HOME_LIMIT: Duration = Duration::from_secs(2);
+/// How long a tidying is waited for that has the turn of a server, see
+/// [`Backups::turn_soon`]: by what the end of the app waits for, and by what it does not.
+pub(crate) const SOON: Duration = Duration::from_secs(2);
+pub(crate) const PATIENT: Duration = Duration::from_secs(30);
 /// How long it is waited for what something holds while a backup is put back.
 /// Virus scanners do that for a while with what has just appeared.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
@@ -1383,9 +1387,13 @@ impl Backups {
     }
 
     /// The turn of a server for whoever cannot wait for a job: `None` while one has it.
-    /// What only tidies behind a backup is none, and is soon over.
-    pub(crate) fn turn_soon(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let end = Instant::now() + HOME_LIMIT;
+    /// What only tidies behind a backup is none, and is waited for up to `limit`.
+    pub(crate) fn turn_soon(
+        &self,
+        id: &str,
+        limit: Duration,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let end = Instant::now() + limit;
         loop {
             let turn = self.turn_now(id);
             if turn.is_some() || self.busy(id) || Instant::now() >= end {
@@ -3130,15 +3138,41 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(200));
             drop(turn);
         });
-        assert!(backups.turn_soon("a").is_some());
+        assert!(backups.turn_soon("a", PATIENT).is_some());
         soon.join().unwrap();
 
         // A job can take long, and is seen.
         let _turn = backups.turn_now("a").unwrap();
         let _job = Job::begin(&backups.board, "a", Work::Restore);
         let start = Instant::now();
-        assert!(backups.turn_soon("a").is_none());
-        assert!(start.elapsed() < HOME_LIMIT);
+        assert!(backups.turn_soon("a", PATIENT).is_none());
+        assert!(start.elapsed() < SOON);
+    }
+
+    /// A tidying of many backups, or on a slow drive, takes longer than [`SOON`].
+    #[tokio::test]
+    async fn a_start_and_an_update_of_the_modpack_wait_for_a_long_tidying() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server(dir.path());
+        let pending = crate::core_change::pending_file(&backups.ctx.paths.state, "a").unwrap();
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(pending, "no note").unwrap();
+        let turn = backups.turn_now("a").unwrap();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(SOON + Duration::from_secs(1));
+            drop(turn);
+        });
+        let to = crate::packs::Source::File(dir.path().join("none.mrpack"));
+        let (started, updated) = tokio::join!(
+            backups.ctx.contents.apply(&backups, "a"),
+            backups.can_update_pack("a", &to)
+        );
+        later.join().unwrap();
+        assert!(!matches!(started, Err(Error::Changing(_))), "{started:?}");
+        let crate::packs::CanUpdate::No(why) = updated else {
+            panic!("it has no modpack");
+        };
+        assert!(!matches!(why, Error::Changing(_)), "{why:?}");
     }
 
     /// What an automatic backup of a server with four backups reads of their

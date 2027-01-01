@@ -41,7 +41,7 @@ use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{
     held_in, mark_of, recover_one, refuse_running, stopped, swap_in, told, unchanged,
 };
-use crate::backup::service::{Job, Shows, blocking, whole_bytes};
+use crate::backup::service::{Job, PATIENT, Shows, blocking, whole_bytes};
 use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause, Stage, Work};
 use crate::config::{self, Properties, level_name, world_path};
@@ -349,7 +349,7 @@ impl Backups {
             return Err(Error::Changing(id.to_string()));
         }
         // What the last change left to be noted is seen to first.
-        let turn = self.turn_soon(id);
+        let turn = self.turn_soon(id, PATIENT);
         let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         settle(self, id)?;
         drop(turn);
