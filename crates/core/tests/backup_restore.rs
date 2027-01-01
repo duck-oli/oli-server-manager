@@ -2771,10 +2771,23 @@ async fn a_world_that_goes_back_takes_only_what_waits_for_data_packs() {
 }
 
 /// Has whoever opens the file to write to it wait until this is let go of, as a
-/// drive does that does not answer.
+/// drive does that does not answer. That is only to be had once nobody else has the file
+/// open: who wrote it may be just closing it.
 fn hangs(file: &Path) -> File {
+    let start = Instant::now();
+    loop {
+        if let Some(hanging) = hangs_now(file) {
+            return hanging;
+        }
+        assert!(start.elapsed() < PATIENCE, "somebody keeps it open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// [`hangs`], or `None` while somebody has the file open.
+fn hangs_now(file: &Path) -> Option<File> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_OPLOCK_NOT_GRANTED};
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
     use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
     use windows_sys::Win32::System::Ioctl::FSCTL_REQUEST_OPLOCK_LEVEL_1;
@@ -2796,12 +2809,12 @@ fn hangs(file: &Path) -> File {
             request,
         )
     };
-    let error = std::io::Error::last_os_error();
-    assert_eq!(
-        (asked, error.raw_os_error()),
-        (0, Some(ERROR_IO_PENDING as i32))
-    );
-    file
+    let error = std::io::Error::last_os_error().raw_os_error();
+    if (asked, error) == (0, Some(ERROR_OPLOCK_NOT_GRANTED as i32)) {
+        return None;
+    }
+    assert_eq!((asked, error), (0, Some(ERROR_IO_PENDING as i32)));
+    Some(file)
 }
 
 /// The last line of a run that a drive holds would come into what is put back.
