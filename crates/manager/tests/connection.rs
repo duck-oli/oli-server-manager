@@ -288,7 +288,7 @@ fn nothing_is_asked_outside_before_the_user_agreed_and_cancel_asks_nothing(
     assert!(run.said(cx, "밖에서 접속되는지 확인할까요?"));
     assert!(run.said(
         cx,
-        "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다."
+        "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다. 그다음부터는 저절로도 확인합니다."
     ));
     // A stray Enter does not agree for the user.
     assert!(run.focused(cx, "취소"));

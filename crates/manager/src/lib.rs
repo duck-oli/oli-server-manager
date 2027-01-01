@@ -13,6 +13,7 @@ mod each;
 mod eula;
 mod installed;
 pub mod installer;
+mod itself;
 mod lan;
 mod link;
 pub mod messages;

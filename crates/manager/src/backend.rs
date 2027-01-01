@@ -24,6 +24,7 @@ use crate::{
     autostart,
     each::Each,
     installed,
+    itself::Looks,
     lan::{join_address, lan_ip},
     link::{
         Busy, Link, Moves, Processes, States,
@@ -1248,16 +1249,18 @@ fn outside_of(ctx: &CoreCtx) -> Outside {
 }
 
 /// What a check asks about.
-struct Asks {
-    domain: Option<String>,
-    port: u16,
+pub(crate) struct Asks {
+    pub(crate) domain: Option<String>,
+    pub(crate) port: u16,
     bedrock: Option<u16>,
-    answers: bool,
+    pub(crate) answers: bool,
     /// The firewall blocks now, which a "no" would then be of.
-    shut_here: bool,
+    pub(crate) shut_here: bool,
+    /// Nobody but this PC gets to it.
+    pub(crate) only_here: bool,
 }
 
-fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
+pub(crate) fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let server = server_of(&ctx.store, id)?;
     let kept = ctx.reach.get(id);
     let ports = ports_of(&server, &kept, supervisor);
@@ -1268,6 +1271,7 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let blocked = matches!(wall, Some(Wall::Blocked { .. }));
     Ok(Asks {
         shut_here: says.only_here || blocked,
+        only_here: says.only_here,
         port: kept.asked_port(server_port),
         bedrock: reach::bedrock_ping(&server.dir),
         answers: says.answers,
@@ -1655,7 +1659,17 @@ impl CoreBackend {
             })
         };
         let (on, at) = (supervisor.clone(), runtime.clone());
+        let of = states.clone();
         let link = Link::new(ctx.clone(), on, states, processes, moves, busy, at);
+        let comes_from = link.clone();
+        let looks = Looks::new(
+            ctx.clone(),
+            supervisor.clone(),
+            of,
+            Box::new(move || comes_from.moves()),
+            outside_of(&ctx),
+        );
+        let itself = runtime.spawn(looks.run());
         let (opening, ready) = (link.clone(), joined.clone());
         // Once the folders are whole, as for the servers. Before the release
         // nobody comes, also by a link that was left.
@@ -1685,7 +1699,7 @@ impl CoreBackend {
             joined,
             schedules,
             outlook,
-            tasks: vec![work, look, door],
+            tasks: vec![work, look, door, itself],
             feed: feed(),
             link,
             reads: Default::default(),
@@ -8413,6 +8427,130 @@ mod tests {
         states.send_replace(snapshot(RunState::Stopped, 1));
         states.send_replace(snapshot(RunState::Starting { since }, 2));
         assert_eq!(next(), told(true));
+    }
+
+    /// Both services on this computer. They find the home at a new address, and the
+    /// server at `port` open.
+    fn finds_open(runtime: &tokio::runtime::Runtime, port: u16, delay: Duration) -> MockServer {
+        let server = runtime.block_on(MockServer::start());
+        let status = serde_json::json!({
+            "online": true, "port": port, "retrieved_at": 1, "expires_at": 60001,
+        });
+        let status = ResponseTemplate::new(200)
+            .insert_header("x-cache-hit", "false")
+            .set_body_json(status)
+            .set_delay(delay);
+        let about = wiremock::matchers::path_regex("^/v2/status/java/");
+        let status = Mock::given(about).respond_with(status).with_priority(1);
+        runtime.block_on(status.mount(&server));
+        let address = ResponseTemplate::new(200).set_body_string("93.184.216.34");
+        let address = Mock::given(method("GET")).respond_with(address);
+        runtime.block_on(address.mount(&server));
+        server
+    }
+
+    /// The looks that the app makes by itself, which ask there.
+    fn looks_at(backend: &CoreBackend, server: &MockServer) -> Looks {
+        let (http, joined) = (backend.ctx.http.clone(), backend.joined.clone());
+        Looks::new(
+            backend.ctx.clone(),
+            backend.supervisor.clone(),
+            Arc::new(move |id: &str| joined.state_of(id)),
+            Box::new(|| 0),
+            Outside::new(http).with_sources(&server.uri(), &server.uri()),
+        )
+    }
+
+    fn agrees(backend: &CoreBackend, outside: bool) {
+        let mut settings = backend.ctx.store.settings();
+        settings.asked_outside = outside;
+        backend.ctx.store.save_settings(&settings).unwrap();
+    }
+
+    #[test]
+    fn the_app_looks_by_itself_once_the_user_has_agreed_and_only_at_what_runs() {
+        let (temp, runtime, backend) = core();
+        let since = SystemTime::now();
+        let mut states = Vec::new();
+        for id in ["a", "b", "off"] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            std::fs::write(dir.join("server.properties"), "server-port=25570\n").unwrap();
+            let state = match id {
+                "off" => RunState::Stopped,
+                _ => RunState::Running { since },
+            };
+            let state = watch::Sender::new(snapshot(state, 1));
+            backend.joined.stand_in(id, state.subscribe());
+            states.push(state);
+        }
+        let outside = finds_open(&runtime, 25570, Duration::ZERO);
+        let mut looks = looks_at(&backend, &outside);
+        runtime.block_on(looks.pass());
+        assert_eq!(requests(&runtime, &outside), 0, "the user was not asked");
+
+        agrees(&backend, true);
+        let began = Instant::now();
+        runtime.block_on(looks.pass());
+        assert!(began.elapsed() >= Duration::from_millis(300), "one by one");
+        // The address of the home once for both.
+        assert_eq!(requests(&runtime, &outside), 3);
+        for id in ["a", "b"] {
+            let kept = backend.ctx.reach.get(id);
+            assert!(kept.by_itself && kept.confirmed(25570, lan_ip()).is_some());
+            assert_eq!(kept.confirmed_by_hand(25570, lan_ip()), None);
+        }
+        assert!(backend.ctx.reach.get("off").last.is_none());
+        // Not again so soon, whatever happens.
+        states[0].send_replace(snapshot(RunState::Running { since }, 2));
+        runtime.block_on(looks.pass());
+        assert_eq!(requests(&runtime, &outside), 3);
+    }
+
+    #[test]
+    fn what_the_app_finds_by_itself_is_dropped_where_something_changed_meanwhile() {
+        let (temp, runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        let since = SystemTime::now();
+        let state = watch::Sender::new(snapshot(RunState::Running { since }, 1));
+        backend.joined.stand_in("a", state.subscribe());
+        let by_hand = || {
+            let reach = &backend.ctx.reach;
+            let found = FoundOutside {
+                at_home: Some(OLD_HOME),
+                port: 25570,
+                checked: Checked {
+                    at: SystemTime::now(),
+                    java: Answer::Closed,
+                    bedrock: None,
+                    again_in: None,
+                },
+                astray: None,
+                domain: None,
+                shut_here: false,
+                repeat: false,
+            };
+            let note = |kept: &mut Kept| kept.note(&found, None);
+            reach.change(&backend.ctx.store, "a", note).unwrap();
+        };
+        let stops = || {
+            state.send_replace(snapshot(RunState::Running { since }, 2));
+        };
+        let refuses = || agrees(&backend, false);
+        let changes: [&dyn Fn(); 3] = [&stops, &refuses, &by_hand];
+        for (at, change) in changes.iter().enumerate() {
+            agrees(&backend, true);
+            let outside = finds_open(&runtime, 25570, Duration::from_millis(1000));
+            let mut looks = looks_at(&backend, &outside);
+            std::thread::scope(|scope| {
+                scope.spawn(|| runtime.block_on(looks.pass()));
+                until("it is asked", || requests(&runtime, &outside) == 2);
+                change();
+            });
+            let kept = backend.ctx.reach.get("a");
+            assert!(!kept.by_itself, "{at}");
+            assert_eq!(kept.last.is_some(), at == 2);
+        }
     }
 
     #[test]

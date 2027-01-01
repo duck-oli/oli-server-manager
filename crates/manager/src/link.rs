@@ -444,6 +444,11 @@ impl Link {
         Ok(link_of(keys))
     }
 
+    /// See [`Host::moves`].
+    pub(crate) fn moves(&self) -> u64 {
+        locked(&self.moves).load(Ordering::SeqCst)
+    }
+
     /// How many friends are on.
     pub(crate) fn count(&self) -> watch::Receiver<usize> {
         self.count.subscribe()
