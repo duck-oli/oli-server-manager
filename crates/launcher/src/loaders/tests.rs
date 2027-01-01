@@ -2045,7 +2045,10 @@ async fn a_java_that_is_stopped_while_a_file_is_written_leaves_nothing() {
                 writes.recv().await.unwrap();
                 job.cancel.cancel();
             };
-            let limit = Duration::from_secs(30);
+            // What is held up here is so until the end of the test. Beside other programs that
+            // take all processors a Java takes many seconds, and one request that is lost is
+            // made again only after 30.
+            let limit = Duration::from_secs(90);
             let both = async { tokio::join!(fetched, stop).0 };
             let stopped = tokio::time::timeout(limit, both).await;
             let stopped = stopped.expect("it does not wait for the disk");
