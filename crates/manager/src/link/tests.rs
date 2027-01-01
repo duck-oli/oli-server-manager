@@ -275,6 +275,21 @@ fn left_waiting(link: &Link, server: &str, name: &str) {
     std::thread::sleep(Duration::from_millis(500));
 }
 
+/// Removes the folder of a server. A look for friends that began while it was listed holds
+/// the folder where it is for a moment, and lets go of it by itself.
+fn remove_let_go(dir: &Path) {
+    const IN_USE: i32 = 32;
+    until("the folder is let go", || {
+        match std::fs::remove_dir_all(dir) {
+            Err(error) if error.raw_os_error() == Some(IN_USE) => false,
+            removed => {
+                removed.unwrap();
+                true
+            }
+        }
+    });
+}
+
 fn running() -> RunSnapshot {
     RunSnapshot {
         state: RunState::Running {
@@ -1354,7 +1369,7 @@ fn what_waited_of_a_removed_server_is_not_of_one_that_is_added_again() {
 
     world.block(world.backend.forget("a")).unwrap();
     // Another one by the same id, in a folder that is empty again.
-    std::fs::remove_dir_all(world.temp.path().join("a")).unwrap();
+    remove_let_go(&world.temp.path().join("a"));
     world.add("a", "vanilla", "white-list=true\n");
     free();
 
