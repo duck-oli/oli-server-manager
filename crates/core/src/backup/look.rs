@@ -1239,7 +1239,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::super::auto::Known;
-    use super::super::{Progress, world};
+    use super::super::{BackupInfo, Progress, world};
     use super::*;
     use crate::http::hex;
 
@@ -2014,6 +2014,51 @@ mod tests {
         assert_eq!(look().unwrap(), Found::Whole);
         std::fs::copy(home.existing(&old).unwrap(), &list).unwrap();
         assert_eq!(look().unwrap(), Found::Gone);
+    }
+
+    /// What was not to be is deleted, and not what came in its place.
+    #[test]
+    fn only_what_was_just_made_is_thrown_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let worlds = world::find(&server.dir, "world").unwrap();
+        let (cancel, now) = (CancellationToken::new(), SystemTime::now());
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &cancel,
+        };
+        let auto = || home.back_up(&server, &worlds, Cause::Manual, now, &progress);
+        let full = || {
+            let cause = Cause::Manual;
+            home.back_up_whole(&server, &worlds, false, cause, "", now, None, &progress)
+        };
+        let (old, made) = (auto().unwrap().info, {
+            std::fs::write(server.dir.join("world/0"), "it is another by now").unwrap();
+            auto().unwrap().info
+        });
+        let list = |made: &BackupInfo| home.existing(&made.id).unwrap();
+        let own = std::fs::read(list(&made)).unwrap();
+        std::fs::copy(list(&old), list(&made)).unwrap();
+        home.discard_auto(&made).unwrap();
+        assert!(list(&made).exists(), "another one went");
+        std::fs::write(list(&made), own).unwrap();
+        home.discard_auto(&made).unwrap();
+        assert!(home.is_gone(&made.id));
+        // It is gone already.
+        home.discard_auto(&made).unwrap();
+
+        let (old, made) = (full().unwrap().info, full().unwrap().info);
+        let zip = |made: &BackupInfo| home.dir().join("manual").join(&made.id);
+        std::fs::rename(zip(&made), dir.path().join("own")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(zip(&made), std::fs::read(zip(&old)).unwrap()).unwrap();
+        home.discard_full(&made).unwrap();
+        assert!(zip(&made).exists(), "another one went");
+        std::fs::remove_file(zip(&made)).unwrap();
+        home.discard_full(&made).unwrap();
+        std::fs::rename(dir.path().join("own"), zip(&made)).unwrap();
+        home.discard_full(&made).unwrap();
+        assert!(!zip(&made).exists());
     }
 
     /// There is no room for another backup until an old one went, and that waited for

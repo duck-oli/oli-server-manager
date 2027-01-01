@@ -1038,7 +1038,7 @@ impl Backups {
                             &*self.options.settle_auto,
                         )
                     },
-                    discard: &|made| home.delete_auto(&made.info.id),
+                    discard: &|made| home.discard_auto(&made.info),
                 },
             )
         };
@@ -1138,7 +1138,7 @@ impl Backups {
                         &room,
                     )
                 },
-                discard: &|(made, _): &(FullMade, Marked)| home.delete_full(&made.info.id),
+                discard: &|(made, _): &(FullMade, Marked)| home.discard_full(&made.info),
             },
         )?;
         self.supervisor.mark_backup(id, true);
@@ -2855,6 +2855,7 @@ pub(crate) mod tests {
     use tokio::runtime::{Handle, Runtime};
 
     use super::*;
+    use crate::backup::MayStop;
     use crate::catalog::Catalog;
     use crate::http::Http;
     use crate::java::JavaStore;
@@ -3212,6 +3213,47 @@ pub(crate) mod tests {
         let start = Instant::now();
         assert!(backups.turn_soon("a", PATIENT).is_none());
         assert!(start.elapsed() < SOON);
+    }
+
+    /// What goes is held against the very backup that was read back, and not against what
+    /// has come in its place.
+    #[tokio::test]
+    async fn a_restore_does_not_go_by_what_came_in_place_of_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server_quick(dir.path());
+        let Ok(Auto::Made(old)) = backups.auto("a", Cause::Manual).await else {
+            panic!("nothing was made");
+        };
+        backups.all_looked_at().await;
+        let level = backups.ctx.paths.servers.join("a/world/level.dat");
+        let now = format!("another level in {}", dir.path().display());
+        std::fs::write(&level, &now).unwrap();
+        let place = dir.path().join("backups/auto");
+        let (lists, name) = (place.join("lists"), format!("{}.json", old.id));
+        let piece = pieces::PieceId::of(now.as_bytes()).to_string();
+        let other = Arc::new(Mutex::new(None));
+        let replaced = other.clone();
+        // The last that is read of it, after its list.
+        past::tests::meanwhile(
+            &place.join("pieces").join(&piece[..2]).join(piece),
+            move || {
+                let all = std::fs::read_dir(&lists).unwrap();
+                let all = all.map(|entry| entry.unwrap().path());
+                let made = all.filter(|path| path.file_name().unwrap() != name.as_str());
+                let made: Vec<PathBuf> = made.collect();
+                std::fs::copy(lists.join(&name), &made[0]).unwrap();
+                *locked(&replaced) = made[0].file_stem().map(|id| id.display().to_string());
+            },
+        );
+        let (tab, what) = (Tab::Auto, What::World);
+        let restored = backups.restore("a", tab, old.id.as_str(), what, MayStop::No);
+        let restored = restored.await;
+        let other = locked(&other).clone().expect("nothing came in its place");
+        assert!(
+            matches!(&restored, Err(Error::UnknownBackup(id)) if *id == other),
+            "{restored:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&level).unwrap(), now);
     }
 
     /// A tidying of many backups, or on a slow drive, takes longer than [`SOON`].

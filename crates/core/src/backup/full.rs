@@ -341,6 +341,11 @@ impl Home {
     }
 
     pub fn delete_full(&self, id: &str) -> Result<()> {
+        self.delete_full_if(id, |_| true)
+    }
+
+    /// Deletes a whole backup if `may_go` says so of its file.
+    fn delete_full_if(&self, id: &str, may_go: impl FnOnce(&Metadata) -> bool) -> Result<()> {
         let _changing = self.change();
         let _manual = self.hold_manual()?;
         let path = self.zip_path(id)?;
@@ -352,6 +357,9 @@ impl Home {
             error => error,
         })?;
         let meta = held.metadata().map_err(|error| failed(&path, error))?;
+        if !may_go(&meta) {
+            return Ok(());
+        }
         let about = if meta.file_type().is_symlink() {
             Ok(None)
         } else if is_link(&meta) {
@@ -362,6 +370,15 @@ impl Home {
         };
         ours(id, &path, about)?;
         handles::remove(held, &path)
+    }
+
+    /// Deletes the backup that was `made` just now and is not to be. Another one that came
+    /// in its place stays.
+    pub(super) fn discard_full(&self, made: &BackupInfo) -> Result<()> {
+        match self.delete_full_if(&made.id, |meta| shown_as(meta) == made.stamp) {
+            Err(Error::UnknownBackup(_)) => Ok(()),
+            done => done,
+        }
     }
 
     /// Changes the note of a whole backup, of which 200 characters are kept. The

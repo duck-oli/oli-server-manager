@@ -912,6 +912,11 @@ impl Home {
     pub fn delete_auto(&self, id: &str) -> Result<()> {
         let _changing = self.change();
         let _held = self.hold_auto()?;
+        self.remove_auto(id)
+    }
+
+    /// [`Home::delete_auto`] for whoever keeps the backups as they are.
+    fn remove_auto(&self, id: &str) -> Result<()> {
         let path = self.existing(id)?;
         if self.is_kept(id) {
             return Err(Error::BackupKept);
@@ -919,6 +924,18 @@ impl Home {
         std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
         self.noted().forget(id);
         Ok(())
+    }
+
+    /// Deletes the backup that was `made` just now and is not to be. Another one that came
+    /// in its place stays.
+    pub(super) fn discard_auto(&self, made: &BackupInfo) -> Result<()> {
+        let _changing = self.change();
+        let _held = self.hold_auto()?;
+        match self.read(&made.id) {
+            Ok(list) if list.hash == made.stamp => self.remove_auto(&made.id),
+            Ok(_) | Err(Error::UnknownBackup(_) | Error::BackupDamaged(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Reads the lists for whoever deletes more than one by them.
