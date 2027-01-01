@@ -46,13 +46,18 @@ fn every_crate_of_the_apps_is_under_that_license() {
     );
 }
 
-/// The installer brings the text, and has no page to accept it.
+/// The folder of the app may hold a file of the user's by any other name. The text is
+/// in the exe, and setup has no page to accept it.
 #[test]
-fn setup_puts_the_license_beside_the_app() {
+fn setup_puts_nothing_but_the_app_in_its_folder() {
     let setup = include_str!("../../../tools/installer.iss");
-    let line =
-        r#"Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion"#;
-    assert!(setup.lines().any(|one| one == line));
+    let files: Vec<&str> = setup
+        .lines()
+        .filter(|line| line.starts_with("Source:"))
+        .collect();
+    let app =
+        r##"Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion"##;
+    assert_eq!(files, [app]);
     assert!(!setup.contains("LicenseFile"));
 }
 

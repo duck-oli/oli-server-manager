@@ -99,7 +99,6 @@ ClickFinish=
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 ; The licenses of what is in the exe. The launcher writes its own there again, as an
 ; update replaces the exe alone.
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
