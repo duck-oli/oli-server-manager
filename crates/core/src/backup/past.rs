@@ -214,7 +214,7 @@ pub(super) mod tests {
         (path.iter().find(is_of_test), path.file_name())
     }
 
-    pub(super) fn fails(path: &Path) -> Option<io::Error> {
+    pub(in crate::backup) fn fails(path: &Path) -> Option<io::Error> {
         ASKED.lock().unwrap().push(path.to_path_buf());
         let code = {
             let mut fails = FAILS.lock().unwrap();
