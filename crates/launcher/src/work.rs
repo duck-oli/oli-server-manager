@@ -71,6 +71,9 @@ const TRIES: u32 = 10;
 const AGAIN: Duration = Duration::from_secs(2);
 /// How often one press begins anew, as the server is another by then.
 const ANEW: u32 = 5;
+/// How long is waited for the card of a server where the manager has said that it is another
+/// by now.
+const COMES: Duration = Duration::from_secs(1);
 /// How long one request for a list may take.
 const LIST: Duration = Duration::from_secs(30);
 /// How often a game is looked at, at the most.
@@ -1768,7 +1771,17 @@ impl Inner {
             Ok(None)
         };
         let way = or_stop(cancel, self.hands.way(id, &now, by_link)).await?;
-        let way = way.map_err(|_| Stop::Failed(Failed::Away))?;
+        let Some(way) = way.map_err(|_| Stop::Failed(Failed::Away))? else {
+            // The manager has said so on another stream than the card comes by.
+            others.fetch_add(1, Ordering::SeqCst);
+            let mut shown = self.shown.subscribe();
+            let comes = shown.wait_for(|shown| {
+                let last = shown.find(id).and_then(|(_, server)| server.card.as_ref());
+                last.is_none_or(|last| offer_of(last) != offer_of(&now))
+            });
+            let _ = or_stop(cancel, timeout(COMES, comes)).await?;
+            return Ok(None);
+        };
         // That can take seconds, too.
         match self.unchanged(id, listed)? {
             Some(last) if last.state != Runs::On => return Ok(Some(Done::Fetched)),

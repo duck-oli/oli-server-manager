@@ -98,6 +98,25 @@ pub struct ServerCard {
     pub max: u32,
 }
 
+impl ServerCard {
+    /// A number for the ways to the server that are told beside this connection: another one
+    /// where friends are told of another way. Both sides count it the same (FNV-1a).
+    pub fn offer(&self) -> u64 {
+        let mut number = 0xcbf2_9ce4_8422_2325_u64;
+        for way in [&self.address, &self.forward] {
+            // No text has such a byte, so it is seen where each begins and ends.
+            let (begins, text) = match way {
+                Some(way) => (0xfe, way.as_str()),
+                None => (0xff, ""),
+            };
+            for byte in std::iter::once(begins).chain(text.bytes()) {
+                number = (number ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        number
+    }
+}
+
 /// What a server is, as the manager names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -266,9 +285,11 @@ pub enum Ask {
     },
     /// Whether the game's port of a server is connected to from outside of its PC, within a
     /// moment that the launcher says: it tells a wrong address from the right one, and is no
-    /// proof of who is there. Only of a manager that `Told::sees`.
+    /// proof of who is there. Only of a manager that `Told::sees`. `offer` is
+    /// `ServerCard::offer` as the launcher has it: of another one nothing is looked at.
     Seen {
         id: String,
+        offer: u64,
     },
     /// Who plays on this launcher: the name and the number of their account. Said
     /// once on each link, and again when another logs in. What it says is nothing
@@ -431,7 +452,7 @@ impl Ask {
                 who.as_ref().is_none_or(|who| is_player(&who.name)),
                 "a name of a player",
             ),
-            Ask::Pack { id } | Ask::Seen { id } => ensure(is_id(id), "an id"),
+            Ask::Pack { id } | Ask::Seen { id, .. } => ensure(is_id(id), "an id"),
             Ask::Bytes { from, .. } => ensure(*from <= MAX_SIZE, "a place in a file"),
             Ask::Game { id, port } | Ask::Udp { id, port } => {
                 ensure(is_id(id), "an id")?;

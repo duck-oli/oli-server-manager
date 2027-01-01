@@ -250,6 +250,12 @@ impl Door for TestDoor {
         reachable
     }
 
+    fn offer(&self, id: &str) -> Option<u64> {
+        let told = self.told.borrow();
+        let card = told.servers.iter().find(|card| card.id == id)?;
+        Some(card.offer())
+    }
+
     async fn came(&self, _: &str) -> Option<Comers> {
         let slow = *self.slow_table.lock().unwrap();
         if !slow.is_zero() {

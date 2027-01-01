@@ -324,6 +324,8 @@ pub struct Told {
     /// Whether each way was to be the link, and what happens while one is chosen.
     pub by_link: Vec<bool>,
     pub on_way: Option<Box<dyn Fn() + Send>>,
+    /// The manager says each time that it tells of another way by now.
+    pub another: bool,
 }
 
 /// A mod of the friend's.
@@ -602,7 +604,7 @@ impl Hands for Fake {
         Ok(Set(Box::new(site.id.server.clone())))
     }
 
-    async fn way(&self, id: &Id, _: &ServerCard, by_link: bool) -> Result<Way, NetError> {
+    async fn way(&self, id: &Id, _: &ServerCard, by_link: bool) -> Result<Option<Way>, NetError> {
         let passed = self.pass("way", &id.server).await;
         self.told(|told| {
             told.by_link.push(by_link);
@@ -613,11 +615,14 @@ impl Hands for Fake {
         // Until the launcher has heard of it.
         tokio::time::sleep(Duration::from_millis(10)).await;
         passed.map_err(|_| NetError::Away)?;
-        Ok(Way {
+        if !by_link && self.told(|told| told.another) {
+            return Ok(None);
+        }
+        Ok(Some(Way {
             address: "127.0.0.1:5123".parse().unwrap(),
             door: Some(Box::new(self.door.clone())),
             taken: self.told(|told| told.taken.clone()),
-        })
+        }))
     }
 
     async fn before_start(&self, site: &Site, server: &ServerCard, _: &Pack, _: &fit::Turn) {

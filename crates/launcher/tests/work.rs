@@ -3072,6 +3072,35 @@ async fn where_the_offer_never_stays_the_game_goes_over_the_link() {
     assert_eq!(count(&world, "go oli_friend"), 1);
 }
 
+/// The manager says that it tells of another way, before the card of that is here.
+#[tokio::test(start_paused = true)]
+async fn what_the_manager_says_of_another_way_counts_before_its_card_comes() {
+    // Its card comes after this long, if at all.
+    for (after, by_link) in [
+        (Some(300), vec![false, false]),
+        (None, vec![false, false, true]),
+    ] {
+        let world = world().await;
+        world.fake.told(|told| told.another = true);
+        let began = tokio::time::Instant::now();
+        world.press("lab");
+        world.called("way lab").await;
+        if let Some(after) = after {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            world.fake.told(|told| told.another = false);
+            let moved = |server: &mut Server| {
+                server.card.as_mut().unwrap().forward = Some("198.51.100.7".into());
+            };
+            world.managers.change("lab", moved);
+        }
+        world.called("go oli_friend").await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        world.fake.told(|told| assert_eq!(told.by_link, by_link));
+        assert_eq!(count(&world, "go oli_friend"), 1);
+    }
+}
+
 /// The same while the start is written down: the game is held back until then.
 #[tokio::test(start_paused = true)]
 async fn what_the_owner_changes_while_the_game_is_held_back_is_seen_before_it_runs() {

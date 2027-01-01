@@ -147,6 +147,11 @@ impl Ask {
         #[derive(Deserialize)]
         struct Number(#[serde(deserialize_with = "hex::deserialize")] [u8; 16]);
         #[derive(Deserialize)]
+        struct Seen {
+            id: String,
+            offer: u64,
+        }
+        #[derive(Deserialize)]
         struct IdAndPort {
             id: String,
             port: u16,
@@ -159,9 +164,10 @@ impl Ask {
             "pack" => Ask::Pack {
                 id: entry::<Id>(raw)?.id,
             },
-            "seen" => Ask::Seen {
-                id: entry::<Id>(raw)?.id,
-            },
+            "seen" => {
+                let Seen { id, offer } = entry(raw)?;
+                Ask::Seen { id, offer }
+            }
             "bytes" => {
                 let Bytes { sha512, from } = entry(raw)?;
                 Ask::Bytes { sha512, from }

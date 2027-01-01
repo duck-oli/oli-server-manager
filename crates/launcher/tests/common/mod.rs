@@ -90,8 +90,15 @@ impl Door for Manage {
         None
     }
 
+    /// It runs, and nothing of it can be reached.
     fn ports(&self, _: &str) -> Option<Reachable> {
-        None
+        Some(Reachable::new(1, None, Vec::new()))
+    }
+
+    fn offer(&self, id: &str) -> Option<u64> {
+        let told = self.told.borrow();
+        let card = told.servers.iter().find(|card| card.id == id)?;
+        Some(card.offer())
     }
 
     async fn came(&self, _: &str) -> Option<Comers> {
@@ -99,7 +106,6 @@ impl Door for Manage {
             return Some(Comers {
                 run: 1,
                 port: 25565,
-                offer: [None, None],
                 from: connected.lock().unwrap().iter().copied().collect(),
             });
         }
@@ -112,7 +118,6 @@ impl Door for Manage {
         Some(Comers {
             run: 1,
             port: 25565,
-            offer: [None, None],
             from: now.into_iter().collect(),
         })
     }

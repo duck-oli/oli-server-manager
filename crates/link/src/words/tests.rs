@@ -1202,6 +1202,38 @@ fn what_only_newer_ones_say_is_left_out_where_there_is_nothing_to_say() {
     new.servers[0].forward = Some("no address".into());
     assert!(new.frame().is_err());
 
-    let ask = Ask::Seen { id: "lab".into() };
+    let ask = Ask::Seen {
+        id: "lab".into(),
+        offer: u64::MAX,
+    };
     assert_eq!(Ask::read(&ask.frame().unwrap()[4..]).unwrap(), ask);
+}
+
+#[test]
+fn another_way_to_a_server_is_another_offer() {
+    let card = told().servers[0].clone();
+    let of = |address: Option<&str>, forward: Option<&str>| {
+        let (address, forward) = (address.map(str::to_string), forward.map(str::to_string));
+        let card = ServerCard {
+            address,
+            forward,
+            ..card.clone()
+        };
+        card.offer()
+    };
+    let (one, other) = (Some("198.51.100.7"), Some("198.51.100.8"));
+    let all = [
+        of(None, None),
+        of(one, None),
+        of(None, one),
+        of(other, None),
+        of(None, other),
+        of(one, other),
+        of(other, one),
+    ];
+    for (at, offer) in all.iter().enumerate() {
+        assert!(!all[..at].contains(offer), "{at}");
+    }
+    // Launchers and managers of other versions count the same.
+    assert_eq!(of(None, None), 0xa99c907b6f64763);
 }

@@ -30,11 +30,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     carry::Carried,
+    host::ANOTHER,
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
     sight::{self, Road, Silence},
     udp::Datagrams,
-    words::{self, Ask, MAX_FRAME, Pack, Player, Told, Who},
+    words::{self, Ask, MAX_FRAME, Pack, Player, ServerCard, Told, Who},
 };
 
 /// How long an attempt may take, up to the first list of servers, where there was a
@@ -337,15 +338,21 @@ impl Friend {
     }
 
     /// Begins to look whether what connects to an address comes to this server, see
-    /// `Ask::Seen`: who is there by now is known to the manager when this returns.
-    pub async fn sees(&self, id: &str) -> NetResult<Seeing> {
+    /// `Ask::Seen`: who is there by now is known to the manager when this returns. `None`
+    /// where friends are told of another way by now than `card` says.
+    pub async fn sees(&self, card: &ServerCard) -> NetResult<Option<Seeing>> {
         let line = self.line()?;
-        let mut stream = line.ask(&Ask::Seen { id: id.into() }).await?;
+        let ask = Ask::Seen {
+            id: card.id.clone(),
+            offer: card.offer(),
+        };
+        let mut stream = line.ask(&ask).await?;
         let mut ready = [0; 1];
         let read = stream.recv.read_exact(&mut ready).await;
         read.map_err(|_| line.broken())?;
         match ready {
-            [1] => Ok(Seeing { stream }),
+            [1] => Ok(Some(Seeing { stream })),
+            [ANOTHER] => Ok(None),
             _ => Err(NetError::NotThere),
         }
     }
@@ -398,8 +405,8 @@ pub struct Seeing {
 
 impl Seeing {
     /// Once it is connected, and as long as it stays so: whether anybody new has come to
-    /// the server. An error where that cannot be told.
-    pub async fn came(mut self) -> NetResult<bool> {
+    /// the server. `None` as in `Friend::sees`, and an error where it cannot be told.
+    pub async fn came(mut self) -> NetResult<Option<bool>> {
         let said = self.stream.send.write_all(&[1]).await;
         said.map_err(|_| NetError::Away)?;
         let mut came = [0; 1];
@@ -407,8 +414,9 @@ impl Seeing {
         read.map_err(|_| NetError::NotThere)?;
         self.stream.end();
         match came {
-            [0] => Ok(false),
-            [1] => Ok(true),
+            [0] => Ok(Some(false)),
+            [1] => Ok(Some(true)),
+            [ANOTHER] => Ok(None),
             _ => Err(NetError::NotThere),
         }
     }

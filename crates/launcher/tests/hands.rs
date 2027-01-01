@@ -120,7 +120,12 @@ async fn the_way_is_the_address_if_it_answers_and_else_a_door() {
         socket.local_addr().unwrap()
     };
     card.address = Some(nobody.to_string());
-    let way = world.hands.way(&world.id, &card, false).await.unwrap();
+    let way = world
+        .hands
+        .way(&world.id, &card, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(way.address.ip().is_loopback() && way.address != nobody);
     assert!(way.door.is_some() && way.taken.is_none());
 
@@ -137,7 +142,12 @@ async fn the_way_is_the_address_if_it_answers_and_else_a_door() {
         friend
     });
     card.address = Some(there.to_string());
-    let way = world.hands.way(&world.id, &card, false).await.unwrap();
+    let way = world
+        .hands
+        .way(&world.id, &card, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(way.address, there);
     assert!(way.door.is_none());
     answers.await.unwrap();
@@ -182,7 +192,14 @@ async fn an_address_where_nobody_comes_to_the_server_is_not_gone_to() {
     };
     let far = |last| std::net::SocketAddr::from(([203, 0, 113, last], 50000));
     let direct = async |card: &ServerCard| {
-        let way = world.hands.way(&world.id, card, false).await.unwrap();
+        let now = card.clone();
+        world.door.told.send_modify(|told| told.servers[0] = now);
+        let way = world
+            .hands
+            .way(&world.id, card, false)
+            .await
+            .unwrap()
+            .unwrap();
         way.door.is_none().then_some(way.address)
     };
     // A manager of before says nothing of it: the address holds as it did, and what the
@@ -226,8 +243,10 @@ async fn an_address_where_nobody_comes_to_the_server_is_not_gone_to() {
 /// Who is connected to a server.
 type Connected = Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>;
 
-/// A name that leads to two servers, the first of which takes a moment longer to answer.
-async fn two_of_a_name() -> (String, Vec<(std::net::SocketAddr, Connected)>) {
+/// A name that leads to two servers. The first answers after so long, or hangs up.
+async fn two_of_a_name(
+    first_after: Option<Duration>,
+) -> (String, Vec<(std::net::SocketAddr, Connected)>) {
     use tokio::io::AsyncWriteExt as _;
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let name = format!("localhost:{}", first.local_addr().unwrap().port());
@@ -238,7 +257,10 @@ async fn two_of_a_name() -> (String, Vec<(std::net::SocketAddr, Connected)>) {
     let mut two = Vec::new();
     for socket in sockets {
         let at = socket.local_addr().unwrap();
-        let wait = Duration::from_millis(if all[0] == at { 100 } else { 0 });
+        let wait = match all[0] == at {
+            true => first_after,
+            false => Some(Duration::ZERO),
+        };
         let connected = Connected::default();
         two.push((at, connected.clone()));
         tokio::spawn(async move {
@@ -248,6 +270,9 @@ async fn two_of_a_name() -> (String, Vec<(std::net::SocketAddr, Connected)>) {
             let mut held = Vec::new();
             while let Ok((mut friend, from)) = socket.accept().await {
                 connected.lock().unwrap().push(from);
+                let Some(wait) = wait else {
+                    continue;
+                };
                 tokio::time::sleep(wait).await;
                 friend.write_all(&packet).await.ok();
                 held.push(friend);
@@ -258,33 +283,57 @@ async fn two_of_a_name() -> (String, Vec<(std::net::SocketAddr, Connected)>) {
     (name, two)
 }
 
-/// What the manager saw is of the address that the game goes to, and of no other.
+/// The first in the order of the name that answers is the one that is looked at and gone to,
+/// however much sooner another one answers, and where that is denied no other is.
 #[tokio::test(flavor = "multi_thread")]
-async fn of_two_addresses_of_a_name_the_game_goes_to_the_one_that_was_seen() {
+async fn of_two_addresses_of_a_name_the_game_goes_to_the_first_that_answers() {
     let world = world().await;
     world.door.told.send_modify(|told| told.sees = true);
     let friend = world.hands.friends.of(&world.id.host).unwrap();
     let mut servers = friend.servers();
     let sees = servers.wait_for(|told| told.as_ref().is_some_and(|told| told.sees));
     timeout(LONG, sees).await.unwrap().unwrap();
-    let (name, two) = two_of_a_name().await;
     let list = world.managers.managers().borrow().clone();
     let mut card = list[0].servers[0].card.clone().unwrap();
-    card.address = Some(name);
-    for (at, connected) in two {
-        *world.door.connected.lock().unwrap() = Some(connected);
-        let way = world.hands.way(&world.id, &card, false).await.unwrap();
-        assert_eq!(way.address, at);
-        assert!(way.door.is_none());
+    let slow = Some(Duration::from_millis(1000));
+    // How the first answers, which of them is the server, and which is gone to.
+    for (first_after, is_it, goes) in [
+        (slow, 0, Some(0)),
+        (slow, 1, None),
+        (None, 1, Some(1)),
+        (None, 0, None),
+    ] {
+        let (name, two) = two_of_a_name(first_after).await;
+        card.address = Some(name);
+        world
+            .door
+            .told
+            .send_modify(|told| told.servers[0] = card.clone());
+        *world.door.connected.lock().unwrap() = Some(two[is_it].1.clone());
+        let way = world
+            .hands
+            .way(&world.id, &card, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let direct = way.door.is_none().then_some(way.address);
+        assert_eq!(direct, goes.map(|one: usize| two[one].0), "{first_after:?}");
     }
-    // Neither of them is the server.
-    *world.door.connected.lock().unwrap() = Some(Connected::default());
-    let way = world.hands.way(&world.id, &card, false).await.unwrap();
-    assert!(way.door.is_some());
-    // And by the link it is not even asked.
-    let (name, two) = two_of_a_name().await;
+    // The manager tells friends of another way by now.
+    let (name, two) = two_of_a_name(None).await;
+    *world.door.connected.lock().unwrap() = Some(two[1].1.clone());
     card.address = Some(name);
-    let way = world.hands.way(&world.id, &card, true).await.unwrap();
+    let way = world.hands.way(&world.id, &card, false).await.unwrap();
+    assert!(way.is_none());
+    // And by the link it is not even asked.
+    let (name, two) = two_of_a_name(slow).await;
+    card.address = Some(name);
+    let way = world
+        .hands
+        .way(&world.id, &card, true)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(way.door.is_some());
     assert!(two.iter().all(|(_, one)| one.lock().unwrap().is_empty()));
     world.managers.close().await;
@@ -313,7 +362,7 @@ async fn a_link_that_is_back_when_the_address_fails_is_gone_by() {
         host.unwrap()
     };
     let (way, _host) = tokio::join!(world.hands.way(&world.id, &card, false), comes_back);
-    assert!(way.unwrap().door.is_some());
+    assert!(way.unwrap().unwrap().door.is_some());
     world.managers.close().await;
 }
 

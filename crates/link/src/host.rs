@@ -76,6 +76,11 @@ const LOOK: Duration = Duration::from_secs(1);
 const SEEN_A_MINUTE: usize = 8;
 const MINUTE: Duration = Duration::from_secs(60);
 const SEEN_AGAIN: Duration = Duration::from_millis(200);
+/// How long the last look, at the end of `LOOK`, may take.
+const LAST_LOOK: Duration = Duration::from_millis(300);
+/// For an answer of `Ask::Seen`: friends are told of another way there by now, or the run of
+/// the server is over.
+pub(crate) const ANOTHER: u8 = 2;
 
 /// How long the answer to a friend who asks for a list may take, from when they ask.
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +161,11 @@ pub trait Door: Send + Sync {
     async fn came(&self, _id: &str) -> Option<Comers> {
         None
     }
+    /// `ServerCard::offer` of what friends are told now of a server. `None` of one that they
+    /// are not told of.
+    fn offer(&self, _id: &str) -> Option<u64> {
+        None
+    }
     /// The address of each friend, as they were kept. Asked once, by `Host::open`.
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr>;
     /// To be stored for the next `addresses`, so that a ban by address still meets
@@ -168,9 +178,6 @@ pub trait Door: Send + Sync {
 pub struct Comers {
     pub run: u64,
     pub port: u16,
-    /// What friends are told now of the ways to it beside this connection: who looks for
-    /// one of them is told nothing once it is another.
-    pub offer: [Option<String>; 2],
     /// The far ends that are not of this PC.
     pub from: HashSet<SocketAddr>,
 }
@@ -851,7 +858,7 @@ impl Guest {
             Ask::Bytes { sha512, from } => self.bytes(stream, sha512, from).await,
             Ask::Game { id, port } => self.game(stream, &id, port).await,
             Ask::Udp { id, port } => self.udp(stream, &id, port).await,
-            Ask::Seen { id } => self.seen(stream, &id).await,
+            Ask::Seen { id, offer } => self.seen(stream, &id, offer).await,
             Ask::Me { number, who } => {
                 self.me(stream, number, who.as_ref());
                 Ok(())
@@ -871,8 +878,14 @@ impl Guest {
 
     /// One byte that what is there is known, one of the friend that they are connected,
     /// and one whether anybody new is. That can be somebody else who came in that moment.
-    /// Where it cannot be told the stream breaks off.
-    async fn seen(&self, mut stream: Stream, id: &str) -> NetResult<()> {
+    /// Where friends are told of another way by now than `offer`, `ANOTHER` comes in the
+    /// place of the next byte. Where it cannot be told the stream breaks off.
+    async fn seen(&self, mut stream: Stream, id: &str, offer: u64) -> NetResult<()> {
+        let door = &self.house.door;
+        let is_another = || door.offer(id).is_some_and(|now| now != offer);
+        if is_another() {
+            return answer(stream, ANOTHER).await;
+        }
         let one = self.seeing.try_acquire().map_err(|_| NetError::NotThere)?;
         {
             let mut seen = self.seen.lock().unwrap();
@@ -882,8 +895,10 @@ impl Guest {
             }
             seen.push_back(Instant::now());
         }
-        let door = &self.house.door;
         let before = timeout(LOOK, door.came(id)).await.ok().flatten();
+        if is_another() {
+            return answer(stream, ANOTHER).await;
+        }
         let before = before.ok_or(NetError::NotThere)?;
         send(&mut stream, &[1]).await?;
         let mut said = [0; 1];
@@ -897,26 +912,28 @@ impl Guest {
         }
         let end = Instant::now() + LOOK;
         let came = loop {
-            // One that comes too late says nothing, whatever it is.
-            let now = timeout_at(end, door.came(id)).await.ok().flatten();
+            let is_last = Instant::now() >= end;
+            let now = timeout_at(end + LAST_LOOK, door.came(id)).await;
+            // One that is late says nothing, also where it has come by now.
+            let is_late = Instant::now() > end + LAST_LOOK;
+            let now = now.ok().flatten().filter(|_| !is_late);
+            let goes_on = door.ports(id).is_some_and(|there| there.run == before.run);
+            let other_port = now.as_ref().is_some_and(|now| now.port != before.port);
+            if is_another() || !goes_on || other_port {
+                break ANOTHER;
+            }
             let now = now.ok_or(NetError::NotThere)?;
-            if (now.run, now.port, &now.offer) != (before.run, before.port, &before.offer) {
-                return Err(NetError::NotThere);
-            }
             if !now.from.is_subset(&before.from) {
-                break true;
+                break 1;
             }
-            if Instant::now() + SEEN_AGAIN >= end {
-                break false;
+            if is_last {
+                break 0;
             }
-            sleep(SEEN_AGAIN).await;
+            sleep_until(end.min(Instant::now() + SEEN_AGAIN)).await;
         };
         // Who hears it may ask for the next at once.
         drop(one);
-        send(&mut stream, &[u8::from(came)]).await?;
-        stream.end();
-        stream.send.stopped().await.ok();
-        Ok(())
+        answer(stream, came).await
     }
 
     /// The servers as they are told on this connection.
@@ -1242,6 +1259,14 @@ impl Reading {
 async fn send(stream: &mut Stream, bytes: &[u8]) -> NetResult<()> {
     let sent = stream.send.write_all(bytes).await;
     sent.map_err(|_| NetError::Away)
+}
+
+/// The last byte of a stream that says no more.
+async fn answer(mut stream: Stream, byte: u8) -> NetResult<()> {
+    send(&mut stream, &[byte]).await?;
+    stream.end();
+    stream.send.stopped().await.ok();
+    Ok(())
 }
 
 async fn connect(way: &Way, friend: Ipv4Addr) -> NetResult<TcpStream> {
