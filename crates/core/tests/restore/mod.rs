@@ -27,6 +27,8 @@ use on_tokio::on_tokio;
 
 /// How long a test waits for what has to happen.
 pub const PATIENCE: Duration = Duration::from_secs(30);
+/// How long it is waited for what is read behind all else, also on a busy computer.
+const LOOKS: Duration = Duration::from_secs(120);
 
 /// What is at each path below a folder: the bytes and the time of a file, nothing
 /// of a folder.
@@ -130,6 +132,13 @@ impl Place {
             .join("restoring")
             .join(format!("{id}.json"))
     }
+}
+
+/// Waits until the app has looked at the backup it made. Until then it has the folder of
+/// the backups for itself, also once it is gone: to be called before another app opens it.
+pub async fn looked_at(backups: &Backups) {
+    let looked = tokio::time::timeout(LOOKS, backups.all_looked_at()).await;
+    looked.expect("the backups of the setup are still looked at");
 }
 
 /// Writes a file with a time that is long past and no other file has.

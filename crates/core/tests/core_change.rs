@@ -42,7 +42,7 @@ use tokio::runtime::Runtime;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
 use fake::{Unwritable, config, fake_server, free_port, java_exe, stand_in};
-use restore::{PATIENCE, Place, Snapshot, all_in, write};
+use restore::{PATIENCE, Place, Snapshot, all_in, looked_at, write};
 
 /// How long it is watched that something does not happen.
 const WHILE: Duration = Duration::from_millis(400);
@@ -3180,6 +3180,7 @@ fn about_to_restore(root: &Path) -> World {
     runtime
         .block_on(world.change("a", ServerKind::Vanilla))
         .unwrap();
+    runtime.block_on(looked_at(world.backups()));
     write(&dir, "world/region/r.0.0.mca", b"since");
     write(&dir, "world/DIM-1/region/r.0.0.mca", b"since");
     write(&dir, "world/DIM1/region/r.1.1.mca", b"since");
