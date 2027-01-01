@@ -1422,18 +1422,24 @@ impl Backups {
 
     /// The turn of a server for whoever cannot wait for a job: [`Error::Changing`] while
     /// one has it. What only tidies behind a backup is none, and is waited for a while,
-    /// but with [`Error::Cancelled`] not once the app [ends the waits](Self::end_waits).
+    /// but once the app [ends the waits](Self::end_waits) nobody gets it, which is
+    /// [`Error::Cancelled`].
     pub(crate) fn turn_soon(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let end = Instant::now() + PATIENT;
+        let goes_on = || match self.ends_waits.load(Ordering::SeqCst) {
+            true => Err(Error::Cancelled),
+            false => Ok(()),
+        };
         loop {
-            if let Some(turn) = self.turn_now(id) {
+            goes_on()?;
+            let turn = self.turn_now(id);
+            // It may be let go of just because the app ends.
+            goes_on()?;
+            if let Some(turn) = turn {
                 return Ok(turn);
             }
             if self.busy(id) || Instant::now() >= end {
                 return Err(Error::Changing(id.to_string()));
-            }
-            if self.ends_waits.load(Ordering::SeqCst) {
-                return Err(Error::Cancelled);
             }
             std::thread::sleep(POLL);
         }
@@ -3327,6 +3333,29 @@ pub(crate) mod tests {
         if let crate::core_change::CanChange::No(why) = core {
             assert!(!matches!(why, Error::Changing(_)), "{why:?}");
         }
+    }
+
+    /// The tidying lets go in the moment in which the window is closed.
+    #[test]
+    fn whoever_waits_gets_no_turn_once_the_app_is_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server(dir.path());
+        for _ in 0..5 {
+            backups.end_waits(false);
+            let turn = backups.turn_now("a").unwrap();
+            let waiting = backups.clone();
+            let waits = std::thread::spawn(move || waiting.turn_soon("a").map(drop));
+            std::thread::sleep(Duration::from_millis(100));
+            backups.end_waits(true);
+            drop(turn);
+            let waited = waits.join().unwrap();
+            assert!(matches!(waited, Err(Error::Cancelled)), "{waited:?}");
+        }
+        // Nor is it said that something else goes on.
+        let _turn = backups.turn_now("a").unwrap();
+        let _job = Job::begin(&backups.board, "a", Work::Restore);
+        let refused = backups.turn_soon("a").map(drop);
+        assert!(matches!(refused, Err(Error::Cancelled)), "{refused:?}");
     }
 
     /// Nothing was done yet for whoever waits.
