@@ -1795,6 +1795,75 @@ mod tests {
         drop(old);
     }
 
+    /// A look goes on in a thread of its own once the app that began it is gone. Whoever
+    /// opens the folder next waits for a moment only, and then is told that it is in use:
+    /// what opens it anew, as tests do with a child, first lets the look come to its end.
+    #[test]
+    fn who_opens_the_folder_while_it_is_still_looked_at_is_told_that_it_is_in_use() {
+        const LONG: Duration = Duration::from_secs(60);
+        for is_waited_for in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (backups, id) = runtime.block_on(async {
+                let backups = super::super::service::tests::one_server_quick(dir.path());
+                let Ok(Auto::Made(made)) = backups.auto("a", EVERY).await else {
+                    panic!("nothing was made");
+                };
+                at_rest(&backups).await;
+                (backups, made.id)
+            });
+            let level = backups.ctx.paths.servers.join("a/world/level.dat");
+            let then = std::fs::read(&level).unwrap();
+            std::fs::write(&level, b"since").unwrap();
+
+            // Once more as right after the backup, and held where the folder is open.
+            let place = dir.path().join("backups");
+            backups.open("a", &place).unwrap().noted().whole.clear();
+            let list = place.join(format!("auto/lists/{id}.json"));
+            let (is_held, held) = std::sync::mpsc::channel();
+            let (let_go, goes_on) = std::sync::mpsc::channel::<()>();
+            past::tests::meanwhile(&list, move || {
+                let by = std::thread::current().name().map(str::to_string);
+                is_held.send(by).unwrap();
+                let _ = goes_on.recv_timeout(2 * LONG);
+            });
+            runtime.block_on(async { backups.look_behind("a") });
+            let by = held.recv_timeout(LONG).unwrap();
+            assert_eq!(by.as_deref(), Some("look at a backup"));
+
+            if is_waited_for {
+                let looked = |limit| {
+                    let looked = backups.all_looked_at();
+                    runtime.block_on(async { tokio::time::timeout(limit, looked).await })
+                };
+                assert!(looked(Duration::from_millis(300)).is_err(), "it is held");
+                let_go.send(()).unwrap();
+                looked(LONG).unwrap();
+            }
+            drop(backups);
+            drop(runtime);
+
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let next =
+                runtime.block_on(async { super::super::service::tests::opened_anew(dir.path()) });
+            let restore = || {
+                let (tab, what) = (super::super::Tab::Auto, super::super::What::World);
+                runtime.block_on(next.restore("a", tab, id.as_str(), what, true))
+            };
+            if !is_waited_for {
+                let refused = restore();
+                assert!(
+                    matches!(&refused, Err(Error::InUse { name }) if name == "backup.json"),
+                    "{refused:?}"
+                );
+                assert_eq!(std::fs::read(&level).unwrap(), b"since");
+                let_go.send(()).unwrap();
+            }
+            restore().unwrap();
+            assert_eq!(std::fs::read(&level).unwrap(), then);
+        }
+    }
+
     /// There is no room for another backup until an old one went, and that waited for
     /// another backup.
     #[tokio::test]

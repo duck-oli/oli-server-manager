@@ -2962,27 +2962,31 @@ pub(crate) mod tests {
         one_server_of(paths, Options::default())
     }
 
-    fn one_server_of(paths: Paths, options: Options) -> Arc<Backups> {
-        let http = Arc::new(Http::new(&paths).unwrap());
-        let store = Arc::new(Store::open(&paths).unwrap());
-        let ctx = CoreCtx {
+    fn ctx_of(paths: &Paths) -> CoreCtx {
+        let http = Arc::new(Http::new(paths).unwrap());
+        let store = Arc::new(Store::open(paths).unwrap());
+        CoreCtx {
             paths: paths.clone(),
             contents: crate::content::Contents::new(
-                &paths,
+                paths,
                 store.clone(),
                 http.clone(),
                 crate::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:1".into()),
             ),
             store,
-            java: Arc::new(JavaStore::new(&paths)),
-            catalog: Catalog::open(&paths, http.clone()),
+            java: Arc::new(JavaStore::new(paths)),
+            catalog: Catalog::open(paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
-            layout: Arc::new(crate::layout::LayoutStore::open(&paths)),
-            plans: Arc::new(PlanStore::open(&paths)),
-            cores: crate::cores::Cores::open(&paths),
-            reach: crate::reach::Reach::open(&paths),
+            layout: Arc::new(crate::layout::LayoutStore::open(paths)),
+            plans: Arc::new(PlanStore::open(paths)),
+            cores: crate::cores::Cores::open(paths),
+            reach: crate::reach::Reach::open(paths),
             http,
-        };
+        }
+    }
+
+    fn one_server_of(paths: Paths, options: Options) -> Arc<Backups> {
+        let ctx = ctx_of(&paths);
         let config = ServerConfig {
             schema: 1,
             id: "a".into(),
@@ -3002,6 +3006,16 @@ pub(crate) mod tests {
             settings_ready: false,
         };
         ctx.store.add(&paths.servers.join("a"), &config).unwrap();
+        app_of(ctx, options)
+    }
+
+    /// The app of [`one_server_quick`] opened anew, beside one that may be there still.
+    pub(in crate::backup) fn opened_anew(root: &Path) -> Arc<Backups> {
+        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        app_of(ctx_of(&paths), Options::default())
+    }
+
+    fn app_of(ctx: CoreCtx, options: Options) -> Arc<Backups> {
         // Not every test here is one of tokio's.
         static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
         let here = Handle::try_current().unwrap_or_else(|_| RUNTIME.handle().clone());
