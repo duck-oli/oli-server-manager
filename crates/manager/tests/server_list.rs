@@ -960,6 +960,29 @@ fn a_server_whose_drive_hangs_is_read_again_until_it_answers(cx: &mut TestAppCon
     assert!(run.shows(cx, "먼 서버"));
 }
 
+/// Also where it is still shown as it was before.
+#[gpui_kit::test]
+fn a_server_that_is_shown_from_before_is_read_again_too(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("far", "먼 서버");
+    backend.set_list_late(true);
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    assert!(run.shows(cx, "먼 서버"));
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    run.backend.break_server("far", BrokenWhy::Missing);
+    run.backend.set_list_late(false);
+    wait(cx);
+    assert!(run.shows(cx, "서버 폴더를 찾을 수 없습니다."));
+    // It came back, and is left alone from then on.
+    run.backend.mend_server("far");
+    wait(cx);
+    assert!(run.shows(cx, "서버 폴더를 찾을 수 없습니다."));
+}
+
 #[gpui_kit::test]
 fn an_unreadable_server_has_a_row_with_the_reason(cx: &mut TestAppContext) {
     let backend = DemoBackend::new()

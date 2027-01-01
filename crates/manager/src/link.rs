@@ -167,6 +167,9 @@ struct Core {
     /// The server whose drive does not answer as long as a test holds this.
     #[cfg(test)]
     slow_server: Arc<Mutex<Option<SlowServer>>>,
+    /// The same of its list, and how many of those were begun.
+    #[cfg(test)]
+    slow_list: Arc<Mutex<Option<(SlowServer, usize)>>>,
     /// What a test has done before the host is closed.
     #[cfg(test)]
     closing: Arc<Mutex<Option<Hook>>>,
@@ -284,6 +287,20 @@ impl Core {
         note(written);
     }
 
+    #[cfg(test)]
+    async fn held_list(&self, id: &str) {
+        let slow = {
+            let mut slow = locked(&self.slow_list);
+            let slow = slow.as_mut().filter(|((of, _), _)| of == id);
+            slow.map(|((_, slow), begun)| {
+                *begun += 1;
+                slow.clone()
+            })
+        };
+        let held = tokio::task::spawn_blocking(move || drop(slow.as_ref().map(|slow| slow.lock())));
+        let _ = held.await;
+    }
+
     /// Runs what reads or writes the disk.
     async fn blocking<T: Send + 'static>(
         &self,
@@ -352,6 +369,8 @@ impl Link {
                 slow_look: Default::default(),
                 #[cfg(test)]
                 slow_server: Default::default(),
+                #[cfg(test)]
+                slow_list: Default::default(),
                 #[cfg(test)]
                 closing: Default::default(),
                 notes: Default::default(),
@@ -609,6 +628,19 @@ impl Link {
         *locked(&self.core.slow_server) = Some((id.to_string(), slow));
     }
 
+    /// The list of this server is not made as long as the test holds `slow`.
+    #[cfg(test)]
+    pub(crate) fn slow_list(&self, id: &str, slow: Arc<Mutex<()>>) {
+        *locked(&self.core.slow_list) = Some(((id.to_string(), slow), 0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slow_lists(&self) -> usize {
+        locked(&self.core.slow_list)
+            .as_ref()
+            .map_or(0, |(_, begun)| *begun)
+    }
+
     #[cfg(test)]
     pub(crate) async fn until_known(&self) {
         self.core.until_known().await;
@@ -651,6 +683,7 @@ impl Link {
             stale: Notify::new(),
             fetches: Fetches::default(),
             reads: Default::default(),
+            making: Mutex::default(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn_on(tell(door.clone(), self.count()), &core.runtime);
@@ -748,7 +781,7 @@ async fn lists(door: Arc<ServerDoor>, count: watch::Receiver<usize>) {
     loop {
         for id in door.listed() {
             // One whose drive does not answer keeps the others from nothing.
-            if !door.reads.hangs(&id) {
+            if !door.reads.hangs(&id) && door.making(&id).try_lock().is_ok() {
                 let _ = timeout(LISTED, door.list(&id)).await;
             }
         }
@@ -1036,6 +1069,9 @@ struct ServerDoor {
     fetches: Fetches,
     /// What was read of each server.
     reads: Arc<Each<Found>>,
+    /// Held for each server from when its list is begun until that has come back, also
+    /// where nobody waits for it any more.
+    making: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ServerDoor {
@@ -1106,6 +1142,7 @@ impl ServerDoor {
         let mut all_known = true;
         let friends = self.core.friends();
         let servers: Vec<Arc<Served>> = read
+            .each
             .into_iter()
             .filter_map(|(id, found)| {
                 let Some(found) = found.flatten() else {
@@ -1298,11 +1335,28 @@ impl ServerDoor {
         shown.await.unwrap_or(false)
     }
 
+    fn making(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        locked(&self.making)
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
     /// Makes the list of what a friend needs of a server, and notes its number. With
     /// it, whether something is still to come that it may lack.
     async fn list(&self, id: &str) -> Option<(Pack, bool)> {
-        let made = self.core.ctx.contents.for_a_friend(id).await;
+        let one = self.making(id).lock_owned().await;
+        let (core, of) = (self.core.clone(), id.to_string());
+        // It may hang on a drive. Who waits lets go of it then, and no second one begins.
+        let made = self.core.runtime.spawn(async move {
+            let _one = one;
+            #[cfg(test)]
+            core.held_list(&of).await;
+            core.ctx.contents.for_a_friend(&of).await
+        });
         let (pack, awaits) = made
+            .await
+            .ok()?
             .inspect_err(|error| {
                 tracing::debug!(kind = error.kind(), "a list cannot be made now");
             })

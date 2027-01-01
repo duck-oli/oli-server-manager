@@ -37,9 +37,13 @@ impl<T> Default for Each<T> {
     }
 }
 
-/// What was read, in the order that was asked for. `None` for one that was never read yet,
-/// or whose reading broke off.
-pub(crate) type Read<T> = Vec<(String, Option<T>)>;
+pub(crate) struct Read<T> {
+    /// What was read, in the order that was asked for. `None` for one that was never read
+    /// yet, or whose reading broke off.
+    pub each: Vec<(String, Option<T>)>,
+    /// One of them has not come back yet: what is here of it is from before, if anything.
+    pub late: bool,
+}
 
 impl<T: Clone + Send + 'static> Each<T> {
     /// Whether this one is being read and has not come back yet.
@@ -87,11 +91,17 @@ impl<T: Clone + Send + 'static> Each<T> {
         *locked(&round.over) = true;
         let mut last = locked(&self.last);
         last.retain(|id, _| ids.contains(id));
+        // Under this lock: one that has come back by now is here as it was read.
+        let late = {
+            let reading = locked(&self.reading);
+            ids.iter().any(|id| reading.contains(id))
+        };
         let each = ids.into_iter().map(|id| {
             let read = last.get(&id).cloned();
             (id, read)
         });
-        each.collect()
+        let each = each.collect();
+        Read { each, late }
     }
 }
 
@@ -184,12 +194,12 @@ mod tests {
             each.read(ids(&["a", "b", "c", "d"]), read, late)
         };
         let of = |read: &Read<usize>| -> Vec<Option<usize>> {
-            read.iter().map(|(_, read)| *read).collect()
+            read.each.iter().map(|(_, read)| *read).collect()
         };
         let held = gate.lock().unwrap();
         let first = look().await;
         assert_eq!(of(&first), [Some(1), None, Some(2), Some(3)]);
-        assert!(each.hangs("b"));
+        assert!(each.hangs("b") && first.late);
         // It is not waited for again, and has no second thread.
         let began = Instant::now();
         let second = look().await;
@@ -205,11 +215,13 @@ mod tests {
         let third = look().await;
         assert_eq!(of(&third), [Some(8), Some(9), Some(10), Some(11)]);
         assert_eq!(lates.load(Ordering::SeqCst), 1);
+        assert!(!third.late);
 
         // What was read last holds while it hangs once more.
         let _held = gate.lock().unwrap();
         let fourth = look().await;
         assert_eq!(of(&fourth)[1], Some(9));
+        assert!(fourth.late, "it is from before");
         drop(_held);
     }
 
@@ -233,7 +245,7 @@ mod tests {
             look().await
         };
         let (_, later) = tokio::join!(look(), later);
-        assert_eq!(later[0].1, Some(2));
+        assert_eq!(later.each[0].1, Some(2));
     }
 
     #[tokio::test]
@@ -248,7 +260,7 @@ mod tests {
                 0
             };
             let read = each.read(ids(&["a", "b", "c"]), read, || {}).await;
-            let of: Vec<Option<usize>> = read.iter().map(|(_, read)| *read).collect();
+            let of: Vec<Option<usize>> = read.each.iter().map(|(_, read)| *read).collect();
             assert!(of[0] == expected[0] && of[1] == expected[1], "{of:?}");
             assert!(!each.hangs("b"));
         }

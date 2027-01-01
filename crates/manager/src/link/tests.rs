@@ -633,6 +633,33 @@ fn a_friend_is_told_no_list_before_the_first_look_is_through() {
     world.block(friend.close());
 }
 
+/// A list that hangs is not begun a second time, whoever asks for it, and the other servers
+/// have theirs.
+#[test]
+fn a_list_that_hangs_is_begun_once_and_holds_up_no_other() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    let link = world.backend.link();
+    world.backend.hold_lists(Duration::from_millis(1500));
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_list("a", slow.clone());
+    let held = slow.lock().unwrap();
+    let (_, friend) = opened(&world);
+    world.told(&friend, |told| card(told, "a").is_some());
+    for _ in 0..3 {
+        let hangs = world.block(friend.pack("a"));
+        assert!(matches!(hangs, Err(NetError::NotThere)), "{hangs:?}");
+        until("the other has one", || {
+            world.block(friend.pack("b")).is_ok()
+        });
+    }
+    assert_eq!(link.slow_lists(), 1);
+    drop(held);
+    until("its list comes", || world.block(friend.pack("a")).is_ok());
+    world.block(friend.close());
+}
+
 /// Another program had the port of the link when that was opened: a router that lets it
 /// through brings nobody here.
 #[test]

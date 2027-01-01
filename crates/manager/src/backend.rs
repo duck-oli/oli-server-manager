@@ -428,6 +428,11 @@ impl Who {
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
+    /// Whether one of the last list is there only as it was read before, as its drive does
+    /// not answer now.
+    fn list_is_late(&self) -> bool {
+        false
+    }
     fn settings(&self) -> Fut<AppSettings>;
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
 
@@ -1431,19 +1436,20 @@ fn changed(told: live::Told) -> Changed {
 }
 
 /// Every listed server, as the screens see it. One whose drive does not answer is as it
-/// was read last.
-async fn list(store: Arc<Store>, each: Arc<Each<Option<ServerEntry>>>) -> Vec<ServerEntry> {
+/// was read last, which is said with it.
+async fn list(store: Arc<Store>, each: Arc<Each<Option<ServerEntry>>>) -> (Vec<ServerEntry>, bool) {
     let reads = store.clone();
     let read = move |id: &str| Some(entry(reads.server(id)?));
     let read = each.read(store.ids(), read, || {}).await;
-    let entries = read.into_iter().filter_map(|(id, read)| {
+    let late = read.late;
+    let entries = read.each.into_iter().filter_map(|(id, read)| {
         read.unwrap_or_else(|| {
             let dir = store.dir(&id)?;
             let why = BrokenWhy::Hangs;
             Some(ServerEntry::Broken { id, dir, why })
         })
     });
-    entries.collect()
+    (entries.collect(), late)
 }
 
 fn entry(listed: Listed) -> ServerEntry {
@@ -1525,6 +1531,8 @@ pub struct CoreBackend {
     link: Arc<Link>,
     /// What was read of each server for the list.
     reads: Arc<Each<Option<ServerEntry>>>,
+    /// See [`Backend::list_is_late`].
+    late: Arc<AtomicBool>,
     /// Gives up the fetching of a new version.
     fetching: Mutex<CancellationToken>,
     /// What is to be done when the app has ended.
@@ -1703,6 +1711,7 @@ impl CoreBackend {
             feed: feed(),
             link,
             reads: Default::default(),
+            late: Arc::default(),
             fetching: Mutex::default(),
             armed: Arc::default(),
             #[cfg(test)]
@@ -1959,16 +1968,22 @@ impl Backend for CoreBackend {
     fn servers(&self) -> Fut<Vec<ServerEntry>> {
         let (store, joined) = (self.ctx.store.clone(), self.joined.clone());
         let (looks_ahead, reads) = (self.looks_ahead(), self.reads.clone());
+        let late = self.late.clone();
         let listed = self.runtime.spawn(async move {
             // A folder that is between how it was and a backup is not shown as
             // it is.
             joined.until_ready().await;
-            let listed = list(store, reads).await;
+            let (listed, is_late) = list(store, reads).await;
+            late.store(is_late, Ordering::SeqCst);
             // A new one can have brought schedules along.
             tokio::task::spawn_blocking(looks_ahead).await?;
             Ok::<_, tokio::task::JoinError>(listed)
         });
         Box::pin(async move { listed.await.ok().and_then(Result::ok).unwrap_or_default() })
+    }
+
+    fn list_is_late(&self) -> bool {
+        self.late.load(Ordering::SeqCst)
     }
 
     fn settings(&self) -> Fut<AppSettings> {
@@ -5346,6 +5361,7 @@ mod tests {
 
         let listed = gpui_kit::block_on(backend.servers());
 
+        assert!(backend.list_is_late());
         let took = began.elapsed();
         assert!(took < Duration::from_secs(10), "{took:?}");
         assert!(
@@ -5368,6 +5384,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let listed = gpui_kit::block_on(backend.servers());
+        assert!(!backend.list_is_late());
         let is_read = |one: &ServerEntry| matches!(one, ServerEntry::Ok { .. });
         assert!(
             listed.len() == 3 && listed.iter().all(is_read),

@@ -2285,7 +2285,9 @@ impl AppModel {
             let why = BrokenWhy::Hangs;
             matches!(entry, ServerEntry::Broken { why: of, .. } if *of == why)
         };
-        self.lists_again = entries.iter().any(hangs).then(|| {
+        // One that was read before is shown as it was then, and asked for again all the same.
+        let waits = self.backend.list_is_late() || entries.iter().any(hangs);
+        self.lists_again = waits.then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(LIST_AGAIN).await;
                 let _ = this.update(cx, |model, cx| model.reload(cx));
