@@ -1379,6 +1379,19 @@ impl Backups {
         self.desk(id).turn.clone().try_lock_owned().ok()
     }
 
+    /// The turn of a server for whoever cannot wait for a job: `None` while one has it.
+    /// What only tidies behind a backup is none, and is soon over.
+    pub(crate) fn turn_soon(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let end = Instant::now() + HOME_LIMIT;
+        loop {
+            let turn = self.turn_now(id);
+            if turn.is_some() || self.busy(id) || Instant::now() >= end {
+                return turn;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
     fn desk(&self, id: &str) -> Arc<Desk> {
         locked(&self.desks)
             .entry(id.to_string())
@@ -3020,6 +3033,29 @@ pub(crate) mod tests {
 
         assert!(!copy.exists());
         drop(home);
+    }
+
+    /// Nobody sees that something is only tidied behind a backup, so nothing is
+    /// refused for that.
+    #[tokio::test]
+    async fn what_has_the_turn_without_a_job_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let backups = one_server_with(paths);
+        let turn = backups.turn_now("a").unwrap();
+        let soon = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(turn);
+        });
+        assert!(backups.turn_soon("a").is_some());
+        soon.join().unwrap();
+
+        // A job can take long, and is seen.
+        let _turn = backups.turn_now("a").unwrap();
+        let _job = Job::begin(&backups.board, "a", Work::Restore);
+        let start = Instant::now();
+        assert!(backups.turn_soon("a").is_none());
+        assert!(start.elapsed() < HOME_LIMIT);
     }
 
     /// What an automatic backup of a server with four backups reads of their

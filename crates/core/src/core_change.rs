@@ -451,7 +451,7 @@ impl Backups {
         // What the last change left to be noted is seen to first, or nothing
         // is begun.
         if pends(&self.ctx, id) {
-            let turn = self.turn_now(id);
+            let turn = self.turn_soon(id);
             let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
             settle(self, id)?;
             drop(turn);
@@ -553,7 +553,7 @@ impl Backups {
         if !pends(&self.ctx, id) {
             return Ok(());
         }
-        let turn = self.turn_now(id);
+        let turn = self.turn_soon(id);
         let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         match settle(self, id) {
             // What is noted of the core alone keeps the server from nothing.
