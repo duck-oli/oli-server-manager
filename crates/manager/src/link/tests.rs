@@ -1737,7 +1737,21 @@ fn play_waits_for_the_file_of_an_old_pack_and_goes_on_by_itself() {
 
         launcher.called("go oli_friend").await;
         assert!(is_settled(&world));
-        let taken = launcher.fake.told(|told| told.keeps.last().unwrap().1);
+        // The list is kept beside the start, which does not wait for it.
+        let kept = || {
+            launcher
+                .fake
+                .told(|told| told.keeps.last().map(|kept| kept.1))
+        };
+        let taken = async {
+            loop {
+                match kept() {
+                    Some(list) => return list,
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let taken = timeout(LONG, taken).await.expect("no list is kept");
         let told = friend.servers();
         let now = card(told.borrow().as_ref().unwrap(), "lab").unwrap().list;
         assert_eq!(taken, now, "it is the list with the pack");
