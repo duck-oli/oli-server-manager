@@ -2262,13 +2262,20 @@ async fn a_left_server_without_a_thread_to_wait_for_it_is_followed_later() {
     let dir = world.add("a", "");
     world.run("a").await;
     let has_threads = Arc::new(AtomicBool::new(false));
-    let has = has_threads.clone();
+    // How many threads have begun to wait, and how many are through with it.
+    let (begun, over) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (has, begins, ends) = (has_threads.clone(), begun.clone(), over.clone());
     let options = Options {
         on_thread: Arc::new(move |work| {
             if !has.load(Ordering::SeqCst) {
                 return Err(std::io::ErrorKind::OutOfMemory.into());
             }
-            std::thread::spawn(work);
+            let (begins, ends) = (begins.clone(), ends.clone());
+            std::thread::spawn(move || {
+                begins.fetch_add(1, Ordering::SeqCst);
+                work();
+                ends.fetch_add(1, Ordering::SeqCst);
+            });
             Ok(())
         }),
         ..options()
@@ -2294,12 +2301,19 @@ async fn a_left_server_without_a_thread_to_wait_for_it_is_followed_later() {
     let mut state = world.supervisor.state("a");
     assert!(matches!(state.borrow().state, RunState::Left { .. }));
     has_threads.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    let counts = async |count: &AtomicU32| {
+        let start = Instant::now();
+        while count.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < PATIENCE, "no thread does it");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    counts(&begun).await;
+    assert_eq!(over.load(Ordering::SeqCst), 0, "it does not wait");
     std::fs::write(dir.join("end-of-test"), "").unwrap();
-    let ends = until(&mut state, |state| *state == RunState::Stopped);
-    tokio::time::timeout(Duration::from_secs(3), ends)
-        .await
-        .unwrap();
+    until(&mut state, |state| *state == RunState::Stopped).await;
+    counts(&over).await;
+    assert_eq!(begun.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
