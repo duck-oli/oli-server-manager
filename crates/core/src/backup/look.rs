@@ -1217,9 +1217,13 @@ impl Backups {
         let server = id.to_string();
         self.run(id, Work::Auto, move |this, job| {
             // Nobody changes the folder while this has the turn.
-            if let Err(Error::Cancelled) = this.stays_in(&server, &dir) {
+            if let Err(error) = this.stays_in(&server, &dir) {
                 job.forget();
-                return Ok(None);
+                return Ok(match error {
+                    Error::Cancelled => None,
+                    // Nobody knows the folder now: the doubt is asked for again later.
+                    _ => Some(Auto::Nobody),
+                });
             }
             this.auto_for_doubt(job, &server).map(Some)
         })
@@ -2343,6 +2347,18 @@ mod tests {
                 assert_eq!(past::tests::asked_in(dir.path()), asked);
             }
         }
+    }
+
+    /// Nobody knows then which folder the server has.
+    #[tokio::test]
+    async fn no_backup_is_made_for_a_doubt_while_the_plan_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let plan = backups.ctx.paths.state.join("plans/a.json");
+        std::fs::write(&plan, "{").unwrap();
+        let made = backups.make_another("a", dir.path().join("backups")).await;
+        assert!(matches!(made, Ok(Some(Auto::Nobody))), "{made:?}");
+        assert!(backups.take_failed().is_empty());
     }
 
     /// Nothing goes while it is held, so nothing is to be forgotten either.
