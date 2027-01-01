@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::reach::outside::KEPT_THERE;
-use crate::reach::{Answer, Checked, Kept, News, OwnPort, PortKey};
+use crate::reach::{Answer, ByHand, Checked, Kept, News, OwnPort, PortKey};
 
 /// The port of the game, which an address does not say.
 const GAME_PORT: u16 = 25565;
@@ -194,6 +194,44 @@ impl Kept {
         there.then(|| self.address(server_port)).flatten()
     }
 
+    /// The same by the last check that the user asked for, whatever the app has found by
+    /// itself since.
+    pub fn confirmed_by_hand(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
+        if !self.by_itself {
+            return self.confirmed(server_port, lan);
+        }
+        let hand = self.by_hand.as_ref()?;
+        let then = Kept {
+            last: Some(hand.checked.clone()),
+            asked_port: Some(hand.port),
+            inside: hand.inside,
+            ..self.clone()
+        };
+        // The address of the home that it was of.
+        let same = self.domain.is_some() || hand.outside == self.outside;
+        same.then(|| then.confirmed(server_port, lan)).flatten()
+    }
+
+    /// Keeps what the app found by itself. It counts as no try of the user's.
+    pub fn note_by_itself(&mut self, found: &Found, inside: Option<Ipv4Addr>) {
+        let hand = (!self.by_itself).then(|| self.last.clone().zip(self.asked_port));
+        let hand = match hand {
+            Some(hand) => hand.map(|(checked, port)| ByHand {
+                checked,
+                port,
+                outside: self.outside,
+                inside: self.inside,
+            }),
+            None => self.by_hand.clone(),
+        };
+        let fails = self.fails;
+        self.note(found, inside);
+        if found.domain == self.domain {
+            self.fails = self.fails.min(fails);
+            (self.by_itself, self.by_hand) = (true, hand);
+        }
+    }
+
     /// Whether a "no" of the last check says nothing of the router: the firewall
     /// of this PC or a domain that does not lead here is reason enough for it.
     pub fn explained(&self) -> bool {
@@ -225,6 +263,7 @@ impl Kept {
                 let since = checked.at.duration_since(last.at);
                 since.unwrap_or_default() <= KEPT_THERE
             });
+        (self.by_itself, self.by_hand) = (false, None);
         self.outside = found.at_home.or(self.outside);
         self.last = Some(found.checked.clone());
         self.asked_port = Some(found.port);
@@ -254,6 +293,7 @@ impl Kept {
             Some((host, port)) => (Some(host), port),
             None => (None, None),
         };
+        (self.by_itself, self.by_hand) = (false, None);
         self.last = None;
         self.asked_port = None;
         self.astray = None;

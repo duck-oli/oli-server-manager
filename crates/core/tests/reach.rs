@@ -1993,3 +1993,48 @@ fn the_look_at_a_start_is_on_for_settings_from_before_there_was_its_switch() {
     std::fs::write(&file, settings.to_string()).unwrap();
     assert!(Store::open(&paths).unwrap().settings().look_at_address);
 }
+
+/// What the app finds by itself is on its page, and the address that friends were given by
+/// the user's own check stays what it was.
+#[test]
+fn a_check_by_itself_takes_no_address_back_that_was_checked_by_hand() {
+    let home: Ipv4Addr = HOME.parse().unwrap();
+    let lan = Some([192, 168, 0, 10].into());
+    let found = |java, at_home| Found {
+        at_home: Some(at_home),
+        port: 25565,
+        checked: Checked {
+            at: SystemTime::now(),
+            java,
+            bedrock: None,
+            again_in: None,
+        },
+        astray: None,
+        domain: None,
+        shut_here: false,
+        repeat: false,
+    };
+    // Nobody but the app has looked: it is no address for who was never told of that.
+    let mut kept = Kept::default();
+    kept.note_by_itself(&found(Answer::Open, home), lan);
+    assert_eq!(kept.confirmed_by_hand(25565, lan), None);
+    assert_eq!(kept.confirmed(25565, lan), Some(home.to_string()));
+
+    let mut kept = Kept::default();
+    kept.note(&found(Answer::Open, home), lan);
+    for java in [Answer::Unknown, Answer::Closed, Answer::Open] {
+        kept.note_by_itself(&found(java, home), lan);
+        assert_eq!(kept.checked(25565).unwrap().java, java, "the page says it");
+        assert_eq!(kept.fails, 0, "the user has tried nothing");
+        assert_eq!(kept.confirmed_by_hand(25565, lan), Some(home.to_string()));
+        assert_eq!(kept.confirmed(25565, lan).is_some(), java == Answer::Open);
+    }
+    // At another address of the home only the new look counts.
+    let other = [203, 0, 113, 77].into();
+    kept.note_by_itself(&found(Answer::Open, other), lan);
+    assert_eq!(kept.confirmed_by_hand(25565, lan), None);
+    assert_eq!(kept.confirmed(25565, lan), Some(other.to_string()));
+    // And the next by hand is one by hand.
+    kept.note(&found(Answer::Open, other), lan);
+    assert_eq!(kept.confirmed_by_hand(25565, lan), Some(other.to_string()));
+}

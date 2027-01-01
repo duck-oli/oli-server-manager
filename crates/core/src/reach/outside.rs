@@ -113,6 +113,19 @@ impl Outside {
         answers: bool,
     ) -> Found {
         let at_home = self.address().await.ok();
+        self.look_from(at_home, domain, port, bedrock, answers)
+            .await
+    }
+
+    /// The same where the address of the home was asked for already.
+    pub async fn look_from(
+        &self,
+        at_home: Option<Ipv4Addr>,
+        domain: Option<&str>,
+        port: u16,
+        bedrock: Option<u16>,
+        answers: bool,
+    ) -> Found {
         let astray = match (domain, at_home) {
             (Some(domain), Some(home)) => Astray::of(self.points_to(domain).await.as_deref(), home),
             _ => None,
