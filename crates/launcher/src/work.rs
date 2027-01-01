@@ -10,7 +10,10 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -1525,9 +1528,13 @@ impl Inner {
         }
         let mut held = 1;
         let mut anew = 0;
+        // How often friends were told of another way there while one was being chosen.
+        let others = AtomicU32::new(0);
         while anew <= ANEW {
             let listed = self.listed(&then.id, cancel).await?;
-            let done = self.work_once(then, &site, &listed, number, cancel).await;
+            let done = self
+                .work_once(then, &site, &listed, (number, &others), cancel)
+                .await;
             match done {
                 Ok(Some(done)) => return Ok(done),
                 Ok(None) => {}
@@ -1573,7 +1580,7 @@ impl Inner {
         then: &Then,
         site: &Site,
         listed: &Listed,
-        number: u64,
+        (number, others): (u64, &AtomicU32),
         cancel: &CancellationToken,
     ) -> Result<Option<Done>, Stop> {
         let Then {
@@ -1710,6 +1717,7 @@ impl Inner {
             if *plays && now.state == Runs::On {
                 self.fetched(number, id, fetches)?;
                 let set = (set, dressed);
+                let number = (number, others);
                 return self.play(then, site, listed, set, number, cancel).await;
             }
         }
@@ -1724,7 +1732,7 @@ impl Inner {
         site: &Site,
         listed: &Listed,
         (set, dressed): (hands::Set, ServerCard),
-        number: u64,
+        (number, others): (u64, &AtomicU32),
         cancel: &CancellationToken,
     ) -> Result<Option<Done>, Stop> {
         let id = &then.id;
@@ -1749,13 +1757,23 @@ impl Inner {
         if now.state != Runs::On {
             return Ok(Some(Done::Fetched));
         }
-        let way = or_stop(cancel, self.hands.way(id, &now)).await?;
+        // Chosen anew once if friends are told of another way meanwhile, and then the one
+        // that does not hang on that.
+        let by_link = others.load(Ordering::SeqCst) > 1;
+        let anew = || {
+            let last = self.card_now(id);
+            if last.is_ok_and(|last| offer_of(&last) != offer_of(&now)) {
+                others.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(None)
+        };
+        let way = or_stop(cancel, self.hands.way(id, &now, by_link)).await?;
         let way = way.map_err(|_| Stop::Failed(Failed::Away))?;
         // That can take seconds, too.
         match self.unchanged(id, listed)? {
             Some(last) if last.state != Runs::On => return Ok(Some(Done::Fetched)),
-            Some(last) if last.address == now.address => {}
-            _ => return Ok(None),
+            Some(last) if by_link || offer_of(&last) == offer_of(&now) => {}
+            _ => return anew(),
         }
         // One can have come, or been turned on, since they were turned off.
         if then.without {
@@ -1771,8 +1789,10 @@ impl Inner {
         self.hands.before_start(site, &now, pack, &turn).await;
         // What the owner did meanwhile is seen once more: a game for what the server is no
         // more, or where the friend is not let in, is not started.
-        if let Some(instead) = self.instead(id, listed, &now)? {
-            return Ok(instead);
+        match self.instead(id, listed, &now, by_link)? {
+            Some(Some(done)) => return Ok(Some(done)),
+            Some(None) => return anew(),
+            None => {}
         }
         if !self.starts(number, way.door.is_some()) {
             return Err(Stop::Cancelled);
@@ -1780,13 +1800,16 @@ impl Inner {
         // And once more when the start is written down, right before the game runs.
         let offer = {
             let (work, id, listed, now) = (self.clone(), id.clone(), listed.clone(), now.clone());
-            Arc::new(move || matches!(work.instead(&id, &listed, &now), Ok(None)))
+            Arc::new(move || matches!(work.instead(&id, &listed, &now, by_link), Ok(None)))
         };
         let game = self.hands.go(set, way.address, &session, offer).await;
         if matches!(game, Err(Error::NoOffer)) {
             self.has_not_begun(number);
             // Where it is as before again, it is begun anew.
-            return Ok(self.instead(id, listed, &now)?.unwrap_or(None));
+            return match self.instead(id, listed, &now, by_link)? {
+                Some(Some(done)) => Ok(Some(done)),
+                _ => anew(),
+            };
         }
         let game = game.map_err(|error| why(&error, Bytes::default()))?;
         // It writes over the record of the one before.
@@ -1825,13 +1848,14 @@ impl Inner {
         id: &Id,
         listed: &Listed,
         now: &ServerCard,
+        by_link: bool,
     ) -> Result<Option<Option<Done>>, Stop> {
         Ok(match self.unchanged(id, listed)? {
             Some(last) if last.state != Runs::On || last.let_in == Some(false) => {
                 Some(Some(Done::Fetched))
             }
-            // The way was chosen for this address, and for these ports.
-            Some(last) if last.address == now.address => None,
+            // The way was chosen for this offer, and for these ports.
+            Some(last) if by_link || offer_of(&last) == offer_of(now) => None,
             _ => Some(None),
         })
     }
@@ -3565,6 +3589,11 @@ fn base(card: &ServerCard) -> Base {
     (card.game.clone(), card.loader.clone())
 }
 
+/// The ways to a server beside the link, of which one is chosen.
+fn offer_of(card: &ServerCard) -> (Option<&str>, Option<&str>) {
+    (card.address.as_deref(), card.forward.as_deref())
+}
+
 /// The address of a server without its port.
 fn without_port(address: &str) -> &str {
     match address.rsplit_once(':') {
@@ -3770,7 +3799,7 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     use mcsm_link::State as Runs;
 

@@ -321,6 +321,9 @@ pub struct Told {
     pub free: Option<u64>,
     /// What happens while the launcher asks where the game of a server is.
     pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    /// Whether each way was to be the link, and what happens while one is chosen.
+    pub by_link: Vec<bool>,
+    pub on_way: Option<Box<dyn Fn() + Send>>,
 }
 
 /// A mod of the friend's.
@@ -599,8 +602,16 @@ impl Hands for Fake {
         Ok(Set(Box::new(site.id.server.clone())))
     }
 
-    async fn way(&self, id: &Id, _: &ServerCard) -> Result<Way, NetError> {
+    async fn way(&self, id: &Id, _: &ServerCard, by_link: bool) -> Result<Way, NetError> {
         let passed = self.pass("way", &id.server).await;
+        self.told(|told| {
+            told.by_link.push(by_link);
+            if let Some(on_way) = &told.on_way {
+                on_way();
+            }
+        });
+        // Until the launcher has heard of it.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         passed.map_err(|_| NetError::Away)?;
         Ok(Way {
             address: "127.0.0.1:5123".parse().unwrap(),
