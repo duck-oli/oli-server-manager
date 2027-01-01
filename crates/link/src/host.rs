@@ -71,6 +71,12 @@ const LOOKS: usize = 4;
 /// How often it is asked whether what is carried may still go to its server.
 const LOOK: Duration = Duration::from_secs(1);
 
+/// How often a friend may ask in a minute who came to a server, and how long it is waited
+/// between two looks.
+const SEEN_A_MINUTE: usize = 8;
+const MINUTE: Duration = Duration::from_secs(60);
+const SEEN_AGAIN: Duration = Duration::from_millis(200);
+
 /// How long the answer to a friend who asks for a list may take, from when they ask.
 #[derive(Debug, Clone, Copy)]
 pub struct ListWithin {
@@ -145,11 +151,25 @@ pub trait Door: Send + Sync {
         to: SocketAddr,
         proto: Proto,
     ) -> bool;
+    /// Who is connected to the game's port of a server that runs, from outside of this PC.
+    /// `None` where Windows does not tell. Asked some times for each `Ask::Seen`.
+    async fn came(&self, _id: &str) -> Option<Comers> {
+        None
+    }
     /// The address of each friend, as they were kept. Asked once, by `Host::open`.
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr>;
     /// To be stored for the next `addresses`, so that a ban by address still meets
     /// the same friend after the manager was started anew.
     fn keep_address(&self, friend: [u8; 32], address: Ipv4Addr);
+}
+
+/// Who is connected to the game's port of a server, as Windows tells it at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comers {
+    pub run: u64,
+    pub port: u16,
+    /// The far ends that are not of this PC.
+    pub from: HashSet<SocketAddr>,
 }
 
 /// Where friends come to on this PC.
@@ -180,6 +200,11 @@ impl Reachable {
         is_apart(self.at)
     }
 
+    /// The port that the game goes to.
+    pub fn game(&self) -> Option<u16> {
+        game_of(&self.ports).map(|port| port.number)
+    }
+
     /// The address of this PC that what is carried goes to.
     pub fn at(&self) -> IpAddr {
         self.at
@@ -189,6 +214,7 @@ impl Reachable {
 /// Runs until it is closed or dropped.
 pub struct Host {
     house: Arc<House>,
+    moves: Arc<AtomicU64>,
     endpoint: Endpoint,
     stop: CancellationToken,
     /// Ended with this, and with it all it has started.
@@ -221,9 +247,11 @@ impl Host {
         tasks.spawn(async move {
             stopped.run_until_cancelled_owned(relay).await;
         });
-        // Any other than the one that stays is let through by no router.
-        if let Some(port) = stays.filter(|port| *port != 0 && *port == port_of(&endpoint)) {
-            let says = sight::say_where(endpoint.clone(), port);
+        let moves = Arc::new(AtomicU64::new(0));
+        if let Some(port) = stays {
+            // Any other than the one that stays is let through by no router.
+            let port = Some(port).filter(|port| *port != 0 && *port == port_of(&endpoint));
+            let says = sight::say_where(endpoint.clone(), port, moves.clone());
             let stopped = stop.clone();
             tasks.spawn(async move {
                 stopped.run_until_cancelled_owned(says).await;
@@ -231,10 +259,17 @@ impl Host {
         }
         Ok(Host {
             house,
+            moves,
             endpoint,
             stop,
             tasks,
         })
+    }
+
+    /// How often this PC was seen from outside at another address than before. It is the
+    /// one that the relays see, which need not be that of the home.
+    pub fn moves(&self) -> Arc<AtomicU64> {
+        self.moves.clone()
     }
 
     /// How many are in.
@@ -725,6 +760,8 @@ async fn serve(
         files: Semaphore::new(FILES),
         backlog: Backlog::new(),
         games: AtomicUsize::new(0),
+        seeing: Semaphore::new(1),
+        seen: Mutex::default(),
     });
     let mut streams = JoinSet::new();
     streams.spawn(guest.clone().answer(ask, first));
@@ -773,6 +810,9 @@ struct Guest {
     backlog: Backlog,
     /// How many games go over this connection.
     games: AtomicUsize,
+    /// Held while it is looked who comes to a server, and when that was of late.
+    seeing: Semaphore,
+    seen: Mutex<VecDeque<Instant>>,
 }
 
 impl Guest {
@@ -808,6 +848,7 @@ impl Guest {
             Ask::Bytes { sha512, from } => self.bytes(stream, sha512, from).await,
             Ask::Game { id, port } => self.game(stream, &id, port).await,
             Ask::Udp { id, port } => self.udp(stream, &id, port).await,
+            Ask::Seen { id } => self.seen(stream, &id).await,
             Ask::Me { number, who } => {
                 self.me(stream, number, who.as_ref());
                 Ok(())
@@ -823,6 +864,48 @@ impl Guest {
         let door = &self.house.door;
         door.me(self.id, self.connection_number, number, who);
         stream.end();
+    }
+
+    /// One byte that what is there is known, one of the friend that they are connected,
+    /// and one whether anybody new is. That can be somebody else who came in that moment.
+    /// Where it cannot be told the stream breaks off.
+    async fn seen(&self, mut stream: Stream, id: &str) -> NetResult<()> {
+        let _one = self.seeing.try_acquire().map_err(|_| NetError::NotThere)?;
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.retain(|at| at.elapsed() < MINUTE);
+            if seen.len() >= SEEN_A_MINUTE {
+                return Err(NetError::NotThere);
+            }
+            seen.push_back(Instant::now());
+        }
+        let door = &self.house.door;
+        let before = door.came(id).await.ok_or(NetError::NotThere)?;
+        send(&mut stream, &[1]).await?;
+        let mut said = [0; 1];
+        let connected = stream.recv.read_exact(&mut said);
+        let connected = timeout(PATIENCE, connected).await;
+        connected
+            .map_err(|_| NetError::NotThere)?
+            .map_err(|_| NetError::Away)?;
+        let end = Instant::now() + LOOK;
+        let came = loop {
+            let now = door.came(id).await.ok_or(NetError::NotThere)?;
+            if (now.run, now.port) != (before.run, before.port) {
+                return Err(NetError::NotThere);
+            }
+            if !now.from.is_subset(&before.from) {
+                break true;
+            }
+            if Instant::now() >= end {
+                break false;
+            }
+            sleep(SEEN_AGAIN).await;
+        };
+        send(&mut stream, &[u8::from(came)]).await?;
+        stream.end();
+        stream.send.stopped().await.ok();
+        Ok(())
     }
 
     /// The servers as they are told on this connection.

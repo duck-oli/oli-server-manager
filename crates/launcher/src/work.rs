@@ -3893,6 +3893,7 @@ mod tests {
             state: Runs::On,
             online: 0,
             address: None,
+            forward: None,
             ports: Vec::new(),
             list: 2,
             let_in: None,

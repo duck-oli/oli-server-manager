@@ -5,15 +5,15 @@ mod common;
 use std::{
     collections::HashSet,
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use common::{wrong as wrong_secret, *};
 use mcsm_link::{
-    Ask, Coming, Door, File, Friend, Host, Invite, Key, Linked, ListWithin, NetError, Pack, Place,
-    Player, Proto, Reachable, Secret, Source, Told, body_length,
+    Ask, Comers, Coming, Door, File, Friend, Host, Invite, Key, Linked, ListWithin, NetError, Pack,
+    Place, Player, Proto, Reachable, Secret, Source, Told, body_length,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1633,4 +1633,48 @@ async fn each_friend_is_told_of_the_servers_in_their_own_way() {
         assert_eq!(told.servers[0].let_in, let_in, "friend {seed}");
     }
     host.close().await;
+}
+
+/// It is a look at who comes, and no proof of who that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_connects_is_told_apart_from_who_was_there() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let far = |last| SocketAddr::from(([203, 0, 113, last], 50000));
+    let come = |run, from: &[SocketAddr]| {
+        *door.came.lock().unwrap() = Some(Comers {
+            run,
+            port: 25565,
+            from: from.iter().copied().collect(),
+        });
+    };
+    // Windows does not tell.
+    assert!(friend.sees("one").await.is_err());
+
+    come(1, &[far(1)]);
+    let looks = friend.sees("one").await.unwrap();
+    let began = Instant::now();
+    assert!(!looks.came().await.unwrap());
+    assert!((900..3000).contains(&began.elapsed().as_millis()));
+
+    let looks = friend.sees("one").await.unwrap();
+    // One at a time.
+    assert!(friend.sees("one").await.is_err());
+    come(1, &[far(2)]);
+    assert!(looks.came().await.unwrap());
+
+    // The server was started anew meanwhile: what came is of no use.
+    let looks = friend.sees("one").await.unwrap();
+    come(2, &[far(2), far(3)]);
+    assert!(looks.came().await.is_err());
+
+    // And not without end. The one beside another did not count.
+    for _ in 0..4 {
+        let looks = friend.sees("one").await.unwrap();
+        come(2, &[]);
+        drop(looks);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(friend.sees("one").await.is_err());
 }

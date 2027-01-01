@@ -18,6 +18,7 @@ fn card() -> ServerCard {
         state: State::On,
         online: 3,
         address: Some("203.0.113.7:25565".to_string()),
+        forward: None,
         ports: vec![
             Port {
                 number: 25565,
@@ -47,6 +48,7 @@ fn told() -> Told {
         version: VERSION,
         servers: vec![card()],
         left_out: 0,
+        sees: false,
     }
 }
 
@@ -1183,4 +1185,23 @@ fn a_modpack_says_whether_the_game_may_be_without_it() {
     sent.modpack.as_mut().unwrap().must = true;
     let read = Pack::read(&body(sent.frame().unwrap())).unwrap();
     assert!(read.modpack.unwrap().must);
+}
+
+/// A launcher of before passes over what it does not know, and takes the rest.
+#[test]
+fn what_only_newer_ones_say_is_left_out_where_there_is_nothing_to_say() {
+    let old = String::from_utf8(told().frame().unwrap()[4..].to_vec()).unwrap();
+    assert!(!old.contains("sees") && !old.contains("forward"), "{old}");
+    let read = Told::read(old.as_bytes()).unwrap();
+    assert!(!read.sees && read.servers[0].forward.is_none());
+
+    let mut new = told();
+    new.sees = true;
+    new.servers[0].forward = Some("mc.example.com:25570".into());
+    assert_eq!(Told::read(&new.frame().unwrap()[4..]).unwrap(), new);
+    new.servers[0].forward = Some("no address".into());
+    assert!(new.frame().is_err());
+
+    let ask = Ask::Seen { id: "lab".into() };
+    assert_eq!(Ask::read(&ask.frame().unwrap()[4..]).unwrap(), ask);
 }

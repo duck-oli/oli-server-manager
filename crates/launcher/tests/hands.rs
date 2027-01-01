@@ -29,7 +29,7 @@ use mcsm_launcher::{
     play::Play,
     shown::{Id, Own},
 };
-use mcsm_link::{File, Invite, Net, NetError, Pack, Place, Port, Proto, Source, State};
+use mcsm_link::{File, Invite, Net, NetError, Pack, Place, Port, Proto, ServerCard, Source, State};
 use sha2::{Digest, Sha512};
 use tokio::{net::TcpListener, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,7 @@ struct World {
     id: Id,
     temp: tempfile::TempDir,
     host: mcsm_link::Host,
+    door: Arc<Manage>,
 }
 
 async fn world() -> World {
@@ -86,6 +87,7 @@ async fn world() -> World {
         },
         temp,
         host,
+        door,
     }
 }
 
@@ -138,6 +140,82 @@ async fn the_way_is_the_address_if_it_answers_and_else_a_door() {
     in_house(&world.host, 0).await;
     let away = world.hands.way(&world.id, &card).await;
     assert!(matches!(away.map(|_| ()), Err(NetError::Away)));
+}
+
+/// Answers each who comes as a server does, and holds the line.
+async fn answers() -> std::net::SocketAddr {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let there = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let status = br#"{"players":{"online":3,"max":20}}"#;
+        let mut packet = vec![status.len() as u8 + 2, 0, status.len() as u8];
+        packet.extend_from_slice(status);
+        let mut held = Vec::new();
+        while let Ok((mut friend, _)) = socket.accept().await {
+            friend.write_all(&packet).await.ok();
+            held.push(friend);
+        }
+    });
+    there
+}
+
+/// A server that answers can be somebody else's: the manager says whether anybody came.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_where_nobody_comes_to_the_server_is_not_gone_to() {
+    let world = world().await;
+    let there = answers().await;
+    let list = world.managers.managers().borrow().clone();
+    let card = list[0].servers[0].card.clone().unwrap();
+    let by_hand = ServerCard {
+        address: Some(there.to_string()),
+        ..card.clone()
+    };
+    let by_itself = ServerCard {
+        forward: Some(there.to_string()),
+        ..card.clone()
+    };
+    let far = |last| std::net::SocketAddr::from(([203, 0, 113, last], 50000));
+    let direct = async |card: &ServerCard| {
+        let way = world.hands.way(&world.id, card).await.unwrap();
+        way.door.is_none().then_some(way.address)
+    };
+    // A manager of before says nothing of it: the address holds as it did, and what the
+    // manager has found by itself it does not even tell.
+    assert_eq!(direct(&by_hand).await, Some(there));
+    assert_eq!(direct(&by_itself).await, None);
+
+    let mut told = world.managers.managers();
+    told.mark_unchanged();
+    world.door.told.send_modify(|told| told.sees = true);
+    let friend = world.hands.friends.of(&world.id.host).unwrap();
+    let mut servers = friend.servers();
+    let sees = servers.wait_for(|told| told.as_ref().is_some_and(|told| told.sees));
+    timeout(LONG, sees).await.unwrap().unwrap();
+
+    let came = |looks: Vec<Vec<std::net::SocketAddr>>| *world.door.came.lock().unwrap() = looks;
+    for card in [&by_hand, &by_itself] {
+        // One who was there before is nobody new.
+        came(vec![vec![far(1)], vec![far(1)], vec![far(1)]]);
+        assert_eq!(direct(card).await, None);
+        came(vec![vec![far(1)], vec![far(1)], vec![far(1), far(2)]]);
+        assert_eq!(direct(card).await, Some(there));
+        // Windows does not tell: as it ever was.
+        came(Vec::new());
+        assert_eq!(direct(card).await, Some(there));
+    }
+
+    // Voice would not go along to what nobody but the manager has looked at.
+    let voice = Port {
+        number: 24454,
+        proto: Proto::Udp,
+    };
+    for (card, goes) in [(by_hand, Some(there)), (by_itself, None)] {
+        let mut card = card;
+        card.ports.push(voice);
+        assert_eq!(direct(&card).await, goes);
+    }
+    world.managers.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

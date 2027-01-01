@@ -21,8 +21,8 @@ use iroh::{
 };
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use mcsm_link::{
-    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, Pack, Player, Port, Proto,
-    Reachable, Secret, ServerCard, State, Told, VERSION,
+    Ask, Comers, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, Pack, Player,
+    Port, Proto, Reachable, Secret, ServerCard, State, Told, VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -59,6 +59,7 @@ pub fn card(id: &str, ports: Vec<Port>) -> ServerCard {
         state: State::On,
         online: 0,
         address: None,
+        forward: None,
         ports,
         list: 1,
         let_in: None,
@@ -71,6 +72,7 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
         version: VERSION,
         servers,
         left_out: 0,
+        sees: false,
     }
 }
 
@@ -115,6 +117,8 @@ pub struct TestDoor {
     /// How many look for a file, and how many did at most.
     pub looking: AtomicUsize,
     pub most: AtomicUsize,
+    /// Who is connected to the game's port of each server.
+    pub came: Mutex<Option<Comers>>,
 }
 
 impl TestDoor {
@@ -140,6 +144,7 @@ impl TestDoor {
             hold: Mutex::default(),
             looking: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
+            came: Mutex::default(),
         })
     }
 
@@ -240,6 +245,10 @@ impl Door for TestDoor {
             reach.remove(id);
         }
         reachable
+    }
+
+    async fn came(&self, _: &str) -> Option<Comers> {
+        self.came.lock().unwrap().clone()
     }
 
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {

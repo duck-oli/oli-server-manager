@@ -27,8 +27,12 @@ use mcsm_core::{
     store::{read_up_to, write_atomic},
     web_files::{Listed, downloads_folder, listed},
 };
-use mcsm_link::{Carried, MAX_FRAME, NetError, Pack, Place, ServerCard};
-use tokio::sync::{mpsc::UnboundedSender, watch};
+use mcsm_link::{Carried, Friend, MAX_FRAME, NetError, Pack, Place, ServerCard};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc::UnboundedSender, watch},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use windows_sys::Win32::{
@@ -59,6 +63,10 @@ pub use crate::net::Tells;
 
 /// How long the address of a server has to answer before the other way is taken.
 const ANSWERS: Duration = Duration::from_secs(4);
+/// And the manager to say whether what connects there comes to the server.
+const COMES: Duration = Duration::from_millis(2500);
+/// How many addresses of one name are tried.
+const MOST_ADDRESSES: usize = 4;
 /// The folder of the lists as they came last, among what is kept.
 const LISTS: &str = "lists";
 
@@ -775,17 +783,38 @@ impl Hands for Real {
     }
 
     async fn way(&self, id: &Id, server: &ServerCard) -> Result<Way, NetError> {
-        if let Some(address) = &server.address
-            && let Some(address) = answering(address).await
-        {
-            return Ok(Way {
-                address,
-                door: None,
-                taken: None,
-            });
+        let friend = self.friends.of(&id.host);
+        let over_the_link = async {
+            let friend = friend.as_ref().ok_or(NetError::Away)?;
+            friend.carry(&id.server).await
+        };
+        let sees = friend.as_ref().filter(|friend| {
+            friend
+                .servers()
+                .borrow()
+                .as_ref()
+                .is_some_and(|told| told.sees)
+        });
+        // The one without the other waiting for it: the link is ready where the forward is
+        // of no use.
+        let (forward, carried) = match forward_of(server, sees.is_some()) {
+            Some(address) => {
+                let asks = sees.map(|friend| (&**friend, id.server.as_str()));
+                tokio::join!(answering(address, asks), over_the_link)
+            }
+            None => (Err("there is none"), over_the_link.await),
+        };
+        match forward {
+            Ok(address) => {
+                return Ok(Way {
+                    address,
+                    door: None,
+                    taken: None,
+                });
+            }
+            Err(why) => tracing::info!(why, "the game goes over the link and not to a forward"),
         }
-        let friend = self.friends.of(&id.host).ok_or(NetError::Away)?;
-        let carried: Carried = friend.carry(&id.server).await?;
+        let carried: Carried = carried?;
         Ok(Way {
             address: ([127, 0, 0, 1], carried.port()).into(),
             taken: carried.taken().first().map(|taken| taken.by.clone()),
@@ -1116,8 +1145,21 @@ fn as_folder(folder: &Path) -> String {
     format!("{}\\", folder.display())
 }
 
-/// Where a server is that answers at its address.
-async fn answering(address: &str) -> Option<SocketAddr> {
+/// The address that the game is tried at before the link. One that only the manager has
+/// found is not for a server with more ports: those would not go along.
+fn forward_of(server: &ServerCard, sees: bool) -> Option<&str> {
+    let by_itself = server.forward.as_deref();
+    let by_itself = by_itself.filter(|_| sees && server.ports.len() <= 1);
+    server.address.as_deref().or(by_itself)
+}
+
+/// Where a server is that answers at its address: all that the name leads to are asked at
+/// once. Or why it is not gone to. `asks` is whom to ask whether what connects there comes to
+/// the server: one that says so proves nothing, and one that denies it is not gone to.
+async fn answering(
+    address: &str,
+    asks: Option<(&Friend, &str)>,
+) -> Result<SocketAddr, &'static str> {
     let whole = match address.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
             address.to_string()
@@ -1125,14 +1167,51 @@ async fn answering(address: &str) -> Option<SocketAddr> {
         _ => format!("{address}:25565"),
     };
     let look = async {
-        for found in tokio::net::lookup_host(whole).await.ok()? {
-            if ping(found).await.is_ok() {
-                return Some(found);
-            }
+        let found = tokio::net::lookup_host(whole).await;
+        let mut found: Vec<SocketAddr> = found.map_err(|_| "its name leads nowhere")?.collect();
+        found.sort();
+        found.dedup();
+        found.truncate(MOST_ADDRESSES);
+        let comes = tokio::time::timeout(COMES, comes_in(&found, asks));
+        let (comes, answers) = tokio::join!(comes, first_answer(&found));
+        match comes {
+            Ok(Some(false)) => Err("what connects there does not come to the server"),
+            _ => answers.ok_or("nobody answers there"),
         }
-        None
     };
-    tokio::time::timeout(ANSWERS, look).await.ok()?
+    let look = tokio::time::timeout(ANSWERS, look).await;
+    look.unwrap_or(Err("nobody answers there in time"))
+}
+
+/// The one that answers first as a server does.
+async fn first_answer(found: &[SocketAddr]) -> Option<SocketAddr> {
+    let mut asked = JoinSet::new();
+    for at in found.iter().copied() {
+        asked.spawn(async move { ping(at).await.ok().map(|_| at) });
+    }
+    while let Some(answer) = asked.join_next().await {
+        if let Ok(Some(at)) = answer {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Whether the manager sees what connects to one of these. `None` where nobody can say.
+async fn comes_in(found: &[SocketAddr], asks: Option<(&Friend, &str)>) -> Option<bool> {
+    let (friend, server) = asks?;
+    let looks = friend.sees(server).await.ok()?;
+    let mut connects = JoinSet::new();
+    for at in found.iter().copied() {
+        connects.spawn(TcpStream::connect(at));
+    }
+    // Kept until the manager has looked.
+    let _there = loop {
+        if let Ok(Ok(there)) = connects.join_next().await? {
+            break there;
+        }
+    };
+    looks.came().await.ok()
 }
 
 /// Has Windows open something, on a thread of its own as that can take a while.

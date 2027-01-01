@@ -8,7 +8,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -26,8 +29,8 @@ use mcsm_core::{
     store::{Listed, read_up_to},
 };
 use mcsm_link::{
-    Door, Games, Host, Invite, Key, Kind, ListWithin, MAX_PORTS, MAX_SERVERS, Net, Pack, Player,
-    Port, Reachable, Secret, ServerCard, State, Told, VERSION, shown_text,
+    Comers, Door, Games, Host, Invite, Key, Kind, ListWithin, MAX_PORTS, MAX_SERVERS, Net, Pack,
+    Player, Port, Reachable, Secret, ServerCard, State, Told, VERSION, shown_text,
 };
 use tokio::{
     runtime::Handle,
@@ -301,6 +304,8 @@ pub(crate) struct Link {
     open: tokio::sync::Mutex<Option<Open>>,
     /// The door that is open, without holding it.
     door: Mutex<Weak<ServerDoor>>,
+    /// How often this PC was seen to come from another address since that was opened.
+    moves: Mutex<Arc<AtomicU64>>,
     /// Whether the start of the app is through with it.
     started: watch::Sender<bool>,
     /// Why nothing was opened then, until it is asked for.
@@ -360,6 +365,7 @@ impl Link {
             games: Arc::default(),
             open: Default::default(),
             door: Mutex::default(),
+            moves: Default::default(),
             started: watch::Sender::new(false),
             trouble: Mutex::default(),
         })
@@ -644,6 +650,7 @@ impl Link {
         let host = host.map_err(|_| Error::Offline)?;
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         *locked(&self.door) = Arc::downgrade(&door);
+        *locked(&self.moves) = host.moves();
         let (on, count) = (host.friends(), self.count.clone());
         tasks.spawn_on(counted(on, count, door.clone()), &core.runtime);
         tasks.spawn_on(fetches(door.clone()), &core.runtime);
@@ -952,6 +959,7 @@ impl Seen {
             version: VERSION,
             servers: servers.collect(),
             left_out: 0,
+            sees: true,
         };
         (told, stood)
     }
@@ -1235,6 +1243,7 @@ impl ServerDoor {
             0 => max_players(server),
             max => max,
         };
+        let (address, forward) = address_of(&kept, server, game, ip, lan);
         let card = ServerCard {
             id: id.to_string(),
             name: shown_text(&config.name),
@@ -1247,7 +1256,8 @@ impl ServerDoor {
                 _ => State::Off,
             },
             online: players.online,
-            address: address_of(&kept, server, game, ip, lan),
+            address,
+            forward,
             ports,
             // Each friend is told these, in `Seen::told`.
             list: 0,
@@ -1452,6 +1462,21 @@ impl Door for ServerDoor {
         }
     }
 
+    async fn came(&self, id: &str) -> Option<Comers> {
+        let of = id.to_string();
+        let server = self.core.blocking(move |core| Ok(core.server_of(&of)));
+        let (run, server) = server.await.ok().flatten()?;
+        let port = self.ports(id)?.game()?;
+        let core = self.core.clone();
+        let asked = self
+            .core
+            .asking
+            .ask(&self.core.runtime, move || core.holders());
+        let holders = timeout(ANSWER, asked).await.ok().flatten()?;
+        let from = holders.come_to(server, port)?.into_iter().collect();
+        Some(Comers { run, port, from })
+    }
+
     fn ports(&self, id: &str) -> Option<Reachable> {
         let (run, reachable) = {
             let seen = locked(&self.seen);
@@ -1476,26 +1501,31 @@ impl Door for ServerDoor {
     }
 }
 
-/// Where the game gets to the server without this link, if that is confirmed.
+/// Where the game gets to the server without this link: as the user had it checked, or
+/// else as the app found it by itself, which only newer launchers are told.
 fn address_of(
     kept: &Kept,
     server: &Server,
     port: u16,
     ip: Option<IpAddr>,
     lan: &Mutex<Option<Option<Ipv4Addr>>>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     // Nothing was ever confirmed of one that was never checked.
-    kept.last.as_ref()?;
+    if kept.last.is_none() && kept.by_hand.is_none() {
+        return (None, None);
+    }
     let only_here = match ip {
         Some(ip) => ip.to_canonical().is_loopback(),
         None => ServerSays::of(&server.dir).only_here,
     };
     if port == 0 || only_here {
-        return None;
+        return (None, None);
     }
     // Windows is asked once for all servers, and only where it is of use.
     let lan = *locked(lan).get_or_insert_with(lan_ip);
-    kept.confirmed(port, lan)
+    let address = kept.confirmed_by_hand(port, lan);
+    let forward = address.is_none().then(|| kept.confirmed(port, lan));
+    (address, forward.flatten())
 }
 
 /// Whether there is a server for friends to go to.
@@ -1549,11 +1579,13 @@ fn sendable(card: ServerCard) -> Option<ServerCard> {
             version: VERSION,
             servers: vec![card.clone()],
             left_out: 0,
+            sees: false,
         };
         told.frame().is_ok()
     };
     let without_address = ServerCard {
         address: None,
+        forward: None,
         ..card.clone()
     };
     let without_loader = ServerCard {

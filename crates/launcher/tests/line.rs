@@ -44,6 +44,7 @@ fn server(id: &str, name: &str, state: State) -> Server {
             state,
             online: 3,
             address: None,
+            forward: None,
             ports: Vec::new(),
             list: 1,
             let_in: Some(true),

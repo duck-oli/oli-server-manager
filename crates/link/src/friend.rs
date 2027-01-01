@@ -359,6 +359,20 @@ impl Friend {
         Ok(carried)
     }
 
+    /// Begins to look whether what connects to an address comes to this server, see
+    /// `Ask::Seen`: who is there by now is known to the manager when this returns.
+    pub async fn sees(&self, id: &str) -> NetResult<Seeing> {
+        let line = self.line()?;
+        let busy = Held::one(&self.busy);
+        let mut stream = line.ask(&Ask::Seen { id: id.into() }).await?;
+        let ready = stream.recv.read_exact(&mut [0; 1]).await;
+        ready.map_err(|_| line.broken())?;
+        Ok(Seeing {
+            stream,
+            _busy: busy,
+        })
+    }
+
     /// Says who plays here, or with `None` that nobody is signed in: now, if the
     /// manager is reached, and again on each link that is made anew. A name that
     /// is none of Minecraft's is not said.
@@ -402,6 +416,26 @@ impl Friend {
 
     fn line(&self) -> NetResult<Line> {
         self.line.borrow().clone().ok_or(NetError::Away)
+    }
+}
+
+/// A look at who comes to a server.
+pub struct Seeing {
+    stream: Stream,
+    _busy: Held,
+}
+
+impl Seeing {
+    /// Once it is connected, and as long as it stays so: whether anybody new has come to
+    /// the server. An error where that cannot be told.
+    pub async fn came(mut self) -> NetResult<bool> {
+        let said = self.stream.send.write_all(&[1]).await;
+        said.map_err(|_| NetError::Away)?;
+        let mut came = [0; 1];
+        let read = self.stream.recv.read_exact(&mut came).await;
+        read.map_err(|_| NetError::NotThere)?;
+        self.stream.end();
+        Ok(came == [1])
     }
 }
 

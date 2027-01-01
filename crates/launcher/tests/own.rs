@@ -593,6 +593,7 @@ fn a_server_without_a_loader_is_played_with_fabric_while_a_mod_is_on() {
         state: mcsm_link::State::On,
         online: 0,
         address: None,
+        forward: None,
         ports: Vec::new(),
         list: 1,
         let_in: None,

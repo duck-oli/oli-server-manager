@@ -7,7 +7,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -216,10 +216,11 @@ pub(crate) async fn tell_of_relay(endpoint: Endpoint) {
     }
 }
 
-/// Tells friends of `port` at the address this PC is seen at from outside, where a
-/// router may let it through: what goes out can be seen to come from another port. iroh
-/// tries it beside all others, and it goes to no one but them.
-pub(crate) async fn say_where(endpoint: Endpoint, port: u16) {
+/// Counts in `moves` how often this PC is seen from outside at another address than
+/// before. And tells friends of `port` at that address, where a router may let it through:
+/// what goes out can be seen to come from another port. iroh tries it beside all others,
+/// and it goes to no one but them.
+pub(crate) async fn say_where(endpoint: Endpoint, port: Option<u16>, moves: Arc<AtomicU64>) {
     let mut reports = pin!(endpoint.net_report().stream());
     let mut last = None;
     while let Some(report) = reports.next().await {
@@ -227,11 +228,19 @@ pub(crate) async fn say_where(endpoint: Endpoint, port: u16) {
         let Some(seen) = report.and_then(|report| report.global_v4) else {
             continue;
         };
-        let at = SocketAddr::from((*seen.ip(), port));
-        if last != Some(at) {
-            if let Some(before) = last.replace(at) {
-                endpoint.remove_external_addr(&before).await;
+        let before = last.replace(*seen.ip());
+        if before == last {
+            continue;
+        }
+        if before.is_some() {
+            moves.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(port) = port {
+            if let Some(before) = before {
+                let at = SocketAddr::from((before, port));
+                endpoint.remove_external_addr(&at).await;
             }
+            let at = SocketAddr::from((*seen.ip(), port));
             endpoint.add_external_addr(at).await;
         }
     }

@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use mcsm_link::{
-    Door, Host, Key, Kind, Net, Pack, Player, Proto, Reachable, Secret, ServerCard, State, Told,
-    VERSION,
+    Comers, Door, Host, Key, Kind, Net, Pack, Player, Proto, Reachable, Secret, ServerCard, State,
+    Told, VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -27,6 +27,9 @@ pub struct Manage {
     pub white: Mutex<Option<Vec<Player>>>,
     /// Who was said to play, on which connection and as the how manieth there.
     pub said: Mutex<Vec<(u64, u64, Option<Player>)>>,
+    /// Who is connected to the game's port of each server, one for each look. Where there
+    /// is nobody left it is as it was last.
+    pub came: Mutex<Vec<Vec<SocketAddr>>>,
 }
 
 impl Manage {
@@ -89,6 +92,20 @@ impl Door for Manage {
         None
     }
 
+    async fn came(&self, _: &str) -> Option<Comers> {
+        let mut came = self.came.lock().unwrap();
+        let now = match came.len() {
+            0 => return None,
+            1 => came[0].clone(),
+            _ => came.remove(0),
+        };
+        Some(Comers {
+            run: 1,
+            port: 25565,
+            from: now.into_iter().collect(),
+        })
+    }
+
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
         HashMap::new()
     }
@@ -108,6 +125,7 @@ pub fn card(id: &str, name: &str, state: State) -> ServerCard {
         state,
         online: 3,
         address: None,
+        forward: None,
         ports: Vec::new(),
         list: 1,
         let_in: None,
@@ -120,6 +138,7 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
         version: VERSION,
         servers,
         left_out: 0,
+        sees: false,
     }
 }
 
@@ -131,6 +150,7 @@ pub async fn manager(servers: Vec<ServerCard>) -> (Arc<Manage>, Host, Key) {
         friends: Mutex::default(),
         white: Mutex::default(),
         said: Mutex::default(),
+        came: Mutex::default(),
     });
     let key = Key::generate();
     let host = Host::open(key.clone(), door.clone(), Net::Here { host: 0 });
