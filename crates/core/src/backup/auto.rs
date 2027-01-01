@@ -231,13 +231,15 @@ impl List {
         (self.number, from_millis(self.at))
     }
 
-    fn to_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+    /// What its file is to hold, whose hash this then has.
+    fn sealed(&mut self, path: &Path) -> Result<Vec<u8>> {
         let body = serde_json::to_vec(self).map_err(|source| Error::Json {
             path: path.to_path_buf(),
             source,
         })?;
         let hash = hex(&Sha256::digest(&body));
         let bytes = [START, hash.as_bytes(), MIDDLE, &body, END].concat();
+        self.hash = hash;
         // Such a list would not be read again, the whole backup with it.
         if bytes.len() as u64 > MAX_LIST {
             return Err(failed(path, ErrorKind::FileTooLarge.into()));
@@ -342,6 +344,8 @@ pub struct Made {
     /// The files that had to be read more than once, because something wrote to
     /// them. What is in the backup of them is from the last time.
     pub changed_while_read: Vec<String>,
+    /// The hash of its list.
+    pub(super) hash: String,
 }
 
 /// What is in the folder of the lists.
@@ -644,7 +648,7 @@ impl Home {
                 }
                 list.new_bytes = writer.new_bytes(&list.pieces().collect());
                 reached(Moment::ListUnwritten);
-                let bytes = list.to_bytes(&path)?;
+                let bytes = list.sealed(&path)?;
                 let _taken = room.take(bytes.len() as u64);
                 let _taken = _taken.map_err(|error| unwritten(&path, error))?;
                 let staged = stage(&path, &bytes).map_err(|error| match error {
@@ -667,11 +671,12 @@ impl Home {
         // Nothing is taken back from here on: the list may be there even if this
         // fails, such as on a share that went away.
         persist(staged, &path).map_err(|error| unwritten(&path, error))?;
-        self.noted().made(&id, begun);
+        self.noted().made(&id, &list.hash, begun);
         // Old backups may be deleted once this one is there, so its name has to be on
         // the disk too.
         settle(&written).map_err(Error::BackupUnsettled)?;
         Ok(Made {
+            hash: list.hash.clone(),
             info: list.head(id).info(false),
             changed_while_read: changed.into_iter().collect(),
         })
@@ -1055,7 +1060,9 @@ impl Home {
         freed: &mut u64,
     ) {
         if !unused.is_empty() {
-            let read = read.iter().map(|head| head.id.as_str()).collect();
+            let read = read.iter();
+            let read = read.map(|head| (head.id.as_str(), head.hash.as_str()));
+            let read = read.collect();
             self.noted().forget_others(&read);
         }
         let unused = unused.into_iter().map(|piece| (piece.path, piece.bytes));
@@ -2345,7 +2352,7 @@ impl Home {
         }
         let at = to_millis(at);
         let id = format!("{at:013}-1");
-        let list = List {
+        let mut list = List {
             schema: SCHEMA,
             at,
             number: Some(number),
@@ -2375,10 +2382,9 @@ impl Home {
                 .collect(),
         };
         let path = self.list_path(&id);
-        let bytes = list.to_bytes(&path).unwrap();
+        let bytes = list.sealed(&path).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         // Its pieces hold nothing, so it cannot be looked at.
-        let list = List::from_bytes(&bytes).unwrap();
         self.note_whole(&id, &list.hash, list.age());
         id
     }

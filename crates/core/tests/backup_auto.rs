@@ -1943,8 +1943,9 @@ fn a_piece_that_many_share_takes_none_of_them_along() {
     assert!(over_limit(&without, 0, 0).is_empty() && too_old(&without, day(400), 1).is_empty());
 }
 
+/// Nothing of it can be put back any more, whoever took its list away.
 #[test]
-fn a_damaged_one_that_is_deleted_by_hand_is_in_doubt_no_more() {
+fn a_damaged_one_that_is_deleted_is_in_doubt_no_more() {
     for by_hand in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let world = World::at(dir.path());
@@ -1958,12 +1959,11 @@ fn a_damaged_one_that_is_deleted_by_hand_is_in_doubt_no_more() {
         assert_eq!(home.look_at_all().unwrap(), 1);
         match by_hand {
             true => home.delete_auto(&damaged).unwrap(),
-            // Nobody knows why.
+            // Not by the app.
             false => fs::remove_file(list_file(&home, &damaged)).unwrap(),
         }
         home.sweep().unwrap();
-        let expected = if by_hand { before } else { there };
-        assert_eq!(piece_files(&home), expected);
+        assert_eq!(piece_files(&home), before, "by hand: {by_hand}");
     }
 }
 
