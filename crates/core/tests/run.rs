@@ -42,8 +42,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use fake::{config, fake_server, free_port, java_exe, stand_in};
 
-/// How long a test waits for what has to happen.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a test waits for what has to happen. Beside other test programs that take all
+/// processors, one start or end of a process took 34 seconds. Less than the two minutes after
+/// which the server of the tests ends by itself.
+const PATIENCE: Duration = Duration::from_secs(90);
 
 /// Something that is held until this is opened or dropped.
 struct Gate {
