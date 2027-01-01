@@ -31,11 +31,12 @@ use crate::{
     games::Games,
     invite::Secret,
     net::{
-        CLOSED, FILE_ON_WAY, FILE_READ, FILES, Key, MAX_STREAMS, Net, NetError, NetResult, Side,
-        Stream, WINDOW,
+        CLOSED, FILE_ON_WAY, FILE_READ, FILES, GAME_FIRST, Key, MAX_STREAMS, Net, NetError,
+        NetResult, Side, Stream, WINDOW,
     },
     owner,
     pace::{Backlog, OnWay, Pace},
+    sight::Seen,
     udp::Datagrams,
     words::{Ask, Pack, Player, Port, Proto, Told},
 };
@@ -69,8 +70,6 @@ const READ: usize = 4 * PIECE;
 const LOOKS: usize = 4;
 /// How often it is asked whether what is carried may still go to its server.
 const LOOK: Duration = Duration::from_secs(1);
-/// The game goes before the files within a connection.
-const GAME_FIRST: i32 = 1;
 
 /// How long the answer to a friend who asks for a list may take, from when they ask.
 #[derive(Debug, Clone, Copy)]
@@ -230,12 +229,6 @@ impl Host {
     /// then. Not to be called under a lock that `Door::secret` takes.
     pub fn cut_all(&self) {
         self.house.cut_all();
-    }
-
-    /// What this PC's line was measured to send, in bytes in a second. Files stay
-    /// below it while somebody plays.
-    pub fn line_measured(&self, bytes_per_second: u64) {
-        self.house.pace.measured(bytes_per_second);
     }
 
     /// The port it listens on, for `Net::Here`.
@@ -900,10 +893,13 @@ impl Guest {
                 }
             }
         };
+        let servers = self.told();
+        let played = || house.play(&servers).is_some();
         let sent = tokio::select! {
             biased;
             sent = self.send_file(&mut stream, file, left) => Some(sent),
             () = taken_back => None,
+            () = self.backlog.feel(|| Seen::of(&self.connection), played) => None,
         };
         sent.unwrap_or_else(|| {
             stream.send.reset(0u8.into()).ok();

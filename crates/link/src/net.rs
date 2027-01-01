@@ -25,6 +25,8 @@ pub(crate) const ALPN: &[u8] = b"oli/1";
 /// For how long one end hears nothing before it takes the other for gone. At 5
 /// seconds quiet connections broke, as iroh gives a sign of life every 5.
 const IDLE: Duration = Duration::from_secs(10);
+/// The game goes before the files within a connection.
+pub(crate) const GAME_FIRST: i32 = 1;
 /// How many streams a friend has at once.
 pub(crate) const MAX_STREAMS: u32 = 100;
 /// What is held of the other side for a connection until it is read.

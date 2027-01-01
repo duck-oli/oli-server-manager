@@ -100,3 +100,49 @@ async fn a_game_goes_on_from_the_relay_to_the_direct_way_and_back() {
     // And it is found again once it is there again.
     assert_eq!(play.door.connections(), 1);
 }
+
+/// The relay carries less than a file is sent with while somebody plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_does_not_fill_a_slow_relay_while_somebody_plays() {
+    let mut play = Play::begin().await;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("mod"), vec![1; 8 << 20]).unwrap();
+    play.door.list([5; 64], folder.path().join("mod"));
+    play.says(0).await;
+    play.relay.wire.rate.store(200_000, Ordering::SeqCst);
+    let mut file = play.friend.bytes([5; 64], 0).await.unwrap();
+    let read = Arc::new(AtomicUsize::new(0));
+    let count = read.clone();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let mut piece = vec![0; 64 << 10];
+        while let Ok(read @ 1..) = file.read(&mut piece).await {
+            count.fetch_add(read, Ordering::SeqCst);
+        }
+    });
+    // It takes a moment until it is known what the way carries.
+    sleep(Duration::from_secs(5)).await;
+    let (before, began) = (read.load(Ordering::SeqCst), Instant::now());
+    let mut took = Vec::new();
+    while began.elapsed() < Duration::from_secs(10) {
+        took.push(play.says(took.len() as u32).await.as_millis());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let came = read.load(Ordering::SeqCst) - before;
+    let rate = came as f64 / began.elapsed().as_secs_f64();
+    took.sort_unstable();
+    let most = took[took.len() * 9 / 10];
+    println!("nine of ten within {most} ms, the file {rate:.0} bytes in a second");
+    assert!(most < 400, "{most} ms");
+    assert!(rate > 40_000.0, "{rate}");
+}
+
+/// What the friend sends over the same connection does not go before the game.
+#[tokio::test]
+async fn the_game_goes_first_from_the_friend_too() {
+    let (port, _server) = common::echo().await;
+    let door = TestDoor::with(vec![tcp(port)]);
+    let host = common::open(&door).await;
+    let friend = common::join(2, &door, &host).await;
+    assert_eq!(friend.priority_of_a_game("one").await, GAME_FIRST);
+}
