@@ -1213,6 +1213,31 @@ fn a_file_goes_on_only_while_its_server_is_shown_and_there() {
     assert!(!shows("b"), "it is gone");
 }
 
+/// Hidden or gone it is offered no more. Where that cannot be read, nobody can say.
+#[test]
+fn what_cannot_be_read_just_now_is_not_hidden() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    let friends = Friends::open(&world.paths);
+    friends.show("a", true).unwrap();
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    world.block(door.looked());
+    let offer = |id: &str| world.block(door.offer(id));
+    assert!(offer("a").unwrap().is_some() && offer("b").unwrap().is_some());
+
+    let held = hold_file(&world.paths.state.join("friends").join("a.json"));
+    assert!(matches!(offer("a"), Err(NetError::NotThere)));
+    drop(held);
+    assert!(offer("a").unwrap().is_some());
+
+    friends.show("a", false).unwrap();
+    world.backend.store().forget("b").unwrap();
+    assert!(offer("a").unwrap().is_none(), "it is hidden");
+    assert!(offer("b").unwrap().is_none(), "it is gone");
+}
+
 /// A server with a mod of its own, a whole backup of it and the door for
 /// friends, with the hash of the mod.
 fn with_a_backup(world: &World) -> (Arc<dyn Door>, String, [u8; 64]) {

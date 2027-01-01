@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use mcsm_link::{
-    Comers, Door, Host, Key, Kind, Net, Pack, Player, Proto, Reachable, Secret, ServerCard, State,
-    Told, VERSION,
+    Comers, Door, Host, Key, Kind, Net, NetError, Pack, Player, Proto, Reachable, Secret,
+    ServerCard, State, Told, VERSION,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -95,10 +95,10 @@ impl Door for Manage {
         Some(Reachable::new(1, None, Vec::new()))
     }
 
-    async fn offer(&self, id: &str) -> Option<u64> {
+    async fn offer(&self, id: &str) -> Result<Option<u64>, NetError> {
         let told = self.told.borrow();
-        let card = told.servers.iter().find(|card| card.id == id)?;
-        Some(card.offer())
+        let card = told.servers.iter().find(|card| card.id == id);
+        Ok(card.map(ServerCard::offer))
     }
 
     async fn came(&self, _: &str) -> Option<Comers> {

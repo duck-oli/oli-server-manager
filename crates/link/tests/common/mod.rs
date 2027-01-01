@@ -21,8 +21,8 @@ use iroh::{
 };
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use mcsm_link::{
-    Ask, Comers, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, Pack, Player,
-    Port, Proto, Reachable, Secret, ServerCard, State, Told, VERSION,
+    Ask, Comers, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, NetError,
+    NetResult, Pack, Player, Port, Proto, Reachable, Secret, ServerCard, State, Told, VERSION,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -121,6 +121,9 @@ pub struct TestDoor {
     pub came: Mutex<Option<Comers>>,
     /// How long Windows takes to tell it.
     pub slow_table: Mutex<Duration>,
+    /// How long it takes to read what friends are told, and whether it cannot be.
+    pub slow_offer: Mutex<Duration>,
+    pub unread: AtomicBool,
 }
 
 impl TestDoor {
@@ -148,6 +151,8 @@ impl TestDoor {
             most: AtomicUsize::new(0),
             came: Mutex::default(),
             slow_table: Mutex::default(),
+            slow_offer: Mutex::default(),
+            unread: AtomicBool::new(false),
         })
     }
 
@@ -250,10 +255,17 @@ impl Door for TestDoor {
         reachable
     }
 
-    async fn offer(&self, id: &str) -> Option<u64> {
+    async fn offer(&self, id: &str) -> NetResult<Option<u64>> {
+        let slow = *self.slow_offer.lock().unwrap();
+        if !slow.is_zero() {
+            tokio::time::sleep(slow).await;
+        }
+        if self.unread.load(Ordering::SeqCst) {
+            return Err(NetError::NotThere);
+        }
         let told = self.told.borrow();
-        let card = told.servers.iter().find(|card| card.id == id)?;
-        Some(card.offer())
+        let card = told.servers.iter().find(|card| card.id == id);
+        Ok(card.map(ServerCard::offer))
     }
 
     async fn came(&self, _: &str) -> Option<Comers> {

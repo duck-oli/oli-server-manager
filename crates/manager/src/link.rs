@@ -29,8 +29,9 @@ use mcsm_core::{
     store::{Listed, read_up_to},
 };
 use mcsm_link::{
-    Comers, Door, Games, Host, Invite, Key, Kind, ListWithin, MAX_PORTS, MAX_SERVERS, Net, Pack,
-    Player, Port, Reachable, Secret, ServerCard, State, Told, VERSION, shown_text,
+    Comers, Door, Games, Host, Invite, Key, Kind, ListWithin, MAX_PORTS, MAX_SERVERS, Net,
+    NetError, NetResult, Pack, Player, Port, Reachable, Secret, ServerCard, State, Told, VERSION,
+    shown_text,
 };
 use tokio::{
     runtime::Handle,
@@ -244,6 +245,14 @@ impl Core {
     /// Whether friends see the server, which is there. Reads the disk.
     fn shows(&self, id: &str) -> bool {
         self.ctx.store.ids().iter().any(|listed| listed == id) && self.friends().shown(id)
+    }
+
+    /// The same, and `None` where that could not be read just now.
+    fn shows_if_read(&self, id: &str) -> Option<bool> {
+        match self.ctx.store.ids().iter().any(|listed| listed == id) {
+            true => self.friends().shown_if_read(id),
+            false => Some(false),
+        }
     }
 
     /// The run and the process of a server that friends see and that runs. Reads
@@ -1555,15 +1564,18 @@ impl Door for ServerDoor {
         Some(Comers { run, port, from })
     }
 
-    async fn offer(&self, id: &str) -> Option<u64> {
+    async fn offer(&self, id: &str) -> NetResult<Option<u64>> {
         // The last look at the servers can be from before it was hidden.
-        if !self.shown(id).await {
-            return None;
+        let of = id.to_string();
+        let shown = self.core.blocking(move |core| Ok(core.shows_if_read(&of)));
+        let shown = shown.await.ok().flatten().ok_or(NetError::NotThere)?;
+        if !shown {
+            return Ok(None);
         }
         let seen = locked(&self.seen);
         let mut served = seen.servers.iter();
-        let served = served.find(|served| served.card.id == id)?;
-        Some(served.card.offer())
+        let served = served.find(|served| served.card.id == id);
+        Ok(served.map(|served| served.card.offer()))
     }
 
     fn ports(&self, id: &str) -> Option<Reachable> {
