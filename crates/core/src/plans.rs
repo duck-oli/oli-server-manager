@@ -2,6 +2,7 @@
 //! backed up and its schedules. The records are in the app's own folder, so that
 //! a folder got from someone else brings no commands along.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -314,6 +315,8 @@ pub struct PlanStore {
     dir: PathBuf,
     /// Held from reading a record to writing it, so that no change is lost.
     changing: Mutex<()>,
+    /// See [`PlanStore::moves`].
+    moves: Mutex<HashMap<String, u64>>,
     changed: watch::Sender<u64>,
 }
 
@@ -322,6 +325,7 @@ impl PlanStore {
         PlanStore {
             dir: paths.state.join("plans"),
             changing: Mutex::new(()),
+            moves: Mutex::default(),
             changed: watch::Sender::new(0),
         }
     }
@@ -372,8 +376,19 @@ impl PlanStore {
             },
         })?;
         write_json(&self.file(id)?, &plans)?;
+        if plans.backup.dir != before.backup.dir {
+            let mut moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
+            *moves.entry(id.to_string()).or_default() += 1;
+        }
         self.changed.send_modify(|count| *count += 1);
         Ok(plans)
+    }
+
+    /// How often the server was given another backup folder in this run, also if it has the
+    /// one of before again. Asks no disk.
+    pub(crate) fn moves(&self, id: &str) -> u64 {
+        let moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
+        moves.get(id).copied().unwrap_or(0)
     }
 
     /// Goes up with each record that is written, once it is there. Asks no disk.

@@ -908,6 +908,14 @@ impl Looks {
     }
 }
 
+/// The backup folder that a server had when a pass over its backups began.
+#[derive(Debug, Clone)]
+struct Place {
+    dir: PathBuf,
+    /// [`PlanStore::moves`](crate::plans::PlanStore::moves) at that time.
+    moves: u64,
+}
+
 /// What a pass over the backups of one server left.
 #[derive(Default)]
 struct Left {
@@ -916,7 +924,7 @@ struct Left {
     /// The drive said that it cannot read something, and is asked again.
     doubtful: bool,
     /// A backup is in doubt, and there is no good one after it: the folder it is in.
-    needs_another: Option<PathBuf>,
+    needs_another: Option<Place>,
 }
 
 impl Backups {
@@ -1002,7 +1010,7 @@ impl Backups {
             return;
         }
         let is_first = !self.is_to_look_again(id);
-        if let Some(dir) = left.needs_another
+        if let Some(place) = left.needs_another
             && (pass.makes || is_first)
         {
             locked(&self.looks.state)
@@ -1010,7 +1018,7 @@ impl Backups {
                 .entry(id.to_string())
                 .or_default();
             // It is looked at next. One that cannot be made now is tried again.
-            match self.make_another(id, dir).await {
+            match self.make_another(id, place).await {
                 Ok(Some(Auto::Made(_))) => {
                     self.look_on(id, READS);
                     return;
@@ -1096,9 +1104,12 @@ impl Backups {
         cancel: &CancellationToken,
     ) -> Result<Left> {
         let mut left = Left::default();
+        // Asked before the folder: one that is given since ends this pass.
+        let moves = self.ctx.plans.moves(id);
         let Some(dir) = self.ctx.plans.get(id)?.backup.dir else {
             return Ok(left);
         };
+        let place = Place { dir, moves };
         // Once in a pass: a list that can be read again is looked at in this one.
         if self.has_doubts(id) {
             until(cancel, self.tidy_behind(id, reads)).await?;
@@ -1110,7 +1121,7 @@ impl Backups {
         let mut passed = HashSet::new();
         let mut is_tidy = false;
         loop {
-            let (this, dir, server) = (self.clone(), dir.clone(), id.to_string());
+            let (this, place, server) = (self.clone(), place.clone(), id.to_string());
             let (stop, was) = (cancel.clone(), (seen, waiting, passed));
             let (done, came) = tokio::sync::oneshot::channel();
             // Not one of the threads that are waited for when the app ends.
@@ -1118,7 +1129,7 @@ impl Backups {
             let thread = thread.spawn(move || {
                 let (mut seen, waiting, passed) = was;
                 let was = (&mut seen, waiting, &passed);
-                let looked = this.look_at_next(&server, &dir, was, reads, &stop);
+                let looked = this.look_at_next(&server, &place, was, reads, &stop);
                 let _ = done.send((looked, seen, passed));
             });
             thread.map_err(|error| failed(self.ctx.paths.state.as_path(), error))?;
@@ -1159,7 +1170,7 @@ impl Backups {
             until(cancel, self.tidy_behind(id, reads)).await?;
         }
         let (this, server) = (self.clone(), id.to_string());
-        let needs_another = move || this.needs_another_in(&server, &dir, begin);
+        let needs_another = move || this.needs_another_in(&server, &place, begin);
         left.needs_another = blocking(needs_another).await?;
         // It may have been stopped while the drive was asked.
         match cancel.is_cancelled() {
@@ -1168,22 +1179,24 @@ impl Backups {
         }
     }
 
-    /// Fails if `dir` is not the backup folder of the server any more. Whoever gives it
-    /// another one has that looked at.
-    fn stays_in(&self, id: &str, dir: &Path) -> Result<()> {
-        match self.ctx.plans.get(id)?.backup.dir.as_deref() == Some(dir) {
+    /// Fails if the server was given another backup folder since it had that `place`, also
+    /// if it has the same one again. Whoever gives it one has that looked at.
+    fn stays_in(&self, id: &str, place: &Place) -> Result<()> {
+        let plans = &self.ctx.plans;
+        let is_there = plans.get(id)?.backup.dir.as_ref() == Some(&place.dir);
+        match is_there && plans.moves(id) == place.moves {
             true => Ok(()),
             false => Err(Error::Cancelled),
         }
     }
 
-    /// The folder `dir` at the end of a pass that began at `begin`, if another backup is to
-    /// be made for what is in it.
-    fn needs_another_in(&self, id: &str, dir: &Path, begin: Instant) -> Result<Option<PathBuf>> {
-        self.stays_in(id, dir)?;
-        let home = self.open(id, dir)?;
+    /// The `place` at the end of a pass that began at `begin`, if another backup is to be
+    /// made for what is in it.
+    fn needs_another_in(&self, id: &str, place: &Place, begin: Instant) -> Result<Option<Place>> {
+        self.stays_in(id, place)?;
+        let home = self.open(id, &place.dir)?;
         home.noted().forget_unasked(begin);
-        Ok(home.needs_another()?.then(|| dir.to_path_buf()))
+        Ok(home.needs_another()?.then(|| place.clone()))
     }
 
     /// Looks at the last of those that are `waiting`, or that are found to be. Gives it
@@ -1192,13 +1205,13 @@ impl Backups {
     fn look_at_next(
         &self,
         id: &str,
-        dir: &Path,
+        place: &Place,
         (seen, waiting, passed): (&mut Seen, Option<Vec<Unlooked>>, &HashSet<String>),
         reads: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<(Unlooked, Result<Found>, Vec<Unlooked>)>> {
-        self.stays_in(id, dir)?;
-        let home = self.open(id, dir)?;
+        self.stays_in(id, place)?;
+        let home = self.open(id, &place.dir)?;
         let mut waiting = match waiting {
             Some(waiting) => waiting,
             None => home.unlooked(seen, reads)?,
@@ -1253,13 +1266,13 @@ impl Backups {
         self.tidy_all(reads).await;
     }
 
-    /// Makes another backup because one in `dir` is in doubt, for what the one made last
-    /// was. `None` if the server has another folder once it is its turn.
-    async fn make_another(self: &Arc<Self>, id: &str, dir: PathBuf) -> Result<Option<Auto>> {
+    /// Makes another backup because one in that `place` is in doubt, for what the one made
+    /// last was. `None` if the server was given another folder once it is its turn.
+    async fn make_another(self: &Arc<Self>, id: &str, place: Place) -> Result<Option<Auto>> {
         let server = id.to_string();
         self.run(id, Work::Auto, move |this, job| {
             // Nobody changes the folder while this has the turn.
-            if let Err(error) = this.stays_in(&server, &dir) {
+            if let Err(error) = this.stays_in(&server, &place) {
                 job.forget();
                 return Ok(match error {
                     Error::Cancelled => None,
@@ -2020,7 +2033,7 @@ mod tests {
         let backups = super::super::service::tests::one_server_quick(dir.path());
         backups.auto("a", EVERY).await.unwrap();
         at_rest(&backups).await;
-        let (place, other) = (dir.path().join("backups"), dir.path().join("other"));
+        let (place, other) = (now_in(&backups), dir.path().join("other"));
         let plan = backups.ctx.plans.get("a").unwrap().backup;
         let moved = crate::plans::BackupPlan {
             dir: Some(other.clone()),
@@ -2034,7 +2047,42 @@ mod tests {
         let made = backups.make_another("a", place).await.unwrap();
         assert_eq!(made, None);
         assert!(!backups.open("a", &other).unwrap().has_lists().unwrap());
-        let made = backups.make_another("a", other).await.unwrap();
+        let made = backups.make_another("a", now_in(&backups)).await.unwrap();
+        assert!(matches!(made, Some(Auto::Made(_))), "{made:?}");
+    }
+
+    /// The folder that the server has now.
+    fn now_in(backups: &Backups) -> Place {
+        Place {
+            dir: backups.ctx.plans.get("a").unwrap().backup.dir.unwrap(),
+            moves: backups.ctx.plans.moves("a"),
+        }
+    }
+
+    /// Whoever changed it back had it looked at anew.
+    #[tokio::test]
+    async fn a_doubt_from_before_the_folder_was_away_makes_no_backup_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        backups.auto("a", EVERY).await.unwrap();
+        at_rest(&backups).await;
+        let before = now_in(&backups);
+        let plan = backups.ctx.plans.get("a").unwrap().backup;
+        let other = crate::plans::BackupPlan {
+            dir: Some(dir.path().join("other")),
+            ..plan.clone()
+        };
+        for plan in [other, plan] {
+            backups.set_plan("a", plan, false).await.unwrap();
+            at_rest(&backups).await;
+        }
+        let now = now_in(&backups);
+        assert_eq!(now.dir, before.dir);
+        let asked = backups.needs_another_in("a", &before, Instant::now());
+        assert!(matches!(asked, Err(Error::Cancelled)), "{asked:?}");
+        let made = backups.make_another("a", before).await.unwrap();
+        assert_eq!(made, None);
+        let made = backups.make_another("a", now).await.unwrap();
         assert!(matches!(made, Some(Auto::Made(_))), "{made:?}");
     }
 
@@ -2503,7 +2551,11 @@ mod tests {
         let backups = super::super::service::tests::one_server_quick(dir.path());
         let plan = backups.ctx.paths.state.join("plans/a.json");
         std::fs::write(&plan, "{").unwrap();
-        let made = backups.make_another("a", dir.path().join("backups")).await;
+        let place = Place {
+            dir: dir.path().join("backups"),
+            moves: backups.ctx.plans.moves("a"),
+        };
+        let made = backups.make_another("a", place).await;
         assert!(matches!(made, Ok(Some(Auto::Nobody))), "{made:?}");
         assert!(backups.take_failed().is_empty());
     }
