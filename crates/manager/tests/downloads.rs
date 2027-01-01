@@ -14,7 +14,9 @@ use mcsm_core::{
     jobs::{JobState, JobView},
 };
 use mcsm_manager::{AppModel, Desktop, Notification, demo::DemoBackend, open_main_window};
-use mcsm_ui::tokens::color;
+use mcsm_ui::tokens::{color, size};
+
+mod common;
 
 struct NoDesktop;
 
@@ -69,6 +71,8 @@ fn the_downloads_tell_that_a_kept_core_is_used(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::new().with_server("oak", "참나무 마을"));
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(mcsm_manager::Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -160,6 +164,8 @@ fn the_ring_of_a_download_and_a_dot_are_never_there_together(cx: &mut TestAppCon
     backend.set_jobs(Vec::new());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(mcsm_manager::Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -203,6 +209,8 @@ fn with_list(cx: &mut TestAppContext, jobs: Vec<JobView>) -> (Rc<DemoBackend>, A
     let backend = Rc::new(DemoBackend::new().with_server("oak", "참나무 마을"));
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(mcsm_manager::Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -232,6 +240,22 @@ fn drawn<R>(
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     result
+}
+
+#[gpui_kit::test]
+fn downloads_that_are_cut_off_have_a_bar(cx: &mut TestAppContext) {
+    for count in [2, 12] {
+        let jobs = (1..=count).map(|id| job(id, JobState::Active)).collect();
+        let (_, window) = with_list(cx, jobs);
+        drawn(cx, window, |window, _| {
+            let bar = common::thumb_of(window, "download-entries", color::OVER);
+            assert_eq!(bar.is_some(), count == 12, "{count}");
+            // What is in the list ends where its title does, bar or not.
+            let stop = window.find_by_label("서버 1 취소").bounds();
+            let list = window.find("download-entries").bounds();
+            assert!(stop.right() <= list.right() - size::BAR_ROOM);
+        });
+    }
 }
 
 #[gpui_kit::test]

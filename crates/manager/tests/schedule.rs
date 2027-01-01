@@ -65,6 +65,8 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -235,6 +237,7 @@ fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
 }
 
 fn today_at(hour: u8, minute: u8) -> SystemTime {
+    common::stay_within_a_day();
     let now = SystemTime::now();
     let local = Local {
         hour,
@@ -246,6 +249,7 @@ fn today_at(hour: u8, minute: u8) -> SystemTime {
 }
 
 fn tomorrow_at(hour: u8, minute: u8) -> SystemTime {
+    common::stay_within_a_day();
     let day = SystemTime::now() + Duration::from_secs(24 * 3600);
     let local = Local {
         hour,

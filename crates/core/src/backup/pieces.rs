@@ -16,9 +16,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use super::look::is_broken;
 use super::moment::{Moment, reached};
+use super::past;
 use super::place::BadPlace;
-use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete};
+use super::room::Room;
+use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete, thing_of};
 use crate::http::long_path;
 use crate::store::persist;
 use crate::{Error, Result};
@@ -199,11 +202,28 @@ pub(super) fn remove_seen(
     files: impl Iterator<Item = (PathBuf, Identity)>,
     gone: impl FnMut(&Path, bool),
 ) {
-    let remove = |path: &Path, seen: Identity| {
+    remove_known(files, id_of, gone)
+}
+
+/// As [`remove_seen`], of files that got their names since: each with what
+/// [`thing_of`] told of it.
+pub(super) fn remove_named(
+    files: impl Iterator<Item = (PathBuf, Identity)>,
+    gone: impl FnMut(&Path, bool),
+) {
+    remove_known(files, thing_of, gone)
+}
+
+fn remove_known(
+    files: impl Iterator<Item = (PathBuf, Identity)>,
+    which: impl Fn(&File) -> io::Result<Identity>,
+    gone: impl FnMut(&Path, bool),
+) {
+    let remove = |path: &Path, known: Identity| {
         let Ok(held) = open_to_delete(path) else {
             return false;
         };
-        id_of(&held).is_ok_and(|id| id == seen) && handles::remove(held, path).is_ok()
+        which(&held).is_ok_and(|id| id == known) && handles::remove(held, path).is_ok()
     };
     remove_each(files, remove, gone)
 }
@@ -273,12 +293,57 @@ pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(None),
         Err(error) => return Err(failed(&path, error)),
     };
+    Ok(content_of(&stored, id))
+}
+
+/// What the drive has of a piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnDrive {
+    Whole,
+    /// Not there, or something else.
+    Bad,
+    /// The drive says that it cannot read it, which can also pass.
+    Doubtful,
+}
+
+/// What the drive has of the piece `id`. Fails if that cannot be told now.
+pub(super) fn on_drive(dir: &Path, id: PieceId) -> Result<OnDrive> {
+    let path = path_of(dir, id);
+    match past::read_within(&path, PIECE as u64 + 1) {
+        Ok(stored) if content_of(&stored, id).is_some() => Ok(OnDrive::Whole),
+        Ok(_) => Ok(OnDrive::Bad),
+        Err(error) if is_broken(&error) => Ok(OnDrive::Doubtful),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Ok(OnDrive::Bad),
+        // With the drive away nothing is there.
+        Err(error) if error.kind() == ErrorKind::NotFound && dir.is_dir() => Ok(OnDrive::Bad),
+        Err(error) => Err(failed(&path, error)),
+    }
+}
+
+/// Whether the drive has the piece `id` as it is to be.
+pub(super) fn is_on_drive(dir: &Path, id: PieceId) -> Result<bool> {
+    Ok(on_drive(dir, id)? == OnDrive::Whole)
+}
+
+/// Whether the drive has the very bytes of the file `from` as the piece `id`.
+pub(super) fn is_same_on_drive(from: &Path, dir: &Path, id: PieceId) -> bool {
+    let read = |path: &Path| past::read_within(path, PIECE as u64 + 1);
+    matches!((read(from), read(&path_of(dir, id))), (Ok(from), Ok(there)) if from == there)
+}
+
+/// Whether what is `stored` like this is the piece `id`.
+pub(super) fn is_sound(stored: &[u8], id: PieceId) -> bool {
+    content_of(stored, id).is_some()
+}
+
+/// What the piece `id` holds that is `stored` like this, if it is that piece.
+fn content_of(stored: &[u8], id: PieceId) -> Option<Vec<u8>> {
     let content = match stored.split_first() {
         Some((&PLAIN, content)) => Some(content.to_vec()),
         Some((&DEFLATED, packed)) => inflated(packed),
         _ => None,
     };
-    Ok(content.filter(|content| PieceId::of(content) == id))
+    content.filter(|content| PieceId::of(content) == id)
 }
 
 /// `None` if it is not deflated, or is more than a piece holds.
@@ -320,13 +385,44 @@ impl Packer {
 }
 
 /// Where a new backup puts its pieces.
-pub(super) struct Writer {
+pub(super) struct Writer<'a> {
     dir: PathBuf,
-    /// The pieces that lists use.
-    used: HashSet<PieceId>,
-    /// Whether what is stored is read before it is used again.
-    verify: bool,
+    /// What the lists use.
+    uses: Uses,
+    /// What of the pieces that are there is read before it is used again.
+    trust: Trust,
+    tells: Tells<'a>,
+    room: &'a Room<'a>,
     state: Mutex<Stored>,
+}
+
+/// Whom a writer tells of what it does.
+#[derive(Clone, Copy)]
+pub(super) struct Tells<'a> {
+    /// Called before and after a piece is written again that may be of another backup too.
+    pub(super) raise: &'a (dyn Fn() + Sync),
+    /// Called with each piece that was read from the drive itself.
+    pub(super) read: &'a (dyn Fn(PieceId) + Sync),
+}
+
+/// What is known of the pieces that the lists use.
+#[derive(Default)]
+pub(super) struct Uses {
+    pub(super) pieces: HashSet<PieceId>,
+    /// Something held a list just now, so what it uses is not among them. It can have
+    /// been looked at.
+    pub(super) misses_some: bool,
+}
+
+/// How far the pieces that are there are trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trust {
+    /// Those that a list uses are what they were.
+    Used,
+    /// Each is read before it is used.
+    Read,
+    /// It is read from the drive itself.
+    Drive,
 }
 
 struct Stored {
@@ -335,24 +431,29 @@ struct Stored {
     /// Those one thread has seen to, or is seeing to. If it fails, so does the
     /// whole backup.
     claimed: HashSet<PieceId>,
-    /// Those that were not there before and that no list misses.
-    new: Vec<PieceId>,
 }
 
-impl Writer {
-    pub(super) fn new(dir: PathBuf, used: HashSet<PieceId>, verify: bool) -> Result<Writer> {
+impl<'a> Writer<'a> {
+    pub(super) fn new(
+        dir: PathBuf,
+        uses: Uses,
+        trust: Trust,
+        room: &'a Room<'a>,
+        tells: Tells<'a>,
+    ) -> Result<Writer<'a>> {
         let there = look(&dir)?.pieces;
         Ok(Writer {
             dir,
-            used,
-            verify,
+            uses,
+            trust,
+            tells,
+            room,
             state: Mutex::new(Stored {
                 bytes: there
                     .into_iter()
                     .map(|piece| (piece.id, piece.bytes))
                     .collect(),
                 claimed: HashSet::new(),
-                new: Vec::new(),
             }),
         })
     }
@@ -382,8 +483,18 @@ impl Writer {
         if there.is_some_and(|bytes| bytes > 1) {
             // One that no list uses may be there in name only, after a power cut.
             // What cannot be read at all is written again too.
-            let trusted = self.used.contains(&id) && !self.verify;
-            if trusted || matches!(read(&self.dir, id), Ok(Some(_))) {
+            let is_whole = match self.trust {
+                Trust::Used if self.uses.pieces.contains(&id) => true,
+                Trust::Used | Trust::Read => matches!(read(&self.dir, id), Ok(Some(_))),
+                Trust::Drive => {
+                    let is_whole = matches!(is_on_drive(&self.dir, id), Ok(true));
+                    if is_whole {
+                        (self.tells.read)(id);
+                    }
+                    is_whole
+                }
+            };
+            if is_whole {
                 return Ok(id);
             }
         }
@@ -391,12 +502,17 @@ impl Writer {
             Some(packed) => (DEFLATED, packed),
             None => (PLAIN, content),
         };
-        self.write(id, how, bytes)?;
+        let is_of_another = self.uses.pieces.contains(&id) || self.uses.misses_some;
+        if is_of_another {
+            (self.tells.raise)();
+        }
+        let written = self.write(id, how, bytes);
+        if is_of_another {
+            (self.tells.raise)();
+        }
+        written?;
         let mut state = self.state();
         state.bytes.insert(id, bytes.len() as u64 + 1);
-        if there.is_none() && !self.used.contains(&id) {
-            state.new.push(id);
-        }
         Ok(id)
     }
 
@@ -406,6 +522,7 @@ impl Writer {
         make_folder(folder)?;
         let _held = hold_folder(folder)?;
         let write = || {
+            let _taken = self.room.take(bytes.len() as u64 + 1)?;
             let mut temp = NamedTempFile::new_in(long_path(folder)?)?;
             temp.write_all(&[how])?;
             reached(Moment::PieceHalfWritten);
@@ -421,21 +538,9 @@ impl Writer {
     pub(super) fn new_bytes(&self, pieces: &HashSet<PieceId>) -> u64 {
         let state = self.state();
         pieces
-            .difference(&self.used)
+            .difference(&self.uses.pieces)
             .filter_map(|id| state.bytes.get(id))
             .sum()
-    }
-
-    /// Removes what was stored for a backup that is not to be. It can be much, on
-    /// the disk that the server needs to save its world.
-    pub(super) fn take_back(self) {
-        let state = self.state.into_inner();
-        let mut new = state.unwrap_or_else(PoisonError::into_inner).new;
-        // Those of one folder together.
-        new.sort_unstable();
-        let paths = new.into_iter().map(|id| path_of(&self.dir, id));
-        // What stays is removed when tidying up.
-        remove_held(paths, |_, _| {});
     }
 }
 
@@ -458,12 +563,26 @@ pub(super) fn unwritten(path: &Path, error: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
+
+    const NOBODY: Tells = Tells {
+        raise: &|| (),
+        read: &|_| (),
+    };
+
+    fn writer<'a>(dir: &Path, room: &'a Room<'a>) -> Writer<'a> {
+        let uses = Uses::default();
+        Writer::new(dir.to_path_buf(), uses, Trust::Used, room, NOBODY).unwrap()
+    }
 
     #[test]
     fn only_what_shrinks_is_stored_deflated() {
         let dir = tempfile::tempdir().unwrap();
-        let pieces = Writer::new(dir.path().to_path_buf(), HashSet::new(), false).unwrap();
+        let room = Room::default();
+        let pieces = writer(dir.path(), &room);
         let mut packer = Packer::new();
         let hashes: Vec<u8> = (0..PIECE as u32 / 32)
             .flat_map(|number| PieceId::of(&number.to_le_bytes()).0)
@@ -480,6 +599,37 @@ mod tests {
             assert!(stored.len() <= content.len() + 1);
             assert_eq!(read(dir.path(), id).unwrap(), Some(content));
         }
+    }
+
+    /// Neither a look that began before it is written nor one that saw only a part of that
+    /// may count: what the others that use it have is another thing by then.
+    #[test]
+    fn the_number_goes_up_before_a_shared_piece_is_written_and_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Room::default();
+        let id = PieceId::of(b"one");
+        let path = path_of(dir.path(), id);
+        let seen = Mutex::new(Vec::new());
+        let raise = || seen.lock().unwrap().push(std::fs::read(&path).ok());
+        let put = |is_used: bool| {
+            let mut uses = Uses::default();
+            if is_used {
+                uses.pieces.insert(id);
+            }
+            let tells = Tells {
+                raise: &raise,
+                ..NOBODY
+            };
+            let pieces = Writer::new(dir.path().to_path_buf(), uses, Trust::Drive, &room, tells);
+            pieces.unwrap().put(b"one", &mut Packer::new()).unwrap();
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+        assert_eq!(put(false), []);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"\0two").unwrap();
+        assert_eq!(put(true), [Some(b"\0two".to_vec()), Some(whole)]);
+        // It is whole, so nothing is written.
+        assert_eq!(put(true), []);
     }
 
     #[test]
@@ -517,6 +667,30 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
         assert!(read(dir.path(), id).unwrap() == Some(content));
+    }
+
+    #[test]
+    fn a_piece_that_the_drive_has_otherwise_is_told_from_one_that_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Room::default();
+        let pieces = writer(dir.path(), &room);
+        let id = pieces.put(b"one", &mut Packer::new()).unwrap();
+        let is_there = || is_on_drive(dir.path(), id);
+        let asked = past::tests::asked_in(dir.path());
+        assert!(is_there().unwrap());
+        assert_eq!(past::tests::asked_in(dir.path()), asked + 1);
+        assert!(!is_on_drive(dir.path(), PieceId::of(b"two")).unwrap());
+        let path = path_of(dir.path(), id);
+        let whole = std::fs::read(&path).unwrap();
+        for bad in [&b"\0two"[..], &whole[..whole.len() - 1], b""] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(!is_there().unwrap());
+        }
+        std::fs::write(&path, &whole).unwrap();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&path);
+        assert!(is_there().is_err());
+        drop(held);
+        assert!(is_there().unwrap());
     }
 
     #[test]

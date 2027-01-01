@@ -978,6 +978,16 @@ impl AddForm {
         self.turns[field as usize] += 1;
     }
 
+    /// Whether the user has changed anything here by hand. The version that the
+    /// form filled in by itself is not that.
+    pub(crate) fn is_begun(&self) -> bool {
+        let untouched = NewServer {
+            game: self.new.game.clone(),
+            ..NewServer::default()
+        };
+        self.new != untouched || self.folder.is_some()
+    }
+
     /// Voids what is still under way for a form that starts anew, and what was
     /// said of it.
     fn reset(&mut self, mode: Mode) {

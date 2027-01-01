@@ -14,6 +14,53 @@ fn listed(heading: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The apps' own license comes first, in one line and as the first of the texts.
+#[test]
+fn the_license_of_the_apps_goes_before_those_of_others() {
+    let own = include_str!("../../../LICENSE");
+    assert!(own.contains("GNU GENERAL PUBLIC LICENSE\n                       Version 3"));
+    assert_eq!(
+        NOTICES.lines().next().unwrap(),
+        "oli server manager, oli launcher: GPL-3.0-only, \
+         https://github.com/duck-oli/oli-server-manager"
+    );
+    let rule = format!("{}\n", "=".repeat(78));
+    let first = NOTICES.split(rule.as_str()).nth(2).unwrap();
+    assert_eq!(first.trim(), own.trim());
+    let ours = listed("Rust crates");
+    assert!(!ours.iter().any(|name| name.starts_with("mcsm-")));
+}
+
+#[test]
+fn every_crate_of_the_apps_is_under_that_license() {
+    let all = include_str!("../../../Cargo.toml");
+    assert!(all.contains("license = \"GPL-3.0-only\"\n"));
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    let crates = std::fs::read_dir(crates.unwrap()).unwrap();
+    let own = crates.map(|one| std::fs::read_to_string(one.unwrap().path().join("Cargo.toml")));
+    let own: Vec<String> = own.map(Result::unwrap).collect();
+    assert_eq!(own.len(), 5);
+    assert!(
+        own.iter()
+            .all(|one| one.contains("license.workspace = true\n"))
+    );
+}
+
+/// The folder of the app may hold a file of the user's by any other name. The text is
+/// in the exe, and setup has no page to accept it.
+#[test]
+fn setup_puts_nothing_but_the_app_in_its_folder() {
+    let setup = include_str!("../../../tools/installer.iss");
+    let files: Vec<&str> = setup
+        .lines()
+        .filter(|line| line.starts_with("Source:"))
+        .collect();
+    let app =
+        r##"Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion"##;
+    assert_eq!(files, [app]);
+    assert!(!setup.contains("LicenseFile"));
+}
+
 /// Fails after a change of `Cargo.lock` until `tools/third_party_notices.py` has run.
 #[test]
 fn every_crate_that_is_linked_is_named() {
@@ -58,7 +105,7 @@ fn every_crate_that_is_linked_is_named() {
 #[test]
 fn what_is_no_crate_is_named_too() {
     // Both apps are told of.
-    let head: Vec<&str> = NOTICES.lines().take(6).collect();
+    let head: Vec<&str> = NOTICES.lines().skip(2).take(6).collect();
     assert!(head.join(" ").contains("oli launcher"), "{head:?}");
     let others = listed("Fonts and icons");
     assert_eq!(

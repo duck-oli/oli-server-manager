@@ -3,14 +3,35 @@
 // Each test binary takes what it needs of it.
 #![allow(dead_code)]
 
-use std::rc::Rc;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::{
     Background, Bounds, Pixels, Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
+use mcsm_core::schedule::{Clock as _, WindowsClock};
 use mcsm_manager::{AppModel, OpenError, Page, Question, demo::DemoBackend};
 use mcsm_ui::tokens::{color, motion};
+
+/// For a test that asks for "오늘" or "어제", before it makes the first time of such a day:
+/// the page goes by the real clock, so within the last minute of a day it waits for the
+/// next one. Only once in a test, as what it made already is of the day it began on.
+pub fn stay_within_a_day() {
+    thread_local! {
+        static LOOKED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LOOKED.replace(true) {
+        return;
+    }
+    let now = WindowsClock.local(SystemTime::now());
+    if (now.hour, now.minute) == (23, 59) {
+        std::thread::sleep(Duration::from_secs(61 - u64::from(now.second)));
+    }
+}
 
 /// Whether what is called `name` is painted as the one blue button.
 pub fn is_blue(window: &mut Window, name: &str) -> bool {
@@ -40,9 +61,18 @@ pub fn has_thumb(window: &mut Window, id: &'static str) -> bool {
 
 /// Where the thumb of the scroll bar at the right edge of `id` is painted.
 pub fn thumb(window: &mut Window, id: &'static str) -> Option<Bounds<Pixels>> {
+    thumb_of(window, id, color::RAISED)
+}
+
+/// The same for one that is painted in `color`, as in a list over the page.
+pub fn thumb_of(
+    window: &mut Window,
+    id: &'static str,
+    color: gpui_kit::Rgba,
+) -> Option<Bounds<Pixels>> {
     let scale = window.scale_factor();
     let frame = window.find(id).bounds();
-    let thumb = Background::from(color::RAISED);
+    let thumb = Background::from(color);
     // A round shape is painted in pieces: the thumb is what they cover together.
     window
         .painted_quads()

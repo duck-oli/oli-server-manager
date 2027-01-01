@@ -1,4 +1,4 @@
-//! The licenses of what others made and is in the exe.
+//! The license of the app, and those of what others made and is in the exe.
 
 use std::path::{Path, PathBuf};
 

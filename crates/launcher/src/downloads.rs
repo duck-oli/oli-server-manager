@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, SharedString,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::{Button, Selectable as _},
     div,
@@ -15,7 +15,7 @@ use mcsm_ui::{
     Dot, IconName, RingState, Rise as _, coming_or_going, focus_mark, icon, icon_button,
     keyed_focus, newcomers, progress_bar, progress_ring, reveal,
     tokens::{self, StyledText as _, color, radius, size, text},
-    usable,
+    usable, with_raised_scrollbar,
 };
 
 use crate::{
@@ -31,6 +31,7 @@ pub(crate) struct Downloads {
     pub(crate) open: bool,
     pub(crate) panel: FocusHandle,
     cancel: FocusHandle,
+    scroll: ScrollHandle,
     /// What had the focus before.
     before: Option<FocusHandle>,
     /// What had come when the list was closed, which it shows while it goes.
@@ -43,6 +44,7 @@ impl Downloads {
             open: false,
             panel: cx.focus_handle(),
             cancel: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             before: None,
             seen: Vec::new(),
         }
@@ -350,21 +352,31 @@ impl Shell {
                     .child("다운로드"),
             )
             .child(
-                div()
-                    .id("download-entries")
-                    .flex()
-                    .flex_col()
-                    .max_h(size::DOWNLOADS_MAX)
-                    .overflow_y_scroll()
-                    .when(entries.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .py(size::DOWNLOAD_PAD)
-                                .opacity(tokens::POPUP_CAPTION_OPACITY)
-                                .child(said("no-downloads", "받는 파일이 없습니다")),
-                        )
-                    })
-                    .children(entries),
+                // The bar stands in the margin of the list.
+                with_raised_scrollbar(
+                    div()
+                        .id("download-entries")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .max_h(size::DOWNLOADS_MAX)
+                        .pr(size::BAR_ROOM)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.downloads.scroll)
+                        .when(entries.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .py(size::DOWNLOAD_PAD)
+                                    .opacity(tokens::POPUP_CAPTION_OPACITY)
+                                    .child(said("no-downloads", "받는 파일이 없습니다")),
+                            )
+                        })
+                        .children(entries),
+                    "download-bar",
+                    &self.downloads.scroll,
+                    Pixels::ZERO,
+                )
+                .mr(-size::BAR_ROOM),
             );
         let panel = usable("downloads", open, panel, window, cx).into_any_element();
         // What it was over can be pressed as soon as it goes.

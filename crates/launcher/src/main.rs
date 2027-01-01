@@ -303,11 +303,7 @@ fn run(
                         cx.set_reduce_motion(!animations_enabled());
                         return;
                     }
-                    of.update(cx, |launcher, cx| match event {
-                        TrayEvent::Open | TrayEvent::Lost => launcher.show(cx),
-                        TrayEvent::Quit => launcher.quit_requested(cx),
-                        TrayEvent::SettingsChanged => {}
-                    });
+                    of.update(cx, |launcher, cx| launcher.tray_said(event, cx));
                 });
             }
         })
@@ -315,11 +311,12 @@ fn run(
         cx.spawn(async move |cx| {
             while let Some(said) = heard.recv().await {
                 cx.update(|cx| {
-                    launcher.update(cx, |launcher, cx| {
-                        if let Heard::Link(invite, taken) = said {
+                    launcher.update(cx, |launcher, cx| match said {
+                        Heard::Link(invite, taken) => {
                             launcher.take(invite, Some(taken), cx);
+                            launcher.show(cx);
                         }
-                        launcher.show(cx);
+                        Heard::Wake => launcher.come_back(cx),
                     });
                 });
             }

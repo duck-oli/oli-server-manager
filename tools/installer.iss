@@ -91,6 +91,8 @@ Name: "desktop"; Description: "바탕 화면에 바로가기 만들기"; Flags: 
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+; Nothing else: the folder may be one of the user's, with files of their own. The
+; app shows the licenses itself, see `notices.rs`.
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"

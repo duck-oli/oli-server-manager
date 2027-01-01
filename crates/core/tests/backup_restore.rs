@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,6 +51,8 @@ struct World {
     hook: Arc<Mutex<Option<Hook>>>,
     /// What the drive of the backups has left.
     free: Arc<Mutex<Option<u64>>>,
+    /// Whether what gets its name in the backups cannot be put on the disk.
+    unsettled: Arc<AtomicBool>,
     servers: Mutex<Vec<PathBuf>>,
     dir: TempDir,
 }
@@ -60,11 +63,17 @@ impl World {
         let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
         let free = Arc::new(Mutex::new(Some(1 << 40)));
         let (hooked, told) = (hook.clone(), free.clone());
+        let unsettled = Arc::new(AtomicBool::new(false));
+        let fails = unsettled.clone();
         let backups = dir.path().join("home/MinecraftServers/_backups");
         let place = Place::open(dir.path(), |options: &mut Options| {
             options.free_disk = Arc::new(move |dir| match dir.starts_with(&backups) {
                 true => *told.lock().unwrap(),
                 false => Some(1 << 40),
+            });
+            options.settle_auto = Arc::new(move |file| match fails.load(Ordering::SeqCst) {
+                true => Err(std::io::Error::other("it is not on the disk")),
+                false => file.sync_all(),
             });
             options.on_step = Arc::new(move |step| {
                 // Not kept locked: it can wait, or panic.
@@ -79,6 +88,7 @@ impl World {
             place,
             hook,
             free,
+            unsettled,
             servers: Mutex::default(),
             dir,
         }
@@ -141,7 +151,11 @@ impl World {
 
     async fn auto(&self, id: &str) -> BackupInfo {
         match self.backups().auto(id, Cause::Manual).await.unwrap() {
-            Auto::Made(info) => info,
+            Auto::Made(info) => {
+                // It has the folder for itself until then.
+                self.backups().all_looked_at().await;
+                info
+            }
             Auto::Nobody => panic!("nobody was there"),
         }
     }
@@ -825,6 +839,165 @@ async fn a_region_written_late_survives() {
         let now = without(&all_in(&dir), &["world_nether/region"]);
         assert_same(&now, &before);
         assert!(!world.place.record("a").exists());
+    }
+}
+
+/// Some programs put the time of a file back, and the size is often the same.
+#[tokio::test]
+async fn what_was_written_late_survives_whatever_its_time_says() {
+    let (nether, notes) = ("world_nether/level.dat", "notes.txt");
+    for (what, late, nth, path) in [
+        (What::World, Step::Copied, 1, nether),
+        (What::World, Step::Swapping, 2, nether),
+        (What::World, Step::Moving, 2, nether),
+        (What::Whole, Step::Copied, 1, nether),
+        (What::Whole, Step::Copied, 1, notes),
+    ] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, nether, b"nether");
+        write(&dir, notes, b"notes");
+        let (tab, backup) = match what {
+            What::World => (Tab::Auto, world.auto("a").await.id),
+            What::Whole => {
+                let made = world.backups().manual("a", "").await.unwrap();
+                (Tab::Manual, made.info.id)
+            }
+        };
+        for path in ["world/level.dat", nether, notes] {
+            write(&dir, path, b"played on");
+        }
+
+        let (file, mut seen) = (dir.join(path), 0);
+        world.on_step(move |step| {
+            seen += usize::from(step == late);
+            if step == late && seen == nth {
+                let time = fs::metadata(&file).unwrap().modified().unwrap();
+                fs::write(&file, b"late edit").unwrap();
+                let file = fs::File::options().write(true).open(&file).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        });
+        let backups = world.backups();
+        let failed = backups.restore("a", tab, &backup, what, true).await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{what:?} {late:?} {path}: {failed:?}"
+        );
+        assert_eq!(fs::read(dir.join(path)).unwrap(), b"late edit");
+        assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
+    }
+}
+
+/// What was given up for the restore was asked of files that stay then.
+#[tokio::test]
+async fn what_waits_waits_on_if_a_file_was_written_late_or_the_zip_is_not_on_the_disk() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "mods/x.jar", b"x");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    let file = world.place.waits("a", "one", "mod", "mods/x.jar");
+    let contents = &world.place.ctx.contents;
+    let known = contents.waiting_as("a");
+    let restore = || {
+        let backups = world.backups();
+        let leave = given_up(false, "one");
+        backups.restore("a", Tab::Manual, &backup, What::Whole, leave)
+    };
+
+    world.unsettled.store(true, Ordering::SeqCst);
+    let failed = restore().await;
+    assert!(
+        matches!(failed, Err(Error::BackupUnsettled(_))),
+        "{failed:?}"
+    );
+    assert_eq!(contents.waiting_as("a"), known);
+    world.unsettled.store(false, Ordering::SeqCst);
+
+    // Before the first look, and after it, right before it is moved aside.
+    for late in [Step::Copied, Step::Moving] {
+        let (jar, mut is_done) = (dir.join("mods/x.jar"), false);
+        world.on_step(move |step| {
+            if step == late && !std::mem::replace(&mut is_done, true) {
+                let time = fs::metadata(&jar).unwrap().modified().unwrap();
+                fs::write(&jar, b"y").unwrap();
+                let jar = File::options().write(true).open(&jar).unwrap();
+                jar.set_modified(time).unwrap();
+            }
+        });
+        let failed = restore().await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{late:?}: {failed:?}"
+        );
+        assert_eq!(fs::read(dir.join("mods/x.jar")).unwrap(), b"y");
+        assert_eq!(contents.waiting_as("a"), known, "{late:?}");
+        assert!(file.is_file(), "{late:?}");
+        write(&dir, "mods/x.jar", b"x");
+    }
+
+    world.on_step(|_| {});
+    restore().await.unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn nothing_goes_for_a_restore_if_the_zip_before_it_may_not_be_on_the_disk() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.backups().manual("a", "").await.unwrap().info.id;
+    write(&dir, "world/level.dat", b"played on");
+    let before = all_in(&dir);
+    world.unsettled.store(true, Ordering::SeqCst);
+    let backups = world.backups();
+    let done = backups.restore("a", Tab::Manual, &backup, What::Whole, true);
+    let done = done.await;
+    assert!(matches!(done, Err(Error::BackupUnsettled(_))), "{done:?}");
+    assert_same(&all_in(&dir), &before);
+}
+
+/// The world that is there goes by a restore, so what is told of its backup is not
+/// taken on trust.
+#[tokio::test]
+async fn nothing_goes_for_a_restore_until_the_backup_of_it_was_read_back() {
+    for times in [1, 2] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        // By its stamp, as it is chosen in the list.
+        let backup = world.auto("a").await;
+        write(&dir, "world/level.dat", b"played on");
+        let before = all_in(&dir);
+        let pieces = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+        let pieces = pieces.join("auto/pieces");
+        let there = all_in(&pieces);
+        let mut done = 0;
+        world.on_step(move |step| {
+            if step == Step::Copied && done < times {
+                done += 1;
+                let now = all_in(&pieces);
+                let new = now.iter().find(|(name, bytes)| {
+                    bytes.is_some() && !there.get(*name).is_some_and(Option::is_some)
+                });
+                fs::write(pieces.join(new.unwrap().0), b"\0another").unwrap();
+            }
+        });
+        let backups = world.backups();
+        let done = backups.restore("a", Tab::Auto, &backup, What::World, true);
+        let done = done.await;
+        if times == 1 {
+            // It is made once more.
+            done.unwrap();
+            assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+            let made = world.listed("a", Tab::Auto).await;
+            assert_eq!(made.len(), 3, "{made:?}");
+            continue;
+        }
+        assert!(matches!(done, Err(Error::BackupDamaged(_))), "{done:?}");
+        assert_same(&all_in(&dir), &before);
     }
 }
 
@@ -2598,10 +2771,23 @@ async fn a_world_that_goes_back_takes_only_what_waits_for_data_packs() {
 }
 
 /// Has whoever opens the file to write to it wait until this is let go of, as a
-/// drive does that does not answer.
+/// drive does that does not answer. That is only to be had once nobody else has the file
+/// open: who wrote it may be just closing it.
 fn hangs(file: &Path) -> File {
+    let start = Instant::now();
+    loop {
+        if let Some(hanging) = hangs_now(file) {
+            return hanging;
+        }
+        assert!(start.elapsed() < PATIENCE, "somebody keeps it open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// [`hangs`], or `None` while somebody has the file open.
+fn hangs_now(file: &Path) -> Option<File> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_OPLOCK_NOT_GRANTED};
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
     use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
     use windows_sys::Win32::System::Ioctl::FSCTL_REQUEST_OPLOCK_LEVEL_1;
@@ -2623,12 +2809,12 @@ fn hangs(file: &Path) -> File {
             request,
         )
     };
-    let error = std::io::Error::last_os_error();
-    assert_eq!(
-        (asked, error.raw_os_error()),
-        (0, Some(ERROR_IO_PENDING as i32))
-    );
-    file
+    let error = std::io::Error::last_os_error().raw_os_error();
+    if (asked, error) == (0, Some(ERROR_OPLOCK_NOT_GRANTED as i32)) {
+        return None;
+    }
+    assert_eq!((asked, error), (0, Some(ERROR_IO_PENDING as i32)));
+    Some(file)
 }
 
 /// The last line of a run that a drive holds would come into what is put back.

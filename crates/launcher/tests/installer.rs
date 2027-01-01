@@ -490,12 +490,25 @@ fn what_an_update_leaves_goes_with_the_launcher() {
     }
 }
 
-/// The licenses of what is in the exe go where it goes.
+/// The licenses go where the launcher goes, its own first among them. No other name is
+/// taken: a file of the friend's may have it.
 #[test]
-fn setup_puts_the_licenses_beside_the_launcher() {
+fn setup_puts_only_the_licenses_beside_the_launcher() {
     let script = script();
-    let line = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
-    assert!(section(&script, "Files").contains(&line));
+    assert!(
+        !script.contains("LicenseFile"),
+        "nobody is asked to accept it"
+    );
+    let files: Vec<&str> = section(&script, "Files")
+        .into_iter()
+        .filter(|line| line.starts_with("Source:"))
+        .collect();
+    let app =
+        r##"Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion"##;
+    let texts = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
+    assert_eq!(files, [app, texts]);
+    let notices = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+    assert!(notices.contains("GNU GENERAL PUBLIC LICENSE"));
 }
 
 /// After a removal that left games or downloads, the next setup offers their folder:

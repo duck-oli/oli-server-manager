@@ -84,6 +84,8 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), desktop, cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -403,6 +405,7 @@ fn concerns_of(wish: &CoreWish) -> CanChange {
 }
 
 fn undo_to_vanilla(reachable: bool) -> Undo {
+    common::stay_within_a_day();
     Undo {
         kind: ServerKind::Vanilla,
         loader: None,

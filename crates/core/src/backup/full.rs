@@ -23,22 +23,27 @@ use zip::write::{ExtendedFileOptions, FileOptions, SimpleFileOptions};
 use zip::{CompressionMethod, DateTime, ExtraField, ZipArchive, ZipWriter};
 
 use super::auto::{
-    MAX_MILLIS, Meter, Untaken, fill, from_millis, from_ticks, gather, give_way, is_as_read,
-    name_of, open, order, settle, take, to_millis,
+    MAX_MILLIS, Meter, Untaken, fill, from_millis, from_ticks, gather, is_as_read, name_of, open,
+    order, settle, take, to_millis,
 };
+use super::past::Past;
 use super::pieces::{self, UNFINISHED, make_folder, unwritten};
 use super::place::{BadPlace, Home};
+use super::room::{Room, Roomed};
 use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
 use crate::content::{CARRIED, MAX_CARRIED};
-use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
+use crate::files::handles::{
+    self, Marks, failed, hold, is_link, marks_of, open_to_delete, stamp_of,
+};
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
 use crate::paths::{is_file_name, is_stored_name};
 use crate::schedule::{Clock, WindowsClock};
 use crate::store::persist_if;
+use crate::together::give_way;
 use crate::{Error, Result};
 
 const SCHEMA: u32 = 1;
@@ -77,6 +82,9 @@ pub struct FullMade {
     /// The files of a running server that it could not take.
     pub left_out: Vec<String>,
 }
+
+/// The marks of the files as a backup read them.
+pub(crate) type Marked = BTreeMap<String, Marks>;
 
 /// What the comment of a whole backup says.
 #[derive(Serialize, Deserialize)]
@@ -181,6 +189,29 @@ impl Home {
         carried: Option<&[u8]>,
         p: &Progress,
     ) -> Result<FullMade> {
+        let (settle, room) = (&File::sync_all, Room::default());
+        self.back_up_whole_with(
+            server, worlds, running, cause, note, at, carried, p, settle, &room,
+        )
+        .map(|(made, _)| made)
+    }
+
+    /// `settle` puts the zip on the disk once it has its name, so that a test can have
+    /// that fail. What `room` does not have is not written.
+    #[expect(clippy::too_many_arguments, reason = "all of it is one backup")]
+    pub(super) fn back_up_whole_with(
+        &self,
+        server: &Server,
+        worlds: &Worlds,
+        running: bool,
+        cause: Cause,
+        note: &str,
+        at: SystemTime,
+        carried: Option<&[u8]>,
+        p: &Progress,
+        settle: &(dyn Fn(&File) -> io::Result<()> + Sync),
+        room: &Room,
+    ) -> Result<(FullMade, Marked)> {
         if server.config.id != self.server {
             return Err(Error::BackupPlace(BadPlace::OtherServer));
         }
@@ -208,7 +239,11 @@ impl Home {
             note: shortened(note),
         };
         let left = LeftOut::new(running, &worlds.folders);
-        in_background(|| pack_server(&folder, &root, worlds, left, about, carried, p))
+        in_background(|| {
+            pack_server(
+                &folder, &root, worlds, left, about, carried, p, settle, room,
+            )
+        })
     }
 
     /// The whole backups, and what they take with what is left of unfinished ones.
@@ -465,7 +500,8 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
             EntryKind::Dir => 0,
         });
         meter.expect(2 * sizes.sum::<u64>());
-        let mut packing = Packing::new(&part, p.cancel);
+        let room = Room::default();
+        let mut packing = Packing::new(&part, p.cancel, &room);
         for number in 0..contents.entries().len() {
             packing.check()?;
             let Entry { path, kind } = contents.entries()[number].clone();
@@ -489,7 +525,7 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
             packing.put.insert(path, Some(size));
         }
         let put = packing.finish(Vec::new())?;
-        read_back(&part, &put, Vec::new(), &meter, p.cancel)?;
+        let part = read_back(part, (&put, &[]), Vec::new(), &meter, p.cancel)?;
         meter.finish();
         // Asked before every try, also while another program has the old one open.
         let go_on = || {
@@ -505,6 +541,7 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
 }
 
 /// Packs the server folder `root` into a zip in `folder`.
+#[expect(clippy::too_many_arguments, reason = "all of it is one backup")]
 fn pack_server(
     folder: &Path,
     root: &Path,
@@ -513,10 +550,12 @@ fn pack_server(
     mut about: About,
     carried: Option<&[u8]>,
     p: &Progress,
-) -> Result<FullMade> {
+    settle: &dyn Fn(&File) -> io::Result<()>,
+    room: &Room,
+) -> Result<(FullMade, Marked)> {
     let part = part_in(folder, UNFINISHED)?;
     let meter = Meter::new(p.on);
-    let mut packing = Packing::new(&part, p.cancel);
+    let mut packing = Packing::new(&part, p.cancel, room);
     let mut buffer = vec![0; CHUNK];
     let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
     let all = &worlds.folders;
@@ -587,22 +626,37 @@ fn pack_server(
         let too_long = || unwritten(part.path(), ErrorKind::InvalidData.into());
         left.first.take().unwrap_or_else(too_long)
     })?;
-    let put = packing.finish(comment)?;
-    read_back(&part, &put, about.left_out.clone(), &meter, p.cancel)?;
+    let marked = std::mem::take(&mut packing.read);
+    let put = packing.finish(comment.clone())?;
+    let part = read_back(
+        part,
+        (&put, &comment),
+        about.left_out.clone(),
+        &meter,
+        p.cancel,
+    )?;
     meter.finish();
     let on_disk = part
         .as_file()
         .metadata()
         .map_err(|error| failed(part.path(), error))?
         .len();
-    let id = publish(part, folder, from_millis(about.at), p.cancel)?;
+    let id = publish(
+        part,
+        folder,
+        from_millis(about.at),
+        &comment,
+        settle,
+        p.cancel,
+    )?;
     let left_out = about.left_out.clone();
     let stamp = std::fs::metadata(folder.join(&id)).map(|meta| shown_as(&meta));
-    Ok(FullMade {
+    let made = FullMade {
         info: about.info(id, on_disk, stamp.unwrap_or_default()),
         links_left_out: links.into_iter().collect(),
         left_out,
-    })
+    };
+    Ok((made, marked))
 }
 
 /// The files that a backup goes without.
@@ -653,11 +707,14 @@ pub(super) fn part_in(folder: &Path, prefix: &str) -> Result<NamedTempFile> {
 }
 
 /// Gives a whole backup its name, which is the time on the clock of the PC, with
-/// a number if that is taken. Returns the name. Not once the user has stopped it.
+/// a number if that is taken. Returns the name once the drive has it, with what the zip
+/// says of itself, which is `comment`. Not once the user has stopped it.
 fn publish(
     mut part: NamedTempFile,
     folder: &Path,
     at: SystemTime,
+    comment: &[u8],
+    settle: &dyn Fn(&File) -> io::Result<()>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let t = WindowsClock.local(at);
@@ -677,9 +734,17 @@ fn publish(
         let to = folder.join(&id);
         let target = long_path(&to).map_err(|error| unwritten(&to, error))?;
         match part.persist_noclobber(target) {
-            Ok(_) => {
-                settle(&to);
-                return Ok(id);
+            Ok(file) => {
+                // The server may be about to go for this one, so its name has to be on
+                // the disk too, and the drive to have it there.
+                settle(&file).map_err(Error::BackupUnsettled)?;
+                drop(file);
+                let zip = Past::open(&to).map_err(|error| failed(&to, error))?;
+                let zip = ZipArchive::new(BufReader::new(zip));
+                return match zip.is_ok_and(|zip| zip.comment() == comment) {
+                    true => Ok(id),
+                    false => Err(Error::BackupDamaged(id)),
+                };
             }
             Err(taken) if taken.error.kind() == ErrorKind::AlreadyExists => part = taken.file,
             Err(other) => return Err(unwritten(&to, other.error)),
@@ -690,16 +755,21 @@ fn publish(
 
 /// Reads the zip that was written to the end of every file, which checks their
 /// CRCs, and sees that it holds just what was `put` in, under names that are
-/// taken when it is opened again, with those `left_out` beside them.
+/// taken when it is opened again, with those `left_out` beside them, and says of
+/// itself what it was given to say. All of it comes from the drive.
 fn read_back(
-    part: &NamedTempFile,
-    put: &BTreeMap<String, Option<u64>>,
+    part: NamedTempFile,
+    (put, comment): (&BTreeMap<String, Option<u64>>, &[u8]),
     left_out: Vec<String>,
     meter: &Meter,
     cancel: &CancellationToken,
-) -> Result<()> {
-    let name = name_of(part.path());
-    let file = File::open(part.path()).map_err(|error| failed(part.path(), error))?;
+) -> Result<NamedTempFile> {
+    // While it is open here, Windows may answer from its memory.
+    let (file, path) = part.into_parts();
+    drop(file);
+    let name = name_of(&path);
+    let unread = |error| failed(&path, error);
+    let file = Past::open(&path).map_err(unread)?;
     let mut contents = ZipContents::read(file, &name, SystemTime::UNIX_EPOCH, left_out)?;
     let found = contents.entries.iter().map(|entry| {
         let size = match entry.kind {
@@ -712,6 +782,7 @@ fn read_back(
     if !found
         .into_iter()
         .eq(put.iter().map(|(path, size)| (path, *size)))
+        || contents.zip.comment() != comment
     {
         return Err(Error::BackupDamaged(name));
     }
@@ -727,12 +798,15 @@ fn read_back(
         }
         copied?;
     }
-    Ok(())
+    drop(contents);
+    let file = OpenOptions::new().read(true).write(true).open(&path);
+    let file = file.map_err(unread)?;
+    Ok(NamedTempFile::from_parts(file, path))
 }
 
 /// A zip that is being written into a file that has no name yet.
 struct Packing<'a> {
-    zip: ZipWriter<BufWriter<&'a File>>,
+    zip: ZipWriter<BufWriter<Roomed<'a, &'a File>>>,
     file: &'a File,
     /// Where the file is, for what goes wrong.
     path: &'a Path,
@@ -740,14 +814,19 @@ struct Packing<'a> {
     /// What was put in: files with their sizes, folders with none.
     put: BTreeMap<String, Option<u64>>,
     /// The files as they were read.
-    read: BTreeMap<String, Seen>,
+    read: Marked,
 }
 
 impl<'a> Packing<'a> {
-    fn new(part: &'a NamedTempFile, cancel: &'a CancellationToken) -> Packing<'a> {
+    fn new(
+        part: &'a NamedTempFile,
+        cancel: &'a CancellationToken,
+        room: &'a Room<'a>,
+    ) -> Packing<'a> {
         let file = part.as_file();
+        let to = Roomed { to: file, room };
         Packing {
-            zip: ZipWriter::new(BufWriter::with_capacity(CHUNK, file)),
+            zip: ZipWriter::new(BufWriter::with_capacity(CHUNK, to)),
             file,
             path: part.path(),
             cancel,
@@ -822,8 +901,10 @@ impl<'a> Packing<'a> {
         let read = std::mem::take(&mut self.read);
         for (path, read) in read {
             let of_a_world = || worlds.iter().any(|world| is_below(&path, world));
+            let (size, modified) = (read.size, read.modified);
+            let was = Seen { size, modified };
             let stays = there.get(path.as_str()).is_some_and(|now| {
-                !of_a_world() || is_as_read(&world::path_of(root, &path), *now, read)
+                !of_a_world() || is_as_read(&world::path_of(root, &path), *now, was)
             });
             if stays {
                 self.read.insert(path, read);
@@ -869,6 +950,8 @@ impl<'a> Packing<'a> {
             // A folder has taken its place.
             return Err(Untaken::Unread(ErrorKind::NotFound.into()));
         };
+        // Of before it is read: what is written from then on shows in them.
+        let marks = marks_of(&file).map_err(Untaken::Unread)?;
         self.start(path, size, modified)?;
         let mut copy = |packing: &mut Packing| -> Result<bool, Untaken> {
             let mut left = size;
@@ -899,7 +982,8 @@ impl<'a> Packing<'a> {
         match copy(self) {
             Ok(true) => {
                 self.put.insert(path.to_string(), Some(size));
-                self.read.insert(path.to_string(), Seen { size, modified });
+                self.read
+                    .extend(marks.map(|marks| (path.to_string(), marks)));
                 Ok(Some(()))
             }
             Ok(false) => {
@@ -953,8 +1037,8 @@ impl<W: Write> Write for Watched<'_, W> {
     }
 }
 
-struct ZipContents {
-    zip: ZipArchive<BufReader<File>>,
+struct ZipContents<R> {
+    zip: ZipArchive<BufReader<R>>,
     worlds: Vec<String>,
     level_name: String,
     /// The kind of server it was made of, if whoever read it knows.
@@ -969,10 +1053,10 @@ struct ZipContents {
     stamp: String,
 }
 
-impl ZipContents {
+impl<R: Read + Seek> ZipContents<R> {
     /// Looks at every name and size in the zip, which is called `id` when it is
     /// damaged. What has no time of its own gets `made`. It names no worlds.
-    fn read(file: File, id: &str, made: SystemTime, left_out: Vec<String>) -> Result<ZipContents> {
+    fn read(file: R, id: &str, made: SystemTime, left_out: Vec<String>) -> Result<Self> {
         let damaged = || Error::BackupDamaged(id.to_string());
         let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|_| damaged())?;
         // Of two of one name the reader keeps only the last.
@@ -1046,7 +1130,7 @@ impl ZipContents {
     }
 }
 
-impl Contents for ZipContents {
+impl<R: Read + Seek + Send> Contents for ZipContents<R> {
     fn worlds(&self) -> &[String] {
         &self.worlds
     }
@@ -1242,5 +1326,33 @@ mod tests {
             Ok((true, vec![format!("journal {times}")]))
         });
         assert_eq!(gone.unwrap(), ["journal 3"]);
+    }
+
+    /// It may be all that is left of a server once a restore or another core has taken
+    /// its place.
+    #[test]
+    fn a_zip_is_read_back_from_the_drive_with_what_it_says_of_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let meter = Meter::new(&|_, _| {});
+        let read = |said: &[u8], change: &dyn Fn(&Path)| {
+            let part = part_in(dir.path(), UNFINISHED).unwrap();
+            let room = Room::default();
+            let mut packing = Packing::new(&part, &cancel, &room);
+            packing.add("a", &[7; 5000], 0).unwrap();
+            let put = packing.finish(b"it".to_vec()).unwrap();
+            change(part.path());
+            read_back(part, (&put, said), Vec::new(), &meter, &cancel).map(drop)
+        };
+        read(b"it", &|_| {}).unwrap();
+        assert_eq!(super::super::past::tests::asked_in(dir.path()), 1);
+        let other = |path: &Path| {
+            let mut bytes = std::fs::read(path).unwrap();
+            let end = bytes.len() - 1;
+            bytes[end] = b's';
+            std::fs::write(path, bytes).unwrap();
+        };
+        assert!(matches!(read(b"it", &other), Err(Error::BackupDamaged(_))));
+        assert!(read(b"is", &other).is_ok());
     }
 }

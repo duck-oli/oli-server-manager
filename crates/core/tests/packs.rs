@@ -5159,7 +5159,24 @@ mod updating {
         assert!(is_on());
         assert_eq!(known(), one);
 
-        // So it does if the files cannot be exchanged.
+        // So it does if one of the files was written late and says nothing of it.
+        let jar = dir.join("mods/a-1.jar");
+        let late: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let time = std::fs::metadata(&jar).unwrap().modified().unwrap();
+            std::fs::write(&jar, "b 1").unwrap();
+            let jar = std::fs::File::options().write(true).open(&jar).unwrap();
+            jar.set_modified(time).unwrap();
+        });
+        *world.hook.lock().unwrap() = Some(late);
+        let own = leave(MayStop::Run(run_now()), "one");
+        let failed = world.backups.update_pack(&id, to.clone(), &[], own).await;
+        assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
+        assert_eq!(read(&dir, "mods/a-1.jar"), "b 1");
+        assert_eq!(known(), one);
+        std::fs::write(dir.join("mods/a-1.jar"), "a 1").unwrap();
+        world.run(&id).await;
+
+        // And if the files cannot be exchanged.
         let own = || leave(MayStop::Run(run_now()), "one");
         let open = kept_in_place(&dir.join("mods/a-1.jar"));
         let failed = world.backups.update_pack(&id, to.clone(), &[], own()).await;

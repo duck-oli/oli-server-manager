@@ -47,6 +47,7 @@ pub mod run;
 pub mod schedule;
 pub mod single;
 pub mod store;
+mod together;
 pub mod update;
 pub mod web_files;
 

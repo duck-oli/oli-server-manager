@@ -325,7 +325,8 @@ fn open_folder_menu(
                 }
             });
         },
-    );
+    )
+    .description("서버는 그대로 남습니다");
     context_menu(format!("{name} 메뉴"))
         .entry(change_name)
         .entry(delete)

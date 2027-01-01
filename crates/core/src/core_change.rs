@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use crate::content::{Contents, Record};
 use crate::cores::{CoreFile, CoreKey, CoreList};
 use crate::exchange::{
     Outcome, Purpose, Rewritten, Spot, SwapStep, Unit, concluded, forget_outcome, in_place,
-    is_open, is_unfinished, is_unknown, read_whole, spot, unwritten,
+    is_open, is_unfinished, is_unknown, patiently, read_whole, spot, unwritten,
 };
 use crate::files::handles::{failed, is_link};
 use crate::files::runs_elsewhere;
@@ -74,9 +74,8 @@ const CHUNK: usize = 256 * 1024;
 /// What of a `server.json` says which core the server has. The rest of it is
 /// what the user chose, and stays.
 const OF_THE_CORE: [&str; 6] = ["kind", "loader", "game", "build", "java_major", "launch"];
-/// How long at most a note that something holds is tried again, and how often.
+/// How long at most a note that something holds is tried again.
 const HELD_LIMIT: Duration = Duration::from_secs(2);
-const HELD_POLL: Duration = Duration::from_millis(50);
 /// What Forge and NeoForge give to Java, which is the user's to change.
 const JVM_ARGS: &str = "user_jvm_args.txt";
 
@@ -462,7 +461,7 @@ impl Backups {
         // What the last change left to be noted is seen to first, or nothing
         // is begun.
         if pends(&self.ctx, id) {
-            let turn = self.turn_now(id);
+            let turn = self.turn_soon(id);
             let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
             settle(self, id)?;
             drop(turn);
@@ -564,7 +563,7 @@ impl Backups {
         if !pends(&self.ctx, id) {
             return Ok(());
         }
-        let turn = self.turn_now(id);
+        let turn = self.turn_soon(id);
         let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         match settle(self, id) {
             // What is noted of the core alone keeps the server from nothing.
@@ -1166,25 +1165,6 @@ fn is_damaged(error: &Error) -> bool {
     matches!(error, Error::Io { source, .. } if source.kind() == ErrorKind::InvalidData)
 }
 
-/// Tries `work` again for a while as long as something holds the file it is
-/// about, as a virus scanner does with what was just written.
-fn patiently(limit: Duration, mut work: impl FnMut() -> Result<()>) -> Result<()> {
-    let end = Instant::now() + limit;
-    loop {
-        let is_held = |error: &Error| match error {
-            Error::InUse { .. } => true,
-            Error::Io { source, .. } => source.kind() == ErrorKind::PermissionDenied,
-            _ => false,
-        };
-        match work() {
-            Err(error) if is_held(&error) && Instant::now() < end => {
-                std::thread::sleep(HELD_POLL);
-            }
-            done => return done,
-        }
-    }
-}
-
 /// [`settle`] for every server, when the app starts: none has a job yet. One
 /// that has by now sees to it itself.
 pub(crate) fn settle_all(this: &Backups) {
@@ -1236,10 +1216,10 @@ fn exchanged(
     let moves = this.moves_for(server, ready.list.key.kind, true)?;
     can_start(server, &ready.launch)?;
     let home = this.home(id)?;
-    let made = this.whole_now(job, id, Cause::BeforeCoreChange, "")?;
+    let (made, marked) = this.whole_now(job, id, Cause::BeforeCoreChange, "")?;
     let (held, mark) = {
         let contents = home.full_contents(&made.info.id)?;
-        (held_in(&*contents), mark_of(&*contents))
+        (held_in(&*contents, &marked), mark_of(&*contents))
     };
     // The way back is this very backup: it has to hold what starts the server.
     way_back(server, Some(&held))?;
@@ -1270,7 +1250,7 @@ fn exchanged(
         // What goes is deleted in the end: all of it has to be in that backup
         // as it is.
         for unit in plan.units.iter().filter(|unit| unit.was_there) {
-            unchanged(&root, &root, &unit.at, &held)?;
+            unchanged(&root, &root, &unit.at, &held, this.options.held_limit)?;
         }
         let file = rewritten(server, &root, ready)?;
         // Since it was stopped another program may have started it, which
@@ -1292,7 +1272,7 @@ fn exchanged(
         }
     };
     // Nothing goes that is not as the backup of just now has it.
-    let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held);
+    let may_go = |from: &Path, at: &str| unchanged(from, &root, at, &held, this.options.held_limit);
     let on_step = |step| match step {
         SwapStep::Tidying => job.stage(Stage::Tidying),
         step => told(this, step),

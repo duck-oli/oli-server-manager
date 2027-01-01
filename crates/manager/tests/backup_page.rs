@@ -78,6 +78,8 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), desktop, cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -335,6 +337,7 @@ fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
 }
 
 fn local_at(days_offset: i64, hour: u8, minute: u8) -> SystemTime {
+    common::stay_within_a_day();
     let now = SystemTime::now();
     let day = if days_offset >= 0 {
         now + Duration::from_secs(days_offset as u64 * 24 * 3600)
@@ -481,8 +484,12 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
     );
     assert!(run.shows(cx, "엔더 드래곤 전"));
 
-    // Edit note of an existing manual backup.
-    run.of_menu(cx, "오늘 13:20", "메모");
+    // Edit note of the older one. If the new one is of the same minute, both say the second.
+    let older = ["오늘 13:20", "오늘 13:20:00"];
+    let older = older
+        .into_iter()
+        .find(|at| run.has(cx, &format!("{at} 메뉴")));
+    run.of_menu(cx, older.expect("the older one has a line"), "메모");
     run.type_in(cx, "메모 입력", "네더 요새 찾은 뒤");
     run.click(cx, "저장");
     assert_eq!(

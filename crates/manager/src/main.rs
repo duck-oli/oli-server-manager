@@ -618,6 +618,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let read = backend.clone();
     let spoken = backend.clone();
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        // Most of them show a server, as the user has gone to it.
+        model.update(cx, |model, cx| model.open(Page::Overview, cx));
         if performance {
             model.update(cx, |model, cx| model.open(Page::Performance, cx));
         }
@@ -1504,7 +1506,7 @@ fn run(
                         return;
                     }
                     of.update(cx, |model, cx| match event {
-                        TrayEvent::Open => model.show_window(cx),
+                        TrayEvent::Open => model.open_again(cx),
                         TrayEvent::Quit => model.quit_from_tray(cx),
                         TrayEvent::SessionEnding => model.session_ending(cx),
                         TrayEvent::SessionCancelled => model.session_cancelled(cx),

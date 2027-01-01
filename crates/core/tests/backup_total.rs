@@ -2,6 +2,7 @@
 //! No server is started here.
 
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -42,6 +43,8 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         number: None,
         kept,
         clean: true,
+        looked: true,
+        damaged: false,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -165,6 +168,25 @@ fn the_one_made_last_stays_whatever_the_clock_said() {
         ],
     )];
     assert_eq!(gone(&all, 5000, 0), ["a/a3", "a/a0"]);
+}
+
+/// By the clock it is the latest, but there is nothing in it to stay for.
+#[test]
+fn a_damaged_one_does_not_stay_as_the_latest() {
+    let of = |number: u64, at: u64, damaged: bool| Weighed {
+        number: Some(number),
+        looked: number == 3,
+        damaged,
+        ..weighed(
+            &format!("{number}"),
+            hour(at),
+            false,
+            &[(&format!("{number}"), 10)],
+        )
+    };
+    let all = [of(1, 1, false), of(2, 9, true), of(3, 3, false)];
+    let all = [("a".to_string(), all.to_vec())];
+    assert_eq!(gone(&all, 0, 1), ["a/1", "a/2"]);
 }
 
 #[test]
@@ -299,6 +321,16 @@ impl World {
         }
     }
 
+    /// The backups as another run of the app has them.
+    fn next_run(&self) -> Arc<Backups> {
+        let options = Options {
+            gigabyte: 1,
+            free_disk: Arc::new(|_| Some(1 << 40)),
+            ..Options::default()
+        };
+        Backups::with_options(self.ctx.clone(), Supervisor::new(self.ctx.clone()), options)
+    }
+
     fn on_deleting(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.deleting.lock().unwrap() = Some(Arc::new(hook));
     }
@@ -319,6 +351,7 @@ impl World {
             cancel: &cancel,
         };
         let made = home.back_up(&server, &worlds, cause, at, &progress);
+        assert_eq!(home.look_at_all().unwrap(), 0);
         made.unwrap().info.id
     }
 
@@ -353,14 +386,23 @@ impl World {
     }
 
     async fn make(&self, id: &str, cause: Cause) -> String {
-        match self.backups.auto(id, cause).await.unwrap() {
+        let made = self.backups.auto(id, cause).await.unwrap();
+        // What goes for it goes behind it.
+        self.looked_at().await;
+        match made {
             Auto::Made(info) => info.id,
             Auto::Nobody => panic!("nobody was there"),
         }
     }
 
+    async fn looked_at(&self) {
+        let looked = self.backups.all_looked_at();
+        tokio::time::timeout(PATIENCE, looked).await.unwrap();
+    }
+
     /// The automatic backups of a server, the newest first.
     async fn ids(&self, id: &str) -> Vec<String> {
+        self.looked_at().await;
         let listing = self.backups.overview(id).await.unwrap().auto;
         listing.backups.into_iter().map(|one| one.id).collect()
     }
@@ -499,6 +541,8 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     let newest = world.make("a", EVERY).await;
     assert_eq!(world.ids("a").await, [newest]);
 
+    // Those that were moved are looked at again, which tidies up.
+    world.limit(None);
     open.send(()).unwrap();
     moving.await.unwrap().unwrap();
     fs::rename(&aside, &away).unwrap();
@@ -510,6 +554,125 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     assert_eq!(world.count(&others).await, 15);
     // Now they are counted, and theirs go as well.
     assert_eq!(world.backups.total_deletes(1).await.unwrap(), 10);
+}
+
+/// In a new run of the app nothing is known of the backups of any server. Of one that
+/// has more than the limit leaves it the newest is read first, and only then some go.
+#[tokio::test]
+async fn in_a_new_run_the_newest_is_read_before_others_go_for_the_limit() {
+    for is_bad in [false, true] {
+        let world = World::new();
+        world.fill("a", 3).await;
+        world.limit(Some(1));
+        let ids = world.ids("a").await;
+        let pieces = world.backups_of("a").join("auto/pieces");
+        if is_bad {
+            // The one that all of them share.
+            let shards = fs::read_dir(&pieces).unwrap().flatten();
+            let all = shards.flat_map(|shard| fs::read_dir(shard.path()).unwrap().flatten());
+            let small = all.min_by_key(|piece| piece.metadata().unwrap().len());
+            fs::write(small.unwrap().path(), b"\0another").unwrap();
+        }
+        fs::remove_dir_all(world.paths.servers.join("a/world")).unwrap();
+        let next = world.next_run();
+        // What would go is told without reading them.
+        assert_eq!(next.total_deletes(1).await.unwrap(), 2);
+        next.look_again().await;
+        next.all_looked_at().await;
+        let count = async || next.overview("a").await.unwrap().auto.backups.len();
+        assert_eq!(count().await, 3);
+        world.add("new");
+        next.auto("new", EVERY).await.unwrap();
+        next.all_looked_at().await;
+        assert_eq!(
+            count().await,
+            if is_bad { 3 } else { 1 },
+            "{is_bad} {ids:?}"
+        );
+    }
+}
+
+/// As if that server had left what is over there, as it will once it can be read.
+#[tokio::test]
+async fn others_do_not_go_for_what_only_waits_until_it_was_read() {
+    let world = World::new();
+    world.fill("a", 3).await;
+    world.fill("b", 3).await;
+    // Two of the first and one of the second are over.
+    let limit = world.backups.total_bytes().await - 5 * REGION as u64 / 2;
+    world.limit(Some(u32::try_from(limit).unwrap()));
+    let held = hold_all_in(&world.backups_of("a").join("auto/pieces"));
+    let next = world.next_run();
+    assert_eq!(
+        next.total_deletes(u32::try_from(limit).unwrap())
+            .await
+            .unwrap(),
+        3
+    );
+    next.auto("b", EVERY).await.unwrap();
+    next.all_looked_at().await;
+    let count = async |id: &str| next.overview(id).await.unwrap().auto.backups.len();
+    assert_eq!((count("a").await, count("b").await), (3, 3));
+    drop(held);
+}
+
+/// Such as after a power cut: it may be the very one for which others would go.
+#[tokio::test]
+async fn while_a_list_is_damaged_the_plan_is_said_to_take_none() {
+    let world = World::new();
+    world.add("a");
+    world.make("a", EVERY).await;
+    let day = 24 * HOUR;
+    for days in [9, 8, 7] {
+        world.make_at("a", EVERY, SystemTime::now() - days * day);
+    }
+    let last = world.make_at("a", EVERY, SystemTime::now());
+    let plan = BackupPlan {
+        keep_days: Some(1),
+        ..world.ctx.plans.get("a").unwrap().backup
+    };
+    let next = world.next_run();
+    assert_eq!(next.would_delete("a", &plan).await.unwrap(), 3);
+    let list = world
+        .backups_of("a")
+        .join(format!("auto/lists/{last}.json"));
+    fs::write(list, "{").unwrap();
+    assert_eq!(next.would_delete("a", &plan).await.unwrap(), 0);
+}
+
+/// Nobody else can read these files while this is there.
+fn hold_all_in(pieces: &Path) -> Vec<fs::File> {
+    let shards = fs::read_dir(pieces).unwrap().flatten();
+    let files = shards.flat_map(|shard| fs::read_dir(shard.path()).unwrap().flatten());
+    let hold = |file: fs::DirEntry| {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(file.path()).unwrap()
+    };
+    files.map(hold).collect()
+}
+
+/// Reading it may take minutes, and other servers are backed up all the time. It is tried
+/// again later by itself.
+#[tokio::test]
+async fn a_newest_that_cannot_be_read_is_not_read_again_for_each_backup_of_others() {
+    let world = World::new();
+    world.fill("a", 3).await;
+    world.limit(Some(1));
+    let held = hold_all_in(&world.backups_of("a").join("auto/pieces"));
+    let next = world.next_run();
+    let count = async || next.overview("a").await.unwrap().auto.backups.len();
+    world.add("new");
+    next.auto("new", EVERY).await.unwrap();
+    next.all_looked_at().await;
+    assert_eq!(count().await, 3);
+    drop(held);
+    next.auto("new", EVERY).await.unwrap();
+    next.all_looked_at().await;
+    assert_eq!(count().await, 3);
+    // A backup of its own has it looked at.
+    next.auto("a", EVERY).await.unwrap();
+    next.all_looked_at().await;
+    assert_eq!(count().await, 1);
 }
 
 #[tokio::test]
@@ -529,6 +692,8 @@ async fn nothing_goes_after_a_backup_that_failed() {
     );
     world.unsettled.store(false, Ordering::Relaxed);
     assert_eq!(world.count(&["a", "b"]).await, 7);
+    let of_a = world.ids("a").await;
+    let unsettled = of_a[0].clone();
 
     // There is nothing to back up.
     let dir = world.add("empty");
@@ -548,7 +713,10 @@ async fn nothing_goes_after_a_backup_that_failed() {
     world.limit(Some(1));
     world.fill("c", 1).await;
     let (a, b) = (world.ids("a").await, world.ids("b").await);
+    // The one whose list was not on the disk stands for those before it only now, as it
+    // was put there and read back first.
     assert_eq!((a.len(), b.len()), (1, 2), "{a:?} {b:?}");
+    assert_eq!(a, [unsettled]);
     assert_eq!(b[1], before);
 }
 
@@ -729,6 +897,7 @@ async fn only_one_tidying_of_all_servers_goes_on_at_a_time() {
     );
     x.unwrap();
     y.unwrap();
+    world.looked_at().await;
     assert_eq!(most.load(Ordering::SeqCst), 1);
     assert_eq!(world.count(&["a", "b"]).await, 2);
 }

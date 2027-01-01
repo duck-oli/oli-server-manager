@@ -5,6 +5,33 @@ use std::time::{Duration, SystemTime};
 
 use super::PieceId;
 
+/// When a backup was made: by its number, and those without one by their time.
+pub(super) type Age = (Option<u64>, SystemTime);
+
+/// The age of the last of those that were found whole.
+pub(super) fn proof_of(all: &[Weighed]) -> Option<Age> {
+    let looked = all.iter().filter(|backup| backup.looked);
+    looked.map(Weighed::age).max()
+}
+
+/// The backup that is made after `all` at that time, as if it will be whole and have
+/// nothing new. None after none that is whole.
+pub(super) fn next_after(all: &[Weighed], at: SystemTime) -> Option<Weighed> {
+    let sound = all.iter().filter(|backup| !backup.damaged);
+    let last = sound.max_by_key(|backup| made(backup))?;
+    let number = all.iter().filter_map(|backup| backup.number).max();
+    Some(Weighed {
+        id: String::new(),
+        at,
+        number: Some(number.map_or(1, |number| number.saturating_add(1))),
+        kept: false,
+        clean: last.clean,
+        looked: true,
+        damaged: false,
+        pieces: Vec::new(),
+    })
+}
+
 /// One backup with the pieces it uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Weighed {
@@ -18,6 +45,13 @@ pub struct Weighed {
     /// Its server was running, or had ended in order. Otherwise the world in it may
     /// be half written.
     pub clean: bool,
+    /// It was read back from the drive in this run of the app. Only then it is a reason
+    /// that others go, for their age or for the room they take, and only those that were
+    /// made before it.
+    pub looked: bool,
+    /// Some of it is damaged. It may go as any other, but is no reason that another one
+    /// does.
+    pub damaged: bool,
     /// Each with what it takes on the disk.
     pub pieces: Vec<(PieceId, u64)>,
 }
@@ -56,6 +90,17 @@ pub struct MayGo {
     /// What it frees once those before it are gone: the pieces that no later one
     /// uses, and none that stays.
     pub frees: u64,
+}
+
+impl Weighed {
+    fn age(&self) -> Age {
+        (self.number, self.at)
+    }
+
+    /// Whether it is not from after the last one that was found whole, the `proof`.
+    pub(super) fn is_from_before(&self, proof: Option<Age>) -> bool {
+        proof.is_some_and(|proof| self.age() <= proof)
+    }
 }
 
 impl Weight {
@@ -119,13 +164,20 @@ pub fn over_limit(all: &[Weighed], other_bytes: u64, limit: u64) -> Vec<String> 
     // them is gone.
     let mut uses: HashMap<PieceId, usize> = HashMap::new();
     let mut total = other_bytes;
-    for backup in all {
+    let proof = proof_of(all);
+    for backup in all.iter().filter(|backup| backup.is_from_before(proof)) {
         for (piece, bytes) in distinct(backup) {
             let count = uses.entry(piece).or_default();
             if *count == 0 {
                 total += bytes;
             }
             *count += 1;
+        }
+    }
+    // What these use stays, whichever of the others goes.
+    for backup in all.iter().filter(|backup| !backup.is_from_before(proof)) {
+        for piece in distinct(backup).keys() {
+            uses.entry(*piece).and_modify(|count| *count += 1);
         }
     }
     let mut gone = Vec::new();
@@ -160,13 +212,20 @@ pub fn over_total(
     let mut total = other_bytes;
     let mut may_go = Vec::new();
     for (server, (_, backups)) in all.iter().enumerate() {
-        for backup in backups {
+        let proof = proof_of(backups);
+        for backup in backups.iter().filter(|one| one.is_from_before(proof)) {
             for (piece, bytes) in distinct(backup) {
                 let count = uses.entry((server, piece)).or_default();
                 if *count == 0 {
                     total += bytes;
                 }
                 *count += 1;
+            }
+        }
+        for backup in backups.iter().filter(|one| !one.is_from_before(proof)) {
+            for piece in distinct(backup).keys() {
+                let count = uses.entry((server, *piece));
+                count.and_modify(|count| *count += 1);
             }
         }
         let removable = removable(backups).into_iter();
@@ -205,10 +264,16 @@ const NOT_CLEAN: usize = 3;
 
 /// All but the kept ones, the one made last and the last clean one, the oldest
 /// first. The one with the highest number may be the last, and so may the one with
-/// the latest time: both stay.
+/// the latest time: both stay. What was made after the last one that was found whole
+/// stays too, and is none of these, nor is a damaged one. Without a whole one all stay.
 pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
+    let proof = proof_of(all);
+    let known = all.iter().filter(|one| one.is_from_before(proof));
+    let known: Vec<&Weighed> = known.collect();
+    let all: Vec<&Weighed> = known.iter().copied().filter(|one| !one.damaged).collect();
     let last = |clean: bool, count: usize| {
-        let mut some: Vec<&Weighed> = all.iter().filter(|one| one.clean || !clean).collect();
+        let some = all.iter().filter(|one| one.clean || !clean);
+        let mut some: Vec<&Weighed> = some.copied().collect();
         some.sort_by(|a, b| made(b).cmp(&made(a)));
         let mut last: Vec<&str> = some.iter().take(count).map(|one| one.id.as_str()).collect();
         some.sort_by(|a, b| latest(b).cmp(&latest(a)));
@@ -217,12 +282,12 @@ pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
     };
     let mut newest = last(false, 1);
     let is_unclean = |backup: &Weighed| !backup.clean && newest.contains(&backup.id.as_str());
-    if all.iter().any(is_unclean) {
+    if all.iter().copied().any(is_unclean) {
         newest = last(false, NOT_CLEAN);
     }
     let last = [newest, last(true, 1)].concat();
     let is_last = |backup: &Weighed| last.contains(&backup.id.as_str());
-    let mut oldest_first: Vec<&Weighed> = all.iter().collect();
+    let mut oldest_first = known;
     oldest_first.sort_by(|a, b| latest(a).cmp(&latest(b)));
     oldest_first.retain(|backup| !backup.kept && !is_last(backup));
     oldest_first
@@ -243,4 +308,35 @@ pub(super) fn made(backup: &Weighed) -> (Option<u64>, SystemTime, (usize, &str))
 /// The pieces of a backup, one that it uses more than once only once.
 fn distinct(backup: &Weighed) -> HashMap<PieceId, u64> {
     backup.pieces.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A damaged one takes its number along, but tells nothing of how the next will be.
+    #[test]
+    fn the_next_one_comes_after_the_damaged_ones_too() {
+        let at = SystemTime::now();
+        let one = |number, damaged| Weighed {
+            id: format!("{number}"),
+            at,
+            number: Some(number),
+            kept: false,
+            clean: !damaged,
+            looked: false,
+            damaged,
+            pieces: Vec::new(),
+        };
+        let next = next_after(&[one(5, true), one(3, false)], at + Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            (next.number, next.clean, next.looked),
+            (Some(6), true, true)
+        );
+        assert_eq!(next_after(&[one(5, true)], at), None);
+        // So all before it may go.
+        let all = [one(5, true), one(3, false), one(2, false), next];
+        let may_go = removable(&all).into_iter().map(|one| one.number);
+        assert_eq!(may_go.collect::<Vec<_>>(), [Some(2), Some(3), Some(5)]);
+    }
 }

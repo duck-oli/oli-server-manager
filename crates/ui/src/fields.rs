@@ -14,7 +14,9 @@ use gpui_kit::{
 pub use gpui_kit::component::input::{InputEvent, InputState};
 
 use crate::{
-    controls::{SelectHandler, expandable, focus_mark, icon_button, keyed_focus},
+    controls::{
+        SelectHandler, expandable, focus_mark, icon_button, keyed_focus, with_raised_scrollbar,
+    },
     icons::{IconName, icon},
     motion::{passing, reveal},
     tokens::{self, StyledText as _, TextStyle, color, radius, size, text},
@@ -446,7 +448,11 @@ impl RenderOnce for Choice {
                         })
                         .on_click(move |_, window, cx| choose(ix, window, cx))
                 });
-                div()
+                // A bar has its room beside the rows; a list that is seen whole keeps
+                // none for it.
+                let high = size::MENU_ITEM * count as f32 + size::MENU_PAD * 2.;
+                let is_cut = high > size::MENU_MAX;
+                let list = div()
                     .id("select-list")
                     .test_support()
                     .role(Role::ListBox)
@@ -458,12 +464,19 @@ impl RenderOnce for Choice {
                     .flex()
                     .flex_col()
                     .p(size::MENU_PAD)
+                    .when(is_cut, |this| this.pr(size::BAR_ROOM))
                     .rounded(radius::CONTROL)
                     .bg(color::RAISED)
                     .text(text::BODY)
                     .text_color(color::TEXT)
-                    .children(rows)
-                    .into_any_element()
+                    .children(rows);
+                match is_cut {
+                    true => {
+                        with_raised_scrollbar(list, "select-bar", &state.scroll, size::MENU_PAD)
+                            .into_any_element()
+                    }
+                    false => list.into_any_element(),
+                }
             }
         };
         let passing = passing(
