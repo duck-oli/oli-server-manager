@@ -295,11 +295,7 @@ fn run(
                         cx.set_reduce_motion(!animations_enabled());
                         return;
                     }
-                    of.update(cx, |launcher, cx| match event {
-                        TrayEvent::Open | TrayEvent::Lost => launcher.come_back(cx),
-                        TrayEvent::Quit => launcher.quit_requested(cx),
-                        TrayEvent::SettingsChanged => {}
-                    });
+                    of.update(cx, |launcher, cx| launcher.tray_said(event, cx));
                 });
             }
         })

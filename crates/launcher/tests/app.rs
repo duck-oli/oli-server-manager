@@ -31,6 +31,7 @@ use mcsm_launcher::{
     one::{Answer as Said, Taken},
     own::At,
     shown::{Consent, Doing, Files, Goto, Id, Shown, Step},
+    tray::TrayEvent,
 };
 use mcsm_link::{Invite, Place, Secret, State};
 use mcsm_ui::{
@@ -675,6 +676,29 @@ fn a_window_that_was_only_made_small_is_as_it_was(cx: &mut TestAppContext) {
     assert_eq!(run.corner.small.get(), 1);
     come_back(&run, cx);
     assert_eq!(run.page(cx), Page::Server(id("lab")));
+}
+
+#[gpui_kit::test]
+fn a_window_that_comes_back_for_lack_of_an_icon_is_as_it_was(cx: &mut TestAppContext) {
+    for page in [Page::Server(id("lab")), Page::Settings] {
+        let run = launch(cx, "play");
+        let said = |cx: &mut TestAppContext, event| {
+            cx.update(|cx| {
+                run.launcher
+                    .update(cx, |launcher, cx| launcher.tray_said(event, cx));
+            });
+            cx.run_until_parked();
+        };
+        open(&run, cx, page.clone());
+        run.close(cx);
+        said(cx, TrayEvent::Lost);
+        assert!(run.has_window(cx).is_some());
+        assert_eq!(run.page(cx), page);
+        // What the friend does goes home.
+        run.close(cx);
+        said(cx, TrayEvent::Open);
+        assert_eq!(run.page(cx), Page::Home);
+    }
 }
 
 #[gpui_kit::test]

@@ -27,6 +27,7 @@ use crate::{
     paths::APP_NAME,
     shell::{BEHIND, Shell, holds_back},
     shown::{Consent, Goto, Id, Login, Shown, Step},
+    tray::TrayEvent,
 };
 
 const TOO_MANY: &str = "서버를 더 추가할 수 없습니다. 안 쓰는 서버를 삭제하세요";
@@ -809,6 +810,17 @@ impl Launcher {
             self.open(Page::Home, cx);
         }
         self.show(cx);
+    }
+
+    /// What was asked of the icon, or has become of it.
+    pub fn tray_said(&mut self, event: TrayEvent, cx: &mut Context<Self>) {
+        match event {
+            TrayEvent::Open => self.come_back(cx),
+            // Nobody asked for the window: it is there as it was left.
+            TrayEvent::Lost => self.show(cx),
+            TrayEvent::Quit => self.quit_requested(cx),
+            TrayEvent::SettingsChanged => {}
+        }
     }
 
     /// Brings the window to the front, or opens it, at the page it is on.
