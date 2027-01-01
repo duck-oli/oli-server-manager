@@ -18,7 +18,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join;
@@ -1200,6 +1200,10 @@ fn remove(path: &Path) -> Result<()> {
 /// Waits for the disk, so it is for a thread that nobody waits for. A Java that is asked for
 /// meanwhile is not disturbed.
 pub fn sweep(paths: &Paths) {
+    sweep_by(paths, |dir| std::fs::remove_dir(dir));
+}
+
+fn sweep_by(paths: &Paths, remove_empty: impl Fn(&Path) -> io::Result<()>) {
     let (root, state) = (&paths.java, &paths.state);
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -1222,21 +1226,44 @@ pub fn sweep(paths: &Paths) {
             }
             Some(_) => {}
             None => {
-                let _alone = beginning();
+                // A Java is begun in it just now, if somebody has it. Nobody waits for
+                // this one: who wants a folder meanwhile takes another.
+                let Some(_mine) = Reserved::new(dir.clone()) else {
+                    continue;
+                };
                 if is_let_go(&dir).is_none() {
                     // Windows removes only one that is empty.
-                    drop(std::fs::remove_dir(&dir));
+                    drop(remove_empty(&dir));
                 }
             }
         }
     }
 }
 
-/// Held while a folder for a Java is made and has no file yet, by which it is known.
-static BEGINNING: Mutex<()> = Mutex::new(());
+/// The folders for a Java that are being made and have no file yet, by which they are known,
+/// and the one that is swept. Never locked while the disk is asked for anything.
+static RESERVED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
-fn beginning() -> MutexGuard<'static, ()> {
-    BEGINNING.lock().unwrap_or_else(PoisonError::into_inner)
+/// A folder that nobody else in this program makes or sweeps, as long as this is kept.
+struct Reserved(PathBuf);
+
+impl Reserved {
+    /// `None` if somebody has it.
+    fn new(dir: PathBuf) -> Option<Reserved> {
+        let is_free = lock(&RESERVED).insert(dir.clone());
+        is_free.then(|| Reserved(dir))
+    }
+
+    /// The first that is free.
+    fn first(mut dirs: impl Iterator<Item = PathBuf>) -> Reserved {
+        dirs.find_map(Reserved::new).expect("names without end")
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        lock(&RESERVED).remove(&self.0);
+    }
 }
 
 /// Whether a folder of this name is one a Java is made in: the name of a Java of this
@@ -1328,11 +1355,13 @@ impl StageDir {
     fn new(root: &Path, state: &Path, folder: &str) -> Result<StageDir> {
         use std::os::windows::fs::OpenOptionsExt as _;
         // A name that nobody else makes, and no two installs alike.
-        let number = uuid::Uuid::new_v4().simple();
-        let dir = root.join(format!("{folder}{STAGE}{number}"));
+        let reserved = Reserved::first(std::iter::repeat_with(|| {
+            let number = uuid::Uuid::new_v4().simple();
+            root.join(format!("{folder}{STAGE}{number}"))
+        }));
+        let dir = reserved.0.clone();
         let path = dir.join(HELD);
         let hold = || {
-            let _alone = beginning();
             std::fs::create_dir_all(&dir)?;
             let mut file = OpenOptions::new();
             file.write(true).create_new(true).share_mode(0).open(&path)
@@ -1958,6 +1987,71 @@ mod tests {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             made.unwrap();
         });
+    }
+
+    /// The disk does not answer the sweep, which has one without a file in its hands.
+    #[test]
+    fn a_java_is_begun_while_the_sweep_hangs_at_the_disk() {
+        use std::sync::mpsc::channel;
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let left = paths
+            .java
+            .join(format!("mojang-21-jre{STAGE}{}", "0".repeat(32)));
+        std::fs::create_dir_all(&left).unwrap();
+        let (reached, at_the_disk) = channel();
+        let (go_on, answer) = channel::<()>();
+        let (begun, is_begun) = channel();
+        let paths = &paths;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                sweep_by(paths, |dir| {
+                    reached.send(()).unwrap();
+                    // Also if the test fails: what would answer is gone then.
+                    let _ = answer.recv();
+                    std::fs::remove_dir(dir)
+                });
+            });
+            at_the_disk.recv().unwrap();
+            scope.spawn(move || {
+                let stage = half(paths, "mojang-17-jre");
+                let _ = begun.send(std::fs::read(java_exe(&stage.home)).unwrap());
+            });
+            let made = is_begun.recv_timeout(Duration::from_secs(10));
+            drop(go_on);
+            assert_eq!(made.unwrap(), b"half");
+        });
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_folder_is_made_or_swept_by_one_at_a_time() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let of = |digit: &str| {
+            let name = format!("mojang-21-jre{STAGE}{}", digit.repeat(32));
+            paths.java.join(name)
+        };
+        let (one, two) = (of("1"), of("2"));
+        std::fs::create_dir_all(&one).unwrap();
+
+        let made = Reserved::new(one.clone()).unwrap();
+        sweep(&paths);
+        assert!(one.exists(), "a Java is begun in it");
+        let next = Reserved::first([one.clone(), two.clone()].into_iter());
+        assert_eq!(next.0, two);
+        drop(made);
+
+        let broke = std::panic::catch_unwind(|| {
+            let _made = Reserved::new(one.clone()).unwrap();
+            panic!("as where it is made");
+        });
+        assert!(broke.is_err());
+        sweep(&paths);
+        assert!(!one.exists());
+        // Who has made one has given its name back.
+        let stage = half(&paths, "mojang-17-jre");
+        assert!(Reserved::new(stage.dir.path.clone()).is_some());
     }
 
     /// Another program, as the manager beside the launcher, can make a Java in the
