@@ -54,6 +54,8 @@ struct FakeDesktop {
     told: RefCell<Vec<Notification>>,
     /// How often the app was ended.
     quits: Cell<u32>,
+    /// A close of the window only makes it small.
+    has_no_tray: Cell<bool>,
 }
 
 impl Desktop for FakeDesktop {
@@ -65,7 +67,7 @@ impl Desktop for FakeDesktop {
     }
     fn set_live(&self, _: usize) {}
     fn has_tray(&self) -> bool {
-        true
+        !self.has_no_tray.get()
     }
     fn minimize(&self, _: &mut Window) {}
 }
@@ -1397,6 +1399,20 @@ fn look(run: &Run, cx: &mut TestAppContext) {
     assert_eq!(run.backend.pack_asks(), (1, 0));
 }
 
+/// One that the end of the app waits for.
+fn download() -> JobView {
+    JobView {
+        id: 77,
+        title: "겨울 서버".to_string(),
+        step: Step::Download,
+        done: 1,
+        total: Some(2),
+        state: JobState::Active,
+        server_id: None,
+        warnings: Vec::new(),
+    }
+}
+
 /// Nobody has agreed to anything yet, and the look can take long.
 #[gpui_kit::test]
 fn the_end_of_the_app_does_not_wait_for_a_pack_that_is_only_looked_at(cx: &mut TestAppContext) {
@@ -1431,16 +1447,7 @@ fn the_servers_are_stopped_at_once_while_a_pack_is_only_looked_at(cx: &mut TestA
 #[gpui_kit::test]
 fn an_app_that_ends_after_a_download_does_not_wait_for_a_look_at_a_pack(cx: &mut TestAppContext) {
     let run = looking_at_a_pack(cx, false);
-    run.backend.set_jobs(vec![JobView {
-        id: 77,
-        title: "겨울 서버".to_string(),
-        step: Step::Download,
-        done: 1,
-        total: Some(2),
-        state: JobState::Active,
-        server_id: None,
-        warnings: Vec::new(),
-    }]);
+    run.backend.set_jobs(vec![download()]);
     cx.run_until_parked();
     look(&run, cx);
 
@@ -1480,6 +1487,73 @@ fn a_window_that_only_goes_to_the_tray_gives_up_no_look_at_a_pack(cx: &mut TestA
 
     assert_eq!(run.backend.pack_asks(), (1, 0));
     assert_eq!(run.desktop.quits.get(), 0);
+}
+
+/// The question of an update for whose look Windows is asked about the backup folder.
+fn looking_by_rights(cx: &mut TestAppContext) -> Run {
+    let run = looking_at_a_pack(cx, false);
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+    run.backend.hold_rights();
+    run.click(cx, "Cobblemon 업데이트");
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert_eq!(run.backend.pack_asks(), (0, 0));
+    run
+}
+
+#[gpui_kit::test]
+fn the_end_of_the_app_does_not_wait_for_the_second_look_at_a_pack(cx: &mut TestAppContext) {
+    let run = looking_by_rights(cx);
+    run.backend.release_rights();
+    cx.run_until_parked();
+    assert_eq!(run.backend.pack_asks(), (1, 0), "it is looked at once more");
+
+    close_window(&run, cx);
+
+    assert_eq!(run.desktop.quits.get(), 1);
+    assert_eq!(run.backend.pack_asks(), (1, 1));
+}
+
+#[gpui_kit::test]
+fn a_pack_whose_look_was_given_up_is_not_looked_at_once_windows_has_answered(
+    cx: &mut TestAppContext,
+) {
+    for closes in [true, false] {
+        let run = looking_by_rights(cx);
+        match closes {
+            true => close_window(&run, cx),
+            false => run.click(cx, "취소"),
+        }
+        assert_eq!(run.desktop.quits.get(), u32::from(closes));
+
+        run.backend.release_rights();
+        cx.run_until_parked();
+        assert_eq!(run.backend.pack_asks(), (0, 0), "{closes}");
+        assert_eq!(run.desktop.quits.get(), u32::from(closes));
+    }
+}
+
+/// The question would have no answer any more once the window is back.
+#[gpui_kit::test]
+fn a_window_that_is_only_made_small_has_no_question_without_a_look(cx: &mut TestAppContext) {
+    const QUESTION: &str = "업데이트할까요?";
+    for is_told in [false, true] {
+        let run = looking_at_a_pack(cx, false);
+        run.desktop.has_no_tray.set(true);
+        run.backend.set_jobs(vec![download()]);
+        cx.run_until_parked();
+        look(&run, cx);
+        if is_told {
+            run.backend.release_pack_asks();
+            cx.run_until_parked();
+        }
+        assert!(run.shows(cx, QUESTION), "{:?}", run.names(cx));
+
+        close_window(&run, cx);
+
+        // One that was answered can still be agreed to.
+        assert_eq!(run.shows(cx, QUESTION), is_told, "{:?}", run.names(cx));
+        assert_eq!(run.desktop.quits.get(), 0);
+    }
 }
 
 /// A change can wait long for what tidies behind a backup, and has done nothing yet.

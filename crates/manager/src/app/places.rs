@@ -182,7 +182,7 @@ impl AppModel {
     ) {
         let done = || async { Ok(()) };
         let wanted = Wanted::Place(kind);
-        let allowed = self.allowed_then(press.clone(), wanted, folder, what, done, cx);
+        let allowed = self.allowed_then(Some(press.clone()), wanted, folder, what, done, cx);
         cx.spawn(async move |this, cx| {
             let allowed = allowed.await;
             let _ = this.update(cx, |model, cx| {

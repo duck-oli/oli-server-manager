@@ -3004,7 +3004,7 @@ impl AppModel {
                             }
                         }
                     };
-                    model.allowed_then(press, wanted, folder, what, again, cx)
+                    model.allowed_then(Some(press), wanted, folder, what, again, cx)
                 });
                 if let Ok(asked) = asked {
                     result = asked

@@ -4,7 +4,9 @@
 //! is yet to be made is in [`super::pack_form`].
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -21,6 +23,7 @@ use mcsm_core::{
     packs::{CanUpdate, Leave, PackAbout, PackChanged, PackUndo, Source},
 };
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use super::{AppModel, Narrow, Page, Question, Wanted, content::WHILE_STARTING};
 use crate::{
@@ -96,6 +99,10 @@ pub enum PackDemo {
     Kept,
 }
 
+/// What the question of an update hears by that it is to go, until the look has an answer
+/// for it.
+type Quiet = Rc<Cell<Option<oneshot::Sender<Option<Waits>>>>>;
+
 /// What is known of the pack of one server.
 #[derive(Default)]
 pub(crate) struct ServerPack {
@@ -113,6 +120,8 @@ pub(crate) struct ServerPack {
     pub(crate) can: Option<(String, CanPack)>,
     /// The look that tells it: given up when this is let go of.
     looking: Option<gpui_kit::Task<()>>,
+    /// Has the question of that look go.
+    quiet: Quiet,
     /// The number of that look: only the question that began the latest one may
     /// go by what it gives.
     look: u64,
@@ -406,6 +415,11 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Option<Waits>> {
         let (quiet, quieted) = oneshot::channel();
+        let quiet: Quiet = Rc::new(Cell::new(Some(quiet)));
+        let hush = {
+            let quiet = quiet.clone();
+            move |waits| _ = quiet.take().map(|quiet| quiet.send(waits))
+        };
         let press = self.press(cx);
         let Some(pack) = self.packs.servers.get_mut(id) else {
             return quieted;
@@ -423,8 +437,12 @@ impl AppModel {
         let look = move |id: &str| look.can_update_pack(id, source.clone(), gives_up.clone());
         let asked = look(id);
         let (server, of) = (id.to_string(), to.id.clone());
+        let answered = quiet.clone();
         let looking = cx.spawn(async move |this, cx| {
             let id = server;
+            // Goes with this, and has the second look end that Windows is asked for.
+            let given_up = CancellationToken::new();
+            let _gives_up = given_up.clone().drop_guard();
             let mut can = asked.await;
             if let CanUpdate::No(Error::NeedsRights { folder, what }) = &can {
                 let (folder, what) = (folder.clone(), *what);
@@ -435,16 +453,21 @@ impl AppModel {
                     let of = id.clone();
                     // Looked at once more, as the pack was.
                     let work = move || {
-                        let asked = look(&of);
+                        let given_up = given_up.clone();
+                        let asked = (!given_up.is_cancelled()).then(|| look(&of));
                         async move {
-                            match asked.await {
-                                CanUpdate::No(error @ Error::NeedsRights { .. }) => Err(error),
-                                can => Ok(can),
+                            let asked = asked.ok_or(Error::Cancelled)?;
+                            match given_up.run_until_cancelled(asked).await {
+                                None => Err(Error::Cancelled),
+                                Some(CanUpdate::No(error @ Error::NeedsRights { .. })) => {
+                                    Err(error)
+                                }
+                                Some(can) => Ok(can),
                             }
                         }
                     };
-                    let press = press.clone();
-                    model.allowed_then(press, Wanted::Pack(id.clone()), folder, what, work, cx)
+                    // The press stays with this look, and goes with it.
+                    model.allowed_then(None, Wanted::Pack(id.clone()), folder, what, work, cx)
                 }) else {
                     return;
                 };
@@ -457,7 +480,7 @@ impl AppModel {
                                 cx.notify();
                             }
                         });
-                        let _ = quiet.send(None);
+                        hush(None);
                         return;
                     }
                     Err(error) => CanUpdate::No(error),
@@ -468,7 +491,7 @@ impl AppModel {
                 let Ok(waits) = this.update(cx, |model, _| model.backend.content_waits(&id)) else {
                     return;
                 };
-                let _ = quiet.send(Some(waits.await));
+                hush(Some(waits.await));
                 return;
             }
             let can = match can {
@@ -491,10 +514,13 @@ impl AppModel {
                     cx.notify();
                 }
             });
+            // It has its answer.
+            drop(answered.take());
             drop(press);
         });
         if let Some(pack) = self.packs.servers.get_mut(id) {
             pack.looking = Some(looking);
+            pack.quiet = quiet;
         }
         quieted
     }
@@ -505,6 +531,7 @@ impl AppModel {
         if let Some(pack) = self.packs.servers.get_mut(id) {
             pack.can = None;
             pack.looking = None;
+            pack.quiet.take();
             pack.look += 1;
         }
     }
@@ -516,12 +543,14 @@ impl AppModel {
     }
 
     /// [`Self::forget_can_update`] of every pack that is still looked at, for the end of
-    /// the app: it waits for no look that nobody has agreed to anything by yet.
+    /// the app: it waits for no look that nobody has agreed to anything by yet. Their
+    /// questions go too, as a window that is only made small can come back.
     pub(super) fn forget_pack_looks(&mut self) {
         for pack in self.packs.servers.values_mut() {
             if matches!(pack.can, Some((_, CanPack::Asking))) {
                 pack.can = None;
                 pack.looking = None;
+                let _ = pack.quiet.take().map(|quiet| quiet.send(None));
             }
         }
     }
