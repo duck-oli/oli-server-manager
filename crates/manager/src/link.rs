@@ -107,12 +107,12 @@ const UNREAD: Duration = Duration::from_secs(10);
 type Hook = Box<dyn FnOnce() + Send>;
 
 /// Friends come over the internet. Tests keep to this PC, with no relay and
-/// nobody looked up.
-fn net() -> Net {
+/// nobody looked up. `port` is the one that stays, or 0.
+fn net(port: u16) -> Net {
     if cfg!(test) {
         Net::Here { host: 0 }
     } else {
-        Net::Real { relay: None }
+        Net::Real { relay: None, port }
     }
 }
 
@@ -619,7 +619,10 @@ impl Link {
         let _ = timeout(KNOWN, door.looked()).await;
         // Without the text of what went wrong, which can hold an address.
         let (key, games) = (Key::new(keys.key), self.games.clone());
-        let host = Host::open_with(key, door.clone(), net(), games).await;
+        // Any does where it cannot be read or kept.
+        let port = core.blocking(|core| core.friends().port(true)).await;
+        let net = net(port.ok().flatten().unwrap_or(0));
+        let host = Host::open_with(key, door.clone(), net, games).await;
         let host = host.map_err(|_| Error::Offline)?;
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         *locked(&self.door) = Arc::downgrade(&door);

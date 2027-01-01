@@ -380,6 +380,9 @@ pub struct Connection {
     /// Those of them that a server with this Java listens at now: they cannot be
     /// closed before it is off.
     pub left_in_use: Vec<PortKey>,
+    /// The UDP port of the manager that friends of this server come to, where there
+    /// is a link. It works without a router that lets it through.
+    pub friends: Option<u16>,
 }
 
 /// What the start of a server found that the user is to be told of its address.
@@ -1158,7 +1161,12 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
     let mut left_in_use = left_open.clone();
     left_in_use.retain(|key| asked.as_ref().is_some_and(|asked| asked.listens_at(*key)));
     let wall = look.filter(|_| looks).map(|(_, look)| look.wall);
+    let friends = Friends::open(&ctx.paths);
+    let friends = friends
+        .shown(id)
+        .then(|| friends.port(false).ok().flatten());
     Ok(Connection {
+        friends: friends.flatten(),
         says: ServerSays::of(&server.dir),
         bedrock: reach::bedrock_ping(&server.dir),
         lan: lan_ip(),

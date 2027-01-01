@@ -132,7 +132,13 @@ fn real(link: Option<Invite>, came: Came) {
     let opened = Paths::detect().and_then(|paths| {
         paths.make()?;
         log = log_to(&paths);
-        let backend = Arc::new(runtime.block_on(Real::open(&paths, Net::Real { relay: None }))?);
+        let backend = Arc::new(runtime.block_on(Real::open(
+            &paths,
+            Net::Real {
+                relay: None,
+                port: 0,
+            },
+        ))?);
         let account = Arc::new(Account::open(&paths.state, Ends::real()));
         let hands = hands::Real::new(account.clone(), backend.friends(), &paths)?;
         let choices = Choices::open(&paths)?;

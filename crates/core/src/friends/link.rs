@@ -8,6 +8,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::io::{ErrorKind, Write};
 use std::net::Ipv4Addr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +35,9 @@ const MAX_ASKED: usize = 20;
 const WAITS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The same that is said again sooner than this writes nothing.
 const AGAIN: u64 = 24 * 60 * 60;
+/// From which the port of the link is picked: below those that Windows gives to who
+/// asks for any, and above those that programs are known by.
+const PORTS: Range<u16> = 30_000..48_000;
 /// How much of each kind waits to be written, at most.
 const MOST_NOTED: usize = 4096;
 
@@ -51,6 +55,9 @@ struct Record {
     schema: u32,
     key: [u8; 32],
     secret: [u8; 32],
+    /// The UDP port that friends come to, see [`Friends::port`].
+    #[serde(default)]
+    port: Option<u16>,
     #[serde(default)]
     addresses: Vec<([u8; 32], Ipv4Addr)>,
     /// By the id of the server, the latest last.
@@ -74,6 +81,7 @@ impl Record {
             schema: SCHEMA,
             key: by_chance()?,
             secret: by_chance()?,
+            port: None,
             addresses: Vec::new(),
             asked: BTreeMap::new(),
         })
@@ -387,6 +395,24 @@ impl Friends {
         };
         write(&file, &record)?;
         Ok(record.keys())
+    }
+
+    /// The UDP port of this PC that friends come to. It stays, as a router can be told
+    /// to let it through. `None` before there was a link, and where `or_new` is not
+    /// said also until one was picked.
+    pub fn port(&self, or_new: bool) -> Result<Option<u16>> {
+        let _linking = linking();
+        let file = self.link_file();
+        let Some(mut record) = read(&file)? else {
+            return Ok(None);
+        };
+        if record.port.is_none() && or_new {
+            let [one, other, ..] = by_chance()?;
+            let many = u16::from_be_bytes([one, other]) % (PORTS.end - PORTS.start);
+            record.port = Some(PORTS.start + many);
+            write(&file, &record)?;
+        }
+        Ok(record.port)
     }
 
     /// The address of each friend, as they were kept.

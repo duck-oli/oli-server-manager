@@ -1451,6 +1451,21 @@ fn the_guide_lists_the_ports_to_open_and_opens_the_router(cx: &mut TestAppContex
     assert_eq!(cx.opened_url().as_deref(), Some("http://192.168.0.1/"));
 }
 
+/// The port of the manager is the last of the list, where there is a link.
+#[gpui_kit::test]
+fn the_port_that_friends_come_to_is_shown_as_one_that_may_be_opened(cx: &mut TestAppContext) {
+    let run = new_page(cx);
+    assert!(!run.has(cx, "친구 연결"));
+
+    let backend = DemoBackend::reach_mockup();
+    backend.set_friends_port(OAK, Some(34567));
+    let run = page_of(cx, backend);
+
+    assert_eq!(run.description(cx, "친구 연결"), "34567, UDP, 선택");
+    run.click_id(cx, "reach-guide");
+    assert!(run.said(cx, "친구 연결 (선택), 34567, UDP, 192.168.0.10"));
+}
+
 #[gpui_kit::test]
 fn the_last_step_of_the_guide_takes_the_name_the_button_has(cx: &mut TestAppContext) {
     let run = page_of(cx, agreed());

@@ -471,16 +471,32 @@ impl Relay {
     }
 
     pub async fn host(&self, door: &Arc<TestDoor>) -> Host {
-        let relay = format!("http://{}", self.server.http_addr().unwrap());
-        let relay = relay.parse().unwrap();
+        let relay = watch::Sender::new(self.url()).subscribe();
         Host::open(host_key(), door.clone(), Net::Through { relay })
             .await
             .unwrap()
     }
 
+    /// Where the manager goes.
+    pub fn url(&self) -> url::Url {
+        let at = self.server.http_addr().unwrap();
+        format!("http://{at}").parse().unwrap()
+    }
+
+    /// Where the friend goes.
+    pub fn over_the_wire(&self) -> url::Url {
+        format!("http://127.0.0.1:{}", self.at).parse().unwrap()
+    }
+
     /// A friend who is in, and has no other way than this relay.
     pub async fn join(&self, seed: u8, door: &TestDoor) -> Friend {
-        let relay = format!("http://127.0.0.1:{}", self.at).parse().unwrap();
+        let at = watch::Sender::new(self.over_the_wire());
+        Relay::join_at(seed, door, &at).await
+    }
+
+    /// The same by the relay that is said there, which can become another.
+    pub async fn join_at(seed: u8, door: &TestDoor, at: &watch::Sender<url::Url>) -> Friend {
+        let relay = at.subscribe();
         let friend = Friend::dial(Key::new([seed; 32]), invite(door), Net::Through { relay });
         until(&friend, Linked::Relayed).await;
         friend

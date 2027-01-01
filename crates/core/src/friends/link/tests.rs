@@ -115,6 +115,32 @@ fn a_new_link_has_a_new_secret_and_the_same_key() {
 }
 
 #[test]
+fn the_port_of_the_link_is_picked_once_and_stays() {
+    let state = State::new();
+    assert_eq!(state.friends.port(true).unwrap(), None, "there is no link");
+    let first = state.friends.invite().unwrap();
+    assert_eq!(state.friends.port(false).unwrap(), None);
+
+    let port = state.friends.port(true).unwrap().unwrap();
+
+    assert!((30_000..48_000).contains(&port), "{port}");
+    state.friends.renew().unwrap();
+    for new in [true, false] {
+        assert_eq!(state.again().port(new).unwrap(), Some(port));
+    }
+    assert_eq!(state.friends.keys().unwrap().unwrap().key, first.key);
+    // By chance, so that two PCs behind one router do not want the same.
+    let others: std::collections::HashSet<_> = (0..8)
+        .map(|_| {
+            let other = State::new();
+            other.friends.invite().unwrap();
+            other.friends.port(true).unwrap().unwrap()
+        })
+        .collect();
+    assert!(others.len() > 1);
+}
+
+#[test]
 fn a_secret_that_cannot_be_saved_does_not_count() {
     let state = State::new();
     let first = state.friends.invite().unwrap();

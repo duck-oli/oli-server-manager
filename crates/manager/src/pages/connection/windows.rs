@@ -15,7 +15,10 @@ use mcsm_ui::{
     with_scrollbar,
 };
 
-use super::{ConnectionPage, ports::proto_name};
+use super::{
+    ConnectionPage,
+    ports::{FRIENDS, OPTIONAL, proto_name},
+};
 use crate::{backend::ConnectionChange, shell::line, win};
 
 const ASK_TITLE: &str = "밖에서 접속되는지 확인할까요?";
@@ -372,6 +375,10 @@ impl ConnectionPage {
                     proto_name(port.proto),
                 )
             })
+            .chain(connection.friends.map(|number| {
+                let name = format!("{FRIENDS} ({OPTIONAL})");
+                (name, number.to_string(), proto_name(Proto::Udp))
+            }))
             .collect();
         let server_port = connection.ports.first().map_or(25565, |port| port.number);
         // What that button is called by now.

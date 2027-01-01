@@ -3,6 +3,7 @@
 //! a PC is written there.
 
 use std::{
+    net::SocketAddr,
     pin::pin,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -175,6 +176,27 @@ pub(crate) async fn tell_of_relay(endpoint: Endpoint) {
         let udp = report.as_ref().map(|report| report.has_udp());
         tracing::info!(relay = home, ?far, ?udp, "the relay of this PC");
         last = Some(home);
+    }
+}
+
+/// Tells friends of `port` at the address this PC is seen at from outside, where a
+/// router may let it through: what goes out can be seen to come from another port. iroh
+/// tries it beside all others, and it goes to no one but them.
+pub(crate) async fn say_where(endpoint: Endpoint, port: u16) {
+    let mut reports = pin!(endpoint.net_report().stream());
+    let mut last = None;
+    while let Some(report) = reports.next().await {
+        // One that learned nothing does not take it back.
+        let Some(seen) = report.and_then(|report| report.global_v4) else {
+            continue;
+        };
+        let at = SocketAddr::from((*seen.ip(), port));
+        if last != Some(at) {
+            if let Some(before) = last.replace(at) {
+                endpoint.remove_external_addr(&before).await;
+            }
+            endpoint.add_external_addr(at).await;
+        }
     }
 }
 

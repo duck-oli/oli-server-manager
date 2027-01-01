@@ -42,3 +42,4 @@ iroh-relay.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true
+url.workspace = true

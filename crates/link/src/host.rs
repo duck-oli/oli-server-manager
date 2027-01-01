@@ -208,6 +208,10 @@ impl Host {
         open: Arc<Games>,
     ) -> NetResult<Host> {
         let endpoint = net.endpoint(&key, Side::Host).await?;
+        let stays = match &net {
+            Net::Real { port, .. } => Some(*port),
+            _ => None,
+        };
         let house = Arc::new(House::new(door, open));
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
@@ -217,6 +221,14 @@ impl Host {
         tasks.spawn(async move {
             stopped.run_until_cancelled_owned(relay).await;
         });
+        // Any other than the one that stays is let through by no router.
+        if let Some(port) = stays.filter(|port| *port != 0 && *port == port_of(&endpoint)) {
+            let says = sight::say_where(endpoint.clone(), port);
+            let stopped = stop.clone();
+            tasks.spawn(async move {
+                stopped.run_until_cancelled_owned(says).await;
+            });
+        }
         Ok(Host {
             house,
             endpoint,
@@ -238,8 +250,7 @@ impl Host {
 
     /// The port it listens on, for `Net::Here`.
     pub fn port(&self) -> u16 {
-        let sockets = self.endpoint.bound_sockets();
-        sockets.first().map_or(0, |at| at.port())
+        port_of(&self.endpoint)
     }
 
     /// Takes leave of every friend, so that they know at once, and leaves no port
@@ -261,6 +272,12 @@ impl Host {
         }
         released
     }
+}
+
+fn port_of(endpoint: &Endpoint) -> u16 {
+    let sockets = endpoint.bound_sockets();
+    let port = sockets.iter().find(|at| at.is_ipv4());
+    port.map_or(0, |at| at.port())
 }
 
 /// What was seen of the ports after `Host::close`.
