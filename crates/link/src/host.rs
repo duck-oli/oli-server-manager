@@ -36,7 +36,7 @@ use crate::{
     },
     owner,
     pace::{Backlog, OnWay, Pace},
-    sight::Seen,
+    sight::{Counted, Seen, Silence},
     udp::Datagrams,
     words::{Ask, Pack, Player, Port, Proto, Told},
 };
@@ -702,6 +702,7 @@ async fn serve(
         long: Semaphore::new(1),
         files: Semaphore::new(FILES),
         backlog: Backlog::new(),
+        games: AtomicUsize::new(0),
     });
     let mut streams = JoinSet::new();
     streams.spawn(guest.clone().answer(ask, first));
@@ -722,6 +723,7 @@ async fn serve(
         () = cut.cancelled() => {}
         () = accept => {}
         () = datagrams.run() => {}
+        () = guest.falls_silent() => {}
     }
     // Nothing goes on behind a friend who is gone.
     streams.shutdown().await;
@@ -746,9 +748,23 @@ struct Guest {
     /// How many files come at a time.
     files: Semaphore,
     backlog: Backlog,
+    /// How many games go over this connection.
+    games: AtomicUsize,
 }
 
 impl Guest {
+    /// Until nothing has come for a while and no game would end with the connection:
+    /// one goes on if the friend is heard again in time.
+    async fn falls_silent(&self) {
+        let mut silence = Silence::new();
+        loop {
+            let silent = silence.look(&self.connection).await;
+            if silent && self.games.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+        }
+    }
+
     /// One stream. Whatever is wrong with it ends it alone; the friend is not told
     /// what.
     async fn listen(self: Arc<Self>, mut stream: Stream) {
@@ -945,6 +961,7 @@ impl Guest {
         // Of this very connection, before a byte goes either way.
         self.reaches(&way, server.local_addr()?).await?;
         let _game = Game::begin(&self.house, self.told());
+        let _here = Counted::one(&self.games);
         // Another port of a server can be that of a map in the browser.
         let _open = match is_game(&self.told(), id, port) {
             true => Some(

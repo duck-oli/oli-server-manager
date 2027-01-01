@@ -7,7 +7,10 @@ use std::{
     io,
     mem::{Discriminant, discriminant},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -29,6 +32,7 @@ use crate::{
     carry::Carried,
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
+    sight::Silence,
     udp::Datagrams,
     words::{self, Ask, MAX_FRAME, Pack, Player, Told, Who},
 };
@@ -143,6 +147,8 @@ pub enum Linked {
 pub(crate) struct Line {
     pub connection: Connection,
     pub datagrams: Arc<Datagrams>,
+    /// How many games go over it.
+    pub games: Arc<AtomicUsize>,
 }
 
 impl Line {
@@ -351,6 +357,11 @@ impl Friend {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> watch::Receiver<Option<Line>> {
+        self.line.clone()
+    }
+
     fn line(&self) -> NetResult<Line> {
         self.line.borrow().clone().ok_or(NetError::Away)
     }
@@ -458,6 +469,7 @@ impl Dialer {
         let line = Line {
             datagrams: Datagrams::new(connection.clone()),
             connection,
+            games: Arc::default(),
         };
         let watch = Ask::Watch.frame().map_err(|_| Linked::Away)?;
         let first = [&self.invite.secret.bytes()[..], &watch].concat();
@@ -473,14 +485,34 @@ impl Dialer {
     /// As long as the connection holds. Returns how it stands then.
     async fn stay(&self, line: Line, mut told: Stream) -> Linked {
         self.line.send_replace(Some(line.clone()));
+        let is_silent = AtomicBool::new(false);
         let path = async {
             let mut paths = std::pin::pin!(line.connection.paths_stream());
             while paths.next().await.is_some() {
-                self.look_at(&line.connection);
+                if !is_silent.load(Ordering::SeqCst) {
+                    self.look_at(&line.connection);
+                }
             }
             line.connection.closed().await;
         };
         self.look_at(&line.connection);
+        // A game goes on if the manager is heard again in time. Without one the
+        // connection is made anew at once.
+        let falls_silent = async {
+            let mut silence = Silence::new();
+            loop {
+                let silent = silence.look(&line.connection).await;
+                if silent && line.games.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                if silent != is_silent.swap(silent, Ordering::SeqCst) {
+                    match silent {
+                        true => self.become_(Linked::Away),
+                        false => self.look_at(&line.connection),
+                    }
+                }
+            }
+        };
         let listen = async {
             loop {
                 match self.hear(&mut told).await {
@@ -494,6 +526,7 @@ impl Dialer {
             ended = listen => ended,
             _ = path => Linked::Away,
             () = line.datagrams.run() => Linked::Away,
+            () = falls_silent => Linked::Away,
             () = self.say_who(&line) => Linked::Away,
         };
         line.connection.close(CLOSED, b"");

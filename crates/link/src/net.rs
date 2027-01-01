@@ -22,9 +22,10 @@ use crate::words;
 
 /// The name of what is spoken.
 pub(crate) const ALPN: &[u8] = b"oli/1";
-/// For how long one end hears nothing before it takes the other for gone. At 5
-/// seconds quiet connections broke, as iroh gives a sign of life every 5.
-const IDLE: Duration = Duration::from_secs(10);
+/// For how long one end hears nothing before the connection ends, and a game with it: as
+/// long as iroh holds a way over a relay. What no game goes over ends sooner, see
+/// `Silence`. Of two ends the shorter time holds, and it was 10 seconds before.
+const IDLE: Duration = Duration::from_secs(30);
 /// The game goes before the files within a connection.
 pub(crate) const GAME_FIRST: i32 = 1;
 /// How many streams a friend has at once.
@@ -324,7 +325,7 @@ mod tests {
             (friend, 0, 16 << 20, 1 << 20),
         ] {
             for said in [
-                "max_idle_timeout: Some(10000)".to_string(),
+                "max_idle_timeout: Some(30000)".to_string(),
                 format!("max_concurrent_bidi_streams: {streams},"),
                 "max_concurrent_uni_streams: 0,".to_string(),
                 format!(" receive_window: {window},"),

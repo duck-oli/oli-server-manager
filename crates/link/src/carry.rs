@@ -28,6 +28,7 @@ use crate::{
     friend::Line,
     net::{GAME_FIRST, NetError, NetResult, Stream},
     owner::{self, Answer, GOOD, Keeps, Kept},
+    sight::Counted,
     udp::{self, Inlet, Outlet, Stamp},
     words::{Ask, Port, Proto, Told},
 };
@@ -243,7 +244,7 @@ impl crate::Friend {
         let way = Way {
             id: id.to_string(),
             servers: self.servers(),
-            line: self.line.clone(),
+            line: self.lines(),
             quiet: QUIET,
             ours: owner::is_ours,
             keeper: owner::keeper(),
@@ -279,6 +280,7 @@ async fn listen(way: Arc<Way>, listener: TcpListener, extra: Option<u16>) {
         let way = way.clone();
         connections.spawn(async move {
             if let Ok((line, stream)) = way.game(extra).await {
+                let _game = Counted::one(&line.games);
                 pipe(tcp, stream, &line.connection).await;
             }
         });

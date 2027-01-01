@@ -909,7 +909,13 @@ async fn a_host_that_is_gone_is_noticed_and_found_again() {
     gone.join().unwrap();
     until(&friend, Linked::Away).await;
     assert!(began.elapsed() < Duration::from_secs(14), "{began:?}");
-    assert_eq!(end_of(&mut game).await, ErrorKind::ConnectionReset);
+    // A game holds longer, as the host could be heard again: for 30 seconds in all.
+    let mut byte = [0; 1];
+    let end = timeout(Duration::from_secs(40), game.read(&mut byte)).await;
+    let end = end.expect("it goes on").unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ConnectionReset);
+    let held = began.elapsed().as_secs();
+    assert!((25..40).contains(&held), "{held}");
 }
 
 #[tokio::test]

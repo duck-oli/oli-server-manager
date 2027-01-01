@@ -6,6 +6,8 @@ use tokio::{
     net::TcpStream,
 };
 
+use iroh::Watcher as _;
+
 use super::*;
 use crate::{
     Carried, Friend, Linked,
@@ -135,6 +137,54 @@ async fn a_file_does_not_fill_a_slow_relay_while_somebody_plays() {
     println!("nine of ten within {most} ms, the file {rate:.0} bytes in a second");
     assert!(most < 400, "{most} ms");
     assert!(rate > 40_000.0, "{rate}");
+}
+
+/// Longer than iroh takes for a sign of life, and shorter than the relay may be gone.
+const SILENCE: Duration = Duration::from_secs(14);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_game_outlives_a_silence() {
+    let mut play = Play::begin().await;
+    play.says(1).await;
+    let began = Instant::now();
+    play.relay.wire.still.send_replace(true);
+    until(&play.friend, Linked::Away).await;
+    // It is told as soon as before.
+    let told = began.elapsed().as_secs();
+    assert!((8..13).contains(&told), "{told}");
+    sleep((began + SILENCE).saturating_duration_since(Instant::now())).await;
+    play.relay.wire.still.send_replace(false);
+    play.says(2).await;
+    until(&play.friend, Linked::Relayed).await;
+    // It is the same connection.
+    assert_eq!(play.door.connections(), 1);
+}
+
+/// Nothing is lost with a connection that no game goes over: it is made anew at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silence_without_a_game_ends_the_connection() {
+    let Play {
+        relay,
+        door,
+        host,
+        friend,
+        game,
+        _carried: carried,
+        ..
+    } = Play::begin().await;
+    drop((game, carried));
+    let friends = host.friends();
+    common::wait("nobody is in", || *friends.borrow() == 1).await;
+    sleep(Duration::from_secs(1)).await;
+    let began = Instant::now();
+    relay.wire.still.send_replace(true);
+    until(&friend, Linked::Away).await;
+    common::wait("the friend stays", || *friends.borrow() == 0).await;
+    let gone = began.elapsed().as_secs();
+    assert!((8..14).contains(&gone), "{gone}");
+    relay.wire.still.send_replace(false);
+    until(&friend, Linked::Relayed).await;
+    assert_eq!(door.connections(), 2);
 }
 
 /// What the friend sends over the same connection does not go before the game.
