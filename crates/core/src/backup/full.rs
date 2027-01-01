@@ -35,7 +35,7 @@ use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
 use crate::content::{CARRIED, MAX_CARRIED};
 use crate::files::handles::{
-    self, Marks, failed, hold, is_link, marks_of, open_to_delete, stamp_of,
+    self, Identity, Marks, failed, hold, is_link, marks_of, open_to_delete, stamp_of, thing_of,
 };
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
@@ -85,6 +85,9 @@ pub struct FullMade {
 
 /// The marks of the files as a backup read them.
 pub(crate) type Marked = BTreeMap<String, Marks>;
+
+/// A backup that was made, and which file it is, if that can be told.
+pub(super) type Packed = (FullMade, Marked, Option<Identity>);
 
 /// What the comment of a whole backup says.
 #[derive(Serialize, Deserialize)]
@@ -193,7 +196,7 @@ impl Home {
         self.back_up_whole_with(
             server, worlds, running, cause, note, at, carried, p, settle, &room,
         )
-        .map(|(made, _)| made)
+        .map(|(made, ..)| made)
     }
 
     /// `settle` puts the zip on the disk once it has its name, so that a test can have
@@ -211,7 +214,7 @@ impl Home {
         p: &Progress,
         settle: &(dyn Fn(&File) -> io::Result<()> + Sync),
         room: &Room,
-    ) -> Result<(FullMade, Marked)> {
+    ) -> Result<Packed> {
         if server.config.id != self.server {
             return Err(Error::BackupPlace(BadPlace::OtherServer));
         }
@@ -341,6 +344,15 @@ impl Home {
     }
 
     pub fn delete_full(&self, id: &str) -> Result<()> {
+        self.delete_full_if(id, |_, _| true)
+    }
+
+    /// Deletes a whole backup if `may_go` says so of its file.
+    fn delete_full_if(
+        &self,
+        id: &str,
+        may_go: impl FnOnce(&File, &Metadata) -> bool,
+    ) -> Result<()> {
         let _changing = self.change();
         let _manual = self.hold_manual()?;
         let path = self.zip_path(id)?;
@@ -352,6 +364,9 @@ impl Home {
             error => error,
         })?;
         let meta = held.metadata().map_err(|error| failed(&path, error))?;
+        if !may_go(&held, &meta) {
+            return Ok(());
+        }
         let about = if meta.file_type().is_symlink() {
             Ok(None)
         } else if is_link(&meta) {
@@ -362,6 +377,19 @@ impl Home {
         };
         ours(id, &path, about)?;
         handles::remove(held, &path)
+    }
+
+    /// Deletes the backup that was `made` just now as this `file` and is not to be. Another
+    /// one that came in its place stays.
+    pub(super) fn discard_full(&self, made: &BackupInfo, file: Option<Identity>) -> Result<()> {
+        let is_it = |held: &File, meta: &Metadata| {
+            let is_file = file.is_none_or(|file| thing_of(held).is_ok_and(|now| now == file));
+            is_file && shown_as(meta) == made.stamp
+        };
+        match self.delete_full_if(&made.id, is_it) {
+            Err(Error::UnknownBackup(_)) => Ok(()),
+            done => done,
+        }
     }
 
     /// Changes the note of a whole backup, of which 200 characters are kept. The
@@ -552,7 +580,7 @@ fn pack_server(
     p: &Progress,
     settle: &dyn Fn(&File) -> io::Result<()>,
     room: &Room,
-) -> Result<(FullMade, Marked)> {
+) -> Result<Packed> {
     let part = part_in(folder, UNFINISHED)?;
     let meter = Meter::new(p.on);
     let mut packing = Packing::new(&part, p.cancel, room);
@@ -641,7 +669,7 @@ fn pack_server(
         .metadata()
         .map_err(|error| failed(part.path(), error))?
         .len();
-    let id = publish(
+    let (id, file) = publish(
         part,
         folder,
         from_millis(about.at),
@@ -656,7 +684,7 @@ fn pack_server(
         links_left_out: links.into_iter().collect(),
         left_out,
     };
-    Ok((made, marked))
+    Ok((made, marked, file))
 }
 
 /// The files that a backup goes without.
@@ -716,7 +744,7 @@ fn publish(
     comment: &[u8],
     settle: &dyn Fn(&File) -> io::Result<()>,
     cancel: &CancellationToken,
-) -> Result<String> {
+) -> Result<(String, Option<Identity>)> {
     let t = WindowsClock.local(at);
     let stamp = format!(
         "{:04}-{:02}-{:02} {:02}.{:02}.{:02}",
@@ -738,11 +766,12 @@ fn publish(
                 // The server may be about to go for this one, so its name has to be on
                 // the disk too, and the drive to have it there.
                 settle(&file).map_err(Error::BackupUnsettled)?;
+                let published = thing_of(&file).ok();
                 drop(file);
                 let zip = Past::open(&to).map_err(|error| failed(&to, error))?;
                 let zip = ZipArchive::new(BufReader::new(zip));
                 return match zip.is_ok_and(|zip| zip.comment() == comment) {
-                    true => Ok(id),
+                    true => Ok((id, published)),
                     false => Err(Error::BackupDamaged(id)),
                 };
             }

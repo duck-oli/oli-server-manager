@@ -8,7 +8,7 @@
 use std::{
     mem::{Discriminant, discriminant},
     rc::Rc,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use gpui_kit::{
@@ -66,6 +66,9 @@ const PLAYERS_TITLE: &str = "서버를 끄고 바꿀까요?";
 const REMOVING: &str = "서버를 삭제하고 있습니다";
 const CHANGING: &str = "코어를 바꾸는 중입니다";
 const UNDOING: &str = "코어를 되돌리는 중입니다";
+const ASKING: &str = "확인하는 중";
+/// What takes less is not said to go on.
+const LONG: Duration = Duration::from_millis(500);
 const AWAY: &str = "백업이 있는 드라이브를 확인해 주세요";
 pub(crate) const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
 pub(crate) const JAVA: &str = "고른 Java가 새 버전에 맞지 않습니다.";
@@ -915,6 +918,8 @@ struct CoreWindow {
     /// stays in sight while the server is asked about anew.
     answer: Answer,
     answered: u64,
+    /// The number of the last asking that took long.
+    long: u64,
     _heard: [Subscription; 2],
 }
 
@@ -966,6 +971,7 @@ impl CoreWindow {
             asked: 0,
             answer: Answer::Asking,
             answered: 0,
+            long: 0,
             _heard: heard,
         };
         window.ask_refused(cx);
@@ -1058,6 +1064,14 @@ impl CoreWindow {
             .read(cx)
             .backend()
             .can_change_core(&self.of.server, wish);
+        cx.spawn(async move |window, cx| {
+            cx.background_executor().timer(LONG).await;
+            let _ = window.update(cx, |window, cx| {
+                window.long = window.long.max(asked);
+                cx.notify();
+            });
+        })
+        .detach();
         cx.spawn(async move |window, cx| {
             let answer = answer.await;
             let _ = window.update(cx, |window, cx| {
@@ -1295,6 +1309,11 @@ impl CoreWindow {
         field("빌드", control)
     }
 
+    /// Whether the server is asked about for so long that it is said.
+    fn asks_long(&self) -> bool {
+        self.answered != self.asked && self.long == self.asked && self.wish.is_some()
+    }
+
     /// What is to be known before it is pressed.
     /// What is to be looked at before the change, each with the place it has.
     fn warnings(&self, cx: &App) -> Vec<(&'static str, SharedString)> {
@@ -1451,6 +1470,14 @@ impl Render for CoreWindow {
             .child(self.versions(cx))
             .child(self.builds(cx))
             .child(said_first(warnings))
+            .child(
+                reveal("core-asks", self.asks_long().then_some(()), |(), _, _| {
+                    div()
+                        .text_color(color::DIM)
+                        .child(line("core-asking", ASKING))
+                })
+                .gap(size::DIALOG_GAP),
+            )
             .child(
                 div()
                     .text_color(color::DIM)

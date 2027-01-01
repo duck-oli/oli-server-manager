@@ -745,6 +745,10 @@ fn prepared(
                 match this.auto_now(job, id, Cause::BeforeRestore, true) {
                     Ok(Auto::Made(made)) => {
                         let contents = home.auto_contents(&made.id)?;
+                        // Only what was just read back tells what may go.
+                        if contents.stamp() != made.stamp {
+                            return Err(Error::UnknownBackup(made.id));
+                        }
                         (
                             Kept::Worlds(contents.worlds().to_vec()),
                             held_in(&*contents, &Marked::new()),

@@ -515,6 +515,27 @@ fn an_answer_for_an_older_choice_is_dropped(cx: &mut TestAppContext) {
     assert_eq!(changes[0].1, CoreSeen::stand_in(1));
 }
 
+/// Such as while the backups of the server are tidied.
+#[gpui_kit::test]
+fn the_window_says_that_it_looks_if_that_takes_long(cx: &mut TestAppContext) {
+    const ASKING: &str = "확인하는 중";
+    let run = stopped(cx);
+    run.click(cx, CHANGE);
+    run.backend.hold_core_answers();
+    run.click(cx, "Vanilla");
+    assert!(!run.shows(cx, ASKING), "{:?}", run.names(cx));
+
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(run.shows(cx, ASKING), "{:?}", run.names(cx));
+    assert!(run.disabled(cx, "바꾸기"));
+
+    run.backend.release_core_answer(0);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, ASKING), "{:?}", run.names(cx));
+    assert!(!run.disabled(cx, "바꾸기"));
+}
+
 #[gpui_kit::test]
 fn a_refused_change_says_why_and_cannot_be_pressed(cx: &mut TestAppContext) {
     let run = stopped(cx);

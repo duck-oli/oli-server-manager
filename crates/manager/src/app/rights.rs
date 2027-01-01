@@ -194,7 +194,9 @@ impl AppModel {
 
     /// The user is back: the close that waited is off.
     pub(super) fn close_is_off(&mut self) {
-        self.rights.closed = None;
+        if self.rights.closed.take().is_some() && !self.quitting() {
+            self.backend.end_waits(false);
+        }
     }
 
     /// Notes that `pressed` is on its way. `false` if it is already, and the
@@ -253,7 +255,7 @@ impl AppModel {
                 Err(Error::NeedsRights { folder, what }) => {
                     let allowed = this.update(cx, |model, cx| {
                         if model.may_ask(theirs.seen) && still(model, cx) {
-                            let press = theirs.clone();
+                            let press = Some(theirs.clone());
                             model.allowed_then(press, wanted, folder, what, work, cx)
                         } else {
                             Task::ready(Err(Error::Cancelled))
@@ -280,11 +282,14 @@ impl AppModel {
     /// then does `work` once. `Error::RightsNotTaken` if it takes rights still:
     /// Windows is not asked a second time.
     ///
+    /// The `press` is held until all of that is over, if the caller does not hold it
+    /// itself for as long as it waits.
+    ///
     /// `Error::Cancelled`, and nothing is done, for a press while Windows is
     /// asked about another one, and once the app is to end.
     pub(crate) fn allowed_then<T, F>(
         &mut self,
-        press: Press,
+        press: Option<Press>,
         wanted: Wanted,
         folder: PathBuf,
         what: Use,

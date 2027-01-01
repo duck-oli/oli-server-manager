@@ -484,12 +484,16 @@ fn the_two_tabs_show_their_own_backups(cx: &mut TestAppContext) {
     );
     assert!(run.shows(cx, "엔더 드래곤 전"));
 
-    // Edit note of the older one. If the new one is of the same minute, both say the second.
-    let older = ["오늘 13:20", "오늘 13:20:00"];
-    let older = older
-        .into_iter()
-        .find(|at| run.has(cx, &format!("{at} 메뉴")));
-    run.of_menu(cx, older.expect("the older one has a line"), "메모");
+    // Edit note of the older one. The new one gets a time of its own: the clock can have
+    // the minute of the other just now.
+    let mut both = sample_overview();
+    let new = local_at(0, 14, 5);
+    let new = manual_info("new", new, "엔더 드래곤 전", MIB, "26.4.1");
+    both.manual.backups.insert(0, new);
+    run.backend.set_backups(OAK, both);
+    cx.run_until_parked();
+    assert!(run.has(cx, "오늘 14:05 메뉴"));
+    run.of_menu(cx, "오늘 13:20", "메모");
     run.type_in(cx, "메모 입력", "네더 요새 찾은 뒤");
     run.click(cx, "저장");
     assert_eq!(

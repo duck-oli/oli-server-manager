@@ -404,8 +404,7 @@ impl Backups {
             return Err(Error::Changing(id.to_string()));
         }
         // What the last change left to be noted is seen to first.
-        let turn = self.turn_soon(id);
-        let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
+        let turn = self.turn_soon(id)?;
         settle(self, id)?;
         drop(turn);
         let state = &self.ctx.paths.state;

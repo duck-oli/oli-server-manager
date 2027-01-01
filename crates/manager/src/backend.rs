@@ -525,6 +525,10 @@ pub trait Backend: 'static {
     /// Whether any start is let in from now on, whoever asks for it. If not, those
     /// under way are given up. For the end of the app, from when it is decided.
     fn take_starts(&self, takes: bool);
+    /// Whether no change waits any more until the tidying behind a backup lets go of its
+    /// server: for a close of the window that ends the app once the presses are through.
+    /// `take_starts(false)` does it too.
+    fn end_waits(&self, ends: bool);
     /// The servers whose start is under way, from when it was asked for until the
     /// server says so itself.
     fn starting(&self) -> HashSet<String>;
@@ -2318,7 +2322,12 @@ impl Backend for CoreBackend {
         })
     }
 
+    fn end_waits(&self, ends: bool) {
+        self.joined.backups.end_waits(ends);
+    }
+
     fn take_starts(&self, takes: bool) {
+        self.end_waits(!takes);
         *locked(&self.joined.closing) = !takes;
         if takes {
             *locked(&self.joined.games_held) = false;

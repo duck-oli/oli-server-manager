@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -40,7 +40,6 @@ use super::place::Home;
 use super::service::{Backups, Work, blocking};
 use super::{Auto, Cause};
 use crate::files::handles::failed;
-use crate::http::hex;
 use crate::together::{each, quietly};
 use crate::{Error, Result, exchange};
 
@@ -52,26 +51,41 @@ const LET_GO: Duration = Duration::from_secs(5);
 pub(super) struct Notes {
     /// The number of the store: it goes up when a piece is written again or found bad.
     number: u64,
-    /// How many lists went. Only looks under way ask for it: what they have seen of the
-    /// pieces may be gone with one. What was found whole stays so, as only pieces go that
+    /// How often lists or pieces went. Only looks under way ask for it: what they have seen
+    /// of the pieces may be gone. What was found whole stays so, as only pieces go that
     /// no list names which can be read.
     gone: u64,
     /// Goes up with each backup that is begun and each that is found bad.
     order: u64,
-    /// When those that were made in this run were begun, by `order`.
-    begun: HashMap<String, u64>,
-    /// Those that are whole.
-    whole: HashMap<String, Whole>,
-    /// Those that were found bad, with the hash of what their lists were.
-    told: HashMap<String, String>,
-    /// Those of them that are still in doubt.
+    /// What is known of each backup. It is asked for only by [`Notes::about`] and written
+    /// only by [`Notes::note`], with the hash of the list: a name says nothing, as another
+    /// list can come in its place.
+    known: HashMap<String, About>,
+    /// Those whose list was in doubt, until they are found whole. What took the list may
+    /// have taken pieces too, also such as another backup was found whole with: each is
+    /// read from the drive.
+    anew: HashSet<String>,
+    /// Those that were found bad and are still in doubt.
     doubts: BTreeMap<String, Doubt>,
     /// The lists and pieces that the drive could not read, by their names.
     unread: HashMap<String, Unread>,
 }
 
+/// What is known of the backup with this very list.
+#[derive(Default)]
+struct About {
+    /// The hash of its list.
+    hash: String,
+    /// When it was begun, by the order, if it was made in this run.
+    begun: Option<u64>,
+    /// Since it was found whole.
+    whole: Option<Whole>,
+    /// Whether some of its pieces were found bad.
+    is_bad: bool,
+}
+
 /// Why nothing is to go.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Doubt {
     /// When it was found, by the order.
     found: u64,
@@ -79,69 +93,126 @@ struct Doubt {
 }
 
 /// What of a backup is bad.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Bad {
-    /// Some of its pieces. Its list can be read, and nothing is wrong with that.
-    Pieces,
+    /// Some of the pieces that the list with this hash names. Nothing is wrong with the
+    /// list.
+    Pieces(String),
     /// Its list: the bytes are not what was written, or the drive said twice that it has
-    /// lost the place. Whether the list goes is asked anew.
-    List,
+    /// lost the place. Whether the list goes is asked anew. With what the bytes were, if
+    /// there were any.
+    List(Option<Bytes>),
 }
+
+/// The hash of the bytes of a damaged list, which tells it from another one that came in
+/// its place.
+type Bytes = [u8; 32];
 
 /// Since when a drive cannot read something, and when it said so last.
 struct Unread {
+    /// The hash of the list, as Windows still had it. `None` if that could not be told, and
+    /// for a piece.
+    of: Option<String>,
     first: Instant,
     last: Instant,
 }
 
 /// A backup that was found whole.
 struct Whole {
-    /// The hash of its list.
-    hash: String,
     /// The number of the store when the look at it began.
     number: u64,
     age: Age,
 }
 
 impl Notes {
+    /// What is known of the backup with this very list.
+    fn about(&self, id: &str, hash: &str) -> Option<&About> {
+        self.known.get(id).filter(|about| about.hash == hash)
+    }
+
+    /// [`Self::about`] to be written to. What was known of another list with this name is
+    /// forgotten.
+    fn note(&mut self, id: &str, hash: &str) -> &mut About {
+        let about = self.known.entry(id.to_string()).or_default();
+        if about.hash != hash {
+            *about = About {
+                hash: hash.to_string(),
+                ..About::default()
+            };
+        }
+        about
+    }
+
     /// Whether this very list was found whole, and nothing speaks against it since.
     pub(super) fn has(&self, head: &Head) -> bool {
-        let whole = self.whole.get(&head.id);
-        whole.is_some_and(|whole| whole.hash == head.hash && whole.number == self.number)
+        let whole = self.about(&head.id, &head.hash);
+        let whole = whole.and_then(|about| about.whole.as_ref());
+        whole.is_some_and(|whole| whole.number == self.number)
     }
 
     /// Whether this very list was found bad. What Windows has of one that is in doubt may
     /// be right.
     pub(super) fn is_told(&self, head: &Head) -> bool {
         let doubt = self.doubts.get(&head.id);
-        doubt.is_some_and(|doubt| doubt.bad == Bad::List)
-            || self.told.get(&head.id) == Some(&head.hash)
+        doubt.is_some_and(|doubt| matches!(doubt.bad, Bad::List(_)))
+            || self
+                .about(&head.id, &head.hash)
+                .is_some_and(|about| about.is_bad)
     }
 
     pub(super) fn is_in_doubt(&self) -> bool {
         !self.doubts.is_empty()
     }
 
+    /// The list of this backup is in doubt from here on, and nothing speaks for the backup
+    /// any more, also if that very list can be read again.
+    fn doubt_list(&mut self, id: &str) {
+        self.gone += 1;
+        self.known.remove(id);
+        self.anew.insert(id.to_string());
+    }
+
     fn is_doubted(&self, id: &str) -> bool {
         self.doubts.contains_key(id)
     }
 
-    /// Forgets all that is known of a backup whose list goes: if one comes back in its
-    /// place, its pieces may be gone.
+    /// Forgets all that is known of a backup whose list goes or is gone: if one comes back
+    /// in its place, its pieces may be gone.
     pub(super) fn forget(&mut self, id: &str) {
         self.gone += 1;
-        self.begun.remove(id);
-        self.whole.remove(id);
-        self.told.remove(id);
-        self.doubts.remove(id);
+        self.known.remove(id);
         self.unread.remove(id);
+        self.doubts.remove(id);
+        self.anew.remove(id);
     }
 
-    /// The drive cannot read this now. Tells whether it says so for `once_more` already.
-    fn is_unread_since(&mut self, name: &str, once_more: Duration) -> bool {
+    /// Pieces go that none of the lists names that were `read` just now, each with its
+    /// hash. What is known of any other list is forgotten: it may come back without its
+    /// pieces. A doubt stays: a damaged list that was passed over is still there, and goes
+    /// for the next good backup.
+    pub(super) fn forget_others(&mut self, read: &HashMap<&str, &str>) {
+        self.gone += 1;
+        self.known
+            .retain(|id, about| read.get(id.as_str()) == Some(&about.hash.as_str()));
+        // Nor does an error of one that had this name say anything of the one that has it.
+        self.unread.retain(|name, unread| {
+            PieceId::parse(name).is_some()
+                || read
+                    .get(name.as_str())
+                    .is_some_and(|hash| unread.of.as_deref() == Some(hash))
+        });
+    }
+
+    /// The drive cannot read this now, the list with the hash `of` if that is known. Tells
+    /// whether it says so for `once_more` already.
+    fn is_unread_since(&mut self, name: &str, of: Option<&str>, once_more: Duration) -> bool {
         let now = Instant::now();
+        // What cannot be told may be the same.
+        self.unread
+            .retain(|had, unread| had != name || of.is_none() || unread.of.as_deref() == of);
         let is_new = !self.unread.contains_key(name);
         let new = Unread {
+            of: of.map(str::to_string),
             first: now,
             last: now,
         };
@@ -174,17 +245,18 @@ impl Notes {
         self.order
     }
 
-    /// This backup is there now, and was begun at that place in the order.
-    pub(super) fn made(&mut self, id: &str, begun: u64) {
-        self.begun.insert(id.to_string(), begun);
+    /// The backup with this list is there now, and was begun at that place in the order.
+    pub(super) fn made(&mut self, id: &str, hash: &str, begun: u64) {
+        self.note(id, hash).begun = Some(begun);
     }
 
     /// Those that are whole, the one made last first, with the hashes of their lists.
     fn newest_whole(&self) -> Vec<(Age, String, String)> {
-        let whole = self.whole.iter();
-        let whole = whole.filter(|(_, whole)| whole.number == self.number);
+        let known = self.known.iter();
+        let whole = known.filter_map(|(id, about)| Some((id, about, about.whole.as_ref()?)));
         let mut whole: Vec<_> = whole
-            .map(|(id, whole)| (whole.age, id.clone(), whole.hash.clone()))
+            .filter(|(.., whole)| whole.number == self.number)
+            .map(|(id, about, whole)| (whole.age, id.clone(), about.hash.clone()))
             .collect();
         whole.sort_by(|a, b| b.cmp(a));
         whole
@@ -218,8 +290,16 @@ pub(super) struct Unlooked {
 }
 
 impl Unlooked {
-    /// The backup that was made just now.
-    pub(super) fn just_made(id: &str) -> Unlooked {
+    /// The backup that was made just now, with the list that has this hash.
+    pub(super) fn just_made(id: &str, hash: &str) -> Unlooked {
+        Unlooked {
+            hash: Some(hash.to_string()),
+            ..Unlooked::named(id)
+        }
+    }
+
+    /// The one that has this name, whatever its list is found to be.
+    fn named(id: &str) -> Unlooked {
         Unlooked {
             id: id.to_string(),
             hash: None,
@@ -378,7 +458,7 @@ impl Home {
             let one = Unlooked {
                 cause: cause.clone().unwrap_or(Cause::Manual),
                 is_newest: false,
-                ..Unlooked::just_made(&unread.id)
+                ..Unlooked::named(&unread.id)
             };
             all.push(((is_last.then_some(u64::MAX), at), one, is_left));
         }
@@ -408,37 +488,41 @@ impl Home {
         let settled = OpenOptions::new().write(true).open(&path);
         let settled = settled.and_then(|file| file.sync_all());
         settled.map_err(|error| failed(&path, error))?;
-        let (list, hash) = match list_on_drive(&path) {
-            Ok(found) => {
+        let list = match list_on_drive(&path) {
+            Ok((found, bytes)) => {
                 self.noted().was_read(&one.id);
-                found
+                (found, bytes)
             }
             Err(error) if is_lost(&error) => {
-                let is_lost = self.noted().is_unread_since(&one.id, way.once_more);
+                let is_lost = {
+                    let of = one.hash.as_deref();
+                    self.noted().is_unread_since(&one.id, of, way.once_more)
+                };
                 if !is_lost || !self.is_there() {
                     return Ok(Found::Doubtful);
                 }
-                return Ok(self.note_bad(&one.id, "", seen, (Bad::List, false)));
+                return Ok(self.note_bad(&one.id, seen, (Bad::List(None), false)));
             }
             Err(error) => return Err(failed(&path, error)),
         };
         let list = match list {
-            Readable::Whole(list) => list,
-            Readable::Unknown => return Ok(Found::Gone),
-            Readable::Damaged => {
-                return Ok(self.note_bad(&one.id, &hash, seen, (Bad::List, false)));
+            (Readable::Whole(list), _) => list,
+            (Readable::Unknown, _) => return Ok(Found::Gone),
+            (Readable::Damaged, bytes) => {
+                return Ok(self.note_bad(&one.id, seen, (Bad::List(bytes), false)));
             }
         };
         if one.hash.as_ref().is_some_and(|hash| *hash != list.hash) {
             return Ok(Found::Gone);
         }
         if list.pieces().any(|id| seen.damaged.contains(&id)) {
-            return Ok(self.note_bad(&one.id, &list.hash, seen, (Bad::Pieces, false)));
+            return Ok(self.note_bad(&one.id, seen, (Bad::Pieces(list.hash), false)));
         }
+        let is_anew = self.noted().anew.contains(&one.id);
         // Those of one folder together.
         let new: BTreeSet<PieceId> = list
             .pieces()
-            .filter(|id| !seen.whole.contains(id))
+            .filter(|id| is_anew || !seen.whole.contains(id))
             .collect();
         let new: Vec<PieceId> = new.into_iter().collect();
         let (done, total) = (AtomicU64::new(0), (new.len() * PIECE) as u64);
@@ -464,7 +548,7 @@ impl Home {
                 OnDrive::Bad => _ = damaged.insert(*id),
                 OnDrive::Doubtful => {
                     let mut notes = self.noted();
-                    match notes.is_unread_since(&id.to_string(), way.once_more) {
+                    match notes.is_unread_since(&id.to_string(), None, way.once_more) {
                         true => _ = damaged.insert(*id),
                         false => is_doubtful = true,
                     }
@@ -477,18 +561,18 @@ impl Home {
         }
         if !damaged.is_empty() {
             seen.damaged.extend(damaged);
-            return Ok(self.note_bad(&one.id, &list.hash, seen, (Bad::Pieces, true)));
+            return Ok(self.note_bad(&one.id, seen, (Bad::Pieces(list.hash), true)));
         }
         if is_doubtful {
             return Ok(Found::Doubtful);
         }
         let is_noted = self.note_under(seen, |notes| {
             let whole = Whole {
-                hash: list.hash.clone(),
                 number: notes.number,
                 age: list.age(),
             };
-            notes.whole.insert(one.id.clone(), whole);
+            notes.note(&one.id, &list.hash).whole = Some(whole);
+            notes.anew.remove(&one.id);
         });
         Ok(match is_noted {
             true => {
@@ -513,10 +597,14 @@ impl Home {
 
     /// Notes what is bad of this backup, which is in doubt then. The number goes up if it
     /// `is_new` that a piece is: whatever else uses that is not whole either.
-    fn note_bad(&self, id: &str, hash: &str, seen: &mut Seen, (bad, is_new): (Bad, bool)) -> Found {
+    fn note_bad(&self, id: &str, seen: &mut Seen, (bad, is_new): (Bad, bool)) -> Found {
+        let is_list = matches!(bad, Bad::List(_));
         let is_noted = self.note_under(seen, |notes| {
             notes.number += u64::from(is_new);
-            notes.told.insert(id.to_string(), hash.to_string());
+            match &bad {
+                Bad::Pieces(hash) => notes.note(id, hash).is_bad = true,
+                Bad::List(_) => notes.doubt_list(id),
+            }
             let found = notes.next();
             notes.doubts.insert(id.to_string(), Doubt { found, bad });
         });
@@ -528,24 +616,38 @@ impl Home {
             under.number += 1;
             seen.whole.clear();
         }
+        if let (true, Some(under)) = (is_list, &mut seen.under) {
+            under.gone += 1;
+            seen.whole.clear();
+        }
         Found::Damaged
     }
 
     /// Whether the drive with the backups can be asked.
     fn is_there(&self) -> bool {
-        std::fs::read_dir(self.pieces_dir()).is_ok() && std::fs::read_dir(self.dir()).is_ok()
+        let folders = [
+            self.dir().to_path_buf(),
+            self.lists_dir(),
+            self.pieces_dir(),
+        ];
+        folders.iter().all(|dir| std::fs::read_dir(dir).is_ok())
     }
 
-    /// When the last one was begun that is whole, by the order.
-    fn last_good(&self) -> Result<Option<u64>> {
-        let mut good = None;
+    /// When the last one was begun that is whole, by the order, and the hashes of the
+    /// lists that can be read, by their names.
+    fn last_good(&self) -> Result<(Option<u64>, HashMap<String, String>)> {
+        let (mut good, mut there) = (None, HashMap::new());
         self.scan(|head, _| {
+            there.insert(head.id.clone(), head.hash.clone());
             let notes = self.noted();
-            if notes.has(head) {
-                good = good.max(notes.begun.get(&head.id).copied());
+            let is_in_doubt = notes.doubts.get(&head.id);
+            let is_in_doubt = is_in_doubt.is_some_and(|doubt| matches!(doubt.bad, Bad::List(_)));
+            if notes.has(head) && !is_in_doubt {
+                let about = notes.about(&head.id, &head.hash);
+                good = good.max(about.and_then(|about| about.begun));
             }
         })?;
-        Ok(good)
+        Ok((good, there))
     }
 
     /// Whether another backup is to be made: one is in doubt and none was begun after it
@@ -554,7 +656,7 @@ impl Home {
         if !self.is_in_doubt() {
             return Ok(false);
         }
-        let good = self.last_good()?;
+        let (good, _) = self.last_good()?;
         let notes = self.noted();
         let mut doubts = notes.doubts.values();
         Ok(doubts.any(|doubt| good.is_none_or(|begun| begun <= doubt.found)))
@@ -562,20 +664,30 @@ impl Home {
 
     /// Ends the doubts that are over and tells whether some are still there: then nothing of
     /// any backup is to go. One about pieces is over once a backup is whole that was begun
-    /// after it. A list is asked for anew each time: with one that can be read, or is gone,
+    /// after it, or the list is not there any more that names them. A list is asked for anew each time: with one that can be read, or is gone,
     /// the doubt about it is over. A damaged one, of which nothing can be read, is deleted
     /// for such a backup. The caller keeps the backups as they are.
     pub(super) fn settle_doubts(&self) -> Result<bool> {
         if !self.is_in_doubt() {
             return Ok(false);
         }
-        let good = self.last_good()?;
+        let (good, there) = self.last_good()?;
         let doubts = self.noted().doubts.clone();
         for (id, doubt) in doubts {
             let has_good = good.is_some_and(|begun| begun > doubt.found);
-            let is_over = match doubt.bad {
-                Bad::Pieces => has_good,
-                Bad::List => self.is_list_settled(&id, has_good).unwrap_or(false),
+            let is_over = match &doubt.bad {
+                Bad::Pieces(_) if has_good => true,
+                Bad::Pieces(hash) => {
+                    let is_gone = match there.get(&id) {
+                        Some(now) => now != hash,
+                        None => self.is_gone(&id),
+                    };
+                    if is_gone {
+                        self.noted().forget(&id);
+                    }
+                    is_gone
+                }
+                Bad::List(_) => self.is_list_settled(&id, &doubt, has_good).unwrap_or(false),
             };
             if is_over {
                 self.noted().doubts.remove(&id);
@@ -584,16 +696,40 @@ impl Home {
         Ok(self.is_in_doubt())
     }
 
+    /// Whether it is sure that there is no list with this name. With the drive away nothing
+    /// is there.
+    fn is_gone(&self, id: &str) -> bool {
+        matches!(self.existing(id), Err(Error::UnknownBackup(_))) && self.is_there()
+    }
+
     /// Whether the list of this backup is no longer in doubt, as it can be read or is gone.
-    /// If it is damaged now and there is a good backup after it, it is deleted.
-    fn is_list_settled(&self, id: &str, has_good: bool) -> Result<bool> {
+    /// If it is damaged now and there is a good backup after it, it is deleted. With other
+    /// bytes than it had it is another one, and in doubt from here on.
+    fn is_list_settled(&self, id: &str, doubt: &Doubt, has_good: bool) -> Result<bool> {
         let path = match self.existing(id) {
-            // With the drive away nothing is there.
-            Err(Error::UnknownBackup(_)) => return Ok(self.is_there()),
+            Err(Error::UnknownBackup(_)) => {
+                let is_gone = self.is_gone(id);
+                if is_gone {
+                    self.noted().forget(id);
+                }
+                return Ok(is_gone);
+            }
             path => path?,
         };
-        if !self.is_list_damaged(&path, id)? {
+        let Some(now) = self.damage_of_list(&path, id)? else {
             return Ok(true);
+        };
+        if let (Bad::List(before), Some(_)) = (&doubt.bad, &now)
+            && *before != now
+        {
+            let mut notes = self.noted();
+            let is_other = before.is_some();
+            let found = if is_other { notes.next() } else { doubt.found };
+            let bad = Bad::List(now);
+            notes.doubts.insert(id.to_string(), Doubt { found, bad });
+            if is_other {
+                return Ok(false);
+            }
         }
         if !has_good {
             return Ok(false);
@@ -606,31 +742,34 @@ impl Home {
         Ok(true)
     }
 
-    /// Whether the list at `path` is damaged as it is now: read twice from the drive
-    /// itself, its bytes are wrong. Nothing that was found before counts. It cannot be told
-    /// with any error, of one that is too long to be read whole, nor where a drive can only
-    /// be read through the memory of Windows.
-    fn is_list_damaged(&self, path: &Path, id: &str) -> Result<bool> {
+    /// What the list at `path` is if it is damaged as it is now: read twice from the drive
+    /// itself, its bytes are wrong. They are told if they were the same both times. Nothing
+    /// that was found before counts. It cannot be told with any error, of one that is too
+    /// long to be read whole, nor where a drive can only be read through the memory of
+    /// Windows.
+    fn damage_of_list(&self, path: &Path, id: &str) -> Result<Option<Option<Bytes>>> {
         let (list, _) = list_on_drive(path).map_err(|error| failed(path, error))?;
         self.noted().was_read(id);
         if !matches!(list, Readable::Damaged) {
-            return Ok(false);
+            return Ok(None);
         }
-        for _ in 0..2 {
+        let mut read = [None; 2];
+        for read in &mut read {
             let bytes = past::read_within_or_fail(path, MAX_LIST);
             let bytes = bytes.map_err(|error| failed(path, error))?;
             if !matches!(List::read(&bytes), Readable::Damaged) {
-                return Ok(false);
+                return Ok(None);
             }
+            *read = Some(Sha256::digest(&bytes).into());
         }
-        Ok(true)
+        Ok(Some(read[0].filter(|_| read[0] == read[1])))
     }
 
     /// Whether nothing of this backup can be put back, as its list is damaged now.
     pub(super) fn is_known_damaged(&self, id: &str) -> bool {
         let path = self.existing(id);
-        path.and_then(|path| self.is_list_damaged(&path, id))
-            .unwrap_or(false)
+        path.and_then(|path| self.damage_of_list(&path, id))
+            .is_ok_and(|damage| damage.is_some())
     }
 
     /// [`Self::settle_doubts`] for whoever does not keep the backups as they are.
@@ -650,21 +789,32 @@ impl Home {
     pub(super) fn note_whole(&self, id: &str, hash: &str, age: Age) {
         let mut notes = self.noted();
         let whole = Whole {
-            hash: hash.to_string(),
             number: notes.number,
             age,
         };
-        notes.whole.insert(id.to_string(), whole);
+        notes.note(id, hash).whole = Some(whole);
+    }
+
+    /// As if all were still to be looked at.
+    #[cfg(test)]
+    pub(super) fn forget_whole(&self) {
+        let mut notes = self.noted();
+        notes
+            .known
+            .values_mut()
+            .for_each(|about| about.whole = None);
     }
 }
 
-/// What the drive has as a list, and the hash of that. Only what is wrong twice is.
-fn list_on_drive(path: &Path) -> io::Result<(Readable, String)> {
+/// What the drive has as a list, and the bytes of a damaged one. Only what is wrong twice
+/// is.
+fn list_on_drive(path: &Path) -> io::Result<(Readable, Option<Bytes>)> {
     let read = || match past::read_within(path, MAX_LIST) {
-        Ok(bytes) => Ok((List::read(&bytes), hex(&Sha256::digest(&bytes)))),
-        Err(error) if error.kind() == ErrorKind::FileTooLarge => {
-            Ok((Readable::Damaged, String::new()))
-        }
+        Ok(bytes) => Ok(match List::read(&bytes) {
+            Readable::Damaged => (Readable::Damaged, Some(Sha256::digest(&bytes).into())),
+            found => (found, None),
+        }),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Ok((Readable::Damaged, None)),
         Err(error) => Err(error),
     };
     match read()? {
@@ -758,6 +908,14 @@ impl Looks {
     }
 }
 
+/// The backup folder that a server had when a pass over its backups began.
+#[derive(Debug, Clone)]
+struct Place {
+    dir: PathBuf,
+    /// [`PlanStore::moves`](crate::plans::PlanStore::moves) at that time.
+    moves: u64,
+}
+
 /// What a pass over the backups of one server left.
 #[derive(Default)]
 struct Left {
@@ -765,8 +923,8 @@ struct Left {
     unread: bool,
     /// The drive said that it cannot read something, and is asked again.
     doubtful: bool,
-    /// A backup is in doubt, and there is no good one after it.
-    needs_another: bool,
+    /// A backup is in doubt, and there is no good one after it: the folder it is in.
+    needs_another: Option<Place>,
 }
 
 impl Backups {
@@ -847,20 +1005,30 @@ impl Backups {
             };
             self.look_after(id, self.options.once_more, pass);
         }
-        if !left.unread && !left.needs_another {
+        if !left.unread && left.needs_another.is_none() {
             locked(&self.looks.state).tried.remove(id);
             return;
         }
         let is_first = !self.is_to_look_again(id);
-        if left.needs_another && (pass.makes || is_first) {
+        if let Some(place) = left.needs_another
+            && (pass.makes || is_first)
+        {
             locked(&self.looks.state)
                 .tried
                 .entry(id.to_string())
                 .or_default();
             // It is looked at next. One that cannot be made now is tried again.
-            if let Ok(Auto::Made(_)) = self.make_another(id).await {
-                self.look_on(id, READS);
-                return;
+            match self.make_another(id, place).await {
+                Ok(Some(Auto::Made(_))) => {
+                    self.look_on(id, READS);
+                    return;
+                }
+                // Whoever gave the server another folder has that one looked at.
+                Ok(None) => {
+                    locked(&self.looks.state).tried.remove(id);
+                    return;
+                }
+                _ => {}
             }
         }
         self.look_later(id, pass.reads);
@@ -936,9 +1104,12 @@ impl Backups {
         cancel: &CancellationToken,
     ) -> Result<Left> {
         let mut left = Left::default();
+        // Asked before the folder: one that is given since ends this pass.
+        let moves = self.ctx.plans.moves(id);
         let Some(dir) = self.ctx.plans.get(id)?.backup.dir else {
             return Ok(left);
         };
+        let place = Place { dir, moves };
         // Once in a pass: a list that can be read again is looked at in this one.
         if self.has_doubts(id) {
             until(cancel, self.tidy_behind(id, reads)).await?;
@@ -950,7 +1121,7 @@ impl Backups {
         let mut passed = HashSet::new();
         let mut is_tidy = false;
         loop {
-            let (this, dir, server) = (self.clone(), dir.clone(), id.to_string());
+            let (this, place, server) = (self.clone(), place.clone(), id.to_string());
             let (stop, was) = (cancel.clone(), (seen, waiting, passed));
             let (done, came) = tokio::sync::oneshot::channel();
             // Not one of the threads that are waited for when the app ends.
@@ -958,7 +1129,7 @@ impl Backups {
             let thread = thread.spawn(move || {
                 let (mut seen, waiting, passed) = was;
                 let was = (&mut seen, waiting, &passed);
-                let looked = this.look_at_next(&server, &dir, was, reads, &stop);
+                let looked = this.look_at_next(&server, &place, was, reads, &stop);
                 let _ = done.send((looked, seen, passed));
             });
             thread.map_err(|error| failed(self.ctx.paths.state.as_path(), error))?;
@@ -999,13 +1170,33 @@ impl Backups {
             until(cancel, self.tidy_behind(id, reads)).await?;
         }
         let (this, server) = (self.clone(), id.to_string());
-        let needs_another = move || {
-            let home = this.open(&server, &dir)?;
-            home.noted().forget_unasked(begin);
-            home.needs_another()
-        };
+        let needs_another = move || this.needs_another_in(&server, &place, begin);
         left.needs_another = blocking(needs_another).await?;
-        Ok(left)
+        // It may have been stopped while the drive was asked.
+        match cancel.is_cancelled() {
+            true => Err(Error::Cancelled),
+            false => Ok(left),
+        }
+    }
+
+    /// Fails if the server was given another backup folder since it had that `place`, also
+    /// if it has the same one again. Whoever gives it one has that looked at.
+    fn stays_in(&self, id: &str, place: &Place) -> Result<()> {
+        let plans = &self.ctx.plans;
+        let is_there = plans.get(id)?.backup.dir.as_ref() == Some(&place.dir);
+        match is_there && plans.moves(id) == place.moves {
+            true => Ok(()),
+            false => Err(Error::Cancelled),
+        }
+    }
+
+    /// The `place` at the end of a pass that began at `begin`, if another backup is to be
+    /// made for what is in it.
+    fn needs_another_in(&self, id: &str, place: &Place, begin: Instant) -> Result<Option<Place>> {
+        self.stays_in(id, place)?;
+        let home = self.open(id, &place.dir)?;
+        home.noted().forget_unasked(begin);
+        Ok(home.needs_another()?.then(|| place.clone()))
     }
 
     /// Looks at the last of those that are `waiting`, or that are found to be. Gives it
@@ -1014,12 +1205,13 @@ impl Backups {
     fn look_at_next(
         &self,
         id: &str,
-        dir: &Path,
+        place: &Place,
         (seen, waiting, passed): (&mut Seen, Option<Vec<Unlooked>>, &HashSet<String>),
         reads: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<(Unlooked, Result<Found>, Vec<Unlooked>)>> {
-        let home = self.open(id, dir)?;
+        self.stays_in(id, place)?;
+        let home = self.open(id, &place.dir)?;
         let mut waiting = match waiting {
             Some(waiting) => waiting,
             None => home.unlooked(seen, reads)?,
@@ -1074,11 +1266,21 @@ impl Backups {
         self.tidy_all(reads).await;
     }
 
-    /// Makes another backup because one is in doubt, for what the one made last was.
-    async fn make_another(self: &Arc<Self>, id: &str) -> Result<Auto> {
+    /// Makes another backup because one in that `place` is in doubt, for what the one made
+    /// last was. `None` if the server was given another folder once it is its turn.
+    async fn make_another(self: &Arc<Self>, id: &str, place: Place) -> Result<Option<Auto>> {
         let server = id.to_string();
         self.run(id, Work::Auto, move |this, job| {
-            this.auto_for_doubt(job, &server)
+            // Nobody changes the folder while this has the turn.
+            if let Err(error) = this.stays_in(&server, &place) {
+                job.forget();
+                return Ok(match error {
+                    Error::Cancelled => None,
+                    // Nobody knows the folder now: the doubt is asked for again later.
+                    _ => Some(Auto::Nobody),
+                });
+            }
+            this.auto_for_doubt(job, &server).map(Some)
         })
         .await
     }
@@ -1087,11 +1289,12 @@ impl Backups {
 #[cfg(test)]
 mod tests {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::path::PathBuf;
     use std::time::SystemTime;
 
-    use super::super::{Progress, world};
+    use super::super::auto::Known;
+    use super::super::{BackupInfo, Progress, world};
     use super::*;
+    use crate::http::hex;
 
     /// A server with 64 small files in its world, and its backup folder.
     fn many(root: &Path) -> (crate::model::Server, Home) {
@@ -1145,7 +1348,7 @@ mod tests {
     /// Looks at one backup by what was `seen`.
     fn look(home: &Home, id: &str, seen: &mut Seen) -> Found {
         let (cancel, on) = (CancellationToken::new(), |_, _| {});
-        let found = home.look_at(&Unlooked::just_made(id), seen, &way(&cancel, &on));
+        let found = home.look_at(&Unlooked::named(id), seen, &way(&cancel, &on));
         found.unwrap()
     }
 
@@ -1183,7 +1386,7 @@ mod tests {
         // Another list has its name by now.
         let other = Unlooked {
             hash: Some("another".to_string()),
-            ..Unlooked::just_made(&id)
+            ..Unlooked::named(&id)
         };
         let cancel = CancellationToken::new();
         let found = home.look_at(&other, &mut Seen::default(), &way(&cancel, &|_, _| {}));
@@ -1195,7 +1398,7 @@ mod tests {
             }
         };
         let mut seen = Seen::default();
-        let ended = home.look_at(&Unlooked::just_made(&id), &mut seen, &way(&cancel, &stop));
+        let ended = home.look_at(&Unlooked::named(&id), &mut seen, &way(&cancel, &stop));
         assert!(matches!(ended, Err(Error::Cancelled)), "{ended:?}");
         assert_eq!(whole(&home, &[&id]), [false]);
 
@@ -1311,7 +1514,7 @@ mod tests {
             let mut seen = Seen::default();
             let mut found = Vec::new();
             for _ in 0..2 {
-                let one = Unlooked::just_made(&first);
+                let one = Unlooked::named(&first);
                 found.push(home.look_at(&one, &mut seen, &way(&cancel, &on)).ok());
             }
             let expected = match (code, is_bad) {
@@ -1662,7 +1865,7 @@ mod tests {
         assert!(!home.settle().unwrap());
         assert!(list.exists());
         let found = home.look_at(
-            &Unlooked::just_made(&ids[1]),
+            &Unlooked::named(&ids[1]),
             &mut Seen::default(),
             &way(&CancellationToken::new(), &|_, _| {}),
         );
@@ -1704,7 +1907,7 @@ mod tests {
             let bytes = std::fs::read(&list).unwrap();
             let home = backups.open("a", &place).unwrap();
             // As if it was still to be looked at.
-            home.noted().whole.clear();
+            home.forget_whole();
             match what {
                 "an error" => past::tests::fail(&list, 23, 500),
                 "wrong bytes, then an error" => {
@@ -1770,7 +1973,7 @@ mod tests {
             ..plan
         };
         // As if it was still to be looked at, which takes a while.
-        backups.open("a", &place).unwrap().noted().whole.clear();
+        backups.open("a", &place).unwrap().forget_whole();
         let list = place.join(format!("auto/lists/{}.json", made.id));
         let (is_read, reads) = std::sync::mpsc::channel();
         let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1864,6 +2067,180 @@ mod tests {
         }
     }
 
+    /// Nothing is kept of what a look finds in a folder that is not the server's any more,
+    /// so it would find it again each time.
+    #[tokio::test]
+    async fn a_look_ends_when_the_server_has_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let Ok(Auto::Made(made)) = backups.auto("a", EVERY).await else {
+            panic!("nothing was made");
+        };
+        at_rest(&backups).await;
+        let place = dir.path().join("backups");
+        let list = place.join(format!("auto/lists/{}.json", made.id));
+        std::fs::write(&list, "{").unwrap();
+        let (plans, other) = (backups.ctx.plans.clone(), dir.path().join("other"));
+        past::tests::meanwhile(&list, move || {
+            let changed = plans.change("a", |plans| {
+                plans.backup.dir = Some(other);
+                Ok(())
+            });
+            changed.unwrap();
+        });
+        backups.look_behind("a");
+        let looked = tokio::time::timeout(Duration::from_secs(5), backups.all_looked_at());
+        let is_over = looked.await.is_ok();
+        assert_eq!(backups.take_failed().len(), 1);
+        assert!(is_over);
+    }
+
+    /// A doubt about a backup in the folder of before says nothing of the new one.
+    #[tokio::test]
+    async fn a_doubt_in_the_folder_of_before_makes_no_backup_in_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        backups.auto("a", EVERY).await.unwrap();
+        at_rest(&backups).await;
+        let (place, other) = (now_in(&backups), dir.path().join("other"));
+        let plan = backups.ctx.plans.get("a").unwrap().backup;
+        let moved = crate::plans::BackupPlan {
+            dir: Some(other.clone()),
+            ..plan
+        };
+        backups.set_plan("a", moved, false).await.unwrap();
+        at_rest(&backups).await;
+
+        let asked = backups.needs_another_in("a", &place, Instant::now());
+        assert!(matches!(asked, Err(Error::Cancelled)), "{asked:?}");
+        let made = backups.make_another("a", place).await.unwrap();
+        assert_eq!(made, None);
+        assert!(!backups.open("a", &other).unwrap().has_lists().unwrap());
+        let made = backups.make_another("a", now_in(&backups)).await.unwrap();
+        assert!(matches!(made, Some(Auto::Made(_))), "{made:?}");
+    }
+
+    /// The folder that the server has now.
+    fn now_in(backups: &Backups) -> Place {
+        Place {
+            dir: backups.ctx.plans.get("a").unwrap().backup.dir.unwrap(),
+            moves: backups.ctx.plans.moves("a"),
+        }
+    }
+
+    /// Whoever changed it back had it looked at anew.
+    #[tokio::test]
+    async fn a_doubt_from_before_the_folder_was_away_makes_no_backup_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        backups.auto("a", EVERY).await.unwrap();
+        at_rest(&backups).await;
+        let before = now_in(&backups);
+        let plan = backups.ctx.plans.get("a").unwrap().backup;
+        let other = crate::plans::BackupPlan {
+            dir: Some(dir.path().join("other")),
+            ..plan.clone()
+        };
+        for plan in [other, plan] {
+            backups.set_plan("a", plan, false).await.unwrap();
+            at_rest(&backups).await;
+        }
+        let now = now_in(&backups);
+        assert_eq!(now.dir, before.dir);
+        let asked = backups.needs_another_in("a", &before, Instant::now());
+        assert!(matches!(asked, Err(Error::Cancelled)), "{asked:?}");
+        let made = backups.make_another("a", before).await.unwrap();
+        assert_eq!(made, None);
+        let made = backups.make_another("a", now).await.unwrap();
+        assert!(matches!(made, Some(Auto::Made(_))), "{made:?}");
+    }
+
+    /// The safety copy before something goes is this one, not what came in its place.
+    #[test]
+    fn what_was_just_made_is_not_taken_for_another_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let [old, new] = each_with(&server, &home, ["old", "new"]);
+        let list = home.existing(&new).unwrap();
+        let hash = List::from_bytes(&std::fs::read(&list).unwrap())
+            .unwrap()
+            .hash;
+        let one = Unlooked::just_made(&new, &hash);
+        let (cancel, on) = (CancellationToken::new(), |_, _| {});
+        let look = || home.look_at(&one, &mut Seen::default(), &way(&cancel, &on));
+        assert_eq!(look().unwrap(), Found::Whole);
+        std::fs::copy(home.existing(&old).unwrap(), &list).unwrap();
+        assert_eq!(look().unwrap(), Found::Gone);
+    }
+
+    /// What was not to be is deleted, and not what came in its place.
+    #[test]
+    fn only_what_was_just_made_is_thrown_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let worlds = world::find(&server.dir, "world").unwrap();
+        let (cancel, now) = (CancellationToken::new(), SystemTime::now());
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &cancel,
+        };
+        let auto = || home.back_up(&server, &worlds, Cause::Manual, now, &progress);
+        let full = || {
+            let cause = Cause::Manual;
+            let room = crate::backup::room::Room::default();
+            let settle = std::fs::File::sync_all;
+            let whole = home.back_up_whole_with(
+                &server, &worlds, false, cause, "", now, None, &progress, &settle, &room,
+            );
+            let (made, _, file) = whole.unwrap();
+            (made.info, file)
+        };
+        let (old, made) = (auto().unwrap().info, {
+            std::fs::write(server.dir.join("world/0"), "it is another by now").unwrap();
+            auto().unwrap().info
+        });
+        let list = |made: &BackupInfo| home.existing(&made.id).unwrap();
+        let own = std::fs::read(list(&made)).unwrap();
+        std::fs::copy(list(&old), list(&made)).unwrap();
+        home.discard_auto(&made).unwrap();
+        assert!(list(&made).exists(), "another one went");
+        std::fs::write(list(&made), own).unwrap();
+        home.discard_auto(&made).unwrap();
+        assert!(home.is_gone(&made.id));
+        // It is gone already.
+        home.discard_auto(&made).unwrap();
+        // Another one comes right after it was looked at.
+        let made = auto().unwrap().info;
+        let (from, to) = (dir.path().join("another"), list(&made));
+        std::fs::copy(list(&old), &from).unwrap();
+        let (told, came) = std::sync::mpsc::channel();
+        past::tests::meanwhile(&to.clone(), move || {
+            told.send(std::fs::rename(&from, &to).is_ok()).unwrap();
+        });
+        home.discard_auto(&made).unwrap();
+        assert_eq!(!home.is_gone(&made.id), came.recv().unwrap());
+
+        let (old, (made, file)) = (full().0, full());
+        let zip = |made: &BackupInfo| home.dir().join("manual").join(&made.id);
+        std::fs::rename(zip(&made), dir.path().join("own")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(zip(&made), std::fs::read(zip(&old)).unwrap()).unwrap();
+        home.discard_full(&made, file).unwrap();
+        assert!(zip(&made).exists(), "another one went");
+        // Of the same size and time.
+        std::fs::remove_file(zip(&made)).unwrap();
+        std::fs::copy(dir.path().join("own"), zip(&made)).unwrap();
+        let written = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(written(&zip(&made)), written(&dir.path().join("own")));
+        home.discard_full(&made, file).unwrap();
+        assert!(zip(&made).exists(), "another one went");
+        std::fs::remove_file(zip(&made)).unwrap();
+        home.discard_full(&made, file).unwrap();
+        std::fs::rename(dir.path().join("own"), zip(&made)).unwrap();
+        home.discard_full(&made, file).unwrap();
+        assert!(!zip(&made).exists());
+    }
+
     /// There is no room for another backup until an old one went, and that waited for
     /// another backup.
     #[tokio::test]
@@ -1926,6 +2303,7 @@ mod tests {
             ("read well", true),
             ("gone", true),
             ("all is away", false),
+            ("the lists are away", false),
             ("an error", false),
             ("wrong bytes", false),
         ] {
@@ -1937,20 +2315,420 @@ mod tests {
             for expected in [Found::Doubtful, Found::Damaged] {
                 assert_eq!(look(&home, &id, &mut Seen::default()), expected);
             }
-            let (auto, away) = (home.auto(), dir.path().join("away"));
+            let away = dir.path().join("away");
+            let folder = match what {
+                "the lists are away" => home.lists_dir(),
+                _ => home.auto(),
+            };
             match what {
                 "gone" => std::fs::remove_file(&list).unwrap(),
-                "all is away" => std::fs::rename(&auto, &away).unwrap(),
+                "all is away" | "the lists are away" => std::fs::rename(&folder, &away).unwrap(),
                 "an error" => fail(&home, &format!("{id}.json"), 1392, 1),
                 "wrong bytes" => std::fs::write(&list, "{").unwrap(),
                 _ => {}
             }
             assert_eq!(home.settle().unwrap(), !is_over, "{what}");
             if away.exists() {
-                std::fs::rename(&away, &auto).unwrap();
+                std::fs::rename(&away, &folder).unwrap();
             }
             assert_eq!(list.exists(), what != "gone", "{what}");
         }
+    }
+
+    /// Its pieces went while it was not there to name them, so it is no reason that an older
+    /// one goes, and is looked at anew.
+    #[test]
+    fn a_list_that_a_sweep_did_not_read_proves_nothing_when_it_is_back() {
+        for what in [
+            "away",
+            "away, for whoever knows the lists",
+            "in doubt and away",
+            "damaged while the user deletes",
+            "another in its place",
+            "another in its place, for whoever knows the lists",
+            "another in its place while the user deletes",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let [old, other, new] = each_with(&server, &home, ["old", "other", "new"]);
+            assert_eq!(home.look_at_all().unwrap(), 0);
+            assert_eq!(whole(&home, &[&new]), [true]);
+            let list = home.existing(&new).unwrap();
+            let bytes = std::fs::read(&list).unwrap();
+            if what == "in doubt and away" {
+                fail(&home, &format!("{new}.json"), 23, 2);
+                for expected in [Found::Doubtful, Found::Damaged] {
+                    assert_eq!(look(&home, &new, &mut Seen::default()), expected);
+                }
+            }
+            match what {
+                "damaged while the user deletes" => {
+                    std::fs::write(&list, "{").unwrap();
+                    home.delete_for_user(&other).unwrap();
+                }
+                _ => {
+                    match what.starts_with("another") {
+                        true => _ = std::fs::copy(home.existing(&old).unwrap(), &list).unwrap(),
+                        false => std::fs::remove_file(&list).unwrap(),
+                    }
+                    match what {
+                        _ if what.ends_with("for whoever knows the lists") => {
+                            home.sweep_known(&mut Known::default()).unwrap();
+                        }
+                        _ if what.ends_with("while the user deletes") => {
+                            home.delete_for_user(&other).unwrap();
+                        }
+                        _ => _ = home.sweep().unwrap(),
+                    }
+                }
+            }
+            assert!(!has(&home, "new"), "{what}");
+            std::fs::write(&list, bytes).unwrap();
+            assert_eq!(whole(&home, &[&new]), [false], "{what}");
+            let mut known = home.know().unwrap();
+            let refused = home.delete_auto_known(&mut known, &old);
+            assert!(
+                matches!(refused, Err(Error::BackupKept)),
+                "{what} {refused:?}"
+            );
+            assert_eq!(home.look_at_all().unwrap(), 1, "{what}");
+            assert!(home.is_in_doubt(), "{what}");
+        }
+    }
+
+    /// When a backup was begun is known of its own list, not of one that has its name.
+    #[test]
+    fn another_list_under_the_name_of_a_good_backup_ends_no_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let [first, _] = each_with(&server, &home, ["first", "bad"]);
+        damage(&path_of(&home, "bad"));
+        assert_eq!(home.look_at_all().unwrap(), 1);
+        let [good] = each_with(&server, &home, ["good"]);
+        std::fs::copy(
+            home.existing(&first).unwrap(),
+            home.existing(&good).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(look(&home, &good, &mut Seen::default()), Found::Whole);
+        assert!(home.needs_another().unwrap());
+        assert!(home.settle().unwrap());
+    }
+
+    /// Nothing of it can be put back any more, so no other backup is to come for it.
+    #[test]
+    fn a_doubt_about_pieces_ends_with_the_list_that_names_them() {
+        for what in ["gone", "another in its place", "all lists away"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let [old, bad] = each_with(&server, &home, ["old", "bad"]);
+            damage(&path_of(&home, "bad"));
+            assert_eq!(home.look_at_all().unwrap(), 1);
+            assert!(home.settle().unwrap(), "{what}");
+            let list = home.existing(&bad).unwrap();
+            match what {
+                "gone" => std::fs::remove_file(&list).unwrap(),
+                "all lists away" => {
+                    std::fs::rename(home.lists_dir(), dir.path().join("away")).unwrap();
+                }
+                _ => _ = std::fs::copy(home.existing(&old).unwrap(), &list).unwrap(),
+            }
+            assert_eq!(home.settle().unwrap(), what == "all lists away", "{what}");
+        }
+    }
+
+    /// One error can pass, and that of another list is not the second one of this.
+    #[test]
+    fn an_error_of_a_list_is_none_of_another_that_came_in_its_place() {
+        for (is_other, is_swept) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let [old, new] = each_with(&server, &home, ["old", "new"]);
+            let list = home.existing(&new).unwrap();
+            // Once, as a pass does.
+            let ask = || {
+                past::tests::fail(&list, 23, 1);
+                let mut seen = Seen::default();
+                let last = home.unlooked(&mut seen, true).unwrap().pop().unwrap();
+                assert_eq!(last.id, new);
+                let (cancel, on) = (CancellationToken::new(), |_, _| {});
+                home.look_at(&last, &mut seen, &way(&cancel, &on)).unwrap()
+            };
+            assert_eq!(ask(), Found::Doubtful);
+            if is_other {
+                std::fs::copy(home.existing(&old).unwrap(), &list).unwrap();
+            }
+            if is_swept {
+                home.sweep().unwrap();
+            }
+            let found = match is_other {
+                true => Found::Doubtful,
+                false => Found::Damaged,
+            };
+            assert_eq!(ask(), found, "{is_other} {is_swept}");
+            assert_eq!(home.is_in_doubt(), !is_other, "{is_other} {is_swept}");
+        }
+    }
+
+    /// The good backup was made after the doubt about another list.
+    #[test]
+    fn a_damaged_list_in_place_of_another_damaged_one_is_a_doubt_of_its_own() {
+        for is_other in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let [_, bad] = each_with(&server, &home, ["old", "bad"]);
+            let list = home.existing(&bad).unwrap();
+            std::fs::write(&list, "{").unwrap();
+            assert_eq!(home.look_at_all().unwrap(), 1);
+            let [good] = each_with(&server, &home, ["good"]);
+            assert_eq!(look(&home, &good, &mut Seen::default()), Found::Whole);
+            if is_other {
+                std::fs::write(&list, "[").unwrap();
+            }
+            assert_eq!(home.settle().unwrap(), is_other);
+            assert_eq!(list.exists(), is_other);
+            if !is_other {
+                continue;
+            }
+            assert!(home.needs_another().unwrap());
+            // Nor does it begin anew each time.
+            let [good] = each_with(&server, &home, ["better"]);
+            assert_eq!(look(&home, &good, &mut Seen::default()), Found::Whole);
+            assert!(!home.settle().unwrap());
+            assert!(!list.exists());
+        }
+    }
+
+    /// The look that was stopped for the new folder is still needed in the old one.
+    #[tokio::test]
+    async fn a_change_of_the_folder_that_fails_has_the_one_that_stays_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let Ok(Auto::Made(made)) = backups.auto("a", EVERY).await else {
+            panic!("nothing was made");
+        };
+        at_rest(&backups).await;
+        let plan = backups.ctx.plans.get("a").unwrap().backup;
+        let home = backups.open("a", &dir.path().join("backups")).unwrap();
+        home.forget_whole();
+        let other = dir.path().join("other");
+        let moved = crate::plans::BackupPlan {
+            dir: Some(other.clone()),
+            ..plan
+        };
+        let list = home.existing(&made.id).unwrap();
+        let (is_read, reads) = std::sync::mpsc::channel();
+        past::tests::meanwhile(&list, move || {
+            is_read.send(()).unwrap();
+            // Once it was asked whether the new folder can be taken.
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(&other, "no folder").unwrap();
+        });
+        backups.look_behind("a");
+        let begun = tokio::task::spawn_blocking(move || {
+            reads.recv_timeout(Duration::from_secs(60)).unwrap();
+        });
+        begun.await.unwrap();
+        let refused = backups.set_plan("a", moved, false).await;
+        assert!(refused.is_err());
+        at_rest(&backups).await;
+        assert_eq!(whole(&home, &[&made.id]), [true]);
+    }
+
+    /// What took its list away for a while may have taken pieces too, also such as another
+    /// backup was found whole with.
+    #[test]
+    fn a_list_that_is_back_from_a_doubt_proves_nothing_until_all_is_read_again() {
+        for what in ["whole", "its own piece is gone", "a shared piece is gone"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let [old, new] = each_with(&server, &home, ["old", "new"]);
+            for id in [&old, &new] {
+                assert_eq!(look(&home, id, &mut Seen::default()), Found::Whole);
+            }
+            let list = home.existing(&new).unwrap();
+            let bytes = std::fs::read(&list).unwrap();
+            std::fs::write(&list, "{").unwrap();
+            assert_eq!(home.look_at_all().unwrap(), 1, "{what}");
+            match what {
+                "whole" => {}
+                "its own piece is gone" => std::fs::remove_file(path_of(&home, "new")).unwrap(),
+                _ => {
+                    let shared = format!("the file 7 in {}", dir.path().display());
+                    std::fs::remove_file(path_of(&home, &shared)).unwrap();
+                }
+            }
+            std::fs::write(&list, bytes).unwrap();
+            assert!(!home.settle().unwrap(), "{what}");
+            assert_eq!(whole(&home, &[&new]), [false], "{what}");
+            let refused = home.delete_auto_known(&mut home.know().unwrap(), &old);
+            assert!(
+                matches!(refused, Err(Error::BackupKept)),
+                "{what} {refused:?}"
+            );
+            let is_whole = what == "whole";
+            let bad = home.look_at_all().unwrap();
+            assert_eq!(bad, usize::from(!is_whole), "{what}");
+            assert_eq!(whole(&home, &[&new]), [is_whole], "{what}");
+            assert_eq!(home.is_in_doubt(), !is_whole, "{what}");
+        }
+    }
+
+    /// The same with a rule by which the old one may go, and no room for another backup.
+    #[tokio::test]
+    async fn an_old_backup_goes_only_once_the_one_back_from_a_doubt_is_read_again() {
+        for is_missing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let is_full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let full = is_full.clone();
+            let free = move |_: &Path| match full.load(Ordering::SeqCst) {
+                true => Some(0),
+                false => Some(u64::MAX),
+            };
+            let backups = super::super::service::tests::one_server_with_room(dir.path(), free);
+            let home = backups.open("a", &dir.path().join("backups")).unwrap();
+            let server = backups.ctx.store.with_server("a", |one| Ok(one.clone()));
+            let server = server.unwrap();
+            let worlds = world::find(&server.dir, "world").unwrap();
+            let progress = Progress {
+                on: &|_, _| {},
+                cancel: &CancellationToken::new(),
+            };
+            let now = SystemTime::now();
+            let [old, new] = [(9, "old"), (0, "new")].map(|(days, text)| {
+                std::fs::write(server.dir.join("world/own"), text).unwrap();
+                let at = now - Duration::from_secs(days * 24 * 3600);
+                let made = home.back_up(&server, &worlds, EVERY, at, &progress);
+                home.existing(&made.unwrap().info.id).unwrap()
+            });
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(home.proof().is_some());
+            is_full.store(true, Ordering::SeqCst);
+            let bytes = std::fs::read(&new).unwrap();
+            std::fs::write(&new, "{").unwrap();
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(home.is_in_doubt());
+
+            let planned = backups.ctx.plans.change("a", |plans| {
+                plans.backup.keep_days = Some(3);
+                Ok(())
+            });
+            planned.unwrap();
+            backups.take_failed();
+            if is_missing {
+                std::fs::remove_file(path_of(&home, "new")).unwrap();
+            }
+            std::fs::write(&new, bytes).unwrap();
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(new.exists());
+            assert_eq!(old.exists(), is_missing);
+            assert_eq!(home.is_in_doubt(), is_missing);
+            assert_eq!(backups.take_failed().is_empty(), !is_missing);
+            let asked = past::tests::asked_in(dir.path());
+            if !is_missing {
+                backups.look_behind("a");
+                at_rest(&backups).await;
+                assert_eq!(past::tests::asked_in(dir.path()), asked);
+            }
+        }
+    }
+
+    /// Nobody knows then which folder the server has.
+    #[tokio::test]
+    async fn no_backup_is_made_for_a_doubt_while_the_plan_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let plan = backups.ctx.paths.state.join("plans/a.json");
+        std::fs::write(&plan, "{").unwrap();
+        let place = Place {
+            dir: dir.path().join("backups"),
+            moves: backups.ctx.plans.moves("a"),
+        };
+        let made = backups.make_another("a", place).await;
+        assert!(matches!(made, Ok(Some(Auto::Nobody))), "{made:?}");
+        assert!(backups.take_failed().is_empty());
+    }
+
+    /// Nothing goes while it is held, so nothing is to be forgotten either.
+    #[test]
+    fn a_tidying_that_removes_no_piece_forgets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let [_, other, new] = each_with(&server, &home, ["old", "other", "new"]);
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        let held = hold_alone(&home.existing(&new).unwrap());
+        home.delete_for_user(&other).unwrap();
+        drop(held);
+        assert!(has(&home, "other") && has(&home, "new"));
+        assert_eq!(whole(&home, &[&new]), [true]);
+        // This one takes what the other left. The list that is there is read by it.
+        home.sweep().unwrap();
+        home.sweep_known(&mut Known::default()).unwrap();
+        assert!(!has(&home, "other"));
+        let asked = past::tests::asked_in(dir.path());
+        assert_eq!(home.look_at_all().unwrap(), 0);
+        assert_eq!(whole(&home, &[&new]), [true]);
+        assert_eq!(past::tests::asked_in(dir.path()), asked);
+
+        // Without a piece that could go it does not matter which lists are there.
+        let list = home.existing(&new).unwrap();
+        let bytes = std::fs::read(&list).unwrap();
+        let same = back_up(&server, &home);
+        std::fs::remove_file(&list).unwrap();
+        home.sweep().unwrap();
+        std::fs::write(&list, bytes).unwrap();
+        assert_eq!(whole(&home, &[&new, &same]), [true, false]);
+    }
+
+    /// All of it was read just before its pieces went.
+    #[test]
+    fn a_look_during_which_pieces_go_begins_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, home) = many(dir.path());
+        let [_, new] = each_with(&server, &home, ["old", "new"]);
+        let list = home.existing(&new).unwrap();
+        let sweep = |done, total| {
+            if done == total {
+                let bytes = std::fs::read(&list).unwrap();
+                std::fs::remove_file(&list).unwrap();
+                home.sweep().unwrap();
+                std::fs::write(&list, bytes).unwrap();
+            }
+        };
+        let cancel = CancellationToken::new();
+        let one = Unlooked::named(&new);
+        let found = home.look_at(&one, &mut Seen::default(), &way(&cancel, &sweep));
+        assert!(!has(&home, "new"));
+        assert_eq!(found.unwrap(), Found::Again);
+        assert_eq!(look(&home, &new, &mut Seen::default()), Found::Damaged);
+    }
+
+    /// Only a full drive is helped by a tidying, and it answers: one that hangs would have
+    /// the next job wait.
+    #[tokio::test]
+    async fn after_another_error_than_a_full_drive_nothing_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = super::super::service::tests::one_server_quick(dir.path());
+        let Ok(Auto::Made(last)) = backups.auto("a", EVERY).await else {
+            panic!("nothing was made");
+        };
+        at_rest(&backups).await;
+        let home = backups.open("a", &dir.path().join("backups")).unwrap();
+        home.forget_whole();
+        fail(&home, &format!("{}.json", last.id), 23, 500);
+        backups.look_behind("a");
+        at_rest(&backups).await;
+        assert!(home.is_in_doubt());
+        let world = backups.ctx.paths.servers.join("a/world");
+        std::fs::rename(&world, dir.path().join("away")).unwrap();
+        let asked = past::tests::asked_in(dir.path());
+        let refused = backups.auto("a", EVERY).await;
+        assert!(matches!(refused, Err(Error::NoWorld)), "{refused:?}");
+        at_rest(&backups).await;
+        assert_eq!(past::tests::asked_in(dir.path()), asked);
     }
 
     /// One list is in doubt for good, and a good backup came after it. What only the list
@@ -1978,15 +2756,15 @@ mod tests {
     #[test]
     fn an_error_is_forgotten_if_a_pass_does_not_ask_again() {
         let mut notes = Notes::default();
-        assert!(!notes.is_unread_since("a", Duration::ZERO));
-        assert!(!notes.is_unread_since("b", Duration::ZERO));
+        assert!(!notes.is_unread_since("a", None, Duration::ZERO));
+        assert!(!notes.is_unread_since("b", None, Duration::ZERO));
         std::thread::sleep(Duration::from_millis(20));
         let begin = Instant::now();
-        assert!(notes.is_unread_since("a", Duration::ZERO));
-        assert!(!notes.is_unread_since("a", Duration::from_secs(60)));
+        assert!(notes.is_unread_since("a", None, Duration::ZERO));
+        assert!(!notes.is_unread_since("a", None, Duration::from_secs(60)));
         notes.forget_unasked(begin);
-        assert!(notes.is_unread_since("a", Duration::ZERO));
-        assert!(!notes.is_unread_since("b", Duration::ZERO));
+        assert!(notes.is_unread_since("a", None, Duration::ZERO));
+        assert!(!notes.is_unread_since("b", None, Duration::ZERO));
     }
 
     /// Such as from a copy that another program keeps: its pieces are gone.
@@ -2019,7 +2797,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let mut seen = Seen::default();
-        let one = Unlooked::just_made(&first);
+        let one = Unlooked::named(&first);
         let found = home.look_at(&one, &mut seen, &way(&cancel, &delete));
         assert_eq!(found.unwrap(), Found::Again);
         assert_eq!(whole(&home, &[&first]), [false]);
@@ -2123,7 +2901,7 @@ mod tests {
         let id = back_up(&server, &home);
         let (cancel, on) = (CancellationToken::new(), |_, _| {});
         let look = || {
-            let one = Unlooked::just_made(&id);
+            let one = Unlooked::named(&id);
             let found = home.look_at(&one, &mut Seen::default(), &way(&cancel, &on));
             found.unwrap()
         };
@@ -2150,7 +2928,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let mut seen = Seen::default();
-        let found = home.look_at(&Unlooked::just_made(&id), &mut seen, &way(&cancel, &raise));
+        let found = home.look_at(&Unlooked::named(&id), &mut seen, &way(&cancel, &raise));
         assert_eq!(found.unwrap(), Found::Again);
         assert_eq!(whole(&home, &[&id]), [false]);
     }
@@ -2234,7 +3012,7 @@ mod tests {
         let mut seen = Seen::default();
         let begin = Instant::now();
         for _ in 0..2 {
-            let found = home.look_at(&Unlooked::just_made(&id), &mut seen, &way);
+            let found = home.look_at(&Unlooked::named(&id), &mut seen, &way);
             assert_eq!(found.unwrap(), Found::Doubtful);
         }
         assert!(begin.elapsed() < Duration::from_secs(60));
@@ -2242,7 +3020,7 @@ mod tests {
         let first = &mut notes.unread.get_mut(&name).unwrap().first;
         *first = first.checked_sub(way.once_more).unwrap();
         drop(notes);
-        let found = home.look_at(&Unlooked::just_made(&id), &mut seen, &way);
+        let found = home.look_at(&Unlooked::named(&id), &mut seen, &way);
         assert_eq!(found.unwrap(), Found::Damaged);
     }
 
