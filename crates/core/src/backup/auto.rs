@@ -32,7 +32,8 @@ use super::world::{self, Seen, Walked, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, PieceId, Progress};
 use crate::config::world_path;
 use crate::files::handles::{
-    Marks, failed, identity, is_link, marks_at, marks_of, open_plain, stamp_of,
+    self, Marks, failed, identity, is_link, marks_at, marks_of, open_plain, open_to_delete,
+    stamp_of,
 };
 use crate::http::{hex, write_error_to_error};
 use crate::java::Places;
@@ -912,11 +913,6 @@ impl Home {
     pub fn delete_auto(&self, id: &str) -> Result<()> {
         let _changing = self.change();
         let _held = self.hold_auto()?;
-        self.remove_auto(id)
-    }
-
-    /// [`Home::delete_auto`] for whoever keeps the backups as they are.
-    fn remove_auto(&self, id: &str) -> Result<()> {
         let path = self.existing(id)?;
         if self.is_kept(id) {
             return Err(Error::BackupKept);
@@ -931,11 +927,35 @@ impl Home {
     pub(super) fn discard_auto(&self, made: &BackupInfo) -> Result<()> {
         let _changing = self.change();
         let _held = self.hold_auto()?;
-        match self.read(&made.id) {
-            Ok(list) if list.hash == made.stamp => self.remove_auto(&made.id),
-            Ok(_) | Err(Error::UnknownBackup(_) | Error::BackupDamaged(_)) => Ok(()),
-            Err(error) => Err(error),
+        let path = match self.existing(&made.id) {
+            Err(Error::UnknownBackup(_)) => return Ok(()),
+            path => path?,
+        };
+        // Read and deleted through this one handle: while it is open nobody else can write
+        // to the file, rename it or put another in its place.
+        let held = open_to_delete(&path)?;
+        let read = held.try_clone().and_then(|file| {
+            let is_link = is_link(&file.metadata()?);
+            (!is_link)
+                .then(|| pieces::read_open(file, MAX_LIST))
+                .transpose()
+        });
+        let list = match read {
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => None,
+            read => read.map_err(|error| failed(&path, error))?,
+        };
+        let list = list.and_then(|bytes| List::from_bytes(&bytes));
+        if list.is_none_or(|list| list.hash != made.stamp) {
+            return Ok(());
         }
+        #[cfg(test)]
+        drop(super::past::tests::fails(&path));
+        if self.is_kept(&made.id) {
+            return Err(Error::BackupKept);
+        }
+        handles::remove(held, &path)?;
+        self.noted().forget(&made.id);
+        Ok(())
     }
 
     /// Reads the lists for whoever deletes more than one by them.
