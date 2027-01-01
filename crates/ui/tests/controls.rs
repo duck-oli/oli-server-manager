@@ -719,8 +719,16 @@ fn open_versions(
     window
 }
 
-/// Where the bar of the open list is painted, a step lighter than the list.
+/// Where the bar of the open list is painted at rest.
 fn select_bar(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Bounds<Pixels>> {
+    select_bar_in(cx, window, color::MUTE)
+}
+
+fn select_bar_in(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    shade: Rgba,
+) -> Option<Bounds<Pixels>> {
     step(cx, window, |window, _| {
         let list = window.find("select-list").bounds();
         let scale = window.scale_factor();
@@ -728,7 +736,7 @@ fn select_bar(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Bounds
         window
             .painted_quads()
             .iter()
-            .filter(|quad| quad.background == Background::from(color::OVER))
+            .filter(|quad| quad.background == Background::from(shade))
             .map(|quad| quad.bounds.map(|part| px(part.0 / scale)))
             .filter(|at| at.left() >= list.right() - sizes::BAR_ROOM && at.right() <= list.right())
             .reduce(|one, other| one.union(&other))
@@ -776,6 +784,35 @@ fn the_bar_of_a_list_stands_where_it_opened_and_goes_with_the_keys(cx: &mut Test
     step(cx, window, |window, cx| window.press("home", cx));
     let high = select_bar(cx, window).unwrap();
     assert!(high.top() < low.top() - px(100.), "{high:?}, {low:?}");
+}
+
+/// It is seen on the list at rest, and lighter while it is pointed at or dragged.
+#[gpui_kit::test]
+fn the_bar_of_a_list_is_lighter_under_the_pointer(cx: &mut TestAppContext) {
+    let window = open_versions(cx, 40, &Rc::new(Cell::new(0)));
+    let thumb = select_bar(cx, window).unwrap();
+    let (on, off) = (thumb.center(), thumb.center() - point(px(100.), px(0.)));
+    let has = |cx: &mut TestAppContext, rest: bool, said: &str| {
+        cx.run_until_parked();
+        assert_eq!(select_bar(cx, window).is_some(), rest, "{said}");
+        assert_eq!(
+            select_bar_in(cx, window, color::DIM).is_some(),
+            !rest,
+            "{said}"
+        );
+    };
+    has(cx, true, "at rest");
+    let none = Modifiers::none();
+    VisualTestContext::from_window(window, cx).simulate_mouse_move(on, None, none);
+    has(cx, false, "pointed at");
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_down(on, MouseButton::Left, none);
+    visual.simulate_mouse_move(off, MouseButton::Left, none);
+    has(cx, false, "dragged");
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_up(off, MouseButton::Left, none);
+    visual.simulate_mouse_move(off, None, none);
+    has(cx, true, "left");
 }
 
 /// Dragged, pressed beside its thumb and turned at, it only moves the list.

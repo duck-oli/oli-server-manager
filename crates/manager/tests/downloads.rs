@@ -248,7 +248,7 @@ fn downloads_that_are_cut_off_have_a_bar(cx: &mut TestAppContext) {
         let jobs = (1..=count).map(|id| job(id, JobState::Active)).collect();
         let (_, window) = with_list(cx, jobs);
         drawn(cx, window, |window, _| {
-            let bar = common::thumb_of(window, "download-entries", color::OVER);
+            let bar = common::thumb_of(window, "download-entries", color::MUTE);
             assert_eq!(bar.is_some(), count == 12, "{count}");
             // What is in the list ends where its title does, bar or not.
             let stop = window.find_by_label("서버 1 취소").bounds();
