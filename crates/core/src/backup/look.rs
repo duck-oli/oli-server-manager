@@ -2118,7 +2118,13 @@ mod tests {
         let auto = || home.back_up(&server, &worlds, Cause::Manual, now, &progress);
         let full = || {
             let cause = Cause::Manual;
-            home.back_up_whole(&server, &worlds, false, cause, "", now, None, &progress)
+            let room = crate::backup::room::Room::default();
+            let settle = std::fs::File::sync_all;
+            let whole = home.back_up_whole_with(
+                &server, &worlds, false, cause, "", now, None, &progress, &settle, &room,
+            );
+            let (made, _, file) = whole.unwrap();
+            (made.info, file)
         };
         let (old, made) = (auto().unwrap().info, {
             std::fs::write(server.dir.join("world/0"), "it is another by now").unwrap();
@@ -2134,18 +2140,35 @@ mod tests {
         assert!(home.is_gone(&made.id));
         // It is gone already.
         home.discard_auto(&made).unwrap();
+        // Another one comes right after it was looked at.
+        let made = auto().unwrap().info;
+        let (from, to) = (dir.path().join("another"), list(&made));
+        std::fs::copy(list(&old), &from).unwrap();
+        let (told, came) = std::sync::mpsc::channel();
+        past::tests::meanwhile(&to.clone(), move || {
+            told.send(std::fs::rename(&from, &to).is_ok()).unwrap();
+        });
+        home.discard_auto(&made).unwrap();
+        assert_eq!(!home.is_gone(&made.id), came.recv().unwrap());
 
-        let (old, made) = (full().unwrap().info, full().unwrap().info);
+        let (old, (made, file)) = (full().0, full());
         let zip = |made: &BackupInfo| home.dir().join("manual").join(&made.id);
         std::fs::rename(zip(&made), dir.path().join("own")).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(zip(&made), std::fs::read(zip(&old)).unwrap()).unwrap();
-        home.discard_full(&made).unwrap();
+        home.discard_full(&made, file).unwrap();
+        assert!(zip(&made).exists(), "another one went");
+        // Of the same size and time.
+        std::fs::remove_file(zip(&made)).unwrap();
+        std::fs::copy(dir.path().join("own"), zip(&made)).unwrap();
+        let written = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(written(&zip(&made)), written(&dir.path().join("own")));
+        home.discard_full(&made, file).unwrap();
         assert!(zip(&made).exists(), "another one went");
         std::fs::remove_file(zip(&made)).unwrap();
-        home.discard_full(&made).unwrap();
+        home.discard_full(&made, file).unwrap();
         std::fs::rename(dir.path().join("own"), zip(&made)).unwrap();
-        home.discard_full(&made).unwrap();
+        home.discard_full(&made, file).unwrap();
         assert!(!zip(&made).exists());
     }
 

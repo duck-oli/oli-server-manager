@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::auto::{Known, Made, Newest, THREADS, ToMove, is_mark, list_to_move, locked};
-use super::full::{self, FullMade, Marked, in_background, part_in};
+use super::full::{self, FullMade, Marked, Packed, in_background, part_in};
 use super::keep::{Doomed, Weight, next_after, oldest_first, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::look::{Found as Looked, Looks, Notes, Seen, Unlooked, Way};
@@ -1118,7 +1118,7 @@ impl Backups {
         let _first = self.looks.first();
         let room = self.room_at(home.dir());
         let carried = (!pends).then(|| self.ctx.contents.carried(id)).flatten();
-        let made = self.copy(
+        let (made, marked, _) = self.copy(
             job,
             id,
             &Copying {
@@ -1140,7 +1140,7 @@ impl Backups {
                         &room,
                     )
                 },
-                discard: &|(made, _): &(FullMade, Marked)| home.discard_full(&made.info),
+                discard: &|(made, _, file): &Packed| home.discard_full(&made.info, *file),
             },
         )?;
         self.supervisor.mark_backup(id, true);
@@ -1150,7 +1150,7 @@ impl Backups {
         ) {
             job.has_backup();
         }
-        Ok(made)
+        Ok((made, marked))
     }
 
     /// Copies a server while it does not change: while it is off and kept so, or
