@@ -2614,7 +2614,7 @@ fn downloads_that_are_cut_off_have_a_bar(cx: &mut TestAppContext) {
             let list = window.find("download-entries").bounds();
             window.painted_quads().iter().any(|quad| {
                 let at = quad.bounds.map(|part| gpui_kit::px(part.0 / scale));
-                quad.background == color::OVER.into()
+                quad.background == color::MUTE.into()
                     && at.left() >= list.right() - gpui_kit::px(16.)
                     && at.right() <= list.right()
                     && at.top() >= list.top()

@@ -2257,8 +2257,9 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     with_bar(region, Scrollbar::vertical(handle).id(id), handle, inset)
 }
 
-/// [`with_scrollbar`] for a list that opens over the page, on [`color::RAISED`]: the
-/// thumb is that color itself elsewhere, and would not be seen there.
+/// [`with_scrollbar`] for a list that opens over the page. Most stand on
+/// [`color::RAISED`], where the thumb of a card would not be seen: all have a lighter
+/// one.
 pub fn with_raised_scrollbar<H: ScrollbarHandle + Clone>(
     region: impl IntoElement,
     id: &'static str,
@@ -2267,10 +2268,10 @@ pub fn with_raised_scrollbar<H: ScrollbarHandle + Clone>(
 ) -> Div {
     let bar = Scrollbar::vertical(handle).id(id);
     let bar = bar.styles(|styles| {
-        let styles = styles.thumb(|thumb| thumb.bg(color::OVER));
+        let styles = styles.thumb(|thumb| thumb.bg(color::MUTE));
         styles
-            .thumb_hover(|thumb| thumb.bg(color::OVER))
-            .thumb_active(|thumb| thumb.bg(color::OVER))
+            .thumb_hover(|thumb| thumb.bg(color::DIM))
+            .thumb_active(|thumb| thumb.bg(color::DIM))
     });
     with_bar(region, bar, handle, inset)
 }

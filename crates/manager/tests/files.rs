@@ -2287,7 +2287,9 @@ fn taken_has_bar(cx: &mut TestAppContext, count: usize) -> bool {
     let dropped: Vec<&str> = names.iter().map(String::as_str).collect();
     run.drop_files(cx, &dropped);
     run.drop_files(cx, &dropped);
-    run.step(cx, |window, _| common::has_thumb(window, "taken"))
+    run.step(cx, |window, _| {
+        common::thumb_of(window, "taken", mcsm_ui::tokens::color::MUTE).is_some()
+    })
 }
 
 #[gpui_kit::test]
