@@ -2021,7 +2021,7 @@ mod tests {
 
             // Once more as right after the backup, and held where the folder is open.
             let place = dir.path().join("backups");
-            backups.open("a", &place).unwrap().noted().whole.clear();
+            backups.open("a", &place).unwrap().noted().forget(&id);
             let list = place.join(format!("auto/lists/{id}.json"));
             let (is_held, held) = std::sync::mpsc::channel();
             let (let_go, goes_on) = std::sync::mpsc::channel::<()>();
