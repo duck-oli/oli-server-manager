@@ -108,7 +108,6 @@ const ANSWER_TAKES_LONG: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
-    #[default]
     Overview,
     Performance,
     /// The players of the server.
@@ -126,6 +125,7 @@ pub enum Page {
     Friends,
     AddServer,
     AppSettings,
+    #[default]
     Home,
 }
 
@@ -1093,14 +1093,15 @@ impl AppModel {
 
     /// Reads the address of the chosen server again: Windows and the server's
     /// settings are asked, off this thread. Until they have answered it is
-    /// unknown, so that no old one is given out.
+    /// unknown, so that no old one is given out. Nothing is asked for a page that
+    /// is about no server: going to one that is asks.
     fn read_address(&mut self, cx: &mut Context<Self>) {
         self.address = None;
         self.addresses_asked += 1;
         cx.notify();
         let Some(id) = self
             .selected()
-            .filter(|item| item.view().is_some())
+            .filter(|item| self.page.of_a_server() && item.view().is_some())
             .map(|item| item.id.clone())
         else {
             return;
@@ -1944,7 +1945,36 @@ impl AppModel {
         !self.hidden && !self.minimized
     }
 
-    /// Opens the window, or brings it forward.
+    /// The user opens the app again, by its icon or a second start. One whose
+    /// window was closed begins at home as a start does, but for what they were
+    /// writing and for what is still to be asked or seen through.
+    pub fn open_again(&mut self, cx: &mut Context<Self>) {
+        let waits = !self.questions.is_empty() || self.quitting();
+        if self.window.is_none() && !waits && !self.writes(cx) {
+            self.open(Page::Home, cx);
+        }
+        self.show_window(cx);
+    }
+
+    /// Whether the page in front has something begun that the model keeps: a server
+    /// that is to be added, or a command.
+    fn writes(&self, cx: &App) -> bool {
+        match self.page {
+            Page::AddServer => {
+                let add = self.add.read(cx);
+                let is_begun = !add.new.name.trim().is_empty() || add.folder.is_some();
+                let is_form = self.watching.is_none();
+                is_form && (is_begun || self.pack_form.read(cx).is_begun())
+            }
+            Page::Overview => {
+                let line = self.selected.as_ref().and_then(|id| self.command_line(id));
+                line.is_some_and(|line| !line.text().is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// Opens the window, or brings it forward, at the page it is on.
     pub fn show_window(&mut self, cx: &mut Context<Self>) {
         self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
@@ -2342,7 +2372,9 @@ impl AppModel {
         }
         self.watch_overview(cx);
         self.read_address(cx);
-        self.load_selected_schedules(cx);
+        if self.page.of_a_server() {
+            self.load_selected_schedules(cx);
+        }
         if self.page == Page::Backup {
             self.load_selected_backups(cx);
         }

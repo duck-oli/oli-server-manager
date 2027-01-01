@@ -141,7 +141,8 @@ impl Came {
 /// What the version that follows is given, to have `page` in front again.
 pub fn passed_on(page: &Page) -> Vec<String> {
     let value = match page {
-        // Also: else the start goes to the server that was played on last.
+        // Also: a version before 1.1.0, which can take over again, else goes to the server
+        // that was played on last.
         Page::Home => HOME.to_string(),
         Page::Settings => SETTINGS.to_string(),
         Page::Server(id) => {

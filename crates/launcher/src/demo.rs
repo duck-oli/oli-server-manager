@@ -955,6 +955,11 @@ impl Demo {
         };
         launcher.shows_menu = shows.map(|shows| (id("lab"), shows));
         launcher.show_order(shows_order(&self.variant));
+        // Most of them show a server, as the friend has gone to it.
+        let last = self.shown.borrow().last.clone();
+        if let Some(last) = last.filter(|last| launcher.shown().find(last).is_some()) {
+            launcher.open(Page::Server(last), cx);
+        }
         match self.variant.as_str() {
             _ if shows.is_some() => launcher.open(Page::Home, cx),
             "home" | "0" | "1" | "40" | "folders" | "folder-open" | "folder-drag"

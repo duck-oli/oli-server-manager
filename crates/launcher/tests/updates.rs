@@ -821,6 +821,14 @@ fn an_open_window_of_a_link_holds_the_update(cx: &mut TestAppContext) {
         shown.managers[0].reach = Reach::Outdated(mcsm_link::Who::Launcher);
         shown.update = Update::Fetched("1.2.0".into());
     });
+    // On the page of its server, where the line of that manager is.
+    let server = window.a_server();
+    cx.update(|cx| {
+        window
+            .launcher
+            .update(cx, |launcher, cx| launcher.open(Page::Server(server), cx));
+    });
+    cx.run_until_parked();
     let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.activate_window();
@@ -939,15 +947,15 @@ fn the_page_of_before_is_in_front_again(cx: &mut TestAppContext) {
     let window = launch(cx, site.updater(Origin::User), came);
     assert_eq!(window.page(cx), Page::Server(server));
 
-    // One that is gone meanwhile is not opened: it starts as it always does.
+    // One that is gone meanwhile is not opened: it starts at home as it always does.
     let window = launch(cx, site.updater(Origin::User), Came::of(std::iter::empty()));
-    let always = window.page(cx);
+    assert_eq!(window.page(cx), Page::Home);
     let gone = Came {
         origin: Origin::Failed,
         back_to: Some(Page::Server(id(9, "gone"))),
     };
     let window = launch(cx, site.updater(Origin::User), gone);
-    assert_eq!(window.page(cx), always);
+    assert_eq!(window.page(cx), Page::Home);
 }
 
 /// The list of a manager may not be read to its end when the window opens.

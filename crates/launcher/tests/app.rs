@@ -621,10 +621,127 @@ fn a_server_is_said_to_be_off_only_while_its_manager_is_there(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn the_server_that_was_played_last_is_opened_at_the_start(cx: &mut TestAppContext) {
+fn the_launcher_starts_at_home(cx: &mut TestAppContext) {
     let run = launch(cx, "ready");
+    run.looked();
+    assert!(run.desk.shown().borrow().last.is_some());
+    let desk = run.desk.clone();
+    let launcher = cx.update(|cx| {
+        let launcher = cx.new(|cx| Launcher::new(desk, Rc::new(Corner::default()), cx));
+        open_window(&launcher, cx);
+        launcher
+    });
+    let first = Run { launcher, ..run };
+    cx.run_until_parked();
+    assert_eq!(first.page(cx), Page::Home);
+    assert_eq!(first.looked(), Vec::<String>::new(), "no page of a server");
+    assert!(first.shows(cx, "참나무 마을 열기"));
+}
+
+/// As the icon does, or a second start.
+fn come_back(run: &Run, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.come_back(cx));
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_window_that_was_closed_opens_again_at_home(cx: &mut TestAppContext) {
+    for page in [Page::Server(id("lab")), Page::Settings] {
+        let run = launch(cx, "play");
+        open(&run, cx, page.clone());
+        run.close(cx);
+        assert!(run.has_window(cx).is_none());
+        run.looked();
+        come_back(&run, cx);
+        assert!(run.has_window(cx).is_some());
+        assert_eq!(run.page(cx), Page::Home, "{page:?}");
+        assert_eq!(run.looked(), Vec::<String>::new(), "{page:?}");
+        // One that is there is only brought to the front.
+        open(&run, cx, page.clone());
+        come_back(&run, cx);
+        assert_eq!(run.page(cx), page);
+    }
+}
+
+#[gpui_kit::test]
+fn a_window_that_was_only_made_small_is_as_it_was(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.corner.takes.set(false);
+    run.close(cx);
+    assert_eq!(run.corner.small.get(), 1);
+    come_back(&run, cx);
     assert_eq!(run.page(cx), Page::Server(id("lab")));
-    let run = launch(cx, "0");
+}
+
+#[gpui_kit::test]
+fn what_is_half_typed_is_there_when_the_window_opens_again(cx: &mut TestAppContext) {
+    let run = launch(cx, "play");
+    run.click(cx, "설정");
+    run.click(cx, "JVM 옵션");
+    run.press(cx, "end");
+    run.input(cx, " \"-Da=b");
+    assert!(run.shows(cx, "따옴표를 닫아 주세요"));
+    run.close(cx);
+    come_back(&run, cx);
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+    assert!(typed(&run, cx).ends_with(" \"-Da=b"));
+}
+
+#[gpui_kit::test]
+fn a_question_that_waits_has_its_page_behind_it(cx: &mut TestAppContext) {
+    // A link that nobody has agreed to yet.
+    let run = launch(cx, "play");
+    run.close(cx);
+    cx.update(|cx| {
+        run.launcher
+            .update(cx, |launcher, cx| launcher.take(invite(5), None, cx));
+    });
+    cx.run_until_parked();
+    come_back(&run, cx);
+    assert!(run.shows(cx, "초대 링크"));
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+
+    // A folder that is another by now.
+    let run = launch(cx, "play");
+    run.close(cx);
+    run.change(cx, |shown| shown.asks_anew = vec![(7, id("oak"))]);
+    come_back(&run, cx);
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+
+    // And a window that opens by itself, to ask whether the launcher may end.
+    let run = launch(cx, "play");
+    run.close(cx);
+    ask_to_quit(&run, cx);
+    assert!(run.has_window(cx).is_some());
+    assert!(run.shows(cx, "서버 접속이 끊깁니다"));
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+}
+
+#[gpui_kit::test]
+fn what_leads_to_a_server_behind_a_closed_window_is_followed(cx: &mut TestAppContext) {
+    // The link of a manager that is there.
+    let run = launch(cx, "play");
+    run.change(cx, |shown| shown.managers[0].servers.truncate(1));
+    open(&run, cx, Page::Settings);
+    run.close(cx);
+    take(&run, cx, 1);
+    assert_eq!(run.page(cx), Page::Server(id("lab")));
+
+    // What was told while nobody looked.
+    let run = launch(cx, "play");
+    run.close(cx);
+    let oak = Goto::Server(id("oak"));
+    run.desk.demo.tell("추가했습니다", false, Some(oak));
+    cx.run_until_parked();
+    assert!(run.has_window(cx).is_none());
+    come_back(&run, cx);
+    assert_eq!(run.page(cx), Page::Server(id("oak")));
+    // Only the next time it is one that was left.
+    run.close(cx);
+    come_back(&run, cx);
     assert_eq!(run.page(cx), Page::Home);
 }
 

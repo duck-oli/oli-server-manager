@@ -60,6 +60,8 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let backend = Rc::new(backend);
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });

@@ -223,6 +223,11 @@ impl PackForm {
         self.front
     }
 
+    /// Whether the user is at making a server of a pack.
+    pub(crate) fn is_begun(&self) -> bool {
+        self.front && self.chosen.is_some()
+    }
+
     pub(crate) fn set_front(&mut self, front: bool, cx: &mut Context<Self>) {
         if self.front != front {
             self.front = front;

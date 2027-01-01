@@ -32,7 +32,8 @@ use mcsm_core::{
     store::{AppSettings, CloseBehavior},
 };
 use mcsm_manager::{
-    AppModel, Backend as _, BrokenWhy, CloseAction, Desktop, Notification, Page, Question,
+    AppModel, Backend as _, BrokenWhy, CloseAction, Desktop, Notification, OpenError, Page, Place,
+    Question,
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
     open_main_window, open_main_window_then,
@@ -111,17 +112,26 @@ fn whoever_opens_the_window_hears_of_it_once_it_is_there(cx: &mut TestAppContext
     assert_eq!(*heard.borrow(), [(true, true); 2]);
 }
 
+/// As one who has gone to the overview of a server.
 fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     launch_on(cx, Rc::new(backend))
 }
 
 fn launch_on(cx: &mut TestAppContext, backend: Rc<DemoBackend>) -> Run {
+    start(cx, backend, Some(Page::Overview))
+}
+
+/// As the user starts it, and then opens the page `at`.
+fn start(cx: &mut TestAppContext, backend: Rc<DemoBackend>, at: Option<Page>) -> Run {
     cx.update(mcsm_ui::init);
     // Nothing moves, so that a frame shows the end of every change.
     cx.update(|cx| cx.set_reduce_motion(true));
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
+        if let Some(page) = at {
+            model.update(cx, |model, cx| model.open(page, cx));
+        }
         open_main_window(&model, cx);
         model
     });
@@ -164,6 +174,10 @@ impl Run {
                 .unwrap();
         }
         result
+    }
+
+    fn page(&self, cx: &mut TestAppContext) -> Page {
+        cx.read(|cx| self.model.read(cx).page())
     }
 
     /// Presses the one element with this accessible name.
@@ -319,6 +333,149 @@ fn job(id: u64, title: &str, state: JobState) -> JobView {
 
 fn downloading(id: u64, title: &str) -> JobView {
     job(id, title, JobState::Active)
+}
+
+// Home comes first
+
+/// With nothing read for the page of a server, which nobody sees.
+#[gpui_kit::test]
+fn the_app_starts_at_home(cx: &mut TestAppContext) {
+    let backend = Rc::new(three());
+    backend.hold_list();
+    let run = start(cx, backend, None);
+    assert_eq!(run.page(cx), Page::Home, "before the list is read");
+    run.backend.release_list();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Home);
+    assert!(run.shows(cx, "3개"), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "켜기"), "no buttons of a server");
+    let is_chosen = run.step(cx, |window, _| {
+        let tile = window.find_by_label("참나무 마을, 꺼짐");
+        tile.description() == Some("고른 서버")
+    });
+    assert!(!is_chosen, "no white mark beside a server");
+    cx.read(|cx| {
+        let model = run.model.read(cx);
+        assert!(model.address().is_none());
+        assert!(model.schedules_of(OAK).is_none());
+    });
+    assert!(!run.backend.is_watched(OAK));
+
+    // And it is all there once the server is gone to.
+    run.click(cx, "참나무 마을, 꺼짐");
+    assert_eq!(run.page(cx), Page::Overview);
+    cx.read(|cx| {
+        let model = run.model.read(cx);
+        assert!(model.address().is_some());
+        assert!(model.schedules_of(OAK).is_some());
+    });
+}
+
+/// Windows started it, into the notification area.
+#[gpui_kit::test]
+fn an_app_that_began_without_a_window_opens_at_home(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let model = cx.update(|cx| {
+        let desktop = Rc::new(FakeDesktop::default());
+        let model = AppModel::launch(Rc::new(three()), desktop, cx);
+        model.update(cx, |model, cx| model.started_hidden(cx));
+        model
+    });
+    cx.run_until_parked();
+    cx.update(|cx| model.update(cx, |model, cx| model.open_again(cx)));
+    cx.run_until_parked();
+    assert!(cx.read(|cx| model.read(cx).window()).is_some());
+    assert_eq!(cx.read(|cx| model.read(cx).page()), Page::Home);
+}
+
+#[gpui_kit::test]
+fn a_window_that_was_closed_opens_again_at_home(cx: &mut TestAppContext) {
+    for page in [
+        Page::Overview,
+        Page::Files,
+        Page::Settings,
+        Page::AddServer,
+        Page::AppSettings,
+    ] {
+        let run = launch(cx, three());
+        run.set_state(cx, LAB, running());
+        update(&run, cx, |model, cx| model.open(page, cx));
+        run.close(cx);
+        assert!(run.window(cx).is_none());
+        // A second start can come twice.
+        update(&run, cx, |model, cx| {
+            model.open_again(cx);
+            model.open_again(cx);
+        });
+        assert!(run.window(cx).is_some());
+        assert_eq!(run.page(cx), Page::Home, "{page:?}");
+        assert!(!run.backend.is_watched(OAK), "{page:?}");
+        assert!(cx.read(|cx| run.model.read(cx).address().is_none()));
+    }
+}
+
+#[gpui_kit::test]
+fn a_window_that_was_only_minimized_is_as_it_was(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.desktop.no_tray.set(true);
+    run.set_state(cx, OAK, running());
+    update(&run, cx, |model, cx| model.open(Page::Files, cx));
+    run.close(cx);
+    assert_eq!(run.desktop.minimized.get(), 1);
+    update(&run, cx, |model, cx| model.open_again(cx));
+    assert_eq!(run.page(cx), Page::Files);
+}
+
+#[gpui_kit::test]
+fn what_is_begun_on_a_page_is_there_when_the_window_opens_again(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    run.click(cx, "서버 명령어");
+    run.step(cx, |window, cx| window.input("say", cx));
+    run.close(cx);
+    update(&run, cx, |model, cx| model.open_again(cx));
+    assert_eq!(run.page(cx), Page::Overview);
+    run.step(cx, |window, _| {
+        let field = window.find_by_label("서버 명령어");
+        assert_eq!(field.value(), Some("say"));
+    });
+
+    update(&run, cx, |model, cx| {
+        model.open(Page::AddServer, cx);
+        let form = model.add_form().clone();
+        form.update(cx, |form, cx| form.set_name("겨울 서버", cx));
+    });
+    run.close(cx);
+    update(&run, cx, |model, cx| model.open_again(cx));
+    assert_eq!(run.page(cx), Page::AddServer);
+}
+
+#[gpui_kit::test]
+fn a_question_that_waits_has_its_page_behind_it(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    update(&run, cx, |model, cx| model.open(Page::Files, cx));
+    let fail = |cx: &mut TestAppContext| {
+        run.backend.fail_next_open(OpenError::Failed);
+        update(&run, cx, |model, cx| model.open_place(OAK, Place::Logs, cx));
+        assert!(run.shows(cx, "열지 못했습니다"));
+    };
+    // It was there when the window was closed.
+    fail(cx);
+    run.close(cx);
+    update(&run, cx, |model, cx| model.open_again(cx));
+    assert_eq!(run.page(cx), Page::Files);
+    assert!(run.shows(cx, "열지 못했습니다"));
+
+    // It comes while there is no window, and opens one.
+    update(&run, cx, |model, cx| {
+        let asked = model.question().map(|(number, _)| number).unwrap();
+        model.answer(asked, false, cx);
+    });
+    run.close(cx);
+    fail(cx);
+    assert!(run.window(cx).is_some());
+    assert_eq!(run.page(cx), Page::Files);
 }
 
 // What the brief names

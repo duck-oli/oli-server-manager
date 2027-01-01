@@ -146,6 +146,9 @@ pub struct Launcher {
     seen: Option<Id>,
     /// The window is being made.
     opens: bool,
+    /// Something went to the page in front while there was no window: a link, a notice or
+    /// what ended.
+    led: bool,
     /// The friend went to another page since a link was put in last: what comes of
     /// that link does not take them from there.
     went: bool,
@@ -201,9 +204,8 @@ impl Launcher {
                 }
             }
         });
-        let last = shown.last.clone();
         let layout = shown.layout();
-        let mut launcher = Launcher {
+        Launcher {
             desk,
             desktop,
             shown,
@@ -216,6 +218,7 @@ impl Launcher {
             unseen: false,
             seen: None,
             opens: false,
+            led: false,
             went: false,
             followed: 0,
             told: 0,
@@ -237,11 +240,7 @@ impl Launcher {
             update_waits: Box::new(|| false),
             unsaid: None,
             _watching: watching,
-        };
-        if let Some(last) = last.filter(|last| launcher.shown.find(last).is_some()) {
-            launcher.open(Page::Server(last), cx);
         }
-        launcher
     }
 
     pub fn window(&self) -> Option<AnyWindowHandle> {
@@ -414,6 +413,7 @@ impl Launcher {
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.led = self.window.is_none();
         if self.page != page {
             self.keep_draft();
             if let Page::Server(id) = &page {
@@ -797,7 +797,21 @@ impl Launcher {
             .then(|| (last.text.clone(), last.back))
     }
 
-    /// Brings the window to the front, or opens it.
+    /// The friend opens the launcher again, by its icon or a second start. One whose window
+    /// was closed begins at home as a start does, but for what they were writing, what is
+    /// still to be asked and where something has led since.
+    pub fn come_back(&mut self, cx: &mut Context<Self>) {
+        // What could be used of it was kept with the close.
+        let writes = matches!(&self.page, Page::Server(id) if self.draft(id).is_some());
+        let asks = self.asks_to_quit || self.has_link() || self.has_folder_question();
+        let is_closed = self.window.is_none() && !self.opens;
+        if is_closed && !self.led && !writes && !asks {
+            self.open(Page::Home, cx);
+        }
+        self.show(cx);
+    }
+
+    /// Brings the window to the front, or opens it, at the page it is on.
     pub fn show(&mut self, cx: &mut Context<Self>) {
         self.desk.window_shown();
         match self.window {
@@ -942,6 +956,7 @@ pub fn open_window(launcher: &Entity<Launcher>, cx: &mut App) {
         of.update(cx, |launcher, _| {
             launcher.window = Some(handle);
             launcher.opens = false;
+            launcher.led = false;
             // With the window it is there to be seen.
             launcher.unsaid = None;
             launcher.desktop.leave();

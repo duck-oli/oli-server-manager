@@ -69,6 +69,8 @@ fn the_downloads_tell_that_a_kept_core_is_used(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::new().with_server("oak", "참나무 마을"));
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(mcsm_manager::Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -160,6 +162,8 @@ fn the_ring_of_a_download_and_a_dot_are_never_there_together(cx: &mut TestAppCon
     backend.set_jobs(Vec::new());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(mcsm_manager::Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
@@ -203,6 +207,8 @@ fn with_list(cx: &mut TestAppContext, jobs: Vec<JobView>) -> (Rc<DemoBackend>, A
     let backend = Rc::new(DemoBackend::new().with_server("oak", "참나무 마을"));
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), Rc::new(NoDesktop), cx);
+        // As one who has gone to a server: the app itself starts at home.
+        model.update(cx, |model, cx| model.open(mcsm_manager::Page::Overview, cx));
         open_main_window(&model, cx);
         model
     });
