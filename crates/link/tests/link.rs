@@ -1722,6 +1722,55 @@ async fn a_slow_table_tells_nothing_of_who_connects() {
     assert!(friend.sees(&one).await.is_err(), "nor before it");
 }
 
+/// The friend hears that on another stream, which can be later.
+#[tokio::test]
+async fn a_server_that_is_not_offered_any_more_is_another_offer() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        from: Default::default(),
+    });
+    let offered = told(vec![one.clone()]);
+    // While it is looked at.
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    door.told.send_replace(told(vec![]));
+    assert_eq!(looks.came().await.unwrap(), None);
+    // Before.
+    assert!(friend.sees(&one).await.unwrap().is_none());
+    // While the table is read for the first time.
+    door.told.send_replace(offered);
+    *door.slow_table.lock().unwrap() = Duration::from_millis(500);
+    let goes = async {
+        sleep(Duration::from_millis(200)).await;
+        door.told.send_replace(told(vec![]));
+    };
+    let (looks, ()) = tokio::join!(friend.sees(&one), goes);
+    assert!(looks.unwrap().is_none());
+}
+
+/// One that was begun before the end of the second has no more time than that.
+#[tokio::test]
+async fn only_the_last_look_may_take_longer_than_the_second() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    let comers = |from: &[SocketAddr]| Comers {
+        run: 1,
+        port: 25565,
+        from: from.iter().copied().collect(),
+    };
+    *door.came.lock().unwrap() = Some(comers(&[]));
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    *door.came.lock().unwrap() = Some(comers(&[([203, 0, 113, 9], 50000).into()]));
+    *door.slow_table.lock().unwrap() = Duration::from_millis(1150);
+    assert!(looks.came().await.is_err());
+}
+
 /// The whole second is looked at.
 #[tokio::test]
 async fn who_comes_at_the_end_of_the_second_is_seen() {

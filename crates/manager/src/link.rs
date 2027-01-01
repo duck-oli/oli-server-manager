@@ -1555,7 +1555,11 @@ impl Door for ServerDoor {
         Some(Comers { run, port, from })
     }
 
-    fn offer(&self, id: &str) -> Option<u64> {
+    async fn offer(&self, id: &str) -> Option<u64> {
+        // The last look at the servers can be from before it was hidden.
+        if !self.shown(id).await {
+            return None;
+        }
         let seen = locked(&self.seen);
         let mut served = seen.servers.iter();
         let served = served.find(|served| served.card.id == id)?;

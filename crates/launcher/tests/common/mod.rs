@@ -95,7 +95,7 @@ impl Door for Manage {
         Some(Reachable::new(1, None, Vec::new()))
     }
 
-    fn offer(&self, id: &str) -> Option<u64> {
+    async fn offer(&self, id: &str) -> Option<u64> {
         let told = self.told.borrow();
         let card = told.servers.iter().find(|card| card.id == id)?;
         Some(card.offer())

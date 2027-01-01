@@ -76,7 +76,7 @@ const LOOK: Duration = Duration::from_secs(1);
 const SEEN_A_MINUTE: usize = 8;
 const MINUTE: Duration = Duration::from_secs(60);
 const SEEN_AGAIN: Duration = Duration::from_millis(200);
-/// How long the last look, at the end of `LOOK`, may take.
+/// How long the last look, which begins at the end of `LOOK`, may take.
 const LAST_LOOK: Duration = Duration::from_millis(300);
 /// For an answer of `Ask::Seen`: friends are told of another way there by now, or the run of
 /// the server is over.
@@ -163,7 +163,7 @@ pub trait Door: Send + Sync {
     }
     /// `ServerCard::offer` of what friends are told now of a server. `None` of one that they
     /// are not told of.
-    fn offer(&self, _id: &str) -> Option<u64> {
+    async fn offer(&self, _id: &str) -> Option<u64> {
         None
     }
     /// The address of each friend, as they were kept. Asked once, by `Host::open`.
@@ -878,12 +878,11 @@ impl Guest {
 
     /// One byte that what is there is known, one of the friend that they are connected,
     /// and one whether anybody new is. That can be somebody else who came in that moment.
-    /// Where friends are told of another way by now than `offer`, `ANOTHER` comes in the
+    /// Where friends are told of another way by now than `offer`, or of none, `ANOTHER` comes in the
     /// place of the next byte. Where it cannot be told the stream breaks off.
     async fn seen(&self, mut stream: Stream, id: &str, offer: u64) -> NetResult<()> {
         let door = &self.house.door;
-        let is_another = || door.offer(id).is_some_and(|now| now != offer);
-        if is_another() {
+        if self.is_another(id, offer, None).await {
             return answer(stream, ANOTHER).await;
         }
         let one = self.seeing.try_acquire().map_err(|_| NetError::NotThere)?;
@@ -896,7 +895,7 @@ impl Guest {
             seen.push_back(Instant::now());
         }
         let before = timeout(LOOK, door.came(id)).await.ok().flatten();
-        if is_another() {
+        if self.is_another(id, offer, None).await {
             return answer(stream, ANOTHER).await;
         }
         let before = before.ok_or(NetError::NotThere)?;
@@ -913,16 +912,19 @@ impl Guest {
         let end = Instant::now() + LOOK;
         let came = loop {
             let is_last = Instant::now() >= end;
-            let now = timeout_at(end + LAST_LOOK, door.came(id)).await;
+            let until = if is_last { end + LAST_LOOK } else { end };
+            let now = timeout_at(until, door.came(id)).await;
             // One that is late says nothing, also where it has come by now.
-            let is_late = Instant::now() > end + LAST_LOOK;
-            let now = now.ok().flatten().filter(|_| !is_late);
-            let goes_on = door.ports(id).is_some_and(|there| there.run == before.run);
+            let is_late = now.is_err() || Instant::now() > until;
+            let now = now.ok().flatten();
             let other_port = now.as_ref().is_some_and(|now| now.port != before.port);
-            if is_another() || !goes_on || other_port {
+            if other_port || self.is_another(id, offer, Some(before.run)).await {
                 break ANOTHER;
             }
-            let now = now.ok_or(NetError::NotThere)?;
+            if is_late && !is_last {
+                continue;
+            }
+            let now = now.filter(|_| !is_late).ok_or(NetError::NotThere)?;
             if !now.from.is_subset(&before.from) {
                 break 1;
             }
@@ -934,6 +936,15 @@ impl Guest {
         // Who hears it may ask for the next at once.
         drop(one);
         answer(stream, came).await
+    }
+
+    /// Whether friends are told of another way to the server by now than `offer`, or of none,
+    /// or `run` is over. Without one, any run will do.
+    async fn is_another(&self, id: &str, offer: u64, run: Option<u64>) -> bool {
+        let door = &self.house.door;
+        let there = door.ports(id);
+        let goes_on = there.is_some_and(|there| run.is_none_or(|run| run == there.run));
+        !goes_on || door.offer(id).await != Some(offer)
     }
 
     /// The servers as they are told on this connection.
