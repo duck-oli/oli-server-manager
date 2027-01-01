@@ -1482,6 +1482,32 @@ fn a_window_that_only_goes_to_the_tray_gives_up_no_look_at_a_pack(cx: &mut TestA
     assert_eq!(run.desktop.quits.get(), 0);
 }
 
+/// A change can wait long for what tidies behind a backup, and has done nothing yet.
+#[gpui_kit::test]
+fn a_close_that_ends_the_app_ends_the_waits_until_the_user_is_back(cx: &mut TestAppContext) {
+    for is_on in [false, true] {
+        let run = looking_at_a_pack(cx, is_on);
+        run.backend.need_rights(r"D:\backups", Use::Backups);
+        run.backend.hold_rights();
+        back_up(&run, cx, OAK);
+        assert!(!run.backend.ends_waits());
+
+        close_window(&run, cx);
+        // Servers that go on keep the app, and with it whatever waits.
+        assert_eq!(run.backend.ends_waits(), !is_on);
+        assert_eq!(run.desktop.quits.get(), 0);
+
+        cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+        cx.run_until_parked();
+        assert!(!run.backend.ends_waits());
+
+        run.backend.release_rights();
+        cx.run_until_parked();
+        assert_eq!(run.desktop.quits.get(), 0);
+        assert!(!run.backend.ends_waits());
+    }
+}
+
 // A restart and a start
 
 fn running() -> RunState {

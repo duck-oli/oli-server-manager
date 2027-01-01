@@ -41,7 +41,6 @@ use super::{
 };
 use crate::backup::Backups;
 use crate::backup::moment::{Moment, reached};
-use crate::backup::service::SOON;
 use crate::backup::world::{path_of, resolved};
 use crate::exchange::{last, open_list, spot};
 use crate::files::handles::{Identity, failed, is_link, locate_directory};
@@ -927,8 +926,7 @@ impl Contents {
         }
         // Not by what is noted of another modpack than the folder has.
         let (keeper, of) = (backups.clone(), id.to_string());
-        // The end of the app waits for a change, so this does not wait long.
-        self.blocking(move |_| keeper.settle_pack(&of, SOON)).await
+        self.blocking(move |_| keeper.settle_pack(&of)).await
     }
 
     /// Brings to an end what was begun, or is done and only to be noted,

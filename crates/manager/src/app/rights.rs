@@ -194,7 +194,9 @@ impl AppModel {
 
     /// The user is back: the close that waited is off.
     pub(super) fn close_is_off(&mut self) {
-        self.rights.closed = None;
+        if self.rights.closed.take().is_some() && !self.quitting() {
+            self.backend.end_waits(false);
+        }
     }
 
     /// Notes that `pressed` is on its way. `false` if it is already, and the

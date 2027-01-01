@@ -28,7 +28,7 @@ use crate::backup::restore::{
     Asked, OfCore, held_in, mark_of, recover_one, refuse_running, restore, stopped, swap_in, told,
     unchanged,
 };
-use crate::backup::service::{Job, SOON, blocking, whole_bytes};
+use crate::backup::service::{Job, blocking, whole_bytes};
 use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause, MayStop, Stage, Tab, What, Work, is_newer};
 use crate::config::{level_name, load, world_path};
@@ -461,8 +461,7 @@ impl Backups {
         // What the last change left to be noted is seen to first, or nothing
         // is begun.
         if pends(&self.ctx, id) {
-            let turn = self.turn_soon(id, SOON);
-            let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
+            let turn = self.turn_soon(id)?;
             settle(self, id)?;
             drop(turn);
         }
@@ -559,13 +558,12 @@ impl Backups {
     /// [`Error::RestoreUnfinished`] while the folder is between two, and
     /// [`Error::Changing`] while a job of the server has its turn: until that
     /// has noted it, nothing goes by what is noted. A tidying that has the turn is
-    /// waited for up to `limit`.
-    pub(crate) fn settle_pack(&self, id: &str, limit: Duration) -> Result<()> {
+    /// waited for, see [`Self::turn_soon`].
+    pub(crate) fn settle_pack(&self, id: &str) -> Result<()> {
         if !pends(&self.ctx, id) {
             return Ok(());
         }
-        let turn = self.turn_soon(id, limit);
-        let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
+        let _turn = self.turn_soon(id)?;
         match settle(self, id) {
             // What is noted of the core alone keeps the server from nothing.
             Err(Error::CoreUnsettled(_)) => Ok(()),

@@ -58,9 +58,8 @@ const SHOW: Duration = Duration::from_millis(50);
 /// How long a backup folder is waited for that is just being let go.
 const HOME_LIMIT: Duration = Duration::from_secs(2);
 /// How long a tidying is waited for that has the turn of a server, see
-/// [`Backups::turn_soon`]: by what the end of the app waits for, and by what it does not.
-pub(crate) const SOON: Duration = Duration::from_secs(2);
-pub(crate) const PATIENT: Duration = Duration::from_secs(30);
+/// [`Backups::turn_soon`].
+const PATIENT: Duration = Duration::from_secs(30);
 /// How long it is waited for what something holds while a backup is put back.
 /// Virus scanners do that for a while with what has just appeared.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
@@ -253,6 +252,8 @@ pub struct Backups {
     /// The servers that are read for a copy of them, which is no job of the board.
     read: Arc<watch::Sender<HashSet<String>>>,
     changed: watch::Sender<u64>,
+    /// See [`Backups::end_waits`].
+    ends_waits: AtomicBool,
     /// When this was made. Who was on a server before is not known.
     since: SystemTime,
 }
@@ -282,6 +283,7 @@ impl Backups {
             own_stops: Arc::default(),
             read: Arc::default(),
             changed: watch::Sender::new(0),
+            ends_waits: AtomicBool::new(false),
             since: SystemTime::now(),
         })
     }
@@ -1418,21 +1420,29 @@ impl Backups {
         self.desk(id).turn.clone().try_lock_owned().ok()
     }
 
-    /// The turn of a server for whoever cannot wait for a job: `None` while one has it.
-    /// What only tidies behind a backup is none, and is waited for up to `limit`.
-    pub(crate) fn turn_soon(
-        &self,
-        id: &str,
-        limit: Duration,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let end = Instant::now() + limit;
+    /// The turn of a server for whoever cannot wait for a job: [`Error::Changing`] while
+    /// one has it. What only tidies behind a backup is none, and is waited for a while,
+    /// but with [`Error::Cancelled`] not once the app [ends the waits](Self::end_waits).
+    pub(crate) fn turn_soon(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let end = Instant::now() + PATIENT;
         loop {
-            let turn = self.turn_now(id);
-            if turn.is_some() || self.busy(id) || Instant::now() >= end {
-                return turn;
+            if let Some(turn) = self.turn_now(id) {
+                return Ok(turn);
+            }
+            if self.busy(id) || Instant::now() >= end {
+                return Err(Error::Changing(id.to_string()));
+            }
+            if self.ends_waits.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
             }
             std::thread::sleep(POLL);
         }
+    }
+
+    /// Whether nobody waits any more until a tidying lets go of a server: the app is to
+    /// end, and nothing was done yet for whoever waits so.
+    pub fn end_waits(&self, ends: bool) {
+        self.ends_waits.store(ends, Ordering::SeqCst);
     }
 
     fn desk(&self, id: &str) -> Arc<Desk> {
@@ -3204,15 +3214,15 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(200));
             drop(turn);
         });
-        assert!(backups.turn_soon("a", PATIENT).is_some());
+        assert!(backups.turn_soon("a").is_ok());
         soon.join().unwrap();
 
         // A job can take long, and is seen.
         let _turn = backups.turn_now("a").unwrap();
         let _job = Job::begin(&backups.board, "a", Work::Restore);
         let start = Instant::now();
-        assert!(backups.turn_soon("a", PATIENT).is_none());
-        assert!(start.elapsed() < SOON);
+        assert!(backups.turn_soon("a").is_err());
+        assert!(start.elapsed() < PATIENT / 3);
     }
 
     /// What goes is held against the very backup that was read back, and not against what
@@ -3256,19 +3266,37 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&level).unwrap(), now);
     }
 
-    /// A tidying of many backups, or on a slow drive, takes longer than [`SOON`].
-    #[tokio::test]
-    async fn a_start_and_an_update_of_the_modpack_wait_for_a_long_tidying() {
-        let dir = tempfile::tempdir().unwrap();
-        let backups = one_server(dir.path());
+    /// [`one_server`], of whose last change something is still to be noted.
+    fn one_that_pends(root: &Path) -> Arc<Backups> {
+        let backups = one_server(root);
         let pending = crate::core_change::pending_file(&backups.ctx.paths.state, "a").unwrap();
         std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
         std::fs::write(pending, "no note").unwrap();
-        let turn = backups.turn_now("a").unwrap();
-        let later = std::thread::spawn(move || {
-            std::thread::sleep(SOON + Duration::from_secs(1));
-            drop(turn);
-        });
+        backups
+    }
+
+    fn another_core() -> crate::core_change::CoreWish {
+        crate::core_change::CoreWish {
+            kind: ServerKind::Purpur,
+            loader: None,
+            game: "26.4.1".into(),
+            build: None,
+        }
+    }
+
+    /// A tidying of many backups, or on a slow drive, takes its time.
+    #[tokio::test]
+    async fn a_start_and_every_change_wait_for_a_long_tidying() {
+        let long = |backups: &Arc<Backups>| {
+            let turn = backups.turn_now("a").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                drop(turn);
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_that_pends(dir.path());
+        let later = long(&backups);
         let to = crate::packs::Source::File(dir.path().join("none.mrpack"));
         let (started, updated) = tokio::join!(
             backups.ctx.contents.apply(&backups, "a"),
@@ -3280,6 +3308,62 @@ pub(crate) mod tests {
             panic!("it has no modpack");
         };
         assert!(!matches!(why, Error::Changing(_)), "{why:?}");
+
+        // A change and a look at the modpack would refuse each other.
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_that_pends(dir.path());
+        let later = long(&backups);
+        let (on, cancel) = (
+            Arc::new(|_: u64, _: Option<u64>| {}),
+            CancellationToken::new(),
+        );
+        let (contents, wish) = (&backups.ctx.contents, another_core());
+        let (changed, core) = tokio::join!(
+            contents.change(&backups, "a", Vec::new(), on, cancel),
+            backups.can_change_core("a", &wish)
+        );
+        later.join().unwrap();
+        assert!(!matches!(changed, Err(Error::Changing(_))), "{changed:?}");
+        if let crate::core_change::CanChange::No(why) = core {
+            assert!(!matches!(why, Error::Changing(_)), "{why:?}");
+        }
+    }
+
+    /// Nothing was done yet for whoever waits.
+    #[tokio::test]
+    async fn nobody_waits_for_a_tidying_once_the_app_is_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_that_pends(dir.path());
+        let turn = backups.turn_now("a").unwrap();
+        let (ending, start) = (backups.clone(), Instant::now());
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            ending.end_waits(true);
+        });
+        let (contents, wish) = (&backups.ctx.contents, another_core());
+        let (on, cancel) = (
+            Arc::new(|_: u64, _: Option<u64>| {}),
+            CancellationToken::new(),
+        );
+        let (changed, core) = tokio::join!(
+            contents.change(&backups, "a", Vec::new(), on, cancel),
+            backups.can_change_core("a", &wish)
+        );
+        later.join().unwrap();
+        assert!(start.elapsed() < PATIENT / 3, "{:?}", start.elapsed());
+        assert!(matches!(changed, Err(Error::Cancelled)), "{changed:?}");
+        let crate::core_change::CanChange::No(why) = core else {
+            panic!("it was looked at");
+        };
+        assert!(matches!(why, Error::Cancelled), "{why:?}");
+        // The user is back.
+        backups.end_waits(false);
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(turn);
+        });
+        assert!(backups.turn_soon("a").is_ok());
+        later.join().unwrap();
     }
 
     /// What an automatic backup of a server with four backups reads of their

@@ -598,6 +598,7 @@ pub struct DemoBackend {
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     failed_backups: Mutex<FailedBackups>,
     refuses_starts: AtomicBool,
+    ends_waits: AtomicBool,
     starting: Mutex<HashSet<String>>,
     backups_changed: watch::Sender<u64>,
     backup_work: watch::Sender<usize>,
@@ -847,6 +848,7 @@ impl DemoBackend {
             backup_jobs: watch::Sender::new(Vec::new()),
             failed_backups: Mutex::default(),
             refuses_starts: AtomicBool::new(false),
+            ends_waits: AtomicBool::new(false),
             starting: Mutex::default(),
             backups_changed: watch::Sender::new(0),
             backup_work: watch::Sender::new(0),
@@ -1684,6 +1686,11 @@ impl DemoBackend {
     /// Whether the app has said that no start is let in any more.
     pub fn refuses_starts(&self) -> bool {
         self.refuses_starts.load(Ordering::SeqCst)
+    }
+
+    /// Whether the app has said that no change waits for a tidying any more.
+    pub fn ends_waits(&self) -> bool {
+        self.ends_waits.load(Ordering::SeqCst)
     }
 
     fn failed_backups(&self) -> MutexGuard<'_, FailedBackups> {
@@ -2756,7 +2763,12 @@ impl Backend for DemoBackend {
         ready(Ok(()))
     }
 
+    fn end_waits(&self, ends: bool) {
+        self.ends_waits.store(ends, Ordering::SeqCst);
+    }
+
     fn take_starts(&self, takes: bool) {
+        self.end_waits(!takes);
         self.refuses_starts.store(!takes, Ordering::SeqCst);
         self.let_games_in(takes);
     }

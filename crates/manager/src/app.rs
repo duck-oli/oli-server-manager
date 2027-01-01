@@ -1696,6 +1696,7 @@ impl AppModel {
             let hides = matches!(action, CloseAction::HideToTray { .. });
             if ends || hides && running == 0 && !keeps {
                 self.forget_pack_looks();
+                self.backend.end_waits(true);
             }
             if ends {
                 action = CloseAction::HideToTray { notify: false };
@@ -1776,6 +1777,7 @@ impl AppModel {
         }
         // Nothing is decided by what was awaited before the works were through.
         self.intent = Intent::Run;
+        self.backend.end_waits(false);
         // A work may have become a job that the screen has not heard of yet.
         let jobs = self.backend.jobs().borrow().clone();
         self.apply_jobs(jobs, cx);
