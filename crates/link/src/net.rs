@@ -7,19 +7,15 @@ use std::{
     time::Duration,
 };
 
-use futures_util::StreamExt;
 use iroh::{
-    Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey,
+    Endpoint, RelayMode, RelayUrl, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
     dns::DnsResolver,
     endpoint::{
         Builder, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
-use tokio::{
-    io::AsyncReadExt,
-    time::{Instant, timeout},
-};
+use tokio::{io::AsyncReadExt, time::Instant};
 use url::Url;
 
 use crate::words;
@@ -32,8 +28,6 @@ pub(crate) const ALPN: &[u8] = b"oli/1";
 const IDLE: Duration = Duration::from_secs(30);
 /// The game goes before the files within a connection.
 pub(crate) const GAME_FIRST: i32 = 1;
-/// How long it may take to look up where a manager is.
-const LOOKUP: Duration = Duration::from_secs(10);
 /// How many streams a friend has at once.
 pub(crate) const MAX_STREAMS: u32 = 100;
 /// What is held of the other side for a connection until it is read.
@@ -135,12 +129,9 @@ pub enum Net {
     #[doc(hidden)]
     Among(std::sync::Arc<[([u8; 32], u16)]>),
     /// Through a relay on this PC, for tests. The manager is at 127.0.0.1 and the
-    /// friend at ::1, so that there is no direct way but one that a test lays. The
-    /// relay is the one the manager is at now.
+    /// friend at ::1, so that there is no direct way but one that a test lays.
     #[doc(hidden)]
-    Through {
-        relay: tokio::sync::watch::Receiver<Url>,
-    },
+    Through { relay: Url },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,28 +153,6 @@ impl Net {
             _ => 0,
         };
         bound_at(port, |port| self.builder(key, side, port)).await
-    }
-
-    /// The relay that the manager of this number is at now, as it would be found by a new
-    /// dial. `None` where that is not told, or cannot be another.
-    pub(crate) async fn relay_of(&self, id: EndpointId, endpoint: &Endpoint) -> Option<RelayUrl> {
-        match self {
-            Net::Real { relay: None, .. } => {
-                let found = endpoint.address_lookup().ok()?.resolve(id);
-                let mut found = std::pin::pin!(found);
-                let first = async {
-                    while let Some(found) = found.next().await {
-                        if let Ok(Ok(found)) = found {
-                            return found.into_endpoint_addr().relay_urls().next().cloned();
-                        }
-                    }
-                    None
-                };
-                timeout(LOOKUP, first).await.ok().flatten()
-            }
-            Net::Through { relay } => Some(relay.borrow().clone().into()),
-            _ => None,
-        }
     }
 
     /// `port` is that of a real one.
@@ -219,7 +188,7 @@ impl Net {
                     Side::Host => here,
                     Side::Friend => Ipv6Addr::LOCALHOST.into(),
                 };
-                let relay = RelayMode::custom([RelayUrl::from(relay.borrow().clone())]);
+                let relay = RelayMode::custom([RelayUrl::from(relay.clone())]);
                 (builder.relay_mode(relay), (at, 0))
             }
         };
@@ -369,6 +338,7 @@ pub fn may_log(target: &str) -> bool {
 mod tests {
     use super::*;
     use crate::common::LONG;
+    use tokio::time::timeout;
 
     #[test]
     fn iroh_is_given_the_limits() {

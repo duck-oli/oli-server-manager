@@ -24,7 +24,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex, watch},
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +32,7 @@ use crate::{
     carry::Carried,
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
-    sight::{self, Counted, Held, Road, Silence, is_at, relay_of},
+    sight::{self, Road, Silence},
     udp::Datagrams,
     words::{self, Ask, MAX_FRAME, Pack, Player, Told, Who},
 };
@@ -57,14 +57,6 @@ const REFUSED_AGAIN: Duration = Duration::from_secs(10);
 const REFUSALS: u32 = 4;
 /// The same where one of the two is to be updated first.
 const OUTDATED_AGAIN: Duration = Duration::from_secs(30);
-
-/// How long a link has held when it is looked whether the manager is at another relay
-/// than the one it goes over, and how often after that. The manager picks the one that
-/// is nearest to it, and what it picked first can be far.
-const FAR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-const FAR_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
-/// A link is not made anew for that more often than this.
-const NEARER_AGAIN: Duration = Duration::from_secs(30 * 60);
 
 /// How long an attempt may take.
 fn limit(linked_before: bool) -> Duration {
@@ -226,13 +218,10 @@ impl Way {
         let (line, lines) = watch::channel(None);
         let me = watch::Sender::new(None);
         let hurry = watch::Sender::new(());
-        let busy = Arc::new(AtomicUsize::new(0));
         let stop = CancellationToken::new();
         let dialer = Dialer {
             number: self.0.dialled.fetch_add(1, Ordering::SeqCst) + 1,
             road: std::sync::Mutex::default(),
-            busy: busy.clone(),
-            nearer: std::sync::Mutex::default(),
             hurry: hurry.subscribe(),
             way: self.clone(),
             invite,
@@ -250,7 +239,6 @@ impl Way {
             line: lines,
             me,
             hurry,
-            busy,
             stop,
             tasks,
             own: None,
@@ -295,8 +283,6 @@ pub struct Friend {
     /// Who plays here, for each link there is.
     me: watch::Sender<Option<Ask>>,
     hurry: watch::Sender<()>,
-    /// How many things there are that would break off with the connection.
-    busy: Arc<AtomicUsize>,
     stop: CancellationToken,
     /// Ended with this.
     tasks: JoinSet<()>,
@@ -326,7 +312,6 @@ impl Friend {
     /// What the game needs for a server.
     pub async fn pack(&self, id: &str) -> NetResult<Pack> {
         let line = self.line()?;
-        let _busy = Counted::one(&self.busy);
         let mut stream = line.ask(&Ask::Pack { id: id.into() }).await?;
         stream.end();
         let body = stream.body(MAX_FRAME).await?;
@@ -338,39 +323,27 @@ impl Friend {
     /// until one of them ends or is dropped.
     pub async fn bytes(&self, sha512: [u8; 64], from: u64) -> NetResult<Coming> {
         let line = self.line()?;
-        let busy = Held::one(&self.busy);
         let mut stream = line.ask(&Ask::Bytes { sha512, from }).await?;
         let begun = stream.recv.read_exact(&mut [0; 1]).await;
         begun.map_err(|_| line.broken())?;
-        Ok(Coming {
-            stream,
-            unsaid: 0,
-            _busy: busy,
-        })
+        Ok(Coming { stream, unsaid: 0 })
     }
 
     /// Opens ports on this PC that lead to those of a server, as long as what is
     /// returned is kept. They stay the same when the connection was gone meanwhile.
     pub async fn carry(&self, id: &str) -> NetResult<Carried> {
-        let held = Held::one(&self.busy);
         self.line()?;
-        let mut carried = Carried::open(id, self.servers(), self.line.clone())?;
-        carried.held = Some(held);
-        Ok(carried)
+        Carried::open(id, self.servers(), self.line.clone())
     }
 
     /// Begins to look whether what connects to an address comes to this server, see
     /// `Ask::Seen`: who is there by now is known to the manager when this returns.
     pub async fn sees(&self, id: &str) -> NetResult<Seeing> {
         let line = self.line()?;
-        let busy = Held::one(&self.busy);
         let mut stream = line.ask(&Ask::Seen { id: id.into() }).await?;
         let ready = stream.recv.read_exact(&mut [0; 1]).await;
         ready.map_err(|_| line.broken())?;
-        Ok(Seeing {
-            stream,
-            _busy: busy,
-        })
+        Ok(Seeing { stream })
     }
 
     /// Says who plays here, or with `None` that nobody is signed in: now, if the
@@ -409,11 +382,6 @@ impl Friend {
         self.line.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn endpoint(&self) -> Endpoint {
-        self.own.as_ref().unwrap().endpoint().await.unwrap()
-    }
-
     fn line(&self) -> NetResult<Line> {
         self.line.borrow().clone().ok_or(NetError::Away)
     }
@@ -422,7 +390,6 @@ impl Friend {
 /// A look at who comes to a server.
 pub struct Seeing {
     stream: Stream,
-    _busy: Held,
 }
 
 impl Seeing {
@@ -444,7 +411,6 @@ pub struct Coming {
     stream: Stream,
     /// How much was read since the manager was last told.
     unsaid: usize,
-    _busy: Held,
 }
 
 impl AsyncRead for Coming {
@@ -474,8 +440,6 @@ struct Dialer {
     number: u64,
     /// By which way it was reached last.
     road: std::sync::Mutex<Option<Road>>,
-    busy: Arc<AtomicUsize>,
-    nearer: std::sync::Mutex<Nearer>,
     way: Way,
     invite: Invite,
     state: watch::Sender<Linked>,
@@ -484,15 +448,6 @@ struct Dialer {
     me: watch::Receiver<Option<Ask>>,
     hurry: watch::Receiver<()>,
     stop: CancellationToken,
-}
-
-/// The relay that a link is made anew for.
-#[derive(Default)]
-struct Nearer {
-    /// Where the next attempt goes.
-    to: Option<RelayUrl>,
-    /// When that was last said.
-    since: Option<Instant>,
 }
 
 impl Dialer {
@@ -531,11 +486,6 @@ impl Dialer {
                     linked = true;
                     tries = Tries::default();
                     let ended = self.stay(line, told).await;
-                    if self.nearer.lock().unwrap().to.is_some() {
-                        // It stays as it is on the screen, unless this does not work.
-                        self.line.send_replace(None);
-                        continue;
-                    }
                     // What was asked for while it held was there.
                     hurry.mark_unchanged();
                     // A line that is lost is looked for at once, if it has held.
@@ -620,52 +570,11 @@ impl Dialer {
             _ = path => Linked::Away,
             () = line.datagrams.run() => Linked::Away,
             () = falls_silent => Linked::Away,
-            () = self.finds_nearer(&line) => Linked::Away,
             () = sight::tell_of(self.number, &line.connection, &line.games) => Linked::Away,
             () = self.say_who(&line) => Linked::Away,
         };
         line.connection.close(CLOSED, b"");
         ended
-    }
-
-    /// Until the manager is at another relay than the one this goes over, where this PC is
-    /// too, and nothing would break off with the connection. iroh changes to a direct way
-    /// by itself, and never from one relay to another. It would open no third one for a
-    /// new dial as long as the old one is open. Of two that are open it takes the one
-    /// that answers first.
-    async fn finds_nearer(&self, line: &Line) {
-        let last = self.nearer.lock().unwrap().since;
-        sleep(FAR).await;
-        if let Some(last) = last {
-            sleep_until(last + NEARER_AGAIN).await;
-        }
-        loop {
-            let id = line.connection.remote_id();
-            if let Some(over) = relay_of(&line.connection)
-                && self.busy.load(Ordering::SeqCst) == 0
-                && let Some(endpoint) = self.way.endpoint().await
-                && let Some(at) = self.way.0.net.relay_of(id, &endpoint).await
-                && at != over
-                && is_at(&endpoint, &at)
-                // That took a while.
-                && self.busy.load(Ordering::SeqCst) == 0
-                && relay_of(&line.connection).is_some()
-            {
-                let (from, to) = (sight::region(&over), sight::region(&at));
-                tracing::info!(
-                    number = self.number,
-                    from,
-                    to,
-                    "a manager is at another relay"
-                );
-                *self.nearer.lock().unwrap() = Nearer {
-                    to: Some(at),
-                    since: Some(Instant::now()),
-                };
-                return;
-            }
-            sleep(FAR_AGAIN).await;
-        }
     }
 
     /// Says who plays here on this link, and again when that is another. It does
@@ -688,16 +597,11 @@ impl Dialer {
     fn address(&self) -> Option<EndpointAddr> {
         let id = EndpointId::from_bytes(&self.invite.host).ok()?;
         let address = EndpointAddr::new(id);
-        if let Some(relay) = self.nearer.lock().unwrap().to.take() {
-            return Some(address.with_relay_url(relay));
-        }
         Some(match &self.way.0.net {
             Net::Real {
                 relay: Some(url), ..
-            } => address.with_relay_url(RelayUrl::from(url.clone())),
-            Net::Through { relay } => {
-                address.with_relay_url(RelayUrl::from(relay.borrow().clone()))
             }
+            | Net::Through { relay: url } => address.with_relay_url(RelayUrl::from(url.clone())),
             Net::Real { relay: None, .. } => address,
             Net::Here { host } => address.with_ip_addr(([127, 0, 0, 1], *host).into()),
             Net::Among(ports) => {
