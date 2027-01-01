@@ -1526,6 +1526,9 @@ async fn a_list_says_when_the_server_did_not_end_in_order() {
         panic!("nobody was there");
     };
     assert!(says(&made.id), "the app was started anew");
+    // It has the folder for itself until then, and the first app goes on.
+    let looked = tokio::time::timeout(PATIENCE, next.all_looked_at());
+    looked.await.expect("the backups are still looked at");
 
     world.run("a").await;
     let good = world.make("a", EVERY).await.id;

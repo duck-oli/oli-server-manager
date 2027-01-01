@@ -18,7 +18,7 @@ use mcsm_core::run::StartError;
 use tokio::runtime::Runtime;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
-use restore::{Place, Snapshot, all_in, differences, noise, write};
+use restore::{Place, Snapshot, all_in, differences, looked_at, noise, write};
 
 const WHERE: &str = "MCSM_TEST_CRASH_DIR";
 /// What the child does, at which moment it ends and at which time that comes.
@@ -172,6 +172,7 @@ fn played_on(root: &Path, whole: bool) -> (String, Snapshot) {
         let Auto::Made(backup) = runtime.block_on(made).unwrap() else {
             panic!("nobody was there");
         };
+        runtime.block_on(looked_at(&place.backups));
         backup.id
     };
     let then = all_in(&dir);

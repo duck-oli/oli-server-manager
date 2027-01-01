@@ -6000,6 +6000,14 @@ mod tests {
         until("nothing is in hand", || *work.borrow() == 0);
     }
 
+    /// Waits until it has looked at the backups it made. Until then it has their folder
+    /// for itself, also once it is gone: to be called before the app is opened anew.
+    fn looked_at(backend: &CoreBackend, runtime: &tokio::runtime::Runtime) {
+        let looked = backend.joined.backups.all_looked_at();
+        let looked = runtime.block_on(async { tokio::time::timeout(PATIENCE, looked).await });
+        looked.expect("the backups are still looked at");
+    }
+
     /// Opening one that is there would bring up Explorer, so only those that are
     /// not opened are asked for.
     #[test]
@@ -6245,6 +6253,7 @@ mod tests {
             // It is taken off only after the backup is there to be seen.
             until("the note is taken off", || !note.exists());
             assert!(automatic(&backend, "b").is_empty());
+            looked_at(&backend, &runtime);
         }
         let runtime = runtime();
         let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
@@ -6672,6 +6681,7 @@ mod tests {
             started(&backend);
             let made = ["a", "b", "c"].map(|id| automatic(&backend, id).len());
             assert_eq!(made, [1, 0, 0], "once, and not after a crash");
+            looked_at(&backend, &runtime);
         }
     }
 
