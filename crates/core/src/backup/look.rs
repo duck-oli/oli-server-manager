@@ -60,6 +60,10 @@ pub(super) struct Notes {
     /// only by [`Notes::note`], with the hash of the list: a name says nothing, as another
     /// list can come in its place.
     known: HashMap<String, About>,
+    /// Those whose list was in doubt, until they are found whole. What took the list may
+    /// have taken pieces too, also such as another backup was found whole with: each is
+    /// read from the drive.
+    anew: HashSet<String>,
     /// Those that were found bad and are still in doubt.
     doubts: BTreeMap<String, Doubt>,
     /// The lists and pieces that the drive could not read, by their names.
@@ -151,6 +155,14 @@ impl Notes {
         !self.doubts.is_empty()
     }
 
+    /// The list of this backup is in doubt from here on, and nothing speaks for the backup
+    /// any more, also if that very list can be read again.
+    fn doubt_list(&mut self, id: &str) {
+        self.gone += 1;
+        self.known.remove(id);
+        self.anew.insert(id.to_string());
+    }
+
     fn is_doubted(&self, id: &str) -> bool {
         self.doubts.contains_key(id)
     }
@@ -162,6 +174,7 @@ impl Notes {
         self.known.remove(id);
         self.unread.remove(id);
         self.doubts.remove(id);
+        self.anew.remove(id);
     }
 
     /// Pieces go that none of the lists names that were `read` just now, each with its
@@ -483,10 +496,11 @@ impl Home {
         if list.pieces().any(|id| seen.damaged.contains(&id)) {
             return Ok(self.note_bad(&one.id, seen, (Bad::Pieces(list.hash), false)));
         }
+        let is_anew = self.noted().anew.contains(&one.id);
         // Those of one folder together.
         let new: BTreeSet<PieceId> = list
             .pieces()
-            .filter(|id| !seen.whole.contains(id))
+            .filter(|id| is_anew || !seen.whole.contains(id))
             .collect();
         let new: Vec<PieceId> = new.into_iter().collect();
         let (done, total) = (AtomicU64::new(0), (new.len() * PIECE) as u64);
@@ -536,6 +550,7 @@ impl Home {
                 age: list.age(),
             };
             notes.note(&one.id, &list.hash).whole = Some(whole);
+            notes.anew.remove(&one.id);
         });
         Ok(match is_noted {
             true => {
@@ -561,10 +576,12 @@ impl Home {
     /// Notes what is bad of this backup, which is in doubt then. The number goes up if it
     /// `is_new` that a piece is: whatever else uses that is not whole either.
     fn note_bad(&self, id: &str, seen: &mut Seen, (bad, is_new): (Bad, bool)) -> Found {
+        let is_list = bad == Bad::List;
         let is_noted = self.note_under(seen, |notes| {
             notes.number += u64::from(is_new);
-            if let Bad::Pieces(hash) = &bad {
-                notes.note(id, hash).is_bad = true;
+            match &bad {
+                Bad::Pieces(hash) => notes.note(id, hash).is_bad = true,
+                Bad::List => notes.doubt_list(id),
             }
             let found = notes.next();
             notes.doubts.insert(id.to_string(), Doubt { found, bad });
@@ -575,6 +592,10 @@ impl Home {
         if let (true, Some(under)) = (is_new, &mut seen.under) {
             // What is damaged stays so until another raises the number.
             under.number += 1;
+            seen.whole.clear();
+        }
+        if let (true, Some(under)) = (is_list, &mut seen.under) {
+            under.gone += 1;
             seen.whole.clear();
         }
         Found::Damaged
@@ -597,7 +618,9 @@ impl Home {
         self.scan(|head, _| {
             there.insert(head.id.clone(), head.hash.clone());
             let notes = self.noted();
-            if notes.has(head) {
+            let is_in_doubt = notes.doubts.get(&head.id);
+            let is_in_doubt = is_in_doubt.is_some_and(|doubt| doubt.bad == Bad::List);
+            if notes.has(head) && !is_in_doubt {
                 let about = notes.about(&head.id, &head.hash);
                 good = good.max(about.and_then(|about| about.begun));
             }
@@ -2219,6 +2242,107 @@ mod tests {
         assert!(refused.is_err());
         at_rest(&backups).await;
         assert_eq!(whole(&home, &[&made.id]), [true]);
+    }
+
+    /// What took its list away for a while may have taken pieces too, also such as another
+    /// backup was found whole with.
+    #[test]
+    fn a_list_that_is_back_from_a_doubt_proves_nothing_until_all_is_read_again() {
+        for what in ["whole", "its own piece is gone", "a shared piece is gone"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, home) = many(dir.path());
+            let [old, new] = each_with(&server, &home, ["old", "new"]);
+            for id in [&old, &new] {
+                assert_eq!(look(&home, id, &mut Seen::default()), Found::Whole);
+            }
+            let list = home.existing(&new).unwrap();
+            let bytes = std::fs::read(&list).unwrap();
+            std::fs::write(&list, "{").unwrap();
+            assert_eq!(home.look_at_all().unwrap(), 1, "{what}");
+            match what {
+                "whole" => {}
+                "its own piece is gone" => std::fs::remove_file(path_of(&home, "new")).unwrap(),
+                _ => {
+                    let shared = format!("the file 7 in {}", dir.path().display());
+                    std::fs::remove_file(path_of(&home, &shared)).unwrap();
+                }
+            }
+            std::fs::write(&list, bytes).unwrap();
+            assert!(!home.settle().unwrap(), "{what}");
+            assert_eq!(whole(&home, &[&new]), [false], "{what}");
+            let refused = home.delete_auto_known(&mut home.know().unwrap(), &old);
+            assert!(
+                matches!(refused, Err(Error::BackupKept)),
+                "{what} {refused:?}"
+            );
+            let is_whole = what == "whole";
+            let bad = home.look_at_all().unwrap();
+            assert_eq!(bad, usize::from(!is_whole), "{what}");
+            assert_eq!(whole(&home, &[&new]), [is_whole], "{what}");
+            assert_eq!(home.is_in_doubt(), !is_whole, "{what}");
+        }
+    }
+
+    /// The same with a rule by which the old one may go, and no room for another backup.
+    #[tokio::test]
+    async fn an_old_backup_goes_only_once_the_one_back_from_a_doubt_is_read_again() {
+        for is_missing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let is_full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let full = is_full.clone();
+            let free = move |_: &Path| match full.load(Ordering::SeqCst) {
+                true => Some(0),
+                false => Some(u64::MAX),
+            };
+            let backups = super::super::service::tests::one_server_with_room(dir.path(), free);
+            let home = backups.open("a", &dir.path().join("backups")).unwrap();
+            let server = backups.ctx.store.with_server("a", |one| Ok(one.clone()));
+            let server = server.unwrap();
+            let worlds = world::find(&server.dir, "world").unwrap();
+            let progress = Progress {
+                on: &|_, _| {},
+                cancel: &CancellationToken::new(),
+            };
+            let now = SystemTime::now();
+            let [old, new] = [(9, "old"), (0, "new")].map(|(days, text)| {
+                std::fs::write(server.dir.join("world/own"), text).unwrap();
+                let at = now - Duration::from_secs(days * 24 * 3600);
+                let made = home.back_up(&server, &worlds, EVERY, at, &progress);
+                home.existing(&made.unwrap().info.id).unwrap()
+            });
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(home.proof().is_some());
+            is_full.store(true, Ordering::SeqCst);
+            let bytes = std::fs::read(&new).unwrap();
+            std::fs::write(&new, "{").unwrap();
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(home.is_in_doubt());
+
+            let planned = backups.ctx.plans.change("a", |plans| {
+                plans.backup.keep_days = Some(3);
+                Ok(())
+            });
+            planned.unwrap();
+            backups.take_failed();
+            if is_missing {
+                std::fs::remove_file(path_of(&home, "new")).unwrap();
+            }
+            std::fs::write(&new, bytes).unwrap();
+            backups.look_behind("a");
+            at_rest(&backups).await;
+            assert!(new.exists());
+            assert_eq!(old.exists(), is_missing);
+            assert_eq!(home.is_in_doubt(), is_missing);
+            assert_eq!(backups.take_failed().is_empty(), !is_missing);
+            let asked = past::tests::asked_in(dir.path());
+            if !is_missing {
+                backups.look_behind("a");
+                at_rest(&backups).await;
+                assert_eq!(past::tests::asked_in(dir.path()), asked);
+            }
+        }
     }
 
     /// Nothing goes while it is held, so nothing is to be forgotten either.
