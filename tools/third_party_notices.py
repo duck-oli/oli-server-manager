@@ -1,5 +1,5 @@
-"""Writes THIRD-PARTY-NOTICES.txt: the license texts of all that goes into the exes of
-the server manager and of the launcher.
+"""Writes THIRD-PARTY-NOTICES.txt: the license of the server manager and the launcher,
+and the license texts of all that goes into their exes and was made by others.
 
     python tools/third_party_notices.py
 
@@ -23,6 +23,8 @@ NOTICES = ROOT / "THIRD-PARTY-NOTICES.txt"
 TARGET = "x86_64-pc-windows-msvc"
 # With what they link of this repository, such as `mcsm-link`.
 APPS = ["mcsm-manager", "mcsm-launcher"]
+OWN = "oli server manager, oli launcher"
+SOURCE_CODE = "https://github.com/duck-oli/oli-server-manager"
 FONTS = ROOT / "crates" / "ui" / "assets" / "fonts"
 
 LICENSE_FILE = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
@@ -140,6 +142,7 @@ def main():
     crates = linked_crates()
 
     parts = [
+        (OWN, [read(ROOT / "LICENSE")]),
         ("Pretendard (font)", [read(FONTS / "Pretendard-LICENSE.txt")]),
         ("D2Coding (font)", [read(FONTS / "D2Coding-LICENSE.txt")]),
     ]
@@ -174,6 +177,8 @@ def main():
                 names.append(name)
 
     out = [
+        f"{OWN}: GPL-3.0-only, {SOURCE_CODE}",
+        "",
         "THIRD-PARTY NOTICES",
         "",
         "What is in oli server manager and oli launcher and was made by others, and the",

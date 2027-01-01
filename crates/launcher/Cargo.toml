@@ -3,6 +3,7 @@ name = "mcsm-launcher"
 # Its own, apart from the workspace's: the launcher has releases of its own.
 version = "1.0.1"
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [features]

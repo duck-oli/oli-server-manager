@@ -490,10 +490,17 @@ fn what_an_update_leaves_goes_with_the_launcher() {
     }
 }
 
-/// The licenses of what is in the exe go where it goes.
+/// The license of the launcher and those of what is in the exe go where it goes.
 #[test]
 fn setup_puts_the_licenses_beside_the_launcher() {
     let script = script();
+    let own =
+        r#"Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion"#;
+    assert!(section(&script, "Files").contains(&own));
+    assert!(
+        !script.contains("LicenseFile"),
+        "nobody is asked to accept it"
+    );
     let line = r#"Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion"#;
     assert!(section(&script, "Files").contains(&line));
 }

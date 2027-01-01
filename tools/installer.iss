@@ -91,6 +91,8 @@ Name: "desktop"; Description: "바탕 화면에 바로가기 만들기"; Flags: 
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+; The app shows it too, see `notices.rs`: an update replaces the exe alone.
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"

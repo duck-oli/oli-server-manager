@@ -1024,7 +1024,10 @@ fn the_licenses_beside_the_exe_are_those_of_the_exe_that_runs() {
         }
         updates::keep_notices(&site.places());
         let kept = std::fs::read_to_string(&beside).unwrap();
-        assert!(kept.starts_with("THIRD-PARTY NOTICES"), "{kept:.60}");
+        assert!(
+            kept.starts_with("oli server manager, oli launcher: GPL-3.0-only"),
+            "{kept:.60}"
+        );
         assert!(kept.contains("\n  iroh 1.7.0: "), "iroh is not named");
     }
 }
