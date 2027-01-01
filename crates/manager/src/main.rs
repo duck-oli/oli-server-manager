@@ -1129,6 +1129,7 @@ fn reach_demo(variant: &str) -> DemoBackend {
     if !matches!(variant, "reach" | "reach-ask") {
         let mut settings = backend.settings_now();
         settings.asked_outside = true;
+        settings.looks_itself = Some(true);
         backend.set_settings(settings);
     }
     match variant {

@@ -298,6 +298,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         restart_after_crash,
         backups_limit_gb,
         asked_outside,
+        looks_itself,
         look_at_address,
         keep_awake,
     } = after;
@@ -327,6 +328,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *asked_outside != before.asked_outside {
         onto.asked_outside = *asked_outside;
+    }
+    if *looks_itself != before.looks_itself {
+        onto.looks_itself = *looks_itself;
     }
     if *look_at_address != before.look_at_address {
         onto.look_at_address = *look_at_address;

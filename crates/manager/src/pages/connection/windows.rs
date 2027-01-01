@@ -235,6 +235,7 @@ impl ConnectionPage {
                 .update(cx, |model, cx| model.check_reach(server, false, cx));
             return;
         }
+        self.model.update(cx, |model, cx| model.puts_question(cx));
         let (model, server) = (self.model.clone(), server.to_string());
         dialog(ASK_TITLE)
             .text(ASK_TEXT)

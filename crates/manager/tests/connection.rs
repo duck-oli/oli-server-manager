@@ -105,6 +105,7 @@ fn agreed() -> DemoBackend {
     let backend = DemoBackend::reach_mockup();
     let mut settings = backend.settings_now();
     settings.asked_outside = true;
+    settings.looks_itself = Some(true);
     backend.set_settings(settings);
     backend
 }
@@ -307,13 +308,42 @@ fn agreeing_once_is_kept_and_no_question_comes_again(cx: &mut TestAppContext) {
     let run = new_page(cx);
     run.click(cx, "확인");
     run.answer(cx, "확인");
-    assert!(run.backend.settings_now().asked_outside);
+    let settings = run.backend.settings_now();
+    assert!(settings.asked_outside && settings.looks_itself == Some(true));
     assert_eq!((run.checks(), run.notes()), (1, 1));
     assert!(run.said(cx, "밖에서 접속됩니다"));
 
     run.click(cx, "다시 확인");
     assert!(!run.said(cx, "밖에서 접속되는지 확인할까요?"));
     assert_eq!(run.checks(), 2);
+}
+
+/// The question of before did not say that the app looks by itself too.
+#[gpui_kit::test]
+fn who_agreed_to_the_button_alone_has_the_new_question_once(cx: &mut TestAppContext) {
+    for agrees in [true, false] {
+        let backend = agreed();
+        let mut settings = backend.settings_now();
+        settings.looks_itself = None;
+        backend.set_settings(settings);
+        let run = page_of(cx, backend);
+        assert_eq!(run.backend.settings_now().looks_itself, None);
+
+        run.click(cx, "확인");
+        assert!(run.said(cx, "밖에서 접속되는지 확인할까요?"));
+        assert_eq!(run.checks(), 0);
+        run.answer(cx, if agrees { "확인" } else { "취소" });
+        let settings = run.backend.settings_now();
+        assert_eq!(settings.looks_itself, Some(agrees));
+        assert!(settings.asked_outside, "the button is as it was");
+        assert_eq!(run.checks(), usize::from(agrees));
+
+        run.click(cx, if agrees { "다시 확인" } else { "확인" });
+        assert!(!run.said(cx, "밖에서 접속되는지 확인할까요?"));
+        assert_eq!(run.checks(), 1 + usize::from(agrees));
+        let settings = run.backend.settings_now();
+        assert_eq!(settings.looks_itself, Some(agrees));
+    }
 }
 
 // What a check comes to
