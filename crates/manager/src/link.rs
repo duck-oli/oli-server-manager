@@ -321,8 +321,9 @@ pub(crate) struct Link {
     open: tokio::sync::Mutex<Option<Open>>,
     /// The door that is open, without holding it.
     door: Mutex<Weak<ServerDoor>>,
-    /// How often this PC was seen to come from another address since that was opened.
-    moves: Mutex<Arc<AtomicU64>>,
+    /// How often this PC was seen to come from another address: before that was opened, and
+    /// since.
+    moves: Mutex<(u64, Arc<AtomicU64>)>,
     /// Whether the start of the app is through with it.
     started: watch::Sender<bool>,
     /// Why nothing was opened then, until it is asked for.
@@ -468,7 +469,8 @@ impl Link {
 
     /// See [`Host::moves`].
     pub(crate) fn moves(&self) -> u64 {
-        locked(&self.moves).load(Ordering::SeqCst)
+        let moves = locked(&self.moves);
+        moves.0 + moves.1.load(Ordering::SeqCst)
     }
 
     /// Whether friends come to this port of the PC, as far as is known: another program can
@@ -699,7 +701,12 @@ impl Link {
         let host = host.map_err(|_| Error::Offline)?;
         tasks.spawn_on(lists(door.clone(), self.count()), &core.runtime);
         *locked(&self.door) = Arc::downgrade(&door);
-        *locked(&self.moves) = host.moves();
+        {
+            let mut moves = locked(&self.moves);
+            // It never goes back to a number that there was.
+            let before = moves.0 + moves.1.load(Ordering::SeqCst);
+            *moves = (before, host.moves());
+        }
         self.listens.store(host.port(), Ordering::SeqCst);
         let (on, count) = (host.friends(), self.count.clone());
         tasks.spawn_on(counted(on, count, door.clone()), &core.runtime);
@@ -1592,7 +1599,7 @@ fn address_of(
     lan: &Mutex<Option<Option<Ipv4Addr>>>,
 ) -> (Option<String>, Option<String>) {
     // Nothing was ever confirmed of one that was never checked.
-    if kept.last.is_none() && kept.by_hand.is_none() {
+    if kept.last.is_none() && kept.itself.is_none() {
         return (None, None);
     }
     let only_here = match ip {
@@ -1605,7 +1612,9 @@ fn address_of(
     // Windows is asked once for all servers, and only where it is of use.
     let lan = *locked(lan).get_or_insert_with(lan_ip);
     let address = kept.confirmed_by_hand(port, lan);
-    let forward = address.is_none().then(|| kept.confirmed(port, lan));
+    let forward = address
+        .is_none()
+        .then(|| kept.newest().confirmed(port, lan));
     (address, forward.flatten())
 }
 

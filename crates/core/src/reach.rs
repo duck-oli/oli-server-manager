@@ -104,19 +104,20 @@ pub struct Kept {
     /// last told any more: the look at a start of the server notes it, and a
     /// check that learns the address takes it back.
     pub moved: Option<SystemTime>,
-    /// Whether the app made the last check by itself.
-    pub by_itself: bool,
-    /// The last check that the user asked for, where the app has made one since.
-    pub by_hand: Option<ByHand>,
+    /// What the app found by itself since the user's last check. All the rest here is as if
+    /// it never had.
+    pub itself: Option<Itself>,
 }
 
-/// What a check found that the user asked for.
+/// What the app found by itself: each means the same as in [`Kept`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ByHand {
+pub struct Itself {
     pub(crate) checked: Checked,
     pub(crate) port: u16,
     pub(crate) outside: Option<Ipv4Addr>,
     pub(crate) inside: Option<Ipv4Addr>,
+    pub(crate) astray: Option<Astray>,
+    pub(crate) shut_here: bool,
 }
 
 impl Kept {
@@ -166,8 +167,7 @@ impl fmt::Debug for Kept {
             .field("astray", &self.astray)
             .field("shut_here", &self.shut_here)
             .field("moved", &self.moved)
-            .field("by_itself", &self.by_itself)
-            .field("by_hand", &self.by_hand.as_ref().map(|hand| &hand.checked))
+            .field("itself", &self.itself.as_ref().map(|one| &one.checked))
             .finish()
     }
 }

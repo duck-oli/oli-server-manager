@@ -1591,25 +1591,23 @@ async fn look(trial: &Trial, lan: Ipv4Addr, address: &str) -> (Vec<News>, Vec<St
     let lookout = Lookout::new(outside);
     let (port, ip) = trial.world.supervisor.listening(&trial.id).unwrap();
     trial.note(format!("the server listens at {ip:?}:{port}"));
-    let states = trial.world.supervisor.state(&trial.id);
-    let run = states.borrow().run.unwrap();
     let started = Started {
         id: &trial.id,
         port,
         lan: Some(lan),
     };
-    let goes_on = move || states.borrow().run == Some(run);
-    let news = Arc::new(Mutex::new(Vec::new()));
-    let told = news.clone();
+    let mut news = Vec::new();
+    let mut tell = |found| news.push(found);
     let (reach, store) = (&trial.world.ctx.reach, &trial.world.ctx.store);
-    lookout
-        .look(reach, store, started, goes_on, move |found| {
-            told.lock().unwrap().push(found)
-        })
-        .await;
+    if lookout.begins(reach, store, &started, &mut tell).await
+        && let Some(home) = lookout.address(0).await
+    {
+        lookout
+            .compares(reach, store, started, home, |_| true, &mut tell)
+            .await;
+    }
     let asked = stand_in.received_requests().await.unwrap();
     let asked = asked.iter().map(|r| r.url.path().to_string()).collect();
-    let news = news.lock().unwrap().clone();
     trial.note(format!("news {news:?}, asked {asked:?}"));
     (news, asked)
 }

@@ -1552,10 +1552,18 @@ impl Starts {
             port,
             lan: Some(lan),
         };
-        let tell = |news| told.push(news);
-        self.lookout
-            .look(&self.reach, &self.store, started, goes_on, tell)
-            .await;
+        let mut tell = |news| told.push(news);
+        let (lookout, reach, store) = (&self.lookout, &self.reach, &self.store);
+        // The app keeps to the record as it was before it asked.
+        let domain = reach.get(id).domain;
+        if lookout.begins(reach, store, &started, &mut tell).await
+            && let Some(home) = lookout.address(0).await
+        {
+            let may = move |kept: &Kept| goes_on() && kept.domain == domain;
+            lookout
+                .compares(reach, store, started, home, may, &mut tell)
+                .await;
+        }
         told
     }
 
@@ -1994,13 +2002,9 @@ fn the_look_at_a_start_is_on_for_settings_from_before_there_was_its_switch() {
     assert!(Store::open(&paths).unwrap().settings().look_at_address);
 }
 
-/// What the app finds by itself is on its page, and the address that friends were given by
-/// the user's own check stays what it was.
-#[test]
-fn a_check_by_itself_takes_no_address_back_that_was_checked_by_hand() {
-    let home: Ipv4Addr = HOME.parse().unwrap();
-    let lan = Some([192, 168, 0, 10].into());
-    let found = |java, at_home| Found {
+/// What the app or the user found of this domain, or of the address of the home.
+fn found_now(java: Answer, at_home: Ipv4Addr, domain: Option<&str>) -> Found {
+    Found {
         at_home: Some(at_home),
         port: 25565,
         checked: Checked {
@@ -2010,31 +2014,97 @@ fn a_check_by_itself_takes_no_address_back_that_was_checked_by_hand() {
             again_in: None,
         },
         astray: None,
-        domain: None,
+        domain: domain.map(str::to_string),
         shut_here: false,
         repeat: false,
-    };
+    }
+}
+
+/// What the app finds by itself is on its page, and the address that friends were given by
+/// the user's own check stays what it was.
+#[test]
+fn a_check_by_itself_takes_no_address_back_that_was_checked_by_hand() {
+    let lan = Some(LAN);
     // Nobody but the app has looked: it is no address for who was never told of that.
     let mut kept = Kept::default();
-    kept.note_by_itself(&found(Answer::Open, home), lan);
+    kept.note_by_itself(&found_now(Answer::Open, NEW, None), lan);
     assert_eq!(kept.confirmed_by_hand(25565, lan), None);
-    assert_eq!(kept.confirmed(25565, lan), Some(home.to_string()));
+    assert_eq!(kept.newest().confirmed(25565, lan), Some(NEW.to_string()));
+    // And no start compares anything with it.
+    assert!(kept.outside.is_none() && kept.last.is_none());
 
     let mut kept = Kept::default();
-    kept.note(&found(Answer::Open, home), lan);
+    kept.note(&found_now(Answer::Open, NEW, None), lan);
     for java in [Answer::Unknown, Answer::Closed, Answer::Open] {
-        kept.note_by_itself(&found(java, home), lan);
-        assert_eq!(kept.checked(25565).unwrap().java, java, "the page says it");
-        assert_eq!(kept.fails, 0, "the user has tried nothing");
-        assert_eq!(kept.confirmed_by_hand(25565, lan), Some(home.to_string()));
-        assert_eq!(kept.confirmed(25565, lan).is_some(), java == Answer::Open);
+        kept.note_by_itself(&found_now(java, NEW, None), lan);
+        let shown = kept.newest();
+        assert_eq!(shown.checked(25565).unwrap().java, java);
+        assert_eq!(shown.fails, 0, "the user has tried nothing");
+        assert_eq!(kept.confirmed_by_hand(25565, lan), Some(NEW.to_string()));
+        assert_eq!(shown.confirmed(25565, lan).is_some(), java == Answer::Open);
     }
     // At another address of the home only the new look counts.
-    let other = [203, 0, 113, 77].into();
-    kept.note_by_itself(&found(Answer::Open, other), lan);
+    kept.note_by_itself(&found_now(Answer::Open, OLD, None), lan);
     assert_eq!(kept.confirmed_by_hand(25565, lan), None);
-    assert_eq!(kept.confirmed(25565, lan), Some(other.to_string()));
+    assert_eq!(kept.newest().confirmed(25565, lan), Some(OLD.to_string()));
     // And the next by hand is one by hand.
-    kept.note(&found(Answer::Open, other), lan);
-    assert_eq!(kept.confirmed_by_hand(25565, lan), Some(other.to_string()));
+    kept.note(&found_now(Answer::Open, OLD, None), lan);
+    assert_eq!(kept.confirmed_by_hand(25565, lan), Some(OLD.to_string()));
+    assert!(kept.itself.is_none());
+}
+
+/// A start found that the address is another one than friends were given.
+#[tokio::test]
+async fn a_look_by_itself_brings_no_address_back_that_a_start_found_moved() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    assert_eq!(starts.look("a").await.len(), 1);
+    let lan = Some(LAN);
+    let mut kept = starts.reach.get("a");
+    for java in [Answer::Unknown, Answer::Closed, Answer::Open] {
+        kept.note_by_itself(&found_now(java, NEW, None), lan);
+        assert_eq!(kept.confirmed_by_hand(25565, lan), None, "{java:?}");
+    }
+    // It is for those who know that it was no check by hand, and the user is told on
+    // that friends have the other one.
+    let shown = kept.newest();
+    assert_eq!(shown.confirmed(25565, lan), Some(NEW.to_string()));
+    assert!(shown.moved.is_some());
+    kept.note(&found_now(Answer::Open, NEW, None), lan);
+    assert_eq!(kept.confirmed_by_hand(25565, lan), Some(NEW.to_string()));
+
+    // A domain leads here again, if just that was found: friends have it still.
+    let domain = Some("there.example.com");
+    for (by_hand, java, back) in [
+        (Answer::Open, Answer::Open, true),
+        (Answer::Open, Answer::Closed, false),
+        (Answer::Open, Answer::Unknown, false),
+        (Answer::Closed, Answer::Open, false),
+    ] {
+        let mut kept = Kept::default();
+        kept.set_domain(domain.map(|domain| (domain.to_string(), None)));
+        kept.note(&found_now(by_hand, OLD, domain), lan);
+        starts.change("b", |later| *later = kept);
+        assert_eq!(starts.look("b").await.len(), 1);
+        let mut kept = starts.reach.get("b");
+        assert!(kept.moved.is_some() && kept.confirmed_by_hand(25565, lan).is_none());
+        kept.note_by_itself(&found_now(java, NEW, domain), lan);
+        let given = kept.confirmed_by_hand(25565, lan);
+        assert_eq!(given.as_deref(), domain.filter(|_| back));
+        assert_eq!(kept.newest().moved.is_none(), java == Answer::Open);
+    }
+}
+
+/// The address that was learned on another net is not that of the home here.
+#[tokio::test]
+async fn the_address_that_was_learned_goes_with_the_net() {
+    let starts = Starts::new().await;
+    let lookout = &starts.lookout;
+    assert_eq!(lookout.known(0), None);
+    assert_eq!(lookout.address(0).await, Some(NEW));
+    assert_eq!((lookout.known(0), lookout.known(1)), (Some(NEW), None));
+    assert_eq!(starts.asked().await.len(), 1);
+    assert_eq!(lookout.address(1).await, Some(NEW));
+    assert_eq!((lookout.known(0), lookout.known(1)), (None, Some(NEW)));
+    assert_eq!(starts.asked().await.len(), 2);
 }
