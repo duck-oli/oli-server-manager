@@ -38,16 +38,63 @@ pub(crate) fn init(cx: &mut App) {
     ]);
 }
 
-/// Every dialog holds a part of this until it is gone.
+/// What the user would lose if the app ended by itself, in any window.
 #[derive(Default)]
-struct Opened(Rc<()>);
+struct Holds {
+    dialogs: Rc<()>,
+    /// A name that is being written, and a notice with a button.
+    unfinished: Rc<()>,
+    /// How often one of them began or ended.
+    changes: Rc<Cell<u64>>,
+}
 
-impl Global for Opened {}
+impl Global for Holds {}
+
+/// Kept by one of them until it is gone.
+pub(crate) struct Hold {
+    _of: Rc<()>,
+    changes: Rc<Cell<u64>>,
+}
+
+impl Hold {
+    fn new(of: &Rc<()>, changes: &Rc<Cell<u64>>) -> Hold {
+        changes.set(changes.get() + 1);
+        Hold {
+            _of: of.clone(),
+            changes: changes.clone(),
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.changes.set(self.changes.get() + 1);
+    }
+}
+
+/// Another number each time a dialog, a name that is written or a notice with a button
+/// began or ended: also for who looks only now and then, and saw none of it.
+pub fn hold_changes(cx: &App) -> u64 {
+    cx.try_global::<Holds>()
+        .map_or(0, |holds| holds.changes.get())
+}
 
 /// Whether a [`dialog`] is open in any window, also one that is on its way out.
 pub fn dialog_is_open(cx: &App) -> bool {
-    cx.try_global::<Opened>()
-        .is_some_and(|opened| Rc::strong_count(&opened.0) > 1)
+    cx.try_global::<Holds>()
+        .is_some_and(|holds| Rc::strong_count(&holds.dialogs) > 1)
+}
+
+pub(crate) fn unfinished(cx: &mut App) -> Hold {
+    let holds = cx.default_global::<Holds>();
+    Hold::new(&holds.unfinished, &holds.changes)
+}
+
+/// Whether a name is being written in any window, or a notice there can still be pressed,
+/// as one with a way back.
+pub fn is_unfinished(cx: &App) -> bool {
+    cx.try_global::<Holds>()
+        .is_some_and(|holds| Rc::strong_count(&holds.unfinished) > 1)
 }
 
 /// What a press that may answer with consent was made with.
@@ -593,7 +640,8 @@ impl Dialog {
         let cancel_focus = (starts_on_cancel || actions.iter().any(|action| action.consent))
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
-        let opened = cx.default_global::<Opened>().0.clone();
+        let holds = cx.default_global::<Holds>();
+        let opened = Hold::new(&holds.dialogs, &holds.changes);
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             // Kept for as long as the dialog is.
             let _opened = &opened;
@@ -1270,8 +1318,10 @@ impl Toast {
     /// [`close_toast`].
     pub fn show_numbered(self, window: &mut Window, cx: &mut App) -> Option<ToastId> {
         let host = Root::read(window, cx).plugin::<ToastHost>()?;
+        let offers = self.action.is_some().then(|| unfinished(cx));
         Some(host.update(cx, |host, cx| {
             host.shown += 1;
+            host.offers = offers;
             host.toast = Some(self);
             // Replacing the task stops the time of the notice before.
             host.hide = Some(cx.spawn(async move |host, cx| {
@@ -1329,11 +1379,14 @@ struct ToastHost {
     /// How high the notice was laid out last.
     height: Pixels,
     hide: Option<Task<()>>,
+    /// While the notice has a button.
+    offers: Option<Hold>,
 }
 
 impl ToastHost {
     fn close(&mut self, cx: &mut Context<Self>) {
         self.toast = None;
+        self.offers = None;
         cx.notify();
     }
 }

@@ -166,15 +166,33 @@ async fn fetch_from(
                 hash: Some(Hash::Sha512(file.sha512.hex())),
                 size: Some(file.size),
             };
-            let told = |done: u64, _: Option<u64>| on(done);
             let dest = path(store, &file.sha512);
-            let download = game.outside.download(&artifact, &dest, &told, cancel);
+            // A task of its own that has the turn: who stops it does not wait, and who
+            // comes next does until the disk has let go of what came.
+            let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+            let (stop, turn) = (cancel.child_token(), turn.clone());
+            let _gone = stop.clone().drop_guard();
+            let outside = game.outside.clone();
+            let work = tokio::spawn(async move {
+                let _turn = turn;
+                let on = move |done: u64, _: Option<u64>| {
+                    let _ = tell.send(done);
+                };
+                outside.download(&artifact, &dest, &on, &stop).await
+            });
+            let download = async {
+                while let Some(done) = told.recv().await {
+                    on(done);
+                }
+                work.await
+            };
             match cancel.run_until_cancelled(download).await {
                 None => return Err(CoreError::Cancelled.into()),
-                Some(Err(CoreError::HttpStatus(404 | 410))) => {
+                Some(Err(_)) => return Err(crate::Error::NotWritten),
+                Some(Ok(Err(CoreError::HttpStatus(404 | 410)))) => {
                     return Err(crate::Error::Gone(file.name.clone()));
                 }
-                Some(done) => done?,
+                Some(Ok(done)) => done?,
             }
             // Whatever answered: it is this file, or it is not kept.
             let (store, sha512, name) = (store.clone(), file.sha512, file.name.clone());

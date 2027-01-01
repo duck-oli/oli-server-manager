@@ -2152,6 +2152,9 @@ fn a_new_version_of_the_app_waits_for_a_change_of_files_on_any_page(cx: &mut Tes
     assert_eq!(holds(cx), Some("옮기던 파일을 다 옮기면 바꿉니다"));
     run.backend.release_file_changes();
     cx.run_until_parked();
+    // The notice offers the way back, and goes by itself.
+    assert_eq!(holds(cx), Some("하던 일이 끝나면 바꿉니다"));
+    run.later(cx, 10_000);
     assert_eq!(holds(cx), None);
 }
 

@@ -326,6 +326,7 @@ struct DemoSchedules {
     due: bool,
     /// The same when the schedules themselves are asked.
     due_now: bool,
+    held_due_now: Option<oneshot::Receiver<()>>,
     keep_app: bool,
     /// Whether a server that crashed is still to be started again.
     reviving: bool,
@@ -1644,6 +1645,13 @@ impl DemoBackend {
     /// What only the schedules themselves know yet, as after a change of the clock.
     pub fn set_schedule_due_now(&self, due: bool) {
         self.lock().schedules.due_now = due;
+    }
+
+    /// The schedules answer that only once what this gives is used or gone.
+    pub fn hold_schedule_due_now(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        self.lock().schedules.held_due_now = Some(rx);
+        tx
     }
 
     pub fn set_reviving(&self, reviving: bool) {
@@ -3451,8 +3459,15 @@ impl Backend for DemoBackend {
     }
 
     fn schedule_due_now(&self, _: Duration) -> Fut<bool> {
-        let state = self.lock();
-        Box::pin(ready(state.schedules.due || state.schedules.due_now))
+        let mut state = self.lock();
+        let held = state.schedules.held_due_now.take();
+        let due = state.schedules.due || state.schedules.due_now;
+        Box::pin(async move {
+            if let Some(held) = held {
+                let _ = held.await;
+            }
+            due
+        })
     }
 
     fn is_reviving(&self) -> bool {

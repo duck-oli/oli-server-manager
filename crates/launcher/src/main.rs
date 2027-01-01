@@ -129,9 +129,11 @@ fn real(link: Option<Invite>, came: Came) {
         _ => first,
     };
     let mut log = None;
+    let mut core = None;
     let opened = Paths::detect().and_then(|paths| {
         paths.make()?;
         log = log_to(&paths);
+        core = Some(paths.core());
         let backend = Arc::new(runtime.block_on(Real::open(&paths, Net::Real { relay: None }))?);
         let account = Arc::new(Account::open(&paths.state, Ends::real()));
         let hands = hands::Real::new(account.clone(), backend.friends(), &paths)?;
@@ -170,11 +172,17 @@ fn real(link: Option<Invite>, came: Came) {
     match opened {
         Ok((backend, account, work, updater)) => {
             let (attending, came) = (updater.clone(), came.clone());
+            let behind = runtime.handle().clone();
             run(work.clone(), true, heard, move |launcher, cx| {
                 if let Some(invite) = link {
                     launcher.take(invite, None, cx);
                 }
                 updates::attend(launcher, cx, attending, came);
+                // Only now, and behind: the disk can take its time, and a link is taken
+                // meanwhile.
+                if let Some(core) = core {
+                    behind.spawn_blocking(move || mcsm_core::java::sweep(&core));
+                }
             });
             if let Some(updater) = &updater {
                 updater.close();

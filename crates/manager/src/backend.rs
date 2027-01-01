@@ -1866,6 +1866,9 @@ impl CoreBackend {
     /// Opens what the app keeps under `paths`. Reads a few small files, and
     /// neither the network nor a server.
     pub fn open(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
+        // Behind: the disk can take its time, and the start does not wait for it.
+        let swept = paths.clone();
+        runtime.spawn_blocking(move || java::sweep(&swept));
         Ok(CoreBackend::new(ctx_of(paths)?, runtime))
     }
 
@@ -6253,6 +6256,22 @@ mod tests {
         until("it is made up for", || automatic(&backend, "a").len() == 2);
         assert!(!*locked(&backend.joined.session));
         until("the note is taken off", || !note.exists());
+    }
+
+    /// What a Java that was stopped has left goes behind, and what is not the app's stays.
+    #[test]
+    fn what_is_left_of_a_java_goes_after_the_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let java = paths_in(&temp).java;
+        let left = java.join(format!("mojang-21-jre.mcsm-stage-{}", "0".repeat(32)));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("held"), b"").unwrap();
+        std::fs::write(left.join("a.zip"), b"packed").unwrap();
+        std::fs::create_dir_all(java.join("mojang-21-jre")).unwrap();
+        let _backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        until("it is swept", || !left.exists());
+        assert!(java.join("mojang-21-jre").exists());
     }
 
     type Reached = std::sync::mpsc::Receiver<()>;

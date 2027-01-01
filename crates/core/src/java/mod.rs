@@ -18,7 +18,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join;
@@ -188,7 +188,6 @@ pub struct JavaStore {
 
 impl JavaStore {
     pub fn new(paths: &Paths) -> JavaStore {
-        clear_leftovers(&paths.java, &paths.state);
         JavaStore {
             root: paths.java.clone(),
             state: paths.state.clone(),
@@ -1197,7 +1196,15 @@ fn remove(path: &Path) -> Result<()> {
 /// if nothing at all is in it. A link is never followed, and anything else that lies
 /// there is not the app's to remove, nor are the `<name>.tmp` of versions before: nothing
 /// tells whose those are.
-fn clear_leftovers(root: &Path, state: &Path) {
+///
+/// Waits for the disk, so it is for a thread that nobody waits for. A Java that is asked for
+/// meanwhile is not disturbed.
+pub fn sweep(paths: &Paths) {
+    sweep_by(paths, |dir| std::fs::remove_dir(dir));
+}
+
+fn sweep_by(paths: &Paths, remove_empty: impl Fn(&Path) -> io::Result<()>) {
+    let (root, state) = (&paths.java, &paths.state);
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -1218,9 +1225,44 @@ fn clear_leftovers(root: &Path, state: &Path) {
                 }
             }
             Some(_) => {}
-            // Windows removes only one that is empty.
-            None => drop(std::fs::remove_dir(&dir)),
+            None => {
+                // A Java is begun in it just now, if somebody has it. Nobody waits for
+                // this one: who wants a folder meanwhile takes another.
+                let Some(_mine) = Reserved::new(dir.clone()) else {
+                    continue;
+                };
+                if is_let_go(&dir).is_none() {
+                    // Windows removes only one that is empty.
+                    drop(remove_empty(&dir));
+                }
+            }
         }
+    }
+}
+
+/// The folders for a Java that are being made and have no file yet, by which they are known,
+/// and the one that is swept. Never locked while the disk is asked for anything.
+static RESERVED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// A folder that nobody else in this program makes or sweeps, as long as this is kept.
+struct Reserved(PathBuf);
+
+impl Reserved {
+    /// `None` if somebody has it.
+    fn new(dir: PathBuf) -> Option<Reserved> {
+        let is_free = lock(&RESERVED).insert(dir.clone());
+        is_free.then(|| Reserved(dir))
+    }
+
+    /// The first that is free.
+    fn first(mut dirs: impl Iterator<Item = PathBuf>) -> Reserved {
+        dirs.find_map(Reserved::new).expect("names without end")
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        lock(&RESERVED).remove(&self.0);
     }
 }
 
@@ -1313,8 +1355,11 @@ impl StageDir {
     fn new(root: &Path, state: &Path, folder: &str) -> Result<StageDir> {
         use std::os::windows::fs::OpenOptionsExt as _;
         // A name that nobody else makes, and no two installs alike.
-        let number = uuid::Uuid::new_v4().simple();
-        let dir = root.join(format!("{folder}{STAGE}{number}"));
+        let reserved = Reserved::first(std::iter::repeat_with(|| {
+            let number = uuid::Uuid::new_v4().simple();
+            root.join(format!("{folder}{STAGE}{number}"))
+        }));
+        let dir = reserved.0.clone();
         let path = dir.join(HELD);
         let hold = || {
             std::fs::create_dir_all(&dir)?;
@@ -1886,7 +1931,12 @@ mod tests {
         let empty = format!("mojang-21-jre{STAGE}{}", "0".repeat(32));
         std::fs::create_dir(paths.java.join(&empty)).unwrap();
 
+        // Who starts does not wait for it.
         let store = JavaStore::new(&paths);
+        assert!(stage.dir.path.exists());
+        assert!(paths.java.join(&empty).exists());
+
+        sweep(&paths);
 
         assert!(!stage.dir.path.exists());
         assert!(!paths.java.join(&empty).exists());
@@ -1911,9 +1961,97 @@ mod tests {
         assert!(tmp.join(HELD).exists());
         drop(file);
 
-        let _store = JavaStore::new(&paths);
+        sweep(&paths);
 
         assert!(!tmp.exists());
+    }
+
+    /// The sweep is on another thread than who asks for a Java.
+    #[test]
+    fn a_java_that_is_begun_while_it_is_swept_is_not_disturbed() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    sweep(&paths);
+                }
+            });
+            let made = std::panic::catch_unwind(|| {
+                for _ in 0..500 {
+                    let stage = half(&paths, "mojang-17-jre");
+                    assert_eq!(std::fs::read(java_exe(&stage.home)).unwrap(), b"half");
+                }
+            });
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            made.unwrap();
+        });
+    }
+
+    /// The disk does not answer the sweep, which has one without a file in its hands.
+    #[test]
+    fn a_java_is_begun_while_the_sweep_hangs_at_the_disk() {
+        use std::sync::mpsc::channel;
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let left = paths
+            .java
+            .join(format!("mojang-21-jre{STAGE}{}", "0".repeat(32)));
+        std::fs::create_dir_all(&left).unwrap();
+        let (reached, at_the_disk) = channel();
+        let (go_on, answer) = channel::<()>();
+        let (begun, is_begun) = channel();
+        let paths = &paths;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                sweep_by(paths, |dir| {
+                    reached.send(()).unwrap();
+                    // Also if the test fails: what would answer is gone then.
+                    let _ = answer.recv();
+                    std::fs::remove_dir(dir)
+                });
+            });
+            at_the_disk.recv().unwrap();
+            scope.spawn(move || {
+                let stage = half(paths, "mojang-17-jre");
+                let _ = begun.send(std::fs::read(java_exe(&stage.home)).unwrap());
+            });
+            let made = is_begun.recv_timeout(Duration::from_secs(10));
+            drop(go_on);
+            assert_eq!(made.unwrap(), b"half");
+        });
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_folder_is_made_or_swept_by_one_at_a_time() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, _) = store_at(home.path());
+        let of = |digit: &str| {
+            let name = format!("mojang-21-jre{STAGE}{}", digit.repeat(32));
+            paths.java.join(name)
+        };
+        let (one, two) = (of("1"), of("2"));
+        std::fs::create_dir_all(&one).unwrap();
+
+        let made = Reserved::new(one.clone()).unwrap();
+        sweep(&paths);
+        assert!(one.exists(), "a Java is begun in it");
+        let next = Reserved::first([one.clone(), two.clone()].into_iter());
+        assert_eq!(next.0, two);
+        drop(made);
+
+        let broke = std::panic::catch_unwind(|| {
+            let _made = Reserved::new(one.clone()).unwrap();
+            panic!("as where it is made");
+        });
+        assert!(broke.is_err());
+        sweep(&paths);
+        assert!(!one.exists());
+        // Who has made one has given its name back.
+        let stage = half(&paths, "mojang-17-jre");
+        assert!(Reserved::new(stage.dir.path.clone()).is_some());
     }
 
     /// Another program, as the manager beside the launcher, can make a Java in the
@@ -1926,7 +2064,7 @@ mod tests {
         // Whatever lies in it, also what would go before the file that is held.
         std::fs::write(stage.dir.path.join("a.zip"), b"packed").unwrap();
 
-        let _other = JavaStore::new(&paths);
+        sweep(&paths);
 
         assert_eq!(std::fs::read(java_exe(&stage.home)).unwrap(), b"half");
         assert_eq!(
@@ -1989,7 +2127,7 @@ mod tests {
             .unwrap();
         assert!(linked.status.success(), "{linked:?}");
 
-        let _store = JavaStore::new(&paths);
+        sweep(&paths);
 
         for name in &theirs {
             assert!(paths.java.join(name).join("photo.jpg").exists(), "{name}");
@@ -2017,7 +2155,7 @@ mod tests {
         }
         drop(stage.dir.held.take());
 
-        let _store = JavaStore::new(&paths);
+        sweep(&paths);
 
         assert!(!stage.dir.path.exists());
         assert_eq!(std::fs::read(outside.join("kept.txt")).unwrap(), b"kept");
@@ -2039,7 +2177,7 @@ mod tests {
             return;
         }
 
-        let _store = JavaStore::new(&paths);
+        sweep(&paths);
 
         assert!(folder.join("photo.jpg").exists());
         assert_eq!(std::fs::read(outside).unwrap(), b"kept");

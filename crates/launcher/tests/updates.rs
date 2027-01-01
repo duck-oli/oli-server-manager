@@ -19,6 +19,7 @@ use gpui_kit::{
 use mcsm_core::{
     handover::Origin,
     http::Http,
+    layout::Item,
     paths::Paths,
     update::{App, Feed, LAUNCHER, MANAGER, Places, Release, Version, manifest_of},
 };
@@ -382,9 +383,12 @@ fn while_it_is_looked_for_that_is_told_and_what_was_found_stays() {
     updater.look();
     let new = Update::New("1.2.0".into());
     until("it is there", || now(&updater) == new);
-    // The next look, of which nobody is told, takes nothing away.
+    // The next look, of which nobody is told, takes nothing away while it goes on.
     site.reset();
+    let late = Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_delay(LONG));
+    site.runtime.block_on(late.mount(&site.server));
     updater.follow(Duration::from_secs(3600));
+    until("it looks again", || !site.asked().is_empty());
     assert_eq!(now(&updater), new);
     updater.close();
 }
@@ -809,6 +813,121 @@ fn options_that_are_typed_hold_the_update(cx: &mut TestAppContext) {
     assert!(window.quits(cx));
     let jvm = window.demo.shown().borrow().of[&server].own.jvm.clone();
     assert!(jvm.is_some_and(|jvm| jvm.ends_with("-Da=b")));
+}
+
+/// A folder can be named beside its tile and in its heading.
+#[gpui_kit::test]
+fn a_name_that_is_written_holds_the_update(cx: &mut TestAppContext) {
+    for part in ["folder-group-past", "home-group-group-past"] {
+        let site = Site::new();
+        let updater = waiting(&site);
+        let demo = Arc::new(Demo::new("folders"));
+        let desktop = Rc::new(NoDesktop { goes_on: false });
+        let window = launch_over(cx, demo, desktop, updater, Came::of(std::iter::empty()));
+        window.demo.change(|shown| {
+            (shown.playing, shown.doing, shown.login) = (None, None, Login::In);
+        });
+        let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
+        let step = |cx: &mut TestAppContext,
+                    does: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                does(window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        step(cx, &|window, _| window.activate_window());
+        step(cx, &|window, cx| window.click("home", cx));
+        step(cx, &|window, cx| window.right_click(part, cx));
+        step(cx, &|window, cx| window.click("menu-rename", cx));
+        step(cx, &|window, cx| window.input("새 시즌", cx));
+        window.wait(cx, 10);
+        assert!(!window.quits(cx), "{part}");
+        step(cx, &|window, cx| window.press("enter", cx));
+        window.wait(cx, 1);
+        assert!(!window.quits(cx), "{part}: it is counted anew");
+        window.wait(cx, 10);
+        assert!(window.quits(cx), "{part}");
+        let folders = window.demo.shown().borrow().order.items.clone();
+        let name = folders.iter().find_map(|item| match item {
+            Item::Group(group) if group.id == "group-past" => Some(group.name.clone()),
+            _ => None,
+        });
+        assert_eq!(name.as_deref(), Some("새 시즌"));
+    }
+}
+
+/// It goes by itself, and holds the update no longer then.
+#[gpui_kit::test]
+fn a_way_back_that_a_notice_offers_holds_the_update(cx: &mut TestAppContext) {
+    for has_way_back in [true, false] {
+        let site = Site::new();
+        let updater = waiting(&site);
+        let window = launch(cx, updater, Came::of(std::iter::empty()));
+        window.demo.change(|shown| {
+            (shown.playing, shown.doing, shown.login) = (None, None, Login::In);
+        });
+        let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            let notice = mcsm_ui::toast("삭제했습니다");
+            let notice = match has_way_back {
+                true => notice.action("되돌리기", |_, _| {}),
+                false => notice,
+            };
+            notice.show(window, cx);
+        })
+        .unwrap();
+        window.wait(cx, 5);
+        assert_eq!(window.quits(cx), !has_way_back);
+        window.wait(cx, 5);
+        assert!(window.quits(cx), "{has_way_back}");
+    }
+}
+
+/// None of the looks sees it, and the quiet before it does not count.
+#[gpui_kit::test]
+fn what_begins_and_ends_between_two_looks_holds_the_update(cx: &mut TestAppContext) {
+    for by_name in [true, false] {
+        let site = Site::new();
+        let updater = waiting(&site);
+        let demo = Arc::new(Demo::new("folders"));
+        let desktop = Rc::new(NoDesktop { goes_on: false });
+        let window = launch_over(cx, demo, desktop, updater, Came::of(std::iter::empty()));
+        window.demo.change(|shown| {
+            (shown.playing, shown.doing, shown.login) = (None, None, Login::In);
+        });
+        let handle = cx.read(|cx| window.launcher.read(cx).window()).unwrap();
+        let step = |cx: &mut TestAppContext,
+                    does: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                does(window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        step(cx, &|window, _| window.activate_window());
+        window.wait(cx, 1);
+        if by_name {
+            step(cx, &|window, cx| {
+                window.right_click("folder-group-past", cx)
+            });
+            step(cx, &|window, cx| window.click("menu-rename", cx));
+            step(cx, &|window, cx| window.input("새 시즌", cx));
+            step(cx, &|window, cx| window.press("enter", cx));
+        } else {
+            step(cx, &|window, cx| {
+                let notice = mcsm_ui::toast("삭제했습니다");
+                notice.action("되돌리기", |_, _| {}).show(window, cx);
+                mcsm_ui::toast("저장했습니다").show(window, cx);
+            });
+        }
+        window.wait(cx, 1);
+        assert!(!window.quits(cx), "{by_name}");
+        window.wait(cx, 10);
+        assert!(window.quits(cx), "{by_name}");
+    }
 }
 
 /// The address being typed would be gone with the window.

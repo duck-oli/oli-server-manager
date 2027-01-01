@@ -13,7 +13,7 @@ use mcsm_core::layout::{LayoutChange, check_change};
 use crate::{
     fields::{InputEvent, InputState, Surface, text_input},
     menu::{MenuAt, asks_for_menu},
-    overlay::{close_panel, open_panel},
+    overlay::{Hold, close_panel, open_panel, unfinished},
     tokens::{color, radius, size},
 };
 
@@ -71,6 +71,8 @@ pub struct NameField {
     boxed: bool,
     /// What had the focus before.
     before: Option<FocusHandle>,
+    /// Until it is done.
+    unfinished: Option<Hold>,
     _heard: [Subscription; 2],
 }
 
@@ -101,6 +103,7 @@ pub fn name_field<M: 'static>(
             done: false,
             boxed,
             before,
+            unfinished: Some(unfinished(cx)),
             _heard: [heard, watched],
         }
     });
@@ -184,6 +187,7 @@ impl NameField {
         if std::mem::replace(&mut self.done, true) {
             return;
         }
+        self.unfinished = None;
         // Where the focus was, unless the user has taken it elsewhere.
         if self.input.focus_handle(cx).is_focused(window)
             && let Some(before) = &self.before
