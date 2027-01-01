@@ -7,15 +7,19 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt;
 use iroh::{
-    Endpoint, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
     dns::DnsResolver,
     endpoint::{
         Builder, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
-use tokio::{io::AsyncReadExt, time::Instant};
+use tokio::{
+    io::AsyncReadExt,
+    time::{Instant, timeout},
+};
 use url::Url;
 
 use crate::words;
@@ -28,6 +32,8 @@ pub(crate) const ALPN: &[u8] = b"oli/1";
 const IDLE: Duration = Duration::from_secs(30);
 /// The game goes before the files within a connection.
 pub(crate) const GAME_FIRST: i32 = 1;
+/// How long it may take to look up where a manager is.
+const LOOKUP: Duration = Duration::from_secs(10);
 /// How many streams a friend has at once.
 pub(crate) const MAX_STREAMS: u32 = 100;
 /// What is held of the other side for a connection until it is read.
@@ -156,6 +162,28 @@ impl Net {
             _ => 0,
         };
         bound_at(port, |port| self.builder(key, side, port)).await
+    }
+
+    /// The relay that the manager of this number is at now, as it would be found by a new
+    /// dial. `None` where that is not told, or cannot be another.
+    pub(crate) async fn relay_of(&self, id: EndpointId, endpoint: &Endpoint) -> Option<RelayUrl> {
+        match self {
+            Net::Real { relay: None, .. } => {
+                let found = endpoint.address_lookup().ok()?.resolve(id);
+                let mut found = std::pin::pin!(found);
+                let first = async {
+                    while let Some(found) = found.next().await {
+                        if let Ok(Ok(found)) = found {
+                            return found.into_endpoint_addr().relay_urls().next().cloned();
+                        }
+                    }
+                    None
+                };
+                timeout(LOOKUP, first).await.ok().flatten()
+            }
+            Net::Through { relay } => Some(relay.borrow().clone().into()),
+            _ => None,
+        }
     }
 
     /// `port` is that of a real one.
@@ -341,7 +369,6 @@ pub fn may_log(target: &str) -> bool {
 mod tests {
     use super::*;
     use crate::common::LONG;
-    use tokio::time::timeout;
 
     #[test]
     fn iroh_is_given_the_limits() {

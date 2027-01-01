@@ -5,7 +5,10 @@
 use std::{
     net::SocketAddr,
     pin::pin,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -94,6 +97,40 @@ impl Drop for Counted<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// As `Counted`, for what is kept by others.
+pub(crate) struct Held(Arc<AtomicUsize>);
+
+impl Held {
+    pub fn one(of: &Arc<AtomicUsize>) -> Held {
+        of.fetch_add(1, Ordering::SeqCst);
+        Held(of.clone())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The relay that a connection goes over, if it does.
+pub(crate) fn relay_of(connection: &Connection) -> Option<RelayUrl> {
+    let paths = connection.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    match path.remote_addr() {
+        TransportAddr::Relay(url) => Some(url.clone()),
+        _ => None,
+    }
+}
+
+/// Whether this PC is connected to that relay as the one where others find it.
+pub(crate) fn is_at(endpoint: &Endpoint, relay: &RelayUrl) -> bool {
+    let homes = endpoint.home_relay_status().get();
+    homes
+        .iter()
+        .any(|home| home.url() == relay && home.is_connected())
 }
 
 /// By which way a connection goes, for the log.

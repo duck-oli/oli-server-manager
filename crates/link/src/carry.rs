@@ -28,7 +28,7 @@ use crate::{
     friend::Line,
     net::{GAME_FIRST, NetError, NetResult, Stream},
     owner::{self, Answer, GOOD, Keeps, Kept},
-    sight::Counted,
+    sight::{Counted, Held},
     udp::{self, Inlet, Outlet, Stamp},
     words::{Ask, Port, Proto, Told},
 };
@@ -78,6 +78,8 @@ pub struct Carried {
     port: u16,
     taken: Vec<Taken>,
     _tasks: JoinSet<()>,
+    /// As long as it is kept the connection is not made anew for a better way.
+    pub(crate) held: Option<Held>,
 }
 
 impl Carried {
@@ -153,6 +155,7 @@ impl Carried {
             port,
             taken,
             _tasks: tasks,
+            held: None,
         })
     }
 
