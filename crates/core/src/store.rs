@@ -177,10 +177,10 @@ pub struct AppSettings {
     /// The user said once that the address of this PC may be asked outside.
     #[serde(default)]
     pub asked_outside: bool,
-    /// The same, and that the app asks by itself from then on. `None` until the question that
-    /// says so was put, which comes once to who had agreed before there was any of that.
+    /// The same, and that the app asks by itself from then on: who had agreed before there was
+    /// any of that did not agree to this.
     #[serde(default)]
-    pub looks_itself: Option<bool>,
+    pub looks_itself: bool,
     /// Whether the address friends use is looked at when a server is started.
     #[serde(default = "yes")]
     pub look_at_address: bool,
@@ -455,7 +455,7 @@ impl Store {
             restart_after_crash: false,
             backups_limit_gb: None,
             asked_outside: false,
-            looks_itself: None,
+            looks_itself: false,
             look_at_address: true,
             keep_awake: true,
         });

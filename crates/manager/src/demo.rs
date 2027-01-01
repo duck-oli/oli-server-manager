@@ -837,7 +837,7 @@ impl DemoBackend {
                 restart_after_crash: false,
                 backups_limit_gb: None,
                 asked_outside: false,
-                looks_itself: None,
+                looks_itself: false,
                 look_at_address: true,
                 keep_awake: true,
             })),

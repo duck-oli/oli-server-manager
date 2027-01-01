@@ -2002,7 +2002,7 @@ impl Backend for CoreBackend {
             restart_after_crash: false,
             backups_limit_gb: None,
             asked_outside: false,
-            looks_itself: None,
+            looks_itself: false,
             look_at_address: true,
             keep_awake: true,
         };
@@ -8535,7 +8535,7 @@ mod tests {
         let outside = finds_open(&runtime, 25570, AT_ONCE);
         let (mut looks, _) = looks_at(&backend, &outside, &Arc::default());
         // Nor is it enough to have agreed to the button, as before there was this.
-        for (button, itself) in [(false, None), (true, None), (true, Some(false))] {
+        for (button, itself) in [(false, false), (true, false)] {
             set(&backend, |settings| {
                 settings.asked_outside = button;
                 settings.looks_itself = itself;
@@ -8544,7 +8544,7 @@ mod tests {
             assert_eq!(requests(&runtime, &outside), 0, "{button} {itself:?}");
         }
 
-        set(&backend, |settings| settings.looks_itself = Some(true));
+        set(&backend, |settings| settings.looks_itself = true);
         let began = Instant::now();
         runtime.block_on(looks.pass());
         let took = began.elapsed();
@@ -8590,7 +8590,7 @@ mod tests {
                 state.send_replace(snapshot(RunState::Stopped, 1));
             }),
             ("no consent", &|| {
-                set(&backend, |settings| settings.looks_itself = Some(false));
+                set(&backend, |settings| settings.looks_itself = false);
             }),
             ("the switch", &|| {
                 set(&backend, |settings| settings.look_at_address = false);
@@ -8612,7 +8612,7 @@ mod tests {
                 change(&|kept| *kept = Kept::default());
                 set(&backend, |settings| {
                     settings.look_at_address = true;
-                    settings.looks_itself = Some(true);
+                    settings.looks_itself = true;
                 });
                 let outside = finds_open(&runtime, 25570, delays);
                 let (mut looks, _) = looks_at(&backend, &outside, &moves);

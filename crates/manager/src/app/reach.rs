@@ -293,22 +293,10 @@ impl AppModel {
         self.reach.changes
     }
 
-    /// Whether the user said once that it may be asked outside, and had the question that
-    /// says that the app does so by itself too.
+    /// Whether the user said once that it may be asked outside, by the app itself too.
     pub(crate) fn asked_outside(&self) -> bool {
         let settings = self.settings();
-        settings.is_some_and(|settings| settings.asked_outside && settings.looks_itself.is_some())
-    }
-
-    /// The question is put. Who had agreed to the button alone is not asked again: without
-    /// an answer it stays at that.
-    pub(crate) fn puts_question(&mut self, cx: &mut Context<Self>) {
-        if self
-            .settings()
-            .is_some_and(|settings| settings.asked_outside)
-        {
-            self.change_settings(|settings| settings.looks_itself = Some(false), cx);
-        }
+        settings.is_some_and(|settings| settings.asked_outside && settings.looks_itself)
     }
 
     pub(crate) fn take_told_of_reach(&mut self) -> Option<(String, Told)> {
@@ -327,7 +315,7 @@ impl AppModel {
     pub(crate) fn agree_and_check(&mut self, server: &str, cx: &mut Context<Self>) {
         let agrees = |settings: &mut AppSettings| {
             settings.asked_outside = true;
-            settings.looks_itself = Some(true);
+            settings.looks_itself = true;
         };
         self.change_settings(agrees, cx);
         self.check_reach(server, false, cx);

@@ -180,7 +180,7 @@ impl Gate {
 /// and only where the user has checked the server.
 fn allowed(store: &Store, start: bool) -> bool {
     let settings = store.settings();
-    settings.look_at_address && (start || settings.looks_itself == Some(true))
+    settings.look_at_address && (start || settings.looks_itself)
 }
 
 /// The run of a server that there is something to look at of.
