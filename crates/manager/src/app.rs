@@ -1684,6 +1684,11 @@ impl AppModel {
                 CloseAction::AskCancelDownloads => downloads == 0,
                 CloseAction::HideToTray { .. } => false,
             };
+            // Also one that ends the app once the downloads are through.
+            let hides = matches!(action, CloseAction::HideToTray { .. });
+            if ends || hides && running == 0 && !keeps {
+                self.forget_pack_looks();
+            }
             if ends {
                 action = CloseAction::HideToTray { notify: false };
             }

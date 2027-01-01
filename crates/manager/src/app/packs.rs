@@ -455,6 +455,17 @@ impl AppModel {
         }
     }
 
+    /// [`Self::forget_can_update`] of every pack that is still looked at, for the end of
+    /// the app: it waits for no look that nobody has agreed to anything by yet.
+    pub(super) fn forget_pack_looks(&mut self) {
+        for pack in self.packs.servers.values_mut() {
+            if matches!(pack.can, Some((_, CanPack::Asking))) {
+                pack.can = None;
+                pack.looking = None;
+            }
+        }
+    }
+
     /// Asks whether what waits for the next start is given up for an update
     /// to `to`, before the pack is looked at: the core looks at none while
     /// something waits.
