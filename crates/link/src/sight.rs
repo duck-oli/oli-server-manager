@@ -1,12 +1,18 @@
-//! What is seen of a connection while it stands: what its way carries, and whether
-//! anything comes at all.
+//! What is seen of a connection while it stands: what its way carries, whether
+//! anything comes at all, and what of it goes to the log. No address and no number of
+//! a PC is written there.
 
 use std::{
+    pin::pin,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
-use iroh::endpoint::{Connection, PathId};
+use futures_util::StreamExt;
+use iroh::{
+    Endpoint, RelayUrl, TransportAddr, Watcher,
+    endpoint::{Connection, PathId},
+};
 use tokio::time::{Instant, sleep};
 
 /// After so long without anything of the other side the two are said to be apart. At 5
@@ -14,6 +20,8 @@ use tokio::time::{Instant, sleep};
 const SILENT: Duration = Duration::from_secs(10);
 /// How often it is looked whether anything has come.
 const LOOK: Duration = Duration::from_secs(1);
+/// How often it is written how the way is while somebody plays.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// What iroh tells of the way in use at one moment. The counts are of all there was.
 #[derive(Debug, Clone, Copy)]
@@ -87,9 +95,107 @@ impl Drop for Counted<'_> {
     }
 }
 
+/// By which way a connection goes, for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Road {
+    Direct,
+    /// Over the relay of this region.
+    Relay(String),
+}
+
+impl Road {
+    pub fn of(connection: &Connection) -> Option<Road> {
+        let paths = connection.paths();
+        let path = paths.iter().find(|path| path.is_selected())?;
+        Some(match path.remote_addr() {
+            TransportAddr::Relay(url) => Road::Relay(region(url)),
+            _ => Road::Direct,
+        })
+    }
+
+    /// As it is written.
+    pub fn name(&self) -> &str {
+        match self {
+            Road::Direct => "direct",
+            Road::Relay(region) => region,
+        }
+    }
+}
+
+/// The region of one of iroh's relays, as `aps1-1`. Of any other relay the name could
+/// tell whose it is.
+pub(crate) fn region(relay: &RelayUrl) -> String {
+    let host = relay.host_str().unwrap_or_default().trim_end_matches('.');
+    match host.strip_suffix(".relay.n0.iroh.link") {
+        Some(region) if !region.contains('.') => region.into(),
+        _ => "another relay".into(),
+    }
+}
+
+/// Writes how the way is, once a minute while `games` are on. `number` is that of the
+/// other side.
+pub(crate) async fn tell_of(number: u64, connection: &Connection, games: &AtomicUsize) {
+    let mut before = None;
+    loop {
+        sleep(MINUTE).await;
+        let (Some(seen), Some(road)) = (Seen::of(connection), Road::of(connection)) else {
+            before = None;
+            continue;
+        };
+        if games.load(Ordering::SeqCst) > 0 {
+            let last = before.filter(|last: &Seen| last.way == seen.way);
+            let (packets, lost) = last.map_or((seen.packets, seen.lost), |last| {
+                (seen.packets - last.packets, seen.lost - last.lost)
+            });
+            let (ms, road) = (seen.there_and_back.as_millis(), road.name());
+            tracing::info!(number, road, ms, packets, lost, "the way of a game");
+        }
+        before = Some(seen);
+    }
+}
+
+/// Writes which relay this PC is at, and how far each was from it then: the others come
+/// to it there.
+pub(crate) async fn tell_of_relay(endpoint: Endpoint) {
+    let mut homes = pin!(endpoint.home_relay_status().stream());
+    let mut last = None;
+    while let Some(home) = homes.next().await {
+        let Some(home) = home.first().map(|home| region(home.url())) else {
+            continue;
+        };
+        if last.as_ref() == Some(&home) {
+            continue;
+        }
+        let report = endpoint.net_report().get();
+        let far: Vec<_> = report
+            .iter()
+            .flat_map(|report| report.relay_latency.iter())
+            .map(|(how, relay, far)| format!("{} {how:?} {}", region(relay), far.as_millis()))
+            .collect();
+        let udp = report.as_ref().map(|report| report.has_udp());
+        tracing::info!(relay = home, ?far, ?udp, "the relay of this PC");
+        last = Some(home);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_relay_of_irohs_is_named() {
+        let of = |url: &str| region(&url.parse().unwrap());
+        assert_eq!(of("https://aps1-1.relay.n0.iroh.link./"), "aps1-1");
+        assert_eq!(of("https://usw1-1.relay.n0.iroh.link"), "usw1-1");
+        for other in [
+            "https://alice.example.com",
+            "http://127.0.0.1:80",
+            "https://alice.x.relay.n0.iroh.link",
+            "https://relay.n0.iroh.link.example.com",
+        ] {
+            assert_eq!(of(other), "another relay");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn it_is_silent_after_ten_seconds_and_no_more_once_something_comes() {

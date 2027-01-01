@@ -6,8 +6,6 @@ use tokio::{
     net::TcpStream,
 };
 
-use iroh::Watcher as _;
-
 use super::*;
 use crate::{
     Carried, Friend, Linked,

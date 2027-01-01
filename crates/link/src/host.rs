@@ -36,7 +36,7 @@ use crate::{
     },
     owner,
     pace::{Backlog, OnWay, Pace},
-    sight::{Counted, Seen, Silence},
+    sight::{self, Counted, Seen, Silence},
     udp::Datagrams,
     words::{Ask, Pack, Player, Port, Proto, Told},
 };
@@ -212,6 +212,11 @@ impl Host {
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(receive(house.clone(), endpoint.clone(), stop.clone()));
+        let relay = sight::tell_of_relay(endpoint.clone());
+        let stopped = stop.clone();
+        tasks.spawn(async move {
+            stopped.run_until_cancelled_owned(relay).await;
+        });
         Ok(Host {
             house,
             endpoint,
@@ -724,6 +729,7 @@ async fn serve(
         () = accept => {}
         () = datagrams.run() => {}
         () = guest.falls_silent() => {}
+        () = sight::tell_of(seat.number, connection, &guest.games) => {}
     }
     // Nothing goes on behind a friend who is gone.
     streams.shutdown().await;

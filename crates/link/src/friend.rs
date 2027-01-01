@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -32,7 +32,7 @@ use crate::{
     carry::Carried,
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
-    sight::Silence,
+    sight::{self, Road, Silence},
     udp::Datagrams,
     words::{self, Ask, MAX_FRAME, Pack, Player, Told, Who},
 };
@@ -183,6 +183,8 @@ struct Shared {
     key: Key,
     net: Net,
     end: Mutex<End>,
+    /// How many managers were dialled. The log tells them apart by this.
+    dialled: AtomicU64,
     /// How often an attempt has asked for the endpoint.
     #[cfg(test)]
     asked: std::sync::atomic::AtomicUsize,
@@ -191,7 +193,8 @@ struct Shared {
 enum End {
     /// Made by the first attempt that gets so far.
     Unmade,
-    Made(Endpoint),
+    /// With what writes of it to the log.
+    Made(Endpoint, JoinSet<()>),
     Closed,
 }
 
@@ -202,6 +205,7 @@ impl Way {
             key,
             net,
             end: Mutex::new(End::Unmade),
+            dialled: AtomicU64::new(0),
             #[cfg(test)]
             asked: std::sync::atomic::AtomicUsize::new(0),
         }))
@@ -216,6 +220,8 @@ impl Way {
         let hurry = watch::Sender::new(());
         let stop = CancellationToken::new();
         let dialer = Dialer {
+            number: self.0.dialled.fetch_add(1, Ordering::SeqCst) + 1,
+            road: std::sync::Mutex::default(),
             hurry: hurry.subscribe(),
             way: self.clone(),
             invite,
@@ -243,7 +249,8 @@ impl Way {
     /// its way then. Nothing is dialled over it any more.
     pub async fn close(&self) {
         let end = std::mem::replace(&mut *self.0.end.lock().await, End::Closed);
-        if let End::Made(endpoint) = end {
+        if let End::Made(endpoint, tells) = end {
+            drop(tells);
             endpoint.close().await;
         }
     }
@@ -256,10 +263,13 @@ impl Way {
         let mut end = self.0.end.lock().await;
         if let End::Unmade = *end {
             let made = self.0.net.endpoint(&self.0.key, Side::Friend).await;
-            *end = End::Made(made.ok()?);
+            let endpoint = made.ok()?;
+            let mut tells = JoinSet::new();
+            tells.spawn(sight::tell_of_relay(endpoint.clone()));
+            *end = End::Made(endpoint, tells);
         }
         match &*end {
-            End::Made(endpoint) => Some(endpoint.clone()),
+            End::Made(endpoint, _) => Some(endpoint.clone()),
             End::Unmade | End::Closed => None,
         }
     }
@@ -397,6 +407,10 @@ impl AsyncRead for Coming {
 }
 
 struct Dialer {
+    /// Which manager it is, for the log.
+    number: u64,
+    /// By which way it was reached last.
+    road: std::sync::Mutex<Option<Road>>,
     way: Way,
     invite: Invite,
     state: watch::Sender<Linked>,
@@ -527,6 +541,7 @@ impl Dialer {
             _ = path => Linked::Away,
             () = line.datagrams.run() => Linked::Away,
             () = falls_silent => Linked::Away,
+            () = sight::tell_of(self.number, &line.connection, &line.games) => Linked::Away,
             () = self.say_who(&line) => Linked::Away,
         };
         line.connection.close(CLOSED, b"");
@@ -596,14 +611,18 @@ impl Dialer {
     }
 
     fn look_at(&self, connection: &Connection) {
-        let paths = connection.paths();
         // Between two paths none is chosen.
-        if let Some(path) = paths.iter().find(|path| path.is_selected()) {
-            self.become_(if path.is_relay() {
-                Linked::Relayed
-            } else {
-                Linked::Direct
-            });
+        if let Some(road) = Road::of(connection) {
+            let now = match road {
+                Road::Direct => Linked::Direct,
+                Road::Relay(_) => Linked::Relayed,
+            };
+            let changed = self.road.lock().unwrap().replace(road.clone()) != Some(road.clone());
+            if changed || *self.state.borrow() != now {
+                let (number, road) = (self.number, road.name());
+                tracing::info!(number, road, "the way to a manager");
+            }
+            self.become_(now);
         }
     }
 
@@ -614,7 +633,7 @@ impl Dialer {
             changed
         });
         if changed {
-            tracing::info!(?now, "the connection to a manager");
+            tracing::info!(number = self.number, ?now, "the connection to a manager");
         }
     }
 }
