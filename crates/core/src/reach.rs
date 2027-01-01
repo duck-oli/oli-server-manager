@@ -117,8 +117,10 @@ pub struct Itself {
     pub(crate) outside: Option<Ipv4Addr>,
     pub(crate) inside: Option<Ipv4Addr>,
     pub(crate) astray: Option<Astray>,
-    /// The domain was seen to lead to the home.
+    /// The domain was seen to lead to the home, by this check or one before.
     pub(crate) leads_here: bool,
+    /// By this one.
+    pub(crate) seen_now: bool,
     pub(crate) shut_here: bool,
 }
 

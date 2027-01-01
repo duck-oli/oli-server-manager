@@ -132,7 +132,7 @@ impl Lookout {
         store: &Arc<Store>,
         started: Started<'_>,
         address: Ipv4Addr,
-        may: impl FnOnce(&Kept) -> bool + Send + 'static,
+        may: impl Fn(&Kept) -> bool + Send + 'static,
         mut tell: impl FnMut(News),
     ) {
         let Started { id, port, .. } = started;
@@ -154,6 +154,10 @@ impl Lookout {
         }
         let astray = match &before.domain {
             Some(domain) => {
+                // Right before the name goes out, and of the record that it is from.
+                if !may(&before) {
+                    return;
+                }
                 // Without an answer nothing is known: the next start looks again.
                 let Some(points) = self.outside.points_to(domain).await else {
                     return;

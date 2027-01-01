@@ -4,7 +4,7 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcsm_core::Error;
@@ -2116,7 +2116,7 @@ async fn a_moved_domain_comes_back_only_once_it_leads_home() {
     };
     let there = |kept: &Kept| {
         let given = kept.confirmed_by_hand(25565, lan);
-        assert_eq!(given, kept.newest().confirmed(25565, lan), "either field");
+        assert_eq!(given, kept.offered(25565, lan), "either field");
         assert_eq!(given.is_none(), kept.newest().moved.is_some());
         given.is_some()
     };
@@ -2131,14 +2131,52 @@ async fn a_moved_domain_comes_back_only_once_it_leads_home() {
     }
     kept.note_by_itself(&open(Some(NEW), None), lan);
     assert!(there(&kept));
-    // It was seen to lead here, and nothing says that it does not any more.
+    // It was seen to lead here once, and not this time: the page alone goes by that.
     kept.note_by_itself(&open(None, None), lan);
+    assert_eq!(kept.confirmed_by_hand(25565, lan), None);
+    assert_eq!(kept.offered(25565, lan), None);
+    assert!(kept.newest().confirmed(25565, lan).is_some());
+    kept.note_by_itself(&open(Some(NEW), None), lan);
     assert!(there(&kept));
     kept.note_by_itself(&open(Some(NEW), Some(Astray::Elsewhere)), lan);
     assert!(!there(&kept));
     // Or by the button.
     kept.note(&open(Some(NEW), None), lan);
     assert!(there(&kept));
+}
+
+static LOOKED_UP: AtomicUsize = AtomicUsize::new(0);
+
+/// It is asked of the record as it is then, right before the name of it goes out.
+#[tokio::test]
+async fn no_name_goes_out_that_a_start_may_not_look_up() {
+    let names = |_: &str| {
+        LOOKED_UP.fetch_add(1, Ordering::SeqCst);
+        Some(vec![NEW])
+    };
+    let starts = Starts::new().await;
+    let (_server, outside, _dir) = services().await;
+    let lookout = Lookout::new(outside.with_names(names));
+    starts.checked("a", OLD);
+    starts.change("a", |kept| kept.domain = Some("other.example.com".into()));
+    let looks = async |domain: &'static str| {
+        let started = Started {
+            id: "a",
+            port: 25565,
+            lan: Some(LAN),
+        };
+        let may = move |kept: &Kept| kept.domain.as_deref() == Some(domain);
+        let (reach, store) = (&starts.reach, &starts.store);
+        lookout
+            .compares(reach, store, started, NEW, may, |_| {})
+            .await;
+        LOOKED_UP.load(Ordering::SeqCst)
+    };
+    // The user has written another one since the look began.
+    assert_eq!(looks("mc.example.com").await, 0);
+    assert_eq!(starts.reach.get("a").outside, Some(OLD));
+    assert_eq!(looks("other.example.com").await, 1);
+    assert_eq!(starts.reach.get("a").outside, Some(NEW));
 }
 
 /// The address that was learned on another net is not that of the home here.

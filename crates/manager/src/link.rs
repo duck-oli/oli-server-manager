@@ -1613,9 +1613,7 @@ fn address_of(
     // Windows is asked once for all servers, and only where it is of use.
     let lan = *locked(lan).get_or_insert_with(lan_ip);
     let address = kept.confirmed_by_hand(port, lan);
-    let forward = address
-        .is_none()
-        .then(|| kept.newest().confirmed(port, lan));
+    let forward = address.is_none().then(|| kept.offered(port, lan));
     (address, forward.flatten())
 }
 

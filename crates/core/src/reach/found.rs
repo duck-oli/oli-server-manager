@@ -210,11 +210,21 @@ impl Kept {
         if self.domain.is_some() {
             let given = self.checked(server_port);
             let given = given.is_some_and(|checked| checked.java == Answer::Open);
-            let again = || self.newest().confirmed(server_port, lan);
+            let again = || self.offered(server_port, lan);
             return by_hand.or_else(|| given.then(again).flatten());
         }
         let is_there = itself.outside.is_none() || itself.outside == self.outside;
         by_hand.filter(|_| is_there)
+    }
+
+    /// The address of [`newest`](Kept::newest) as friends may be told of it: a domain that
+    /// was found moved only where that check itself saw it lead home.
+    pub fn offered(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
+        let unseen = self.itself.as_ref().is_some_and(|itself| !itself.seen_now);
+        if self.domain.is_some() && self.moved.is_some() && unseen {
+            return None;
+        }
+        self.newest().confirmed(server_port, lan)
     }
 
     /// Keeps what the app found by itself. It counts as no try of the user's.
@@ -225,6 +235,7 @@ impl Kept {
         let before = self.itself.take();
         let led_here = before.as_ref().is_some_and(|it| it.leads_here);
         let (outside, was_inside) = before.map_or((None, None), |it| (it.outside, it.inside));
+        let seen_now = found.at_home.is_some() && found.domain.is_some() && found.astray.is_none();
         self.itself = Some(Itself {
             inside: match found.checked.java {
                 Answer::Open => inside.or(was_inside),
@@ -235,10 +246,8 @@ impl Kept {
             outside: found.at_home.or(outside),
             astray: found.astray,
             // Without the address of the home it stays as it was seen last.
-            leads_here: match found.at_home {
-                Some(_) => found.domain.is_some() && found.astray.is_none(),
-                None => led_here,
-            },
+            leads_here: seen_now || found.at_home.is_none() && led_here,
+            seen_now,
             shut_here: found.shut_here,
         });
     }

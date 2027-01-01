@@ -433,7 +433,9 @@ impl Looks {
         };
         let (lookout, domain) = (self.lookout(), asks.domain.as_deref());
         let outside = lookout.outside();
-        if domain.is_some() && !self.may(&gate).await {
+        // That is asked of the name that goes out.
+        let is_it = asks.domain == gate.domain;
+        if domain.is_some() && !(self.may(&gate).await && is_it) {
             return;
         }
         let astray = outside.astray(domain, home).await;
