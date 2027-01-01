@@ -21,6 +21,8 @@ gpui-kit = "=1.1.0"
 # found that two versions speak with each other. Without `portmapper`, which would
 # ask the router for an open port.
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+# Of the tests only: a relay on this PC.
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "tls-aws-lc-rs"] }
 md-5 = "0.11.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "system-proxy"] }
 saphyr-parser = "0.4.1"

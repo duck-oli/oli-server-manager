@@ -596,7 +596,7 @@ mod tests {
         };
         assert_eq!(marks(seconds(12)), [millis(1300), seconds(11)]);
         assert_eq!(marks(seconds(1802)), [seconds(11)]);
-        assert_eq!(marks(seconds(1812)), []);
+        assert!(marks(seconds(1812)).is_empty());
     }
 
     #[test]

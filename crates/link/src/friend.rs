@@ -521,7 +521,9 @@ impl Dialer {
         let id = EndpointId::from_bytes(&self.invite.host).ok()?;
         let address = EndpointAddr::new(id);
         Some(match &self.way.0.net {
-            Net::Real { relay: Some(url) } => address.with_relay_url(RelayUrl::from(url.clone())),
+            Net::Real { relay: Some(url) } | Net::Through { relay: url } => {
+                address.with_relay_url(RelayUrl::from(url.clone()))
+            }
             Net::Real { relay: None } => address,
             Net::Here { host } => address.with_ip_addr(([127, 0, 0, 1], *host).into()),
             Net::Among(ports) => {

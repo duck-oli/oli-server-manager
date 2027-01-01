@@ -1200,3 +1200,5 @@ fn is_friends(address: Ipv4Addr) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ways;

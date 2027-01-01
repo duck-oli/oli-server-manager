@@ -1,7 +1,11 @@
 //! What both ends of the connection have in common: the key of a PC, the way out,
 //! the limits, and a stream that does not end as if it were whole when it is not.
 
-use std::{fmt, io, net::Ipv4Addr, time::Duration};
+use std::{
+    fmt, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use iroh::{
     Endpoint, RelayMode, RelayUrl, SecretKey,
@@ -117,6 +121,10 @@ pub enum Net {
     /// its number. For tests.
     #[doc(hidden)]
     Among(std::sync::Arc<[([u8; 32], u16)]>),
+    /// Through a relay on this PC, for tests. The manager is at 127.0.0.1 and the
+    /// friend at ::1, so that there is no direct way but one that a test lays.
+    #[doc(hidden)]
+    Through { relay: Url },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,14 +162,23 @@ impl Net {
             Side::Host => builder.alpns(vec![ALPN.to_vec()]),
             Side::Friend => builder,
         };
-        let port = match self {
+        let here = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let (builder, at) = match self {
             Net::Real { relay } => return Ok(real(builder, relay.as_ref(), side)),
-            Net::Here { host } if side == Side::Host => *host,
-            Net::Here { .. } | Net::Among(_) => 0,
+            Net::Here { host } if side == Side::Host => (builder, (here, *host)),
+            Net::Here { .. } | Net::Among(_) => (builder, (here, 0)),
+            Net::Through { relay } => {
+                let at = match side {
+                    Side::Host => here,
+                    Side::Friend => Ipv6Addr::LOCALHOST.into(),
+                };
+                let relay = RelayMode::custom([RelayUrl::from(relay.clone())]);
+                (builder.relay_mode(relay), (at, 0))
+            }
         };
         builder
             .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, port))
+            .bind_addr(at)
             .map_err(|_| NetError::NoNet)
     }
 }
