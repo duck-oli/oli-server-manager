@@ -2254,6 +2254,33 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     handle: &H,
     inset: Pixels,
 ) -> Div {
+    with_bar(region, Scrollbar::vertical(handle).id(id), handle, inset)
+}
+
+/// [`with_scrollbar`] for a list that opens over the page, on [`color::RAISED`]: the
+/// thumb is that color itself elsewhere, and would not be seen there.
+pub fn with_raised_scrollbar<H: ScrollbarHandle + Clone>(
+    region: impl IntoElement,
+    id: &'static str,
+    handle: &H,
+    inset: Pixels,
+) -> Div {
+    let bar = Scrollbar::vertical(handle).id(id);
+    let bar = bar.styles(|styles| {
+        let styles = styles.thumb(|thumb| thumb.bg(color::OVER));
+        styles
+            .thumb_hover(|thumb| thumb.bg(color::OVER))
+            .thumb_active(|thumb| thumb.bg(color::OVER))
+    });
+    with_bar(region, bar, handle, inset)
+}
+
+fn with_bar<H: ScrollbarHandle + Clone>(
+    region: impl IntoElement,
+    bar: Scrollbar,
+    handle: &H,
+    inset: Pixels,
+) -> Div {
     // Tab brings what it reaches into view: gpui asks the parent of the region.
     let revealing =
         Scrollbar::bind_scroll_parent(div(), Rc::new(handle.clone()), ScrollbarAxis::Vertical);
@@ -2270,7 +2297,7 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
                 .bottom(inset)
                 .left_0()
                 .right_0()
-                .child(Scrollbar::vertical(handle).id(id).viewport_from_layout()),
+                .child(bar.viewport_from_layout()),
         )
 }
 

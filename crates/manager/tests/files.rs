@@ -2277,6 +2277,26 @@ fn taken_names_and_folders_break_into_lines(cx: &mut TestAppContext) {
     assert!(from.size.height > one_line.size.height, "{from:?}");
 }
 
+/// Whether the list of so many taken names has a bar.
+fn taken_has_bar(cx: &mut TestAppContext, count: usize) -> bool {
+    let run = files(cx);
+    let names: Vec<String> = (0..count).map(|ix| format!("copy-{ix:02}.txt")).collect();
+    let dropped: Vec<&str> = names.iter().map(String::as_str).collect();
+    run.drop_files(cx, &dropped);
+    run.drop_files(cx, &dropped);
+    run.step(cx, |window, _| common::has_thumb(window, "taken"))
+}
+
+#[gpui_kit::test]
+fn taken_names_that_are_cut_off_have_a_bar(cx: &mut TestAppContext) {
+    assert!(taken_has_bar(cx, 14));
+}
+
+#[gpui_kit::test]
+fn taken_names_that_are_seen_whole_have_no_bar(cx: &mut TestAppContext) {
+    assert!(!taken_has_bar(cx, 2));
+}
+
 #[gpui_kit::test]
 fn the_taken_name_with_the_keyboard_is_in_sight(cx: &mut TestAppContext) {
     let run = files(cx);

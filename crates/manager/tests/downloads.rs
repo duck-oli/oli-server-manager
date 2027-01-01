@@ -14,7 +14,9 @@ use mcsm_core::{
     jobs::{JobState, JobView},
 };
 use mcsm_manager::{AppModel, Desktop, Notification, demo::DemoBackend, open_main_window};
-use mcsm_ui::tokens::color;
+use mcsm_ui::tokens::{color, size};
+
+mod common;
 
 struct NoDesktop;
 
@@ -238,6 +240,22 @@ fn drawn<R>(
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     result
+}
+
+#[gpui_kit::test]
+fn downloads_that_are_cut_off_have_a_bar(cx: &mut TestAppContext) {
+    for count in [2, 12] {
+        let jobs = (1..=count).map(|id| job(id, JobState::Active)).collect();
+        let (_, window) = with_list(cx, jobs);
+        drawn(cx, window, |window, _| {
+            let bar = common::thumb_of(window, "download-entries", color::OVER);
+            assert_eq!(bar.is_some(), count == 12, "{count}");
+            // What is in the list ends where its title does, bar or not.
+            let stop = window.find_by_label("서버 1 취소").bounds();
+            let list = window.find("download-entries").bounds();
+            assert!(stop.right() <= list.right() - size::BAR_ROOM);
+        });
+    }
 }
 
 #[gpui_kit::test]

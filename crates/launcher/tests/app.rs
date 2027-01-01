@@ -35,6 +35,7 @@ use mcsm_launcher::{
 use mcsm_link::{Invite, Place, Secret, State};
 use mcsm_ui::{
     find::{Finds, Fut},
+    tokens::color,
     web::Downloads,
 };
 use tokio::sync::{oneshot::error::TryRecvError, watch};
@@ -2570,6 +2571,34 @@ fn what_came_is_told_until_it_was_seen(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "다운로드 완료"));
     run.click_id(cx, "downloads");
     assert!(run.shows(cx, "받는 파일이 없습니다"));
+}
+
+#[gpui_kit::test]
+fn downloads_that_are_cut_off_have_a_bar(cx: &mut TestAppContext) {
+    let broken = Demo::new("broken").shown().borrow().of[&id("lab")].clone();
+    for (variant, is_cut) in [("home", false), ("40", true)] {
+        let run = launch(cx, variant);
+        run.change(cx, |shown| {
+            let ids: Vec<Id> = shown.servers().map(|(id, ..)| id).collect();
+            for id in ids {
+                shown.of.insert(id, broken.clone());
+            }
+        });
+        run.click_id(cx, "downloads");
+        let has_bar = run.step(cx, |window, _| {
+            let scale = window.scale_factor();
+            let list = window.find("download-entries").bounds();
+            window.painted_quads().iter().any(|quad| {
+                let at = quad.bounds.map(|part| gpui_kit::px(part.0 / scale));
+                quad.background == color::OVER.into()
+                    && at.left() >= list.right() - gpui_kit::px(16.)
+                    && at.right() <= list.right()
+                    && at.top() >= list.top()
+                    && at.bottom() <= list.bottom()
+            })
+        });
+        assert_eq!(has_bar, is_cut, "{variant}");
+    }
 }
 
 #[gpui_kit::test]

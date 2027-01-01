@@ -697,6 +697,136 @@ fn select_opens_moves_and_chooses_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(selected.get(), 1);
 }
 
+/// So many choices, as the versions of a server are, and the `selected`.
+fn open_versions(
+    cx: &mut TestAppContext,
+    count: usize,
+    selected: &Rc<Cell<usize>>,
+) -> AnyWindowHandle {
+    cx.update(mcsm_ui::init);
+    let selected = selected.clone();
+    let window = open(cx, move |_, _| {
+        let target = selected.clone();
+        let names: Vec<String> = (0..count).map(|ix| format!("1.{ix}")).collect();
+        let at = Some(selected.get());
+        div().w(px(240.)).child(
+            select("version", "버전", &names, at, Surface::Main)
+                .on_select(move |ix, _, _| target.set(ix)),
+        )
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    step(cx, window, |window, cx| window.click("version", cx));
+    window
+}
+
+/// Where the bar of the open list is painted, a step lighter than the list.
+fn select_bar(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Bounds<Pixels>> {
+    step(cx, window, |window, _| {
+        let list = window.find("select-list").bounds();
+        let scale = window.scale_factor();
+        // A round shape is painted in pieces: the thumb is what they cover together.
+        window
+            .painted_quads()
+            .iter()
+            .filter(|quad| quad.background == Background::from(color::OVER))
+            .map(|quad| quad.bounds.map(|part| px(part.0 / scale)))
+            .filter(|at| at.left() >= list.right() - sizes::BAR_ROOM && at.right() <= list.right())
+            .reduce(|one, other| one.union(&other))
+    })
+}
+
+/// Nine fit: with one more there is a bar, in room of its own.
+#[gpui_kit::test]
+fn a_list_that_is_cut_off_has_a_bar(cx: &mut TestAppContext) {
+    for (count, is_cut) in [(3, false), (9, false), (10, true), (40, true)] {
+        let window = open_versions(cx, count, &Rc::new(Cell::new(0)));
+        let bar = select_bar(cx, window);
+        assert_eq!(bar.is_some(), is_cut, "{count}");
+        step(cx, window, |window, _| {
+            let list = window.find("select-list").bounds();
+            let row = window.find_by_label("1.1").bounds();
+            assert_eq!(list.size.width, window.find("version").bounds().size.width);
+            let beside = if is_cut {
+                sizes::BAR_ROOM
+            } else {
+                sizes::MENU_PAD
+            };
+            assert_eq!(row.right(), list.right() - beside, "{count}");
+            if let Some(bar) = bar {
+                assert!(bar.left() >= row.right() + px(4.), "{bar:?} beside {row:?}");
+                assert!(bar.top() >= list.top() && bar.bottom() <= list.bottom());
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn the_bar_of_a_list_stands_where_it_opened_and_goes_with_the_keys(cx: &mut TestAppContext) {
+    let window = open_versions(cx, 40, &Rc::new(Cell::new(39)));
+    let low = select_bar(cx, window).unwrap();
+    step(cx, window, |window, _| {
+        let list = window.find("select-list").bounds();
+        let row = window.find_by_label("1.39").bounds();
+        assert!(row.top() >= list.top() && row.bottom() <= list.bottom());
+        assert!(
+            low.bottom() > list.bottom() - px(12.),
+            "{low:?} in {list:?}"
+        );
+    });
+    step(cx, window, |window, cx| window.press("home", cx));
+    let high = select_bar(cx, window).unwrap();
+    assert!(high.top() < low.top() - px(100.), "{high:?}, {low:?}");
+}
+
+/// Dragged, pressed beside its thumb and turned at, it only moves the list.
+#[gpui_kit::test]
+fn the_bar_of_a_list_chooses_nothing_and_does_not_close_it(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(0));
+    let window = open_versions(cx, 40, &selected);
+    let top = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            assert_eq!(window.find("version").expanded(), Some(true));
+            window.find_by_label("1.0").bounds().top()
+        })
+    };
+    let mut before = top(cx);
+    let list = step(cx, window, |window, _| window.find("select-list").bounds());
+    let thumb = select_bar(cx, window).unwrap();
+
+    let mut visual = VisualTestContext::from_window(window, cx);
+    let (from, to) = (thumb.center(), thumb.center() + point(px(-60.), px(80.)));
+    visual.simulate_mouse_move(from, None, Modifiers::none());
+    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(top(cx) < before - px(100.), "it was dragged");
+
+    before = top(cx);
+    let low = point(thumb.center().x, list.bottom() - px(8.));
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_down(low, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(low, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(top(cx) < before - px(100.), "it was pressed beside");
+
+    before = top(cx);
+    step(cx, window, |window, cx| {
+        window.scroll(
+            "select-list",
+            ScrollDelta::Pixels(point(px(0.), px(200.))),
+            cx,
+        )
+    });
+    assert!(top(cx) > before, "the wheel was turned");
+    assert_eq!(selected.get(), 0);
+
+    // And a row is chosen as before.
+    step(cx, window, |window, cx| window.press("end", cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(selected.get(), 39);
+}
+
 #[gpui_kit::test]
 fn switch_and_slider_answer_the_keyboard(cx: &mut TestAppContext) {
     let on = Rc::new(Cell::new(false));

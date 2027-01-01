@@ -29,6 +29,7 @@ use mcsm_ui::{
     overlay::Dialog,
     segmented, toast,
     tokens::{StyledText as _, color, size, text},
+    with_margin_scrollbar,
 };
 use tokio::sync::watch;
 
@@ -1378,7 +1379,7 @@ impl FilesPage {
                             .text_color(color::DIM)
                             .child(line("files-taken", "바꾸면 있던 것은 휴지통으로 갑니다.")),
                     )
-                    .child(
+                    .child(with_margin_scrollbar(
                         div()
                             .id("taken")
                             .test_support()
@@ -1389,7 +1390,9 @@ impl FilesPage {
                             .flex_col()
                             .gap(size::CONTROL_GAP)
                             .children(lines),
-                    )
+                        "taken-bar",
+                        &scroll,
+                    ))
             })
             .action("넣기", BtnStyle::Primary, move |window, cx| {
                 let replaced = taken

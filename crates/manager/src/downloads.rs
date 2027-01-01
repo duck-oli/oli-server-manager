@@ -3,16 +3,12 @@
 //! is done with the backups is there too while it goes on, whatever page is in
 //! front.
 
-use std::{rc::Rc, sync::Arc};
+use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
-    base::Button,
-    base::Selectable as _,
-    component::scroll::{Scrollbar, ScrollbarAxis},
-    div,
+    Styled as _, TestSupportExt as _, Window, base::Button, base::Selectable as _, div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
@@ -25,7 +21,7 @@ use mcsm_ui::{
     BtnStyle, IconName, RingState, Rise as _, button as ui_button, coming_or_going, focus_mark,
     icon, icon_button, keyed_focus, newcomers, progress_bar, progress_ring,
     tokens::{self, StyledText as _, color, radius, size, text},
-    usable,
+    usable, with_raised_scrollbar,
 };
 
 use crate::{
@@ -465,7 +461,6 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
             div().flex_none().risen(part, Pixels::ZERO).child(entry)
         })
         .collect();
-    // Tab brings what it reaches into view: the list itself has no bar.
     let scroll = window
         .use_keyed_state("download-scroll", cx, |_, _| ScrollHandle::new())
         .read(cx)
@@ -532,30 +527,33 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
                 }),
         )
         .child(
-            Scrollbar::bind_scroll_parent(div(), Rc::new(scroll.clone()), ScrollbarAxis::Vertical)
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("download-entries")
-                        .test_support()
-                        .flex()
-                        .flex_col()
-                        .max_h(size::DOWNLOADS_MAX)
-                        .px(spill)
-                        .mx(-spill)
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .when(entries.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .py(size::DOWNLOAD_PAD)
-                                    .opacity(tokens::POPUP_CAPTION_OPACITY)
-                                    .child(line("no-downloads", "받는 파일이 없습니다")),
-                            )
-                        })
-                        .children(entries),
-                ),
+            // The bar stands in the margin of the list.
+            with_raised_scrollbar(
+                div()
+                    .id("download-entries")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .max_h(size::DOWNLOADS_MAX)
+                    .pl(spill)
+                    .ml(-spill)
+                    .pr(size::BAR_ROOM)
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .when(entries.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .py(size::DOWNLOAD_PAD)
+                                .opacity(tokens::POPUP_CAPTION_OPACITY)
+                                .child(line("no-downloads", "받는 파일이 없습니다")),
+                        )
+                    })
+                    .children(entries),
+                "download-bar",
+                &scroll,
+                Pixels::ZERO,
+            )
+            .mr(-size::BAR_ROOM),
         );
     let panel = usable("downloads", open, panel, window, cx).into_any_element();
     // What it was over can be pressed as soon as it goes.

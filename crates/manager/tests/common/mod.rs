@@ -61,9 +61,18 @@ pub fn has_thumb(window: &mut Window, id: &'static str) -> bool {
 
 /// Where the thumb of the scroll bar at the right edge of `id` is painted.
 pub fn thumb(window: &mut Window, id: &'static str) -> Option<Bounds<Pixels>> {
+    thumb_of(window, id, color::RAISED)
+}
+
+/// The same for one that is painted in `color`, as in a list over the page.
+pub fn thumb_of(
+    window: &mut Window,
+    id: &'static str,
+    color: gpui_kit::Rgba,
+) -> Option<Bounds<Pixels>> {
     let scale = window.scale_factor();
     let frame = window.find(id).bounds();
-    let thumb = Background::from(color::RAISED);
+    let thumb = Background::from(color);
     // A round shape is painted in pieces: the thumb is what they cover together.
     window
         .painted_quads()
