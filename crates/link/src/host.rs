@@ -1090,9 +1090,17 @@ impl Guest {
         };
         let servers = self.told();
         let played = || house.play(&servers).is_some();
+        // One that waits for room writes nothing, and would not see it.
+        let stopped = stream.send.stopped();
+        let stopped = async {
+            if matches!(stopped.await, Ok(None)) {
+                std::future::pending::<()>().await;
+            }
+        };
         let sent = tokio::select! {
             biased;
             sent = self.send_file(&mut stream, file, left) => Some(sent),
+            () = stopped => None,
             () = taken_back => None,
             () = self.backlog.feel(|| Seen::of(&self.connection), played) => None,
         };

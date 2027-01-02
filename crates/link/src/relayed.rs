@@ -16,7 +16,7 @@ use std::{
     io, mem,
     pin::pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Poll, ready},
@@ -78,8 +78,13 @@ impl Flight {
         self.on_way.try_update(set, get, less).ok();
     }
 
+    fn hears(&self) -> Option<Duration> {
+        let mut took = self.took.lock().unwrap_or_else(PoisonError::into_inner);
+        took.take()
+    }
+
     fn confirms(&self, took: Duration) {
-        let mut least = self.took.lock().unwrap();
+        let mut least = self.took.lock().unwrap_or_else(PoisonError::into_inner);
         *least = Some(least.map_or(took, |least| least.min(took)));
     }
 
@@ -301,6 +306,14 @@ struct Friend {
     sent: u64,
     /// When something of a file last went.
     went: Instant,
+    /// The files there was no room for, who waits longest first.
+    waiting: Vec<Waiting>,
+}
+
+struct Waiting {
+    file: u64,
+    /// When it last looked: one that does something else meanwhile holds up no other.
+    looked: Instant,
 }
 
 struct Unsent {
@@ -331,7 +344,19 @@ impl Friend {
             heard: now,
             unsent: VecDeque::new(),
             went: now,
+            waiting: Vec::new(),
         }
+    }
+
+    /// Whether this file has waited longest, of those that still look.
+    fn is_next(&mut self, file: u64, now: Instant) -> bool {
+        self.waiting
+            .retain(|waiting| now - waiting.looked < BOUND || waiting.file == file);
+        match self.waiting.iter_mut().find(|waiting| waiting.file == file) {
+            Some(waiting) => waiting.looked = now,
+            None => self.waiting.push(Waiting { file, looked: now }),
+        }
+        self.waiting[0].file == file
     }
 
     /// Takes in what iroh has sent and heard since. Says how much longer a packet took
@@ -347,7 +372,7 @@ impl Friend {
             }
             self.unsent.pop_front();
         }
-        let took = mem::take(&mut *self.flight.took.lock().unwrap())?;
+        let took = self.flight.hears()?;
         if now - self.since >= SHORTEST {
             self.shortest = [Duration::MAX, self.shortest[0]];
             self.since = now;
@@ -398,7 +423,7 @@ impl Relayed {
     }
 
     fn comes(&self, number: u64, by: Option<Arc<Flight>>, plays: &Arc<AtomicUsize>) {
-        let mut shared = self.shared.lock().unwrap();
+        let mut shared = self.lock();
         let Some(flight) = by else {
             shared.friends.remove(&number);
             return;
@@ -414,9 +439,26 @@ impl Relayed {
         shared.friends.insert(number, friend);
     }
 
+    /// As it is while another friend has all the room, as long as it is waited for.
+    #[cfg(test)]
+    pub async fn is_filled(&self) {
+        let flight = Arc::<Flight>::default();
+        flight.sends(1 << 30);
+        self.comes(u64::MAX, Some(flight.clone()), &Arc::default());
+        loop {
+            flight.confirms(Duration::from_millis(1));
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Also after a panic: what is counted is put right by what comes next.
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// How many games go over a relay.
     pub fn plays(&self) -> usize {
-        let shared = self.shared.lock().unwrap();
+        let shared = self.lock();
         let friends = shared.friends.values();
         friends
             .map(|friend| friend.plays.load(Ordering::SeqCst))
@@ -445,15 +487,16 @@ impl File<'_> {
     /// Has `write` write as much as there is room for. Only what it says to have written
     /// is counted: one that waits holds nothing.
     pub fn takes(&self, write: impl FnOnce(usize) -> Poll<io::Result<usize>>) -> Poll<Takes> {
-        let mut shared = self.relayed.shared.lock().unwrap();
+        let mut shared = self.relayed.lock();
         let now = Instant::now();
         let plays = |friend: &Friend| friend.plays.load(Ordering::SeqCst) > 0;
         if !shared.friends.contains_key(&self.number) || !shared.friends.values().any(plays) {
             return Poll::Ready(Takes::Free);
         }
-        let Some(room) = shared.room(self.number, now) else {
+        let Some(room) = shared.room(self, now) else {
             return Poll::Ready(Takes::Full);
         };
+        // From here on it waits for the stream, if for anything.
         let wrote = ready!(write(room));
         if let (Ok(bytes), Some(friend)) = (&wrote, shared.friends.get_mut(&self.number)) {
             friend.went = now;
@@ -474,9 +517,10 @@ impl File<'_> {
 
 impl Drop for File<'_> {
     fn drop(&mut self) {
-        let mut shared = self.relayed.shared.lock().unwrap();
+        let mut shared = self.relayed.lock();
         if let Some(friend) = shared.friends.get_mut(&self.number) {
             friend.unsent.retain(|unsent| unsent.file != self.id);
+            friend.waiting.retain(|waiting| waiting.file != self.id);
         }
     }
 }
@@ -485,12 +529,12 @@ struct Leaves<'a>(&'a Relayed, u64);
 
 impl Drop for Leaves<'_> {
     fn drop(&mut self) {
-        self.0.shared.lock().unwrap().friends.remove(&self.1);
+        self.0.lock().friends.remove(&self.1);
     }
 }
 
 impl Shared {
-    fn room(&mut self, number: u64, now: Instant) -> Option<usize> {
+    fn room(&mut self, file: &File<'_>, now: Instant) -> Option<usize> {
         self.look(now);
         let stop = now < self.empties;
         let mut all = 0.0;
@@ -503,16 +547,20 @@ impl Shared {
             }
         }
         all += gone.min(self.window.size / 2.0);
-        let friend = self.friends.get_mut(&number)?;
+        let friend = self.friends.get_mut(&file.number)?;
         let own = friend.window.left(friend.on_way());
         let room = match stop {
             true => Some(LEAST - all).filter(|left| *left >= PACKET),
             false => self.window.left(all),
         };
         let room = room.zip(own).map(|(all, own)| all.min(own));
-        // A count that is wrong holds nobody for ever.
-        let room = room.or((now - friend.went >= BOUND).then_some(PACKET));
-        room.map(|room| room as usize)
+        // A count that is wrong holds nobody for ever: one after the other may go.
+        let room = room.or_else(|| {
+            let is_next = friend.is_next(file.id, now);
+            (is_next && now - friend.went >= BOUND).then_some(PACKET)
+        })?;
+        friend.waiting.retain(|waiting| waiting.file != file.id);
+        Some(room as usize)
     }
 
     fn look(&mut self, now: Instant) {
@@ -701,7 +749,10 @@ mod tests {
         while began.elapsed() < Duration::from_secs(10) {
             let now = Instant::now();
             let packet = |room: usize| Poll::Ready(Ok(room.min(PACKET as usize)));
+            let mut packets = 0;
             while let Poll::Ready(Takes::Wrote(Ok(bytes))) = file.takes(packet) {
+                packets += 1;
+                assert!(packets < 10_000, "there is no end of room");
                 flight.sends(bytes as u64);
                 free = free.max(now) + Duration::from_secs_f64(bytes as f64 / 40_000.0);
                 out.push_back((now, free + Duration::from_millis(200), bytes));
@@ -747,5 +798,37 @@ mod tests {
             sleep(TICK).await;
         }
         assert_eq!(went, [PACKET as usize; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_files_of_a_friend_go_by_turns_where_there_is_no_room() {
+        let (relayed, [one, _], _) = two();
+        one.sends(1 << 30);
+        let files = [1; 4].map(|number| relayed.file(number));
+        let (mut went, began) = (Vec::new(), Instant::now());
+        // Always asked in the same order. The first has something else to do for a while.
+        while began.elapsed() < Duration::from_millis(9500) {
+            let second = began.elapsed().as_secs();
+            for (number, file) in files.iter().enumerate() {
+                let busy = number == 0 && second >= 5;
+                if !busy && takes(file).is_some() {
+                    went.push(number);
+                }
+            }
+            sleep(TICK).await;
+        }
+        // Its turn is waited for once, and then the others go on.
+        assert_eq!(went, [0, 1, 2, 3, 1, 2, 3, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn files_go_on_after_a_panic() {
+        let (relayed, _, _) = two();
+        let file = relayed.file(1);
+        let panics = || file.takes(|_| panic!("as a stream could"));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(panics));
+        assert!(caught.is_err());
+        assert_eq!(takes(&file), Some(BEGINS as usize));
+        assert_eq!(relayed.plays(), 1);
     }
 }
