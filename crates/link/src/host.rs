@@ -36,6 +36,7 @@ use crate::{
     },
     owner,
     pace::{Backlog, OnWay, Pace},
+    relayed::Relayed,
     sight::{self, Counted, Seen, Silence},
     udp::Datagrams,
     words::{Ask, Pack, Player, Port, Proto, Told},
@@ -350,6 +351,7 @@ async fn released(mut held: impl FnMut() -> Result<bool, owner::Unknown>) -> Rel
 struct House {
     door: Arc<dyn Door>,
     pace: Pace,
+    relayed: Relayed,
     /// How many games are carried.
     games: AtomicUsize,
     /// How often the last game has ended.
@@ -456,6 +458,7 @@ impl House {
         House {
             door,
             pace: Pace::new(),
+            relayed: Relayed::new(),
             games: AtomicUsize::new(0),
             play: AtomicU64::new(0),
             looks: Arc::new(Semaphore::new(LOOKS)),
@@ -565,6 +568,15 @@ impl House {
     fn play(&self, servers: &watch::Receiver<Told>) -> Option<u64> {
         let plays = self.games.load(Ordering::SeqCst) > 0 || is_online(servers);
         plays.then(|| self.play.load(Ordering::SeqCst))
+    }
+
+    /// Whether somebody may play who does not come over a relay, or looks at a map: then
+    /// the line is kept free as ever. Who plays over a relay is among those online too.
+    fn plays_elsewhere(&self, servers: &watch::Receiver<Told>) -> bool {
+        let relayed = self.relayed.plays();
+        let servers = servers.borrow();
+        let online: u64 = servers.servers.iter().map(|card| card.online as u64).sum();
+        self.games.load(Ordering::SeqCst) > relayed || online > relayed as u64
     }
 
     /// Where a friend may go, if the server has the port at this moment.
@@ -770,6 +782,7 @@ async fn serve(
         files: Semaphore::new(FILES),
         backlog: Backlog::new(),
         games: AtomicUsize::new(0),
+        plays: Arc::default(),
         seeing: Semaphore::new(1),
         seen: Mutex::default(),
     });
@@ -793,6 +806,7 @@ async fn serve(
         () = accept => {}
         () = datagrams.run() => {}
         () = guest.falls_silent() => {}
+        () = guest.house.relayed.follow(seat.number, connection, &guest.plays) => {}
         () = sight::tell_of(seat.number, connection, &guest.games) => {}
     }
     // Nothing goes on behind a friend who is gone.
@@ -820,6 +834,8 @@ struct Guest {
     backlog: Backlog,
     /// How many games go over this connection.
     games: AtomicUsize,
+    /// And how many of them are games: the rest goes to other ports.
+    plays: Arc<AtomicUsize>,
     /// Held while it is looked who comes to a server, and when that was of late.
     seeing: Semaphore,
     seen: Mutex<VecDeque<Instant>>,
@@ -1092,6 +1108,7 @@ impl Guest {
         let servers = self.told();
         let play = || house.play(&servers);
         let mut on_way = OnWay::new(&self.backlog);
+        let room = house.relayed.file(self.connection_number);
         let mut reading = Reading::new(file, left);
         while left > 0 {
             while on_way.bytes() + PIECE > FILE_ON_WAY {
@@ -1104,7 +1121,12 @@ impl Guest {
             left -= rest.len() as u64;
             while !rest.is_empty() {
                 let to = &mut stream.send;
-                let wrote = on_way.write(&house.pace, to, rest, play).await;
+                let line = house.plays_elsewhere(&servers).then_some(&house.pace);
+                let wrote = match on_way.write_in_room(&room, line, to, rest).await {
+                    Ok(None) => on_way.write(&house.pace, to, rest, play).await,
+                    Ok(Some(wrote)) => Ok(wrote),
+                    Err(error) => Err(error),
+                };
                 let wrote = wrote.map_err(|_| NetError::Away)?;
                 rest = &rest[wrote..];
             }
@@ -1126,7 +1148,9 @@ impl Guest {
         let _game = Game::begin(&self.house, self.told());
         let _here = Counted::one(&self.games);
         // Another port of a server can be that of a map in the browser.
-        let _open = match is_game(&self.told(), id, port) {
+        let is_game = is_game(&self.told(), id, port);
+        let _plays = is_game.then(|| Counted::one(&self.plays));
+        let _open = match is_game {
             true => Some(
                 self.house
                     .open

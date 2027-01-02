@@ -18,16 +18,23 @@ struct Play {
     door: Arc<TestDoor>,
     host: Host,
     friend: Friend,
-    _carried: Carried,
+    carried: Carried,
     game: TcpStream,
     _server: JoinSet<()>,
 }
 
 impl Play {
     async fn begin() -> Play {
+        Play::begin_at(0, 0).await
+    }
+
+    /// The manager's wire carries so many bytes in a second, and takes so many ms.
+    async fn begin_at(rate: u64, late: u64) -> Play {
         let (port, server) = common::echo().await;
         let door = TestDoor::with(vec![tcp(port)]);
         let relay = Relay::open().await;
+        relay.hosts_wire.late.store(late, Ordering::SeqCst);
+        relay.hosts_wire.rate.store(rate, Ordering::SeqCst);
         let host = relay.host(&door).await;
         let friend = relay.join(2, &door).await;
         let carried = friend.carry("one").await.unwrap();
@@ -39,10 +46,18 @@ impl Play {
             door,
             host,
             friend,
-            _carried: carried,
+            carried,
             game,
             _server: server,
         }
+    }
+
+    /// A large one, that the friends may take.
+    fn has_a_file(&self) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("mod"), vec![1; 50 << 20]).unwrap();
+        self.door.list([5; 64], folder.path().join("mod"));
+        folder
     }
 
     /// Says something that is another each time, and waits for it to come back.
@@ -54,6 +69,36 @@ impl Play {
         });
         assert_eq!(heard.await.expect("nothing comes back"), number);
         began.elapsed()
+    }
+
+    /// Lays the direct way, and plays until it is the one.
+    async fn goes_direct(&mut self) -> Direct {
+        let direct = Direct::lay(self.host.port()).await;
+        self.host.endpoint.add_external_addr(direct.at).await;
+        self.plays_until(&mut 0, Linked::Direct).await;
+        direct
+    }
+
+    /// What the game says while the net is gone goes to the relay's way, as iroh has given
+    /// the direct one up. Then that alone is there again, and the relay stays gone.
+    async fn speaks_to_a_way_that_is_gone(&mut self, direct: &Direct) {
+        direct.wire.still.send_replace(true);
+        self.relay.wire.still.send_replace(true);
+        until(&self.friend, Linked::Away).await;
+        let connection = self.friend.lines().borrow().clone().unwrap().connection;
+        let relayed = || {
+            let paths = connection.paths();
+            paths
+                .iter()
+                .any(|path| path.is_selected() && path.is_relay())
+        };
+        common::wait("the direct way is kept", relayed).await;
+        self.game.write_all(&[0, 0, 0, 1]).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        direct.wire.still.send_replace(false);
+        let other = "[::1]:9".parse().unwrap();
+        self.friend.looks_for_a_direct_way(other).await;
+        until(&self.friend, Linked::Direct).await;
     }
 
     /// The game goes on until the friend is reached this way.
@@ -167,7 +212,7 @@ async fn a_silence_without_a_game_ends_the_connection() {
         host,
         friend,
         game,
-        _carried: carried,
+        carried,
         ..
     } = Play::begin().await;
     drop((game, carried));
@@ -193,4 +238,214 @@ async fn the_game_goes_first_from_the_friend_too() {
     let host = common::open(&door).await;
     let friend = common::join(2, &door, &host).await;
     assert_eq!(friend.priority_of_a_game("one").await, GAME_FIRST);
+}
+
+/// What a game said while the net was gone can hang on a way that iroh has left: it stands
+/// still, and gives up by itself. Then a new one goes over the same connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_join_works_where_a_game_has_stood_still() {
+    let mut play = Play::begin().await;
+    let direct = play.goes_direct().await;
+    play.speaks_to_a_way_that_is_gone(&direct).await;
+    let quiet = timeout(Duration::from_secs(3), play.game.read_u32()).await;
+    assert!(quiet.is_err(), "it does not stand still: {quiet:?}");
+    let game = TcpStream::connect(("127.0.0.1", play.carried.port()));
+    play.game = game.await.unwrap();
+    let took = play.says(2).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(*play.relay.wire.still.borrow());
+    assert_eq!(play.door.connections(), 1);
+}
+
+/// What a game feels beside files over a relay.
+struct Beside {
+    /// Half of the answers in this time came within that, in ms.
+    median: u128,
+    /// How much of the files came in a second.
+    rate: f64,
+    /// How long after the files the answers took as long as before.
+    back: Duration,
+}
+
+/// Four at a time, as a launcher does, and how much has come of them.
+async fn takes_files(friend: &Friend) -> (Arc<AtomicUsize>, JoinSet<()>) {
+    let read = Arc::new(AtomicUsize::new(0));
+    let mut files = JoinSet::new();
+    for _ in 0..4 {
+        let mut file = friend.bytes([5; 64], 0).await.unwrap();
+        let count = read.clone();
+        files.spawn(async move {
+            let mut piece = vec![0; 64 << 10];
+            while let Ok(read @ 1..) = file.read(&mut piece).await {
+                count.fetch_add(read, Ordering::SeqCst);
+            }
+        });
+    }
+    (read, files)
+}
+
+/// How many bytes come in a second.
+async fn rate_of(read: &AtomicUsize, lasts: Duration) -> f64 {
+    let (before, began) = (read.load(Ordering::SeqCst), Instant::now());
+    sleep(lasts).await;
+    (read.load(Ordering::SeqCst) - before) as f64 / began.elapsed().as_secs_f64()
+}
+
+/// The friend who plays and one with files, all over the one wire of the
+/// manager.
+async fn files_beside_a_game(rate: u64, late: u64, another: bool, lasts: Duration) -> Beside {
+    let mut play = Play::begin_at(rate, late).await;
+    let _folder = play.has_a_file();
+    let other = match another {
+        true => Some(play.relay.join(3, &play.door).await),
+        false => None,
+    };
+    play.says(0).await;
+    sleep(Duration::from_secs(1)).await;
+    let alone = play.says(1).await;
+
+    let (read, mut files) = takes_files(other.as_ref().unwrap_or(&play.friend)).await;
+    sleep(Duration::from_secs(3)).await;
+    let (before, began) = (read.load(Ordering::SeqCst), Instant::now());
+    let (mut took, mut number) = (Vec::new(), 2);
+    while began.elapsed() < lasts {
+        took.push(play.says(number).await.as_millis());
+        number += 1;
+        sleep(Duration::from_millis(50)).await;
+    }
+    let came = read.load(Ordering::SeqCst) - before;
+    let rate = came as f64 / began.elapsed().as_secs_f64();
+    files.shutdown().await;
+    let ended = Instant::now();
+    while play.says(number).await > alone + Duration::from_millis(100) {
+        number += 1;
+        assert!(ended.elapsed() < LONG, "the game does not get well");
+    }
+    let back = ended.elapsed();
+    took.sort_unstable();
+    let median = took[took.len() / 2];
+    let most = took[took.len() * 95 / 100];
+    println!("{alone:?} alone, beside files {median} and {most} ms, {rate:.0} a second, {back:?}");
+    Beside { median, rate, back }
+}
+
+/// As narrow as the public relay was, and it loses nothing of what waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_give_way_to_a_game_over_a_narrow_relay() {
+    let lasts = Duration::from_secs(25);
+    let own = files_beside_a_game(40_000, 100, false, lasts);
+    // And those of a friend who does not play.
+    let others = files_beside_a_game(40_000, 100, true, lasts);
+    let (own, others) = tokio::join!(own, others);
+    for beside in [own, others] {
+        assert!(beside.median < 1000, "{} ms", beside.median);
+        assert!(beside.rate > 15_000.0, "{}", beside.rate);
+        assert!(beside.back < Duration::from_secs(5), "{:?}", beside.back);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_beside_a_game_use_a_wide_relay() {
+    let beside = files_beside_a_game(5_000_000, 20, false, Duration::from_secs(10)).await;
+    assert!(beside.rate >= 4_000_000.0, "{}", beside.rate);
+    assert!(beside.median < 250, "{} ms", beside.median);
+}
+
+/// One who plays and takes files goes on beside another who does not read what they asked
+/// for, or whose PC is gone without a word.
+async fn files_go_on_beside_one_who(goes: bool) {
+    let mut play = Play::begin_at(400_000, 50).await;
+    let _folder = play.has_a_file();
+    play.says(0).await;
+    let (other, wire, _tasks) = play.relay.join_alone(3, &play.door).await;
+    let (read, _files) = takes_files(&play.friend).await;
+    sleep(Duration::from_secs(5)).await;
+    let lasts = Duration::from_secs(8);
+    let alone = rate_of(&read, lasts).await;
+    let mut kept = Vec::new();
+    let mut others = None;
+    if goes {
+        others = Some(takes_files(&other).await);
+        sleep(Duration::from_secs(1)).await;
+        wire.still.send_replace(true);
+    } else {
+        for _ in 0..4 {
+            kept.push(other.bytes([5; 64], 0).await.unwrap());
+        }
+    }
+    sleep(Duration::from_secs(4)).await;
+    let beside = rate_of(&read, lasts).await;
+    println!("goes {goes}: {alone:.0} alone, {beside:.0} beside");
+    assert!(alone > 100_000.0, "{alone}");
+    assert!(beside * 2.0 >= alone, "{beside} of {alone}");
+    drop((kept, others));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_go_on_beside_one_who_does_not_read() {
+    files_go_on_beside_one_who(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_go_on_beside_one_who_leaves_without_a_word() {
+    files_go_on_beside_one_who(true).await;
+}
+
+/// The way from the relay on is each friend's own. One who plays over a narrow one does not
+/// wait for their own files, though those of another come without any wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_give_way_on_a_friends_own_narrow_way() {
+    let mut play = Play::begin_at(2_000_000, 20).await;
+    let _folder = play.has_a_file();
+    let (other, _wire, _tasks) = play.relay.join_alone(3, &play.door).await;
+    play.relay.wire.rate.store(40_000, Ordering::SeqCst);
+    play.says(0).await;
+    let (own, _files) = takes_files(&play.friend).await;
+    let (read, _others) = takes_files(&other).await;
+    sleep(Duration::from_secs(4)).await;
+    let (before, others, began) = (
+        own.load(Ordering::SeqCst),
+        read.load(Ordering::SeqCst),
+        Instant::now(),
+    );
+    let mut took = Vec::new();
+    while began.elapsed() < Duration::from_secs(12) {
+        took.push(play.says(took.len() as u32).await.as_millis());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let rate = |now: &AtomicUsize, before| {
+        (now.load(Ordering::SeqCst) - before) as f64 / began.elapsed().as_secs_f64()
+    };
+    let (own, others) = (rate(&own, before), rate(&read, others));
+    took.sort_unstable();
+    let median = took[took.len() / 2];
+    println!("own way: {median} ms, {own:.0} and {others:.0} a second");
+    assert!(median < 1000, "{median} ms");
+    assert!(own > 5_000.0, "{own}");
+    assert!(others > 500_000.0, "{others}");
+}
+
+/// A page in a browser, as a map of the world is, leaves the files as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_game_on_the_servers_own_port_makes_room() {
+    let (game, _game) = common::echo().await;
+    let (map, _map) = common::echo().await;
+    let door = TestDoor::with(vec![tcp(game), tcp(map)]);
+    let relay = Relay::open().await;
+    let host = relay.host(&door).await;
+    let friend = relay.join(2, &door).await;
+    let line = friend.lines().borrow().clone().unwrap();
+    for (port, plays) in [(map, 0), (game, 1)] {
+        let ask = Ask::Game {
+            id: "one".into(),
+            port,
+        };
+        let mut stream = line.ask(&ask).await.unwrap();
+        stream.send.write_all(&[5]).await.unwrap();
+        stream.recv.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(host.house.relayed.plays(), plays);
+        let (told, _) = watch::channel(door.told.borrow().clone());
+        // The map keeps the line free for itself, as ever.
+        assert!(host.house.plays_elsewhere(&told.subscribe()) == (port == map));
+    }
 }

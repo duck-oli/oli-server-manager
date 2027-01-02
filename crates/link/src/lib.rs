@@ -33,6 +33,8 @@ mod owner;
 #[cfg(feature = "net")]
 mod pace;
 #[cfg(feature = "net")]
+mod relayed;
+#[cfg(feature = "net")]
 mod sight;
 #[cfg(feature = "net")]
 mod udp;

@@ -18,7 +18,7 @@ use iroh::{
 use tokio::{io::AsyncReadExt, time::Instant};
 use url::Url;
 
-use crate::words;
+use crate::{relayed, words};
 
 /// The name of what is spoken.
 pub(crate) const ALPN: &[u8] = b"oli/1";
@@ -240,6 +240,7 @@ fn transport(side: Side) -> QuicTransportConfig {
         .receive_window(window.into())
         .stream_receive_window(stream_window.into())
         .send_window(SEND_WINDOW)
+        .congestion_controller_factory(std::sync::Arc::new(relayed::Seen::default()))
         .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER))
         .datagram_send_buffer_size(DATAGRAM_BUFFER)
         .build()
