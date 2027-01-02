@@ -68,6 +68,52 @@ impl Play {
     }
 }
 
+/// The end of the app does not wait for a manager that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_was_never_reached_is_not_taken_leave_of() {
+    let relay = Relay::open().await;
+    let door = TestDoor::with(Vec::new());
+    let mut took = Duration::MAX;
+    // The best of a few: a full PC holds up one now and then.
+    for seed in 1..=3 {
+        let friend = relay.dial(seed, &door);
+        sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        friend.close().await;
+        took = took.min(began.elapsed());
+    }
+    assert!(took < Duration::from_millis(500), "{took:?}");
+}
+
+/// One who is in hears of it, also over a way that takes long, and nobody waits longer
+/// for the answer than it can take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_is_in_hears_over_a_slow_relay_that_the_other_left() {
+    let mut play = Play::begin().await;
+    play.relay.wire.rate.store(20_000, Ordering::SeqCst);
+    for number in 0..5 {
+        play.says(number).await;
+    }
+    let began = Instant::now();
+    play.host.close().await;
+    let took = began.elapsed();
+    until(&play.friend, Linked::Away).await;
+    // Silence would be noticed after 10 seconds only.
+    let heard = began.elapsed();
+    assert!(heard < Duration::from_secs(5), "{took:?}, {heard:?}");
+
+    let play = Play::begin().await;
+    play.relay.wire.rate.store(20_000, Ordering::SeqCst);
+    let began = Instant::now();
+    play.friend.close().await;
+    let took = began.elapsed();
+    let mut friends = play.host.friends();
+    let gone = timeout(LONG, friends.wait_for(|friends| *friends == 0)).await;
+    gone.unwrap().unwrap();
+    let heard = began.elapsed();
+    assert!(heard < Duration::from_secs(5), "{took:?}, {heard:?}");
+}
+
 /// One connection of the game, which no change of the way breaks or mixes up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_game_goes_on_from_the_relay_to_the_direct_way_and_back() {

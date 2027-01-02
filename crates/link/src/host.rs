@@ -31,12 +31,12 @@ use crate::{
     games::Games,
     invite::Secret,
     net::{
-        CLOSED, FILE_ON_WAY, FILE_READ, FILES, GAME_FIRST, Key, MAX_STREAMS, Net, NetError,
-        NetResult, Side, Stream, WINDOW,
+        FILE_ON_WAY, FILE_READ, FILES, GAME_FIRST, Key, MAX_STREAMS, Net, NetError, NetResult,
+        Side, Stream, WINDOW,
     },
     owner,
     pace::{Backlog, OnWay, Pace},
-    sight::{self, Counted, Seen, Silence},
+    sight::{self, Counted, Farewell, Seen, Silence},
     udp::Datagrams,
     words::{Ask, Pack, Player, Port, Proto, Told},
 };
@@ -309,7 +309,7 @@ impl Host {
         self.house.disk.close();
         self.house.disk.wait().await;
         let sockets = self.endpoint.bound_sockets();
-        self.endpoint.close().await;
+        self.house.farewell.heard(&self.endpoint).await;
         drop(self.endpoint);
         let released = released(|| owner::has_any(&sockets)).await;
         if released != Released::Free {
@@ -358,6 +358,7 @@ struct House {
     /// Everything that reads the disk, also for friends who are gone meanwhile.
     disk: TaskTracker,
     count: watch::Sender<usize>,
+    farewell: Farewell,
     /// Who has one open.
     open: Arc<Games>,
     rooms: Mutex<Rooms>,
@@ -461,6 +462,7 @@ impl House {
             looks: Arc::new(Semaphore::new(LOOKS)),
             disk: TaskTracker::new(),
             count: watch::Sender::new(0),
+            farewell: Farewell::default(),
             open,
             rooms: Mutex::new(Rooms {
                 strangers: VecDeque::new(),
@@ -717,7 +719,7 @@ async fn connection(house: Arc<House>, incoming: Incoming, number: u64, cut: Can
     };
     house.is_no_stranger(number);
     // Put out without a word, whatever it was. A connection that is dropped closes
-    // just as `close` does with `CLOSED`.
+    // just as one that is taken leave of does.
     let Some((connection, secret, ask, first)) = met else {
         return;
     };
@@ -727,7 +729,7 @@ async fn connection(house: Arc<House>, incoming: Incoming, number: u64, cut: Can
     };
     tracing::info!(friends = *house.count.borrow(), "a friend is connected");
     serve(&seat, &connection, (ask, first), &cut).await;
-    connection.close(CLOSED, b"");
+    house.farewell.say(&connection);
     drop(seat);
     tracing::info!(friends = *house.count.borrow(), "a friend is gone");
 }

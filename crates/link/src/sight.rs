@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
     pin::pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -17,7 +17,9 @@ use iroh::{
     Endpoint, RelayUrl, TransportAddr, Watcher,
     endpoint::{Connection, PathId},
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
+
+use crate::net::CLOSED;
 
 /// After so long without anything of the other side the two are said to be apart. At 5
 /// seconds quiet connections were, as iroh gives a sign of life every 5.
@@ -26,6 +28,11 @@ const SILENT: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_secs(1);
 /// How often it is written how the way is while somebody plays.
 const MINUTE: Duration = Duration::from_secs(60);
+
+/// How long the other side may take to answer a leave, beside the way there and back.
+const ANSWERS: Duration = Duration::from_millis(50);
+/// For the way there and back where it is not known, between two ways.
+const UNSEEN: Duration = Duration::from_millis(300);
 
 /// What iroh tells of the way in use at one moment. The counts are of all there was.
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +87,34 @@ impl Silence {
             (self.came, self.since) = (came, Instant::now());
         }
         self.since.elapsed() >= SILENT
+    }
+}
+
+/// The leave that is taken of those who are in, when this end closes: each answers once it
+/// has heard of it, and is waited for no longer than that can take. iroh by itself waits
+/// some seconds for who does not answer, also for one that was only dialled.
+#[derive(Default)]
+pub(crate) struct Farewell(Mutex<Option<Instant>>);
+
+impl Farewell {
+    /// Closes the connection to one who was in.
+    pub fn say(&self, connection: &Connection) {
+        let there_and_back = Seen::of(connection).map_or(UNSEEN, |seen| seen.there_and_back);
+        let is_closed = connection.close_reason().is_some();
+        connection.close(CLOSED, b"");
+        if is_closed {
+            return;
+        }
+        let until = Instant::now() + there_and_back * 3 / 2 + ANSWERS;
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = (*last).max(Some(until));
+    }
+
+    /// Ends the endpoint, once all have answered or could have.
+    pub async fn heard(&self, endpoint: &Endpoint) {
+        let last = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = last.unwrap_or_else(Instant::now);
+        let _ = timeout_at(until, endpoint.close()).await;
     }
 }
 

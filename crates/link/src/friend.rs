@@ -33,7 +33,7 @@ use crate::{
     host::ANOTHER,
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
-    sight::{self, Road, Silence},
+    sight::{self, Farewell, Road, Silence},
     udp::Datagrams,
     words::{self, Ask, MAX_FRAME, Pack, Player, ServerCard, Told, Who},
 };
@@ -184,6 +184,7 @@ struct Shared {
     key: Key,
     net: Net,
     end: Mutex<End>,
+    farewell: Farewell,
     /// How many managers were dialled. The log tells them apart by this.
     dialled: AtomicU64,
     /// How often an attempt has asked for the endpoint.
@@ -206,6 +207,7 @@ impl Way {
             key,
             net,
             end: Mutex::new(End::Unmade),
+            farewell: Farewell::default(),
             dialled: AtomicU64::new(0),
             #[cfg(test)]
             asked: std::sync::atomic::AtomicUsize::new(0),
@@ -247,12 +249,13 @@ impl Way {
     }
 
     /// Ends the endpoint, once its friends are closed: what they said last is on
-    /// its way then. Nothing is dialled over it any more.
+    /// its way then. Nothing is dialled over it any more. Managers that are reached are
+    /// given the time to hear of it, and others are not waited for.
     pub async fn close(&self) {
         let end = std::mem::replace(&mut *self.0.end.lock().await, End::Closed);
         if let End::Made(endpoint, tells) = end {
             drop(tells);
-            endpoint.close().await;
+            self.0.farewell.heard(&endpoint).await;
         }
     }
 
@@ -474,7 +477,7 @@ impl Dialer {
             () = self.dial() => {}
         }
         if let Some(line) = self.line.send_replace(None) {
-            line.connection.close(CLOSED, b"");
+            self.way.0.farewell.say(&line.connection);
         }
         self.become_(Linked::Away);
     }

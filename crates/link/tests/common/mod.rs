@@ -512,10 +512,15 @@ impl Relay {
             .unwrap()
     }
 
-    /// A friend who is in, and has no other way than this relay.
-    pub async fn join(&self, seed: u8, door: &TestDoor) -> Friend {
+    /// A friend who looks for a manager, and has no other way than this relay.
+    pub fn dial(&self, seed: u8, door: &TestDoor) -> Friend {
         let relay = format!("http://127.0.0.1:{}", self.at).parse().unwrap();
-        let friend = Friend::dial(Key::new([seed; 32]), invite(door), Net::Through { relay });
+        Friend::dial(Key::new([seed; 32]), invite(door), Net::Through { relay })
+    }
+
+    /// The same, and who is in.
+    pub async fn join(&self, seed: u8, door: &TestDoor) -> Friend {
+        let friend = self.dial(seed, door);
         until(&friend, Linked::Relayed).await;
         friend
     }
