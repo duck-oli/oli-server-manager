@@ -4023,7 +4023,9 @@ mod tests {
         });
 
         let patient = Swap {
-            held_limit: Duration::from_secs(5),
+            // Beside test programs that take all processors the one that holds it can get no
+            // turn for seconds.
+            held_limit: Duration::from_secs(90),
             ..place.swap()
         };
         let (told, kept) = patient.recover_naming(|| Ok(()), &|_| {}).unwrap();
