@@ -182,24 +182,45 @@ pub fn acquire_by(
     until: Instant,
     on_wake: impl Fn() + Send + 'static,
 ) -> io::Result<Instance> {
+    acquire_with(app, wake, until, on_wake, || {})
+}
+
+/// `between` runs once the other one is found, and before it is looked whether that one
+/// ends by now, so that a test can have it say so there.
+fn acquire_with(
+    app: &str,
+    wake: bool,
+    until: Instant,
+    on_wake: impl Fn() + Send + 'static,
+    between: impl Fn(),
+) -> io::Result<Instance> {
     let ending = ending_name(app);
-    while is_there(&ending) {
-        if Instant::now() >= until {
-            return Ok(Instance::Ending);
-        }
-        std::thread::sleep(LOOK);
-    }
     let (mutex_name, event_name) = names(app, session());
-    let (mutex_name, event_name) = (wide(&mutex_name), wide(&event_name));
-    // The event first: whoever finds the mutex finds it too.
-    // SAFETY: the names end in a zero and outlive the calls.
-    let woken = made(unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) })?;
-    // SAFETY: as above.
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-    // SAFETY: nothing comes between the call above and this one.
-    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let mutex = made(mutex)?;
-    if existed {
+    let (wide_mutex, wide_event) = (wide(&mutex_name), wide(&event_name));
+    let (woken, mutex) = loop {
+        while is_there(&ending) {
+            if Instant::now() >= until {
+                return Ok(Instance::Ending);
+            }
+            std::thread::sleep(LOOK);
+        }
+        // The event first: whoever finds the mutex finds it too.
+        // SAFETY: the names end in a zero and outlive the calls.
+        let woken = made(unsafe { CreateEventW(std::ptr::null(), 0, 0, wide_event.as_ptr()) })?;
+        // SAFETY: as above.
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, wide_mutex.as_ptr()) };
+        // SAFETY: nothing comes between the call above and this one.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let mutex = made(mutex)?;
+        if !existed {
+            break (woken, mutex);
+        }
+        between();
+        // It may have come to its end since, or be gone: nobody would hear it then.
+        drop(mutex);
+        if is_there(&ending) || !is_there(&mutex_name) {
+            continue;
+        }
         if wake {
             // SAFETY: the event is open. This process was just started by the
             // user, so it may let the first one take the foreground.
@@ -209,7 +230,7 @@ pub fn acquire_by(
             }
         }
         return Ok(Instance::Second);
-    }
+    };
     let plain = wide(&plain_name(app));
     // SAFETY: as above. Without it the installer finds the exe in use, no more.
     let plain = made(unsafe { CreateMutexW(std::ptr::null(), 0, plain.as_ptr()) }).ok();
@@ -322,6 +343,22 @@ mod tests {
         assert!(matches!(second, Instance::Ending));
         assert!(began.elapsed() >= limit);
         assert!(runs(&app), "the place is still that of the first");
+    }
+
+    /// Right between the two looks of the second.
+    #[test]
+    fn one_that_says_it_ends_just_as_it_is_found_is_not_woken_either() {
+        let app = format!("mcsm-test-ends-just-then-{}", std::process::id());
+        let (woke, waked) = mpsc::channel();
+        let first = acquire(&app, true, move || woke.send(()).unwrap()).unwrap();
+        let Instance::First(first) = first else {
+            panic!("there is another");
+        };
+        let ending = first.ending();
+        let until = Instant::now() + Duration::from_millis(500);
+        let second = acquire_with(&app, true, until, || (), || ending.say()).unwrap();
+        assert!(matches!(second, Instance::Ending));
+        assert!(waked.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]
