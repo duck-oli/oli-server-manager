@@ -530,7 +530,8 @@ async fn the_recorder_gets_a_folder_it_can_write_to() {
     std::fs::rename(&moved, &shared).unwrap();
 
     // It is cleaned with the next start, whichever server that is of.
-    let left = put(&shared, NAME, Some(ENDED));
+    let (mark, _ended) = ended();
+    let left = put(&shared, NAME, Some(&mark));
     world.supervisor.stop("a").await.unwrap();
     world.run("a").await;
     assert!(!left.exists());
@@ -544,7 +545,8 @@ async fn a_shared_folder_that_is_not_private_is_not_used() {
     let world = World::fake_in("홍 길동");
     // As anyone could make it: it takes over what others may do from above.
     let shared = world.program_data.join(mcsm_core::APP_ID).join("net-agent");
-    let left = put(&shared, NAME, Some(ENDED));
+    let (mark, _ended) = ended();
+    let left = put(&shared, NAME, Some(&mark));
     let everyone = std::process::Command::new("icacls")
         .arg(world.program_data.join(mcsm_core::APP_ID))
         .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
@@ -575,8 +577,19 @@ fn put(parent: &Path, name: &str, mark: Option<&str>) -> PathBuf {
     dir
 }
 
-/// No process has a number that is not a multiple of four.
-const ENDED: &str = r#"{"app":{"pid":4001,"started":1},"server":{"pid":4001,"started":1}}"#;
+/// What the app writes into the folder of a start whose process has ended, and that process:
+/// no other gets its number while this is kept. One that is made up will not do: Windows takes
+/// 4001 for 4000, and of a process of another account it does not tell whether it is that one.
+fn ended() -> (String, std::process::Child) {
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "exit"])
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    let owner = format!(r#"{{"pid":{},"started":1}}"#, child.id());
+    (format!(r#"{{"app":{owner},"server":{owner}}}"#), child)
+}
+
 const NAME: &str = "0123456789abcdef0123456789abcdef";
 
 fn junction(link: &Path, to: &Path) {
@@ -592,7 +605,8 @@ fn junction(link: &Path, to: &Path) {
 async fn only_what_the_app_made_is_removed() {
     let world = World::new();
     let folder = world.paths.tmp.join("net-agent");
-    let left = put(&folder, NAME, Some(ENDED));
+    let (mark, _ended) = ended();
+    let left = put(&folder, NAME, Some(&mark));
     let old_kind = put(&folder, "2026_12_27_01_02_03_4001", None);
     let unmarked = put(&folder, &NAME.replace('0', "1"), None);
     world.add("a", "");
@@ -611,7 +625,8 @@ async fn nothing_is_removed_through_a_link() {
         } else {
             (world.paths.tmp.join("net-agent"), elsewhere.clone())
         };
-        let marked = put(&parent, NAME, Some(ENDED));
+        let (mark, _ended) = ended();
+        let marked = put(&parent, NAME, Some(&mark));
         let old_kind = put(&parent, "2026_12_27_01_02_03_4001", None);
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         let _ = std::fs::remove_dir(&link);

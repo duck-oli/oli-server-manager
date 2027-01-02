@@ -275,6 +275,21 @@ fn left_waiting(link: &Link, server: &str, name: &str) {
     std::thread::sleep(Duration::from_millis(500));
 }
 
+/// Removes the folder of a server. A look for friends that began while it was listed holds
+/// the folder where it is for a moment, and lets go of it by itself.
+fn remove_let_go(dir: &Path) {
+    const IN_USE: i32 = 32;
+    until("the folder is let go", || {
+        match std::fs::remove_dir_all(dir) {
+            Err(error) if error.raw_os_error() == Some(IN_USE) => false,
+            removed => {
+                removed.unwrap();
+                true
+            }
+        }
+    });
+}
+
 fn running() -> RunSnapshot {
     RunSnapshot {
         state: RunState::Running {
@@ -1354,7 +1369,7 @@ fn what_waited_of_a_removed_server_is_not_of_one_that_is_added_again() {
 
     world.block(world.backend.forget("a")).unwrap();
     // Another one by the same id, in a folder that is empty again.
-    std::fs::remove_dir_all(world.temp.path().join("a")).unwrap();
+    remove_let_go(&world.temp.path().join("a"));
     world.add("a", "vanilla", "white-list=true\n");
     free();
 
@@ -1737,7 +1752,21 @@ fn play_waits_for_the_file_of_an_old_pack_and_goes_on_by_itself() {
 
         launcher.called("go oli_friend").await;
         assert!(is_settled(&world));
-        let taken = launcher.fake.told(|told| told.keeps.last().unwrap().1);
+        // The list is kept beside the start, which does not wait for it.
+        let kept = || {
+            launcher
+                .fake
+                .told(|told| told.keeps.last().map(|kept| kept.1))
+        };
+        let taken = async {
+            loop {
+                match kept() {
+                    Some(list) => return list,
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let taken = timeout(LONG, taken).await.expect("no list is kept");
         let told = friend.servers();
         let now = card(told.borrow().as_ref().unwrap(), "lab").unwrap().list;
         assert_eq!(taken, now, "it is the list with the pack");

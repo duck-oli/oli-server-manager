@@ -1723,6 +1723,9 @@ mod tests {
 
     use super::*;
 
+    /// Longer than anything here takes on a busy PC.
+    const LONG: Duration = Duration::from_secs(60);
+
     /// A stage for the folder `java` under `root`, with a `java.exe` in it.
     fn made(root: &Path) -> Stage {
         let Turn::Lead(lead) = Downloads::default().join("java") else {
@@ -1824,6 +1827,22 @@ mod tests {
             .unwrap()
     }
 
+    /// Goes on with `publishing` until the old `exe` is out of the way, which is once all of
+    /// the old Java was looked through: on a busy PC that takes a while.
+    async fn until_aside(
+        mut publishing: std::pin::Pin<&mut impl Future<Output = Result<()>>>,
+        exe: &Path,
+    ) {
+        let begun = Instant::now();
+        while exe.exists() {
+            assert!(begun.elapsed() < LONG, "the old one is not moved");
+            tokio::select! {
+                result = &mut publishing => panic!("{result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    }
+
     fn old_java(root: &Path, folder: &str) {
         let exe = java_exe(&root.join(folder));
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
@@ -1881,19 +1900,13 @@ mod tests {
         let exe = java_exe(&root.path().join("java"));
         let cancel = CancellationToken::new();
         {
-            let publishing = stage.publish("url", &cancel);
-            tokio::select! {
-                result = publishing => panic!("{result:?}"),
-                () = tokio::time::sleep(Duration::from_millis(200)) => {}
-            }
+            let publishing = std::pin::pin!(stage.publish("url", &cancel));
+            until_aside(publishing, &exe).await;
         }
-        assert!(!exe.exists(), "the old one is out of the way");
         drop(scanner);
 
-        for _ in 0..500 {
-            if exe.exists() {
-                break;
-            }
+        let begun = Instant::now();
+        while !exe.exists() && begun.elapsed() < LONG {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -2235,10 +2248,7 @@ mod tests {
         let (stage, scanner) = held_up(&paths.java, folder);
         let cancel = CancellationToken::new();
         let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
-        tokio::select! {
-            result = &mut publishing => panic!("{result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
+        until_aside(publishing.as_mut(), &java_exe(&paths.java.join(folder))).await;
         // Now the old one is held too, where it was moved to.
         let aside = paths.java.join(format!("{folder}.old"));
         let other = held(&aside.join("held"));

@@ -32,8 +32,10 @@ use tempfile::TempDir;
 
 use fake::{config, fake_server, free_port, java_exe, stand_in};
 
-/// How long a test waits for what has to happen.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a test waits for what has to happen. A copy lets every other program go first, so
+/// beside test programs that take all processors it takes more than half a minute. Less than
+/// the two minutes after which the server of the tests ends by itself.
+const PATIENCE: Duration = Duration::from_secs(90);
 
 const NONE: CopyPick = CopyPick {
     world: false,
