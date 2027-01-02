@@ -191,7 +191,8 @@ fn exchange_within<G>(
         }
         // Nor may one start while it is taken back.
         match single::acquire(app, true, || {}) {
-            Ok(Instance::Second) => became = Became::Up,
+            // One that is ended by now was up too.
+            Ok(Instance::Second | Instance::Ending) => became = Became::Up,
             Ok(Instance::First(guard)) => again = Some(guard),
             Err(_) => {}
         }

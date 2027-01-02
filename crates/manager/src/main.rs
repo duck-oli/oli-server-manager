@@ -154,7 +154,7 @@ use mcsm_manager::{
         settings::{CopyDemo, SettingsDemo, show_copy_demo},
     },
     session::SessionStop,
-    single::{self, Instance},
+    single::{self, Ending, Instance},
     tray::{Tray, TrayEvent},
     update::{self, After, Origin},
     win,
@@ -177,10 +177,14 @@ const WINDOW_LIMIT: Duration = Duration::from_secs(30);
 struct Windows {
     tray: Option<Rc<Tray>>,
     awake: Awake,
+    /// Says to later starts that nothing is left here to be woken.
+    ending: Rc<dyn Fn()>,
 }
 
 impl Desktop for Windows {
     fn quit(&self, cx: &mut App) {
+        // Before the windows go: a start from then on is to open one.
+        (self.ending)();
         mcsm_ui::quit(cx);
     }
 
@@ -290,6 +294,18 @@ fn main() {
                 return;
             }
             Ok(Instance::First(guard)) => Some(guard),
+            Ok(Instance::Ending) => {
+                // It was up, as above.
+                origin.say_up(APP_ID);
+                if let Some(before) = &before {
+                    before.say_up();
+                }
+                // Only to a user who has asked for it.
+                if !in_tray && !watched {
+                    win::message_box(APP_NAME, "아직 끝나는 중입니다. 잠시 뒤 다시 켜 주세요.");
+                }
+                return;
+            }
             // The one before goes on, and says what is wrong if it cannot either.
             Err(_) if waited_for(&before) => return,
             Err(_) => {
@@ -323,11 +339,7 @@ fn main() {
             try_out(variant, events, heard);
         }
         None => {
-            let ending = || {
-                if let Some(guard) = &instance {
-                    guard.ending();
-                }
-            };
+            let ending = instance.as_ref().map(|guard| guard.ending());
             let before = before.clone();
             let after = real(origin, in_tray, with_rights, before, events, heard, ending);
             if let (Some(after), Some(guard)) = (after, instance) {
@@ -840,7 +852,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
         });
     };
-    run(backend, false, events, heard, || {}, first, |_, _| {});
+    let end = (|| {}, Rc::new(|| {}) as Rc<dyn Fn()>);
+    run(backend, false, events, heard, end, first, |_, _| {});
 }
 
 /// The demo of a `--demo launcher*` variant: the page of the launcher, and who
@@ -1319,8 +1332,7 @@ fn real(
     before: Option<Rc<Before>>,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
-    // Says to later starts that nothing is left here to be woken.
-    ending: impl FnOnce(),
+    ending: Option<Ending>,
 ) -> Option<After> {
     let failed = |error: &mcsm_core::Error| {
         if matches!(origin, Origin::Updated(_)) {
@@ -1385,15 +1397,22 @@ fn real(
                 }
                 _ => {}
             };
+            // What takes the place of this one is started by it.
+            let armed_for = told.clone();
+            let ending: Rc<dyn Fn()> = Rc::new(move || {
+                let armed = armed_for.lock().unwrap_or_else(PoisonError::into_inner);
+                if let (None, Some(ending)) = (&*armed, &ending) {
+                    ending.say();
+                }
+            });
             let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
             let backend = Rc::new(backend);
             let log = written.clone();
-            run(backend, in_tray, events, heard, log, first, stands);
+            let end = (log, ending.clone());
+            run(backend, in_tray, events, heard, end, first, stands);
+            // However it came to its end.
+            ending();
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
-            // What takes the place of this one is started by it.
-            if armed.is_none() {
-                ending();
-            }
             // So that friends who are on know at once.
             runtime.block_on(leave);
         }
@@ -1471,8 +1490,9 @@ fn run(
     in_tray: bool,
     events: UnboundedSender<TrayEvent>,
     mut heard: UnboundedReceiver<TrayEvent>,
-    // Writes the rest of the log, before the process may be gone.
-    written: impl Fn() + Clone + 'static,
+    // Writes the rest of the log, before the process may be gone, and see
+    // [`Windows::ending`].
+    (written, ending): (impl Fn() + Clone + 'static, Rc<dyn Fn()>),
     // What to do once the model is there. The window opens later.
     first: impl FnOnce(&Entity<AppModel>, &mut App) + 'static,
     // Told whether there is a window, or an icon to open one with, once that is known.
@@ -1499,6 +1519,7 @@ fn run(
         let desktop = Rc::new(Windows {
             tray: tray.clone(),
             awake: Awake::new(),
+            ending,
         });
         let hidden = in_tray && desktop.has_tray();
         let model = AppModel::launch(backend.clone(), desktop, cx);
@@ -1547,7 +1568,27 @@ fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    /// A start from the moment on that no window is there would wake nobody.
+    #[gpui_kit::test]
+    fn that_the_app_ends_is_said_before_its_window_goes(cx: &mut gpui_kit::TestAppContext) {
+        cx.add_window(|_, _| gpui_kit::Empty);
+        let said = Rc::new(Cell::new(false));
+        let says = said.clone();
+        let desktop = Windows {
+            tray: None,
+            awake: Awake::new(),
+            ending: Rc::new(move || says.set(true)),
+        };
+        cx.update(|cx| desktop.quit(cx));
+        assert!(said.get());
+        assert_eq!(cx.windows().len(), 1);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 0);
+    }
 
     /// iroh writes addresses and the numbers of PCs at every level.
     #[test]

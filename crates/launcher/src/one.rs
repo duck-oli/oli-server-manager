@@ -116,6 +116,8 @@ pub enum Instance {
     Second,
     /// Another one runs, and did not take the link in.
     Unheard,
+    /// Another one is still at its end, and the link is nowhere.
+    Ending,
     /// Another one runs, has told the user why it cannot add the link, and there
     /// is nothing more to do.
     Refused,
@@ -129,9 +131,9 @@ pub struct First {
 }
 
 impl First {
-    /// See [`single::Guard::ending`].
+    /// See [`single::Ending::say`].
     pub fn ending(&self) {
-        self.guard.ending();
+        self.guard.ending().say();
     }
 }
 
@@ -148,11 +150,22 @@ impl Drop for First {
 /// is `Second` once the first has added it or asks the user, or `Refused` once the
 /// first has said that it cannot. Where the first does not answer, as when it is closing, this
 /// tries for up to `HAND_OVER` to be the first in its place, and is `Unheard` if
-/// that does not come either. Waits, so not for a thread that draws.
+/// that does not come either. One that says it is at its end is waited for longer, and all
+/// of it together no longer than `single::ENDING`. Waits, so not for a thread that draws.
 pub fn acquire(
     app: &str,
     link: Option<&Invite>,
     runtime: &Handle,
+    heard: impl Fn(Heard) + Send + Sync + 'static,
+) -> io::Result<Instance> {
+    acquire_by(app, link, runtime, Instant::now() + single::ENDING, heard)
+}
+
+fn acquire_by(
+    app: &str,
+    link: Option<&Invite>,
+    runtime: &Handle,
+    end: Instant,
     heard: impl Fn(Heard) + Send + Sync + 'static,
 ) -> io::Result<Instance> {
     let heard = Arc::new(heard);
@@ -161,14 +174,15 @@ pub fn acquire(
         let wake = heard.clone();
         // The window of the first is asked forward once.
         let ask = until.is_none();
-        match single::acquire(app, ask, move || wake(Heard::Wake))? {
+        match single::acquire_by(app, ask, end, move || wake(Heard::Wake))? {
             single::Instance::First(guard) => break guard,
+            single::Instance::Ending => return Ok(Instance::Ending),
             single::Instance::Second => {}
         }
         let Some(link) = link else {
             return Ok(Instance::Second);
         };
-        let until = *until.get_or_insert_with(|| Instant::now() + HAND_OVER);
+        let until = *until.get_or_insert_with(|| end.min(Instant::now() + HAND_OVER));
         if Instant::now() >= until {
             return Ok(Instance::Unheard);
         }
@@ -779,6 +793,31 @@ pub(crate) mod tests {
         drop(inside);
         let second = starting(runtime.handle(), &app, invite(1, 2));
         assert!(matches!(ended(second), Instance::Unheard));
+    }
+
+    /// It says so only after it was asked, and its pipe is gone by then: the time that was
+    /// waited before counts.
+    #[test]
+    fn a_link_waits_for_one_that_ends_no_longer_than_there_is_time_in_all() {
+        let runtime = runtime();
+        let app = app("still-ending");
+        let held = single::acquire(&app, true, || {}).unwrap();
+        let single::Instance::First(first) = held else {
+            panic!("another one runs");
+        };
+        let (handle, of) = (runtime.handle().clone(), app.clone());
+        let limit = Duration::from_secs(3);
+        let second = std::thread::spawn(move || {
+            let began = Instant::now();
+            let came = acquire_by(&of, Some(&invite(1, 2)), &handle, began + limit, |_| {});
+            (came.unwrap(), began.elapsed())
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        first.ending().say();
+        let (came, took) = ended(second);
+        assert!(matches!(came, Instance::Ending));
+        // Well below what a wait of its own would add to the second there was before.
+        assert!(took >= limit && took < 2 * limit, "{took:?}");
     }
 
     /// What it came to, which is waited for no longer than `LONG`.

@@ -46,6 +46,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 /// How long the rest of the log, and what still runs, are waited for at the end.
 const END_LIMIT: Duration = Duration::from_secs(2);
 const CANNOT_START: &str = "런처를 시작하지 못했습니다. PC를 다시 시작해 주세요.";
+const STILL_ENDING: &str = "아직 끝나는 중입니다. 잠시 뒤 다시 켜 주세요.";
 const NOT_TAKEN: &str =
     "켜져 있는 런처에 링크를 전하지 못했습니다. 잠시 뒤 링크를 다시 눌러 주세요.";
 /// The launcher makes a new one then. Its own rights it has put right by itself before.
@@ -106,6 +107,12 @@ fn real(link: Option<Invite>, came: Came) {
         Ok(Instance::Second) => return came.origin.say_up(APP_ID),
         // The first one shows why.
         Ok(Instance::Refused) => std::process::exit(1),
+        Ok(Instance::Ending) => {
+            // It was up, as above.
+            came.origin.say_up(APP_ID);
+            say(STILL_ENDING);
+            std::process::exit(1);
+        }
         Ok(Instance::Unheard) => {
             message_box(APP_NAME, NOT_TAKEN);
             // Not as if all were well: the link is nowhere.
