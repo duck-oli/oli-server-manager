@@ -21,7 +21,10 @@ use std::{
 
 use crate::{
     app::friends::RELEASED,
-    autostart, installed,
+    autostart,
+    each::Each,
+    installed,
+    itself::{Looks, Needs, Starts},
     lan::{join_address, lan_ip},
     link::{
         Busy, Link, Moves, Processes, States,
@@ -179,6 +182,8 @@ pub enum BrokenWhy {
     Unreadable,
     /// The folder holds another server than the listed one.
     OtherServer,
+    /// Its drive does not answer. That is not for good: it is read again soon.
+    Hangs,
 }
 
 /// Why there is no address to give to friends.
@@ -380,6 +385,9 @@ pub struct Connection {
     /// Those of them that a server with this Java listens at now: they cannot be
     /// closed before it is off.
     pub left_in_use: Vec<PortKey>,
+    /// The UDP port of the manager that friends of this server come to, where there
+    /// is a link. It works without a router that lets it through.
+    pub friends: Option<u16>,
 }
 
 /// What the start of a server found that the user is to be told of its address.
@@ -420,6 +428,11 @@ impl Who {
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
+    /// Whether one of the last list is there only as it was read before, as its drive does
+    /// not answer now.
+    fn list_is_late(&self) -> bool {
+        false
+    }
     fn settings(&self) -> Fut<AppSettings>;
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
 
@@ -1008,10 +1021,10 @@ fn keeps_to_this_pc(store: &Store, id: &str, ip: Option<IpAddr>) -> bool {
 }
 
 fn server_of(store: &Store, id: &str) -> Result<Server> {
-    let server = store.servers().into_iter().find_map(|listed| match listed {
-        Listed::Ok(server) if server.config.id == id => Some(server),
+    let server = match store.server(id) {
+        Some(Listed::Ok(server)) => Some(server),
         _ => None,
-    });
+    };
     server.ok_or_else(|| Error::UnknownServer(id.to_string()))
 }
 
@@ -1133,7 +1146,7 @@ fn asked_now(ctx: &CoreCtx, supervisor: &Supervisor, id: &str, seen: &Asked) -> 
 /// the thread that draws.
 fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Connection> {
     let server = server_of(&ctx.store, id)?;
-    let kept = ctx.reach.get(id);
+    let kept = ctx.reach.get(id).newest();
     let ports = ports_of(&server, &kept, supervisor);
     let server_port = ports.first().map_or(25565, |port| port.number);
     // Only before it is started is it told that another has a port of its.
@@ -1162,7 +1175,12 @@ fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Con
     let mut left_in_use = left_open.clone();
     left_in_use.retain(|key| asked.as_ref().is_some_and(|asked| asked.listens_at(*key)));
     let wall = look.filter(|_| looks).map(|(_, look)| look.wall);
+    let friends = Friends::open(&ctx.paths);
+    let friends = friends
+        .shown(id)
+        .then(|| friends.port(false).ok().flatten());
     Ok(Connection {
+        friends: friends.flatten(),
         says: ServerSays::of(&server.dir),
         bedrock: reach::bedrock_ping(&server.dir),
         lan: lan_ip(),
@@ -1240,16 +1258,18 @@ fn outside_of(ctx: &CoreCtx) -> Outside {
 }
 
 /// What a check asks about.
-struct Asks {
-    domain: Option<String>,
-    port: u16,
+pub(crate) struct Asks {
+    pub(crate) domain: Option<String>,
+    pub(crate) port: u16,
     bedrock: Option<u16>,
-    answers: bool,
+    pub(crate) answers: bool,
     /// The firewall blocks now, which a "no" would then be of.
-    shut_here: bool,
+    pub(crate) shut_here: bool,
+    /// Nobody but this PC gets to it.
+    pub(crate) only_here: bool,
 }
 
-fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
+pub(crate) fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let server = server_of(&ctx.store, id)?;
     let kept = ctx.reach.get(id);
     let ports = ports_of(&server, &kept, supervisor);
@@ -1260,6 +1280,7 @@ fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
     let blocked = matches!(wall, Some(Wall::Blocked { .. }));
     Ok(Asks {
         shut_here: says.only_here || blocked,
+        only_here: says.only_here,
         port: kept.asked_port(server_port),
         bedrock: reach::bedrock_ping(&server.dir),
         answers: says.answers,
@@ -1418,27 +1439,39 @@ fn changed(told: live::Told) -> Changed {
     }
 }
 
-/// Every listed server, as the screens see it.
-fn list(store: &Store) -> Vec<ServerEntry> {
-    store
-        .servers()
-        .into_iter()
-        .map(|listed| match listed {
-            Listed::Ok(server) => ServerEntry::Ok {
-                icon: icon_of(&server.dir),
-                server,
-            },
-            Listed::Broken { id, dir, other, .. } => ServerEntry::Broken {
-                why: match other {
-                    true => BrokenWhy::OtherServer,
-                    false if dir.is_dir() => BrokenWhy::Unreadable,
-                    false => BrokenWhy::Missing,
-                },
-                id,
-                dir,
-            },
+/// Every listed server, as the screens see it. One whose drive does not answer is as it
+/// was read last, which is said with it.
+async fn list(store: Arc<Store>, each: Arc<Each<Option<ServerEntry>>>) -> (Vec<ServerEntry>, bool) {
+    let reads = store.clone();
+    let read = move |id: &str| Some(entry(reads.server(id)?));
+    let read = each.read(store.ids(), read, || {}).await;
+    let late = read.late;
+    let entries = read.each.into_iter().filter_map(|(id, read)| {
+        read.unwrap_or_else(|| {
+            let dir = store.dir(&id)?;
+            let why = BrokenWhy::Hangs;
+            Some(ServerEntry::Broken { id, dir, why })
         })
-        .collect()
+    });
+    (entries.collect(), late)
+}
+
+fn entry(listed: Listed) -> ServerEntry {
+    match listed {
+        Listed::Ok(server) => ServerEntry::Ok {
+            icon: icon_of(&server.dir),
+            server,
+        },
+        Listed::Broken { id, dir, other, .. } => ServerEntry::Broken {
+            why: match other {
+                true => BrokenWhy::OtherServer,
+                false if dir.is_dir() => BrokenWhy::Unreadable,
+                false => BrokenWhy::Missing,
+            },
+            id,
+            dir,
+        },
+    }
 }
 
 /// The icon of a server folder, if it is a plain PNG file of a sensible size.
@@ -1500,6 +1533,10 @@ pub struct CoreBackend {
     feed: Feed,
     /// What friends come through, once a link was made.
     link: Arc<Link>,
+    /// What was read of each server for the list.
+    reads: Arc<Each<Option<ServerEntry>>>,
+    /// See [`Backend::list_is_late`].
+    late: Arc<AtomicBool>,
     /// Gives up the fetching of a new version.
     fetching: Mutex<CancellationToken>,
     /// What is to be done when the app has ended.
@@ -1555,7 +1592,8 @@ impl CoreBackend {
             noting: Mutex::default(),
             unmet: Mutex::default(),
             in_hand: watch::Sender::new(0),
-            lookout: Mutex::new(Arc::new(Lookout::new(outside_of(&ctx)))),
+            lookout: Arc::new(Mutex::new(Arc::new(Lookout::new(outside_of(&ctx))))),
+            starts: Arc::default(),
             address_news: broadcast::Sender::new(16),
             #[cfg(test)]
             stand_ins: Mutex::default(),
@@ -1636,7 +1674,19 @@ impl CoreBackend {
             })
         };
         let (on, at) = (supervisor.clone(), runtime.clone());
+        let of = states.clone();
         let link = Link::new(ctx.clone(), on, states, processes, moves, busy, at);
+        let comes_from = link.clone();
+        let looks = Looks::new(Needs {
+            ctx: ctx.clone(),
+            supervisor: supervisor.clone(),
+            states: of,
+            moves: Arc::new(move || comes_from.moves()),
+            lookout: joined.lookout.clone(),
+            starts: joined.starts.clone(),
+            news: joined.address_news.clone(),
+        });
+        let itself = runtime.spawn(looks.run());
         let (opening, ready) = (link.clone(), joined.clone());
         // Once the folders are whole, as for the servers. Before the release
         // nobody comes, also by a link that was left.
@@ -1666,9 +1716,11 @@ impl CoreBackend {
             joined,
             schedules,
             outlook,
-            tasks: vec![work, look, door],
+            tasks: vec![work, look, door, itself],
             feed: feed(),
             link,
+            reads: Default::default(),
+            late: Arc::default(),
             fetching: Mutex::default(),
             armed: Arc::default(),
             #[cfg(test)]
@@ -1927,20 +1979,23 @@ impl CoreBackend {
 impl Backend for CoreBackend {
     fn servers(&self) -> Fut<Vec<ServerEntry>> {
         let (store, joined) = (self.ctx.store.clone(), self.joined.clone());
-        let looks_ahead = self.looks_ahead();
+        let (looks_ahead, reads) = (self.looks_ahead(), self.reads.clone());
+        let late = self.late.clone();
         let listed = self.runtime.spawn(async move {
             // A folder that is between how it was and a backup is not shown as
             // it is.
             joined.until_ready().await;
-            tokio::task::spawn_blocking(move || {
-                let listed = list(&store);
-                // A new one can have brought schedules along.
-                looks_ahead();
-                listed
-            })
-            .await
+            let (listed, is_late) = list(store, reads).await;
+            late.store(is_late, Ordering::SeqCst);
+            // A new one can have brought schedules along.
+            tokio::task::spawn_blocking(looks_ahead).await?;
+            Ok::<_, tokio::task::JoinError>(listed)
         });
         Box::pin(async move { listed.await.ok().and_then(Result::ok).unwrap_or_default() })
+    }
+
+    fn list_is_late(&self) -> bool {
+        self.late.load(Ordering::SeqCst)
     }
 
     fn settings(&self) -> Fut<AppSettings> {
@@ -1956,6 +2011,7 @@ impl Backend for CoreBackend {
             restart_after_crash: false,
             backups_limit_gb: None,
             asked_outside: false,
+            looks_itself: false,
             look_at_address: true,
             keep_awake: true,
         };
@@ -1973,8 +2029,12 @@ impl Backend for CoreBackend {
 
     fn connection(&self, id: &str) -> Fut<Result<Connection>> {
         let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
-        let id = id.to_string();
-        result(&self.runtime, move || connection_of(&ctx, &supervisor, &id))
+        let (link, id) = (self.link.clone(), id.to_string());
+        result(&self.runtime, move || {
+            let mut connection = connection_of(&ctx, &supervisor, &id)?;
+            connection.friends = connection.friends.filter(|port| link.listens_at(*port));
+            Ok(connection)
+        })
     }
 
     fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>> {
@@ -2733,7 +2793,10 @@ impl Backend for CoreBackend {
                 Ok((port, ip)) => match join_address(port, ip) {
                     Err(NoAddress::OnlyThisPc) => Err(NoAddress::OnlyThisPc),
                     // What was found to work from outside goes before.
-                    at_home => reach.get(&id).confirmed(port, lan_ip()).map_or(at_home, Ok),
+                    at_home => {
+                        let kept = reach.get(&id).newest();
+                        kept.confirmed(port, lan_ip()).map_or(at_home, Ok)
+                    }
                 },
                 Err(_) => Err(NoAddress::Unknown),
             },
@@ -4058,7 +4121,9 @@ struct Joined {
     /// How much is done with the backups or was asked for and has not begun.
     in_hand: watch::Sender<usize>,
     /// Looks at the address as servers are started.
-    lookout: Mutex<Arc<Lookout>>,
+    lookout: Arc<Mutex<Arc<Lookout>>>,
+    /// Those whose address outside waits to be looked at.
+    starts: Arc<Starts>,
     /// What those looks found, for the window.
     address_news: broadcast::Sender<AddressNews>,
     /// What a test says of the state of a server, in place of what runs it.
@@ -4535,8 +4600,6 @@ impl Joined {
             return;
         };
         let lookout = locked(&self.lookout).clone();
-        let states = self.state_of(id);
-        let goes_on = move || states.borrow().run == Some(run);
         let (news, server) = (self.address_news.clone(), id.to_string());
         let tell = |found| {
             // Nobody listens once the window's side is gone.
@@ -4547,7 +4610,11 @@ impl Joined {
         };
         let (reach, store) = (&self.ctx.reach, &self.ctx.store);
         let started = Started { id, port, lan };
-        lookout.look(reach, store, started, goes_on, tell).await;
+        let waits = lookout.begins(reach, store, &started, tell).await;
+        // That took a while where the drive is slow.
+        if waits && self.state_of(id).borrow().run == Some(run) {
+            self.starts.add(id, run);
+        }
     }
 
     /// Notes that someone looks at how the runs of a server end from now on, who
@@ -5221,6 +5288,7 @@ mod tests {
         run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
+    use std::time::Instant;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
@@ -5293,6 +5361,59 @@ mod tests {
         let shared = by_no_drive(&dir);
         let own = shared.join("jre/java.exe");
         assert_eq!(java(&shared, &own), Some(own.clone()));
+    }
+
+    #[test]
+    fn a_server_whose_drive_hangs_keeps_no_other_from_the_list() {
+        let (temp, runtime, backend) = core();
+        let servers = temp.path().join("home").join("MinecraftServers");
+        for id in ["a", "b", "c"] {
+            add(&backend, &servers.join(id), id);
+        }
+        let began = Instant::now();
+        let (answers, hangs) = std::sync::mpsc::channel::<()>();
+        let hangs = Mutex::new(hangs);
+        let round = backend.reads.read(
+            vec!["b".to_string()],
+            move |_| {
+                let _ = locked(&hangs).recv();
+                None
+            },
+            || {},
+        );
+        runtime.block_on(round);
+
+        let listed = gpui_kit::block_on(backend.servers());
+
+        assert!(backend.list_is_late());
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(
+            matches!(
+                &listed[..],
+                [
+                    ServerEntry::Ok { .. },
+                    ServerEntry::Broken {
+                        why: BrokenWhy::Hangs,
+                        ..
+                    },
+                    ServerEntry::Ok { .. }
+                ]
+            ),
+            "{listed:?}"
+        );
+        drop(answers);
+        let end = Instant::now() + PATIENCE;
+        while backend.reads.hangs("b") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed = gpui_kit::block_on(backend.servers());
+        assert!(!backend.list_is_late());
+        let is_read = |one: &ServerEntry| matches!(one, ServerEntry::Ok { .. });
+        assert!(
+            listed.len() == 3 && listed.iter().all(is_read),
+            "{listed:?}"
+        );
     }
 
     #[test]
@@ -8383,6 +8504,290 @@ mod tests {
         states.send_replace(snapshot(RunState::Stopped, 1));
         states.send_replace(snapshot(RunState::Starting { since }, 2));
         assert_eq!(next(), told(true));
+    }
+
+    /// Both services on this computer. They find the home at a new address, and the
+    /// server at `port` open. Each takes so long.
+    fn finds_open(
+        runtime: &tokio::runtime::Runtime,
+        port: u16,
+        [address, status]: [Duration; 2],
+    ) -> MockServer {
+        let server = runtime.block_on(MockServer::start());
+        let open = serde_json::json!({
+            "online": true, "port": port, "retrieved_at": 1, "expires_at": 60001,
+        });
+        let status = ResponseTemplate::new(200)
+            .insert_header("x-cache-hit", "false")
+            .set_body_json(open)
+            .set_delay(status);
+        let about = wiremock::matchers::path_regex("^/v2/status/java/");
+        let status = Mock::given(about).respond_with(status).with_priority(1);
+        runtime.block_on(status.mount(&server));
+        let address = ResponseTemplate::new(200)
+            .set_body_string("93.184.216.34")
+            .set_delay(address);
+        let address = Mock::given(method("GET")).respond_with(address);
+        runtime.block_on(address.mount(&server));
+        server
+    }
+
+    const AT_ONCE: [Duration; 2] = [Duration::ZERO; 2];
+
+    /// The looks that the app makes by itself, which ask there. `moves` is how often this
+    /// PC came from another address.
+    fn looks_at(
+        backend: &CoreBackend,
+        server: &MockServer,
+        moves: &Arc<AtomicU64>,
+    ) -> (Looks, Arc<Starts>) {
+        let (http, joined) = (backend.ctx.http.clone(), backend.joined.clone());
+        let outside = Outside::new(http).with_sources(&server.uri(), &server.uri());
+        let outside = outside.with_names(names);
+        let (moves, starts) = (moves.clone(), Arc::<Starts>::default());
+        let looks = Looks::new(Needs {
+            ctx: backend.ctx.clone(),
+            supervisor: backend.supervisor.clone(),
+            states: Arc::new(move |id: &str| joined.state_of(id)),
+            moves: Arc::new(move || moves.load(Ordering::SeqCst)),
+            lookout: Arc::new(Mutex::new(Arc::new(Lookout::new(outside)))),
+            starts: starts.clone(),
+            news: backend.joined.address_news.clone(),
+        });
+        (looks, starts)
+    }
+
+    fn set(backend: &CoreBackend, change: impl FnOnce(&mut AppSettings)) {
+        let mut settings = backend.ctx.store.settings();
+        change(&mut settings);
+        backend.ctx.store.save_settings(&settings).unwrap();
+    }
+
+    #[test]
+    fn the_app_looks_by_itself_once_the_user_has_agreed_and_only_at_what_runs() {
+        let (temp, runtime, backend) = core();
+        let since = SystemTime::now();
+        let mut states = Vec::new();
+        for id in ["a", "b", "off"] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            std::fs::write(dir.join("server.properties"), "server-port=25570\n").unwrap();
+            let state = match id {
+                "off" => RunState::Stopped,
+                _ => RunState::Running { since },
+            };
+            let state = watch::Sender::new(snapshot(state, 1));
+            backend.joined.stand_in(id, state.subscribe());
+            states.push(state);
+        }
+        let outside = finds_open(&runtime, 25570, AT_ONCE);
+        let (mut looks, _) = looks_at(&backend, &outside, &Arc::default());
+        // Nor is it enough to have agreed to the button, as before there was this.
+        for (button, itself) in [(false, false), (true, false)] {
+            set(&backend, |settings| {
+                settings.asked_outside = button;
+                settings.looks_itself = itself;
+            });
+            runtime.block_on(looks.pass());
+            assert_eq!(requests(&runtime, &outside), 0, "{button} {itself:?}");
+        }
+
+        set(&backend, |settings| settings.looks_itself = true);
+        let began = Instant::now();
+        runtime.block_on(looks.pass());
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(600), "one by one: {took:?}");
+        // The address of the home once for both.
+        assert_eq!(requests(&runtime, &outside), 3);
+        for id in ["a", "b"] {
+            let kept = backend.ctx.reach.get(id);
+            let shown = kept.newest();
+            assert!(shown.confirmed(25570, lan_ip()).is_some());
+            assert_eq!(kept.confirmed_by_hand(25570, lan_ip()), None);
+        }
+        assert!(backend.ctx.reach.get("off").itself.is_none());
+        // Not again so soon, whatever happens.
+        states[0].send_replace(snapshot(RunState::Running { since }, 2));
+        runtime.block_on(looks.pass());
+        assert_eq!(requests(&runtime, &outside), 3);
+    }
+
+    /// Whatever it is that changes while the first is asked, the second is not asked at all,
+    /// and nothing is written down of what either says.
+    #[test]
+    fn a_look_by_itself_ends_where_something_changed_meanwhile() {
+        let (temp, runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-port=25570\n");
+        let since = SystemTime::now();
+        let state = watch::Sender::new(snapshot(RunState::Running { since }, 1));
+        backend.joined.stand_in("a", state.subscribe());
+        let moves = Arc::<AtomicU64>::default();
+        let change = |change: &dyn Fn(&mut Kept)| {
+            let (reach, store) = (&backend.ctx.reach, &backend.ctx.store);
+            reach.change(store, "a", |kept| change(kept)).unwrap();
+        };
+        let port = |port: u16| {
+            let text = format!("server-port={port}\n");
+            std::fs::write(dir.join("server.properties"), text).unwrap();
+        };
+        let runs = |run| state.send_replace(snapshot(RunState::Running { since }, run));
+        let changes: [(&str, &dyn Fn()); 8] = [
+            ("another run", &|| drop(runs(2))),
+            ("it stops", &|| {
+                state.send_replace(snapshot(RunState::Stopped, 1));
+            }),
+            ("no consent", &|| {
+                set(&backend, |settings| settings.looks_itself = false);
+            }),
+            ("the switch", &|| {
+                set(&backend, |settings| settings.look_at_address = false);
+            }),
+            ("another port", &|| port(25571)),
+            ("a domain", &|| {
+                let domain = Some(("mc.example.com".to_string(), None));
+                change(&|kept| kept.set_domain(domain.clone()));
+            }),
+            ("another net", &|| {
+                moves.fetch_add(1, Ordering::SeqCst);
+            }),
+            ("a check by hand", &|| {
+                let checked = Checked {
+                    at: SystemTime::now(),
+                    java: Answer::Closed,
+                    bedrock: None,
+                    again_in: None,
+                };
+                change(&|kept| kept.last = Some(checked.clone()));
+            }),
+        ];
+        let slow = Duration::from_millis(1000);
+        for (delays, asked) in [([slow, Duration::ZERO], 1), ([Duration::ZERO, slow], 2)] {
+            for (what, happens) in &changes {
+                runs(1);
+                port(25570);
+                change(&|kept| *kept = Kept::default());
+                set(&backend, |settings| {
+                    settings.look_at_address = true;
+                    settings.looks_itself = true;
+                });
+                let outside = finds_open(&runtime, 25570, delays);
+                let (mut looks, _) = looks_at(&backend, &outside, &moves);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| runtime.block_on(looks.pass()));
+                    until("it is asked", || requests(&runtime, &outside) == asked);
+                    happens();
+                });
+                assert_eq!(requests(&runtime, &outside), asked, "{what}");
+                let kept = backend.ctx.reach.get("a");
+                assert!(kept.itself.is_none(), "{what} {asked}");
+            }
+        }
+    }
+
+    static LOOKED_UP: AtomicU64 = AtomicU64::new(0);
+
+    /// The names of these tests lead to the new address of the home.
+    fn names(domain: &str) -> Option<Vec<Ipv4Addr>> {
+        if domain == "counted.example.com" {
+            LOOKED_UP.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(vec![Ipv4Addr::new(93, 184, 216, 34)])
+    }
+
+    /// Who looks up a name is somebody outside, too.
+    #[test]
+    fn no_name_is_looked_up_once_the_looks_are_turned_off() {
+        let (temp, runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        let since = SystemTime::now();
+        let states = watch::Sender::new(snapshot(RunState::Running { since }, 1));
+        backend.joined.stand_in("a", states.subscribe());
+        let domain = Some(("counted.example.com".to_string(), None));
+        let (reach, store) = (&backend.ctx.reach, &backend.ctx.store);
+        let changed = reach.change(store, "a", |kept| {
+            kept.set_domain(domain);
+            kept.outside = Some(OLD_HOME);
+        });
+        changed.unwrap();
+        for start in [false, true] {
+            set(&backend, |settings| {
+                settings.look_at_address = true;
+                settings.looks_itself = !start;
+            });
+            let slow = [Duration::from_millis(1000), Duration::ZERO];
+            let outside = finds_open(&runtime, 25570, slow);
+            let (mut looks, starts) = looks_at(&backend, &outside, &Arc::default());
+            if start {
+                starts.add("a", 1);
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| runtime.block_on(looks.pass()));
+                until("it is asked", || requests(&runtime, &outside) == 1);
+                set(&backend, |settings| settings.look_at_address = false);
+            });
+            assert_eq!(requests(&runtime, &outside), 1);
+            assert_eq!(LOOKED_UP.load(Ordering::SeqCst), 0, "{start}");
+        }
+    }
+
+    /// The looks at a start wait in the same row, and keep to its limits.
+    #[test]
+    fn the_looks_at_starts_ask_no_more_often_than_the_others() {
+        let (temp, runtime, backend) = core();
+        let since = SystemTime::now();
+        let mut states = Vec::new();
+        for id in ["a", "b"] {
+            let dir = temp.path().join(id);
+            add(&backend, &dir, id);
+            std::fs::write(dir.join("server.properties"), "server-port=25570\n").unwrap();
+            let state = watch::Sender::new(snapshot(RunState::Starting { since }, 1));
+            backend.joined.stand_in(id, state.subscribe());
+            states.push(state);
+        }
+        let was_old = |id: &str| {
+            let (store, reach) = (&backend.ctx.store, &backend.ctx.reach);
+            let old = |kept: &mut Kept| kept.outside = Some(OLD_HOME);
+            reach.change(store, id, old).unwrap();
+        };
+        let outside = finds_open(&runtime, 25570, AT_ONCE);
+        let moves = Arc::<AtomicU64>::default();
+        let (mut looks, starts) = looks_at(&backend, &outside, &moves);
+        let mut news = backend.address_news();
+        let mut told = || {
+            let mut told = Vec::new();
+            while let Ok(one) = news.try_recv() {
+                told.push(one.server);
+            }
+            told.sort();
+            told
+        };
+        for id in ["a", "b"] {
+            was_old(id);
+            starts.add(id, 1);
+        }
+        // Without the consent to looks by itself: it is as it was before there were any.
+        runtime.block_on(looks.pass());
+        assert_eq!(told(), ["a", "b"]);
+        assert_eq!(requests(&runtime, &outside), 1, "once for both");
+
+        // Started again at another net: one of them was asked for not long ago.
+        moves.fetch_add(1, Ordering::SeqCst);
+        for (id, state) in ["a", "b"].iter().zip(&states) {
+            was_old(id);
+            state.send_replace(snapshot(RunState::Starting { since }, 2));
+            starts.add(id, 2);
+        }
+        runtime.block_on(looks.pass());
+        assert_eq!(requests(&runtime, &outside), 2);
+        assert_eq!(told(), ["a", "b"]);
+        moves.fetch_add(1, Ordering::SeqCst);
+        was_old("a");
+        states[0].send_replace(snapshot(RunState::Starting { since }, 3));
+        starts.add("a", 3);
+        runtime.block_on(looks.pass());
+        assert_eq!(requests(&runtime, &outside), 2, "both had their turn");
+        assert!(told().is_empty());
     }
 
     #[test]

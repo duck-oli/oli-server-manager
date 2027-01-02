@@ -8,7 +8,10 @@ mod fake;
 
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -3005,7 +3008,14 @@ async fn what_the_owner_changes_in_the_last_wait_before_the_game_is_not_started_
         assert_eq!(world.text("lab"), text, "{at}");
     }
     // Where it is another by then, it is made ready for that: once.
-    let anew: [Change; 3] = [
+    let anew: [Change; 4] = [
+        // Found by the manager alone: the address is as it was.
+        |world| {
+            let moved = |server: &mut Server| {
+                server.card.as_mut().unwrap().forward = Some("198.51.100.7".into());
+            };
+            world.managers.change("lab", moved);
+        },
         |world| {
             let moved = |server: &mut Server| {
                 server.card.as_mut().unwrap().address = Some("other.example:25565".into());
@@ -3037,6 +3047,57 @@ async fn what_the_owner_changes_in_the_last_wait_before_the_game_is_not_started_
         world.rest().await;
         assert_eq!(count(&world, "go oli_friend"), 1, "{at}");
         assert_eq!(count(&world, "way lab"), 2, "{at}");
+    }
+}
+
+/// A manager that tells of another way each time does not keep the game from starting.
+#[tokio::test(start_paused = true)]
+async fn where_the_offer_never_stays_the_game_goes_over_the_link() {
+    let world = world().await;
+    let (list, times) = (world.managers.list.clone(), AtomicU64::new(0));
+    let on_way = move || {
+        let last = times.fetch_add(1, Ordering::SeqCst);
+        list.send_modify(|list| {
+            let card = list[0].servers.iter_mut().find(|one| one.id == "lab");
+            let card = card.unwrap().card.as_mut().unwrap();
+            card.forward = Some(format!("198.51.100.{last}"));
+        });
+    };
+    world.fake.told(|told| told.on_way = Some(Box::new(on_way)));
+    world.press("lab");
+    world.until(|shown| shown.playing.is_some()).await;
+    world
+        .fake
+        .told(|told| assert_eq!(told.by_link, [false, false, true]));
+    assert_eq!(count(&world, "go oli_friend"), 1);
+}
+
+/// The manager says that it tells of another way, before the card of that is here.
+#[tokio::test(start_paused = true)]
+async fn what_the_manager_says_of_another_way_counts_before_its_card_comes() {
+    // Its card comes after this long, if at all.
+    for (after, by_link) in [
+        (Some(300), vec![false, false]),
+        (None, vec![false, false, true]),
+    ] {
+        let world = world().await;
+        world.fake.told(|told| told.another = true);
+        let began = tokio::time::Instant::now();
+        world.press("lab");
+        world.called("way lab").await;
+        if let Some(after) = after {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            world.fake.told(|told| told.another = false);
+            let moved = |server: &mut Server| {
+                server.card.as_mut().unwrap().forward = Some("198.51.100.7".into());
+            };
+            world.managers.change("lab", moved);
+        }
+        world.called("go oli_friend").await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        world.fake.told(|told| assert_eq!(told.by_link, by_link));
+        assert_eq!(count(&world, "go oli_friend"), 1);
     }
 }
 

@@ -922,6 +922,10 @@ pub fn explain_broken(why: BrokenWhy) -> Notice {
             "서버 정보 파일(server.json)을 읽을 수 없습니다.",
             "서버 폴더 안의 server.json 파일을 확인하세요.",
         ),
+        BrokenWhy::Hangs => Notice::new(
+            "서버 폴더가 응답하지 않습니다.",
+            "드라이브 연결을 확인하세요.",
+        ),
         BrokenWhy::OtherServer => Notice::new(
             "이 폴더에 다른 서버가 있습니다.",
             "원래 폴더를 되돌려 놓거나, 목록에서 빼고 이 폴더를 새로 추가하세요.",

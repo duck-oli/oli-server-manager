@@ -107,6 +107,7 @@ fn agreed() -> DemoBackend {
     let backend = DemoBackend::reach_mockup();
     let mut settings = backend.settings_now();
     settings.asked_outside = true;
+    settings.looks_itself = true;
     backend.set_settings(settings);
     backend
 }
@@ -290,7 +291,7 @@ fn nothing_is_asked_outside_before_the_user_agreed_and_cancel_asks_nothing(
     assert!(run.said(cx, "밖에서 접속되는지 확인할까요?"));
     assert!(run.said(
         cx,
-        "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다."
+        "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다. 그다음부터는 저절로도 확인합니다."
     ));
     // A stray Enter does not agree for the user.
     assert!(run.focused(cx, "취소"));
@@ -309,13 +310,39 @@ fn agreeing_once_is_kept_and_no_question_comes_again(cx: &mut TestAppContext) {
     let run = new_page(cx);
     run.click(cx, "확인");
     run.answer(cx, "확인");
-    assert!(run.backend.settings_now().asked_outside);
+    let settings = run.backend.settings_now();
+    assert!(settings.asked_outside && settings.looks_itself);
     assert_eq!((run.checks(), run.notes()), (1, 1));
     assert!(run.said(cx, "밖에서 접속됩니다"));
 
     run.click(cx, "다시 확인");
     assert!(!run.said(cx, "밖에서 접속되는지 확인할까요?"));
     assert_eq!(run.checks(), 2);
+}
+
+/// The question of before did not say that the app looks by itself too.
+#[gpui_kit::test]
+fn who_agreed_to_the_button_alone_has_the_new_question_until_they_agree(cx: &mut TestAppContext) {
+    for agrees in [true, false] {
+        let backend = agreed();
+        let mut settings = backend.settings_now();
+        settings.looks_itself = false;
+        backend.set_settings(settings);
+        let run = page_of(cx, backend);
+        assert!(!run.backend.settings_now().looks_itself);
+
+        run.click(cx, "확인");
+        assert!(run.said(cx, "밖에서 접속되는지 확인할까요?"));
+        assert_eq!(run.checks(), 0);
+        run.answer(cx, if agrees { "확인" } else { "취소" });
+        let itself = run.backend.settings_now().looks_itself;
+        assert_eq!(itself, agrees);
+        assert_eq!(run.checks(), usize::from(agrees));
+
+        run.click(cx, if agrees { "다시 확인" } else { "확인" });
+        assert_eq!(run.said(cx, "밖에서 접속되는지 확인할까요?"), !agrees);
+        assert_eq!(run.checks(), 2 * usize::from(agrees));
+    }
 }
 
 // What a check comes to
@@ -1451,6 +1478,21 @@ fn the_guide_lists_the_ports_to_open_and_opens_the_router(cx: &mut TestAppContex
     assert!(!run.said(cx, BEHIND));
     run.answer(cx, "공유기 설정 열기");
     assert_eq!(cx.opened_url().as_deref(), Some("http://192.168.0.1/"));
+}
+
+/// The port of the manager is the last of the list, where there is a link.
+#[gpui_kit::test]
+fn the_port_that_friends_come_to_is_shown_as_one_that_may_be_opened(cx: &mut TestAppContext) {
+    let run = new_page(cx);
+    assert!(!run.has(cx, "친구 연결"));
+
+    let backend = DemoBackend::reach_mockup();
+    backend.set_friends_port(OAK, Some(34567));
+    let run = page_of(cx, backend);
+
+    assert_eq!(run.description(cx, "친구 연결"), "34567, UDP, 선택");
+    run.click_id(cx, "reach-guide");
+    assert!(run.said(cx, "친구 연결 (선택), 34567, UDP, 192.168.0.10"));
 }
 
 #[gpui_kit::test]

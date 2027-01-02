@@ -26,8 +26,9 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 
 use crate::{
     friend::Line,
-    net::{NetError, NetResult, Stream},
+    net::{GAME_FIRST, NetError, NetResult, Stream},
     owner::{self, Answer, GOOD, Keeps, Kept},
+    sight::Counted,
     udp::{self, Inlet, Outlet, Stamp},
     words::{Ask, Port, Proto, Told},
 };
@@ -232,7 +233,24 @@ impl Way {
         };
         let line = self.line()?;
         let stream = line.ask(&ask).await?;
+        stream.send.set_priority(GAME_FIRST).ok();
         Ok((line, stream))
+    }
+}
+
+#[cfg(test)]
+impl crate::Friend {
+    pub(crate) async fn priority_of_a_game(&self, id: &str) -> i32 {
+        let way = Way {
+            id: id.to_string(),
+            servers: self.servers(),
+            line: self.lines(),
+            quiet: QUIET,
+            ours: owner::is_ours,
+            keeper: owner::keeper(),
+        };
+        let (_line, stream) = way.game(None).await.unwrap();
+        stream.send.priority().unwrap()
     }
 }
 
@@ -262,6 +280,7 @@ async fn listen(way: Arc<Way>, listener: TcpListener, extra: Option<u16>) {
         let way = way.clone();
         connections.spawn(async move {
             if let Ok((line, stream)) = way.game(extra).await {
+                let _game = Counted::one(&line.games);
                 pipe(tcp, stream, &line.connection).await;
             }
         });

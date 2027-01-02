@@ -248,6 +248,7 @@ impl World {
             state: State::On,
             online: 0,
             address: None,
+            forward: None,
             ports: Vec::new(),
             list: 1,
             let_in: None,

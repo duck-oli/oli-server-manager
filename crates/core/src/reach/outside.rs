@@ -113,10 +113,28 @@ impl Outside {
         answers: bool,
     ) -> Found {
         let at_home = self.address().await.ok();
-        let astray = match (domain, at_home) {
-            (Some(domain), Some(home)) => Astray::of(self.points_to(domain).await.as_deref(), home),
-            _ => None,
-        };
+        let astray = self.astray(domain, at_home).await;
+        self.look_from((at_home, astray), domain, port, bedrock, answers)
+            .await
+    }
+
+    /// Why the domain does not lead to the home. `None` also where there is none, or the
+    /// home is not known.
+    pub async fn astray(&self, domain: Option<&str>, home: Option<Ipv4Addr>) -> Option<Astray> {
+        let (domain, home) = domain.zip(home)?;
+        Astray::of(self.points_to(domain).await.as_deref(), home)
+    }
+
+    /// The same as [`look`](Outside::look) where the address of the home was asked for
+    /// already, and whether the domain leads there.
+    pub async fn look_from(
+        &self,
+        (at_home, astray): (Option<Ipv4Addr>, Option<Astray>),
+        domain: Option<&str>,
+        port: u16,
+        bedrock: Option<u16>,
+        answers: bool,
+    ) -> Found {
         let host = domain
             .map(str::to_string)
             .or_else(|| at_home.map(|address| address.to_string()));

@@ -446,6 +446,18 @@ impl Holders {
         there.peek().is_some() && there.all(|&(_, _, pid)| self.is_of(&server, pid))
     }
 
+    /// The far ends of what is connected to `process` at `port` and is not of this PC.
+    /// `None` where that cannot be told.
+    pub fn come_to(&self, process: ProcessId, port: u16) -> Option<Vec<SocketAddr>> {
+        let (server, connections) = (process.open()?, self.connections.as_ref()?);
+        let of_port = connections.iter().filter(|(at, from, _)| {
+            let ip = from.ip().to_canonical();
+            at.port() == port && !ip.is_loopback() && ip != at.ip().to_canonical()
+        });
+        let of_server = of_port.filter(|&&(_, _, pid)| self.is_of(&server, pid));
+        Some(of_server.map(|&(_, from, _)| from).collect())
+    }
+
     /// Whether `pid` is `server`, or was started by it.
     fn is_of(&self, server: &Process, pid: u32) -> bool {
         pid == server.pid || server.is_above_in(pid, &self.parents)
@@ -1172,6 +1184,48 @@ mod tests {
         assert!(holders.takes(me, at, Proto::Udp));
         assert!(!holders.takes(theirs, at, Proto::Udp), "another program");
         drop(listener);
+    }
+
+    #[test]
+    fn who_comes_to_a_port_from_outside_is_told_apart_by_the_process() {
+        let (me, server) = (
+            ProcessId::of(std::process::id()).unwrap(),
+            std::process::id(),
+        );
+        let mut other = another();
+        let theirs = ProcessId::of(other.id()).unwrap();
+        let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let (here, far) = (at("192.168.0.10:25565"), at("203.0.113.9:50000"));
+        let holders = Holders {
+            connections: Some(vec![
+                (here, far, server),
+                (
+                    at("[::ffff:192.168.0.10]:25565"),
+                    at("[::ffff:203.0.113.8]:1"),
+                    server,
+                ),
+                (at("127.0.0.1:25565"), at("127.0.0.1:50001"), server),
+                (here, at("192.168.0.10:50002"), server),
+                (at("192.168.0.10:25575"), at("203.0.113.7:3"), server),
+                // Windows itself, which the server has not started.
+                (here, at("203.0.113.6:4"), 4),
+                (at("192.168.0.10:25566"), at("203.0.113.5:5"), other.id()),
+            ]),
+            ..Holders::read()
+        };
+        let come = holders.come_to(me, 25565).unwrap();
+        assert_eq!(come, [far, at("[::ffff:203.0.113.8]:1")]);
+        assert_eq!(
+            holders.come_to(theirs, 25566).unwrap(),
+            [at("203.0.113.5:5")]
+        );
+        let none = Holders {
+            connections: None,
+            ..holders
+        };
+        assert!(none.come_to(me, 25565).is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

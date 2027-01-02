@@ -226,6 +226,8 @@ struct DemoServer {
 struct Inner {
     servers: Vec<DemoServer>,
     calls: Vec<Call>,
+    /// See [`Backend::list_is_late`].
+    list_late: bool,
     leaves: Vec<MayStop>,
     orphans: Vec<Orphan>,
     /// What the next starts answer instead of starting.
@@ -837,6 +839,7 @@ impl DemoBackend {
                 restart_after_crash: false,
                 backups_limit_gb: None,
                 asked_outside: false,
+                looks_itself: false,
                 look_at_address: true,
                 keep_awake: true,
             })),
@@ -1026,6 +1029,11 @@ impl DemoBackend {
     /// Lists a server as one that cannot be read.
     pub fn break_server(&self, id: &str, why: BrokenWhy) {
         self.with_server_mut(id, |server| server.broken = Some(why));
+    }
+
+    /// What is listed of one is from before: its drive does not answer now.
+    pub fn set_list_late(&self, late: bool) {
+        self.lock().list_late = late;
     }
 
     /// The server is not in the list any more, and nobody was told.
@@ -2614,6 +2622,10 @@ impl Backend for DemoBackend {
         })
     }
 
+    fn list_is_late(&self) -> bool {
+        self.lock().list_late
+    }
+
     fn settings(&self) -> Fut<AppSettings> {
         ready(self.settings_now())
     }
@@ -3085,7 +3097,7 @@ impl Backend for DemoBackend {
             Some((why, server.dir.clone()))
         });
         match broken {
-            Some((BrokenWhy::Unreadable, dir)) => {
+            Some((BrokenWhy::Unreadable | BrokenWhy::Hangs, dir)) => {
                 let path = dir.join("server.json");
                 let source = std::io::ErrorKind::InvalidData.into();
                 return ready(Err(Error::Io { path, source }));

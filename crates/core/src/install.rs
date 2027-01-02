@@ -357,7 +357,7 @@ impl<'a> Install<'a> {
         let mut config = ServerConfig {
             name: self.req.name.clone(),
             memory_mb: self.req.memory_mb,
-            color: (tools.store.servers().len() % TILE_COLORS) as u8,
+            color: (tools.store.ids().len() % TILE_COLORS) as u8,
             ..making.config(core.build, core.java_major, core.launch)
         };
         let source = match gathered.listed {

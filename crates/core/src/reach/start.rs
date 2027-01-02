@@ -52,7 +52,7 @@ impl fmt::Debug for News {
 }
 
 /// The address of the home that is being asked for, or was, and when the answer
-/// came.
+/// came. It is of one net: see [`Lookout::address`].
 type Asked = OnceCell<(Option<Ipv4Addr>, Instant)>;
 
 /// A server that was just started.
@@ -68,7 +68,7 @@ pub struct Started<'a> {
 pub struct Lookout {
     outside: Outside,
     together: Duration,
-    asked: Mutex<Arc<Asked>>,
+    asked: Mutex<(u64, Arc<Asked>)>,
     /// Held from noting that a change is told to telling it, so that the first
     /// of servers that start together is the one heard first.
     telling: tokio::sync::Mutex<()>,
@@ -90,47 +90,62 @@ impl Lookout {
         self
     }
 
-    /// Looks once for a server. What is news is kept and then told to `tell`,
-    /// what concerns this PC alone first, as that does not wait for anyone.
-    /// With the switch of the settings off nothing is looked at.
-    ///
-    /// The address outside is asked for only of a server that was checked once.
-    /// The answer is dropped if the record changed meanwhile, the switch was
-    /// turned off or `goes_on` says that the run it is of is over. A domain
-    /// whose lookup gets no answer leaves all as it was.
-    pub async fn look(
+    /// What concerns this PC alone, for a server that begins: it asks nobody. What is news
+    /// is told to `tell`. Returns whether the address outside is to be compared too, which
+    /// is so only of a server that the user checked once. With the switch of the settings
+    /// off nothing is looked at.
+    pub async fn begins(
         &self,
         reach: &Arc<Reach>,
         store: &Arc<Store>,
-        started: Started<'_>,
-        goes_on: impl Fn() -> bool + Send + 'static,
+        started: &Started<'_>,
         mut tell: impl FnMut(News),
-    ) {
-        let Started { id, port, lan } = started;
-        let first = {
-            let (reach, store, id) = (reach.clone(), store.clone(), id.to_string());
-            tokio::task::spawn_blocking(move || {
-                if !store.settings().look_at_address {
-                    return None;
-                }
-                let kept = reach.get(&id);
-                let home = lan.is_some_and(|lan| reach.told(|told| told.at_home(&kept, lan)));
-                Some((kept, home))
-            })
-        };
-        let Ok(Some((before, home))) = first.await else {
-            return;
+    ) -> bool {
+        let (reach, store, id) = (reach.clone(), store.clone(), started.id.to_string());
+        let lan = started.lan;
+        let first = tokio::task::spawn_blocking(move || {
+            if !store.settings().look_at_address {
+                return None;
+            }
+            let kept = reach.get(&id);
+            let home = lan.is_some_and(|lan| reach.told(|told| told.at_home(&kept, lan)));
+            // Without one from before there is nothing to compare with.
+            Some((kept.outside.is_some(), home))
+        });
+        let Ok(Some((compares, home))) = first.await else {
+            return false;
         };
         if home {
             tell(News::Home);
         }
-        // Without one from before there is nothing to compare with.
+        compares
+    }
+
+    /// Compares the address of the home with what is kept of a server that has begun. What
+    /// is news is kept and then told to `tell`.
+    ///
+    /// It is dropped if the record changed meanwhile, the switch was turned off or `may`
+    /// says so of the record. A domain whose lookup gets no answer leaves all as it was.
+    pub async fn compares(
+        &self,
+        reach: &Arc<Reach>,
+        store: &Arc<Store>,
+        started: Started<'_>,
+        address: Ipv4Addr,
+        may: impl Fn(&Kept) -> bool + Send + 'static,
+        mut tell: impl FnMut(News),
+    ) {
+        let Started { id, port, .. } = started;
+        let before = {
+            let (reach, id) = (reach.clone(), id.to_string());
+            tokio::task::spawn_blocking(move || reach.get(&id)).await
+        };
+        let Ok(before) = before else {
+            return;
+        };
         if before.outside.is_none() {
             return;
         }
-        let Some(address) = self.address().await else {
-            return;
-        };
         let same = before.outside == Some(address);
         // A domain can follow the address some time after it was found not to.
         let follows = before.domain.is_some() && before.astray.is_some() && before.moved.is_some();
@@ -139,6 +154,10 @@ impl Lookout {
         }
         let astray = match &before.domain {
             Some(domain) => {
+                // Right before the name goes out, and of the record that it is from.
+                if !may(&before) {
+                    return;
+                }
                 // Without an answer nothing is known: the next start looks again.
                 let Some(points) = self.outside.points_to(domain).await else {
                     return;
@@ -149,7 +168,7 @@ impl Lookout {
         };
         let settings = store.clone();
         let last = changing(reach, store, id, move |kept| {
-            let still = *kept == before && settings.settings().look_at_address && goes_on();
+            let still = *kept == before && settings.settings().look_at_address && may(kept);
             still
                 .then(|| kept.started_outside(address, astray, port, SystemTime::now()))
                 .flatten()
@@ -169,23 +188,36 @@ impl Lookout {
     }
 
     /// The address of the home, asked for once by those that ask together. One
-    /// that did not come is asked for again by the next.
-    async fn address(&self) -> Option<Ipv4Addr> {
+    /// that did not come is asked for again by the next. `net` is another number where
+    /// this PC was seen to come from another address since.
+    pub async fn address(&self, net: u64) -> Option<Ipv4Addr> {
         let asked = {
             let mut latest = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-            let over = latest
-                .get()
-                .is_some_and(|(found, at)| found.is_none() || at.elapsed() >= self.together);
-            if over {
-                *latest = Arc::default();
+            let over = |(found, at): &(Option<Ipv4Addr>, Instant)| {
+                found.is_none() || at.elapsed() >= self.together
+            };
+            if latest.0 != net || latest.1.get().is_some_and(over) {
+                *latest = (net, Arc::default());
             }
-            latest.clone()
+            latest.1.clone()
         };
         let answer = asked.get_or_init(|| async {
             let found = self.outside.address().await.ok();
             (found, Instant::now())
         });
         answer.await.0
+    }
+
+    /// The same where nobody has to be asked for it.
+    pub fn known(&self, net: u64) -> Option<Ipv4Addr> {
+        let latest = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        let (found, at) = latest.1.get().filter(|_| latest.0 == net)?;
+        found.filter(|_| at.elapsed() < self.together)
+    }
+
+    /// Whom it asks.
+    pub fn outside(&self) -> &Outside {
+        &self.outside
     }
 }
 

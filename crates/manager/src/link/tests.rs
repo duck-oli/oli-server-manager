@@ -648,6 +648,71 @@ fn a_friend_is_told_no_list_before_the_first_look_is_through() {
     world.block(friend.close());
 }
 
+/// A list that hangs is not begun a second time, whoever asks for it, and the other servers
+/// have theirs.
+#[test]
+fn a_list_that_hangs_is_begun_once_and_holds_up_no_other() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    let link = world.backend.link();
+    world.backend.hold_lists(Duration::from_millis(1500));
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_list("a", slow.clone());
+    let held = slow.lock().unwrap();
+    let (_, friend) = opened(&world);
+    world.told(&friend, |told| card(told, "a").is_some());
+    for _ in 0..3 {
+        let hangs = world.block(friend.pack("a"));
+        assert!(matches!(hangs, Err(NetError::NotThere)), "{hangs:?}");
+        until("the other has one", || {
+            world.block(friend.pack("b")).is_ok()
+        });
+    }
+    assert_eq!(link.slow_lists(), 1);
+    drop(held);
+    until("its list comes", || world.block(friend.pack("a")).is_ok());
+    world.block(friend.close());
+}
+
+/// What was learned of the net before the link was there may be of another.
+#[test]
+fn a_link_that_is_opened_counts_as_another_net() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let link = world.backend.link();
+    let mut before = link.moves();
+    for _ in 0..2 {
+        world.invite();
+        assert!(link.moves() > before);
+        before = link.moves();
+        world.block(world.backend.close_link());
+        assert_eq!(link.moves(), before);
+    }
+}
+
+/// Another program had the port of the link when that was opened: a router that lets it
+/// through brings nobody here.
+#[test]
+fn a_port_that_friends_do_not_come_to_is_not_shown() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    let shown = || {
+        let connection = world.block(world.backend.connection("a"));
+        connection.unwrap().friends
+    };
+    assert_eq!(shown(), None, "there is no link");
+    let (_, friend) = opened(&world);
+    let kept = Friends::open(&world.paths);
+    let kept = kept.port(false).unwrap().unwrap();
+    // The link of a test is at any port that is free.
+    assert_ne!(world.backend.link_port(), kept);
+    assert_eq!(shown(), None);
+    world.block(friend.close());
+    world.block(world.backend.close_link());
+    assert_eq!(shown(), Some(kept), "the number stays");
+}
+
 /// Nobody else can read the file until this is dropped.
 fn hold_file(path: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -702,6 +767,42 @@ fn a_server_that_cannot_be_read_does_not_keep_the_others_from_a_friend_for_ever(
     assert!(range.contains(&took), "{took:?}");
     drop(held);
     world.told(&friend, |told| card(told, "b").is_some());
+    world.block(friend.close());
+}
+
+/// Its drive does not even say that it cannot be read.
+#[test]
+fn a_server_that_hangs_does_not_keep_the_others_from_a_friend() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    world.add("c", "vanilla", "");
+    let link = world.backend.link();
+    let slow = Arc::new(Mutex::new(()));
+    link.slow_server("b", slow.clone());
+    let held = slow.lock().unwrap();
+    let began = Instant::now();
+    let (_, friend) = opened(&world);
+    assert_eq!(first_list(&world, &friend), ["a", "c"]);
+    let took = began.elapsed();
+    let range = Duration::from_secs(10)..Duration::from_secs(20);
+    assert!(range.contains(&took), "{took:?}");
+    // And what changes of them is told meanwhile.
+    Friends::open(&world.paths).show("c", false).unwrap();
+    link.shows_others();
+    world.told(&friend, |told| card(told, "c").is_none());
+    drop(held);
+    world.told(&friend, |told| card(told, "b").is_some());
+
+    // One that hangs later is told as it was last, until it is hidden.
+    let held = slow.lock().unwrap();
+    Friends::open(&world.paths).show("c", true).unwrap();
+    world.told(&friend, |told| {
+        card(told, "b").is_some() && card(told, "c").is_some()
+    });
+    Friends::open(&world.paths).show("b", false).unwrap();
+    world.told(&friend, |told| card(told, "b").is_none());
+    drop(held);
     world.block(friend.close());
 }
 
@@ -1125,6 +1226,31 @@ fn a_file_goes_on_only_while_its_server_is_shown_and_there() {
 
     assert!(!shows("a"), "it is hidden");
     assert!(!shows("b"), "it is gone");
+}
+
+/// Hidden or gone it is offered no more. Where that cannot be read, nobody can say.
+#[test]
+fn what_cannot_be_read_just_now_is_not_hidden() {
+    let world = World::new();
+    world.add("a", "vanilla", "");
+    world.add("b", "vanilla", "");
+    let friends = Friends::open(&world.paths);
+    friends.show("a", true).unwrap();
+    world.invite();
+    let door = world.block(world.backend.link().door());
+    world.block(door.looked());
+    let offer = |id: &str| world.block(door.offer(id));
+    assert!(offer("a").unwrap().is_some() && offer("b").unwrap().is_some());
+
+    let held = hold_file(&world.paths.state.join("friends").join("a.json"));
+    assert!(matches!(offer("a"), Err(NetError::NotThere)));
+    drop(held);
+    assert!(offer("a").unwrap().is_some());
+
+    friends.show("a", false).unwrap();
+    world.backend.store().forget("b").unwrap();
+    assert!(offer("a").unwrap().is_none(), "it is hidden");
+    assert!(offer("b").unwrap().is_none(), "it is gone");
 }
 
 /// A server with a mod of its own, a whole backup of it and the door for

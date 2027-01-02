@@ -5,15 +5,15 @@ mod common;
 use std::{
     collections::HashSet,
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use common::{wrong as wrong_secret, *};
 use mcsm_link::{
-    Ask, Coming, Door, File, Friend, Host, Invite, Key, Linked, ListWithin, NetError, Pack, Place,
-    Player, Proto, Reachable, Secret, Source, Told, body_length,
+    Ask, Comers, Coming, Door, File, Friend, Host, Invite, Key, Linked, ListWithin, NetError, Pack,
+    Place, Player, Proto, Reachable, Secret, Source, Told, body_length,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -920,7 +920,13 @@ async fn a_host_that_is_gone_is_noticed_and_found_again() {
     gone.join().unwrap();
     until(&friend, Linked::Away).await;
     assert!(began.elapsed() < Duration::from_secs(14), "{began:?}");
-    assert_eq!(end_of(&mut game).await, ErrorKind::ConnectionReset);
+    // A game holds longer, as the host could be heard again: for 30 seconds in all.
+    let mut byte = [0; 1];
+    let end = timeout(Duration::from_secs(40), game.read(&mut byte)).await;
+    let end = end.expect("it goes on").unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::ConnectionReset);
+    let held = began.elapsed().as_secs();
+    assert!((25..40).contains(&held), "{held}");
 }
 
 #[tokio::test]
@@ -1638,4 +1644,298 @@ async fn each_friend_is_told_of_the_servers_in_their_own_way() {
         assert_eq!(told.servers[0].let_in, let_in, "friend {seed}");
     }
     host.close().await;
+}
+
+/// It is a look at who comes, and no proof of who that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_connects_is_told_apart_from_who_was_there() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    let far = |last| SocketAddr::from(([203, 0, 113, last], 50000));
+    let come = |run, from: &[SocketAddr]| {
+        *door.came.lock().unwrap() = Some(Comers {
+            run,
+            port: 25565,
+            from: from.iter().copied().collect(),
+        });
+    };
+    // Windows does not tell.
+    assert!(friend.sees(&one).await.is_err());
+
+    come(1, &[far(1)]);
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    let began = Instant::now();
+    assert_eq!(looks.came().await.unwrap(), Some(false));
+    // The last look is at the end of the second.
+    assert!((950..3000).contains(&began.elapsed().as_millis()));
+
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    // One at a time.
+    assert!(friend.sees(&one).await.is_err());
+    come(1, &[far(2)]);
+    assert_eq!(looks.came().await.unwrap(), Some(true));
+
+    // The server was started anew meanwhile: what came is of no use.
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    come(2, &[far(2), far(3)]);
+    let reach = |run| {
+        let reachable = Reachable::new(run, None, vec![tcp(25565)]);
+        door.reach.lock().unwrap().insert("one".into(), reachable);
+    };
+    reach(2);
+    assert_eq!(looks.came().await.unwrap(), None);
+    // Or friends are told of another way there.
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    come(2, &[far(2), far(3), far(4)]);
+    let another = |forward: Option<&str>| {
+        let forward = forward.map(str::to_string);
+        door.told
+            .send_modify(|told| told.servers[0].forward = forward);
+    };
+    another(Some("198.51.100.7"));
+    assert_eq!(looks.came().await.unwrap(), None);
+    // Also where that was so before it asked, and where Windows does not tell.
+    *door.came.lock().unwrap() = None;
+    assert!(friend.sees(&one).await.unwrap().is_none());
+    another(None);
+
+    // And not without end. The one beside another did not count.
+    for _ in 0..3 {
+        come(2, &[]);
+        let looks = friend.sees(&one).await.unwrap().unwrap();
+        drop(looks);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(friend.sees(&one).await.is_err());
+}
+
+/// What is read late is no answer, also where somebody has come by then.
+#[tokio::test]
+async fn a_slow_table_tells_nothing_of_who_connects() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    let comers = |from: &[SocketAddr]| Comers {
+        run: 1,
+        port: 25565,
+        from: from.iter().copied().collect(),
+    };
+    *door.came.lock().unwrap() = Some(comers(&[]));
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    *door.slow_table.lock().unwrap() = Duration::from_millis(3000);
+    *door.came.lock().unwrap() = Some(comers(&[([203, 0, 113, 9], 50000).into()]));
+    let began = Instant::now();
+    assert!(looks.came().await.is_err());
+    assert!(began.elapsed() < Duration::from_millis(2500));
+    assert!(friend.sees(&one).await.is_err(), "nor before it");
+}
+
+/// The friend hears that on another stream, which can be later.
+#[tokio::test]
+async fn a_server_that_is_not_offered_any_more_is_another_offer() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        from: Default::default(),
+    });
+    let offered = told(vec![one.clone()]);
+    // While it is looked at.
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    door.told.send_replace(told(vec![]));
+    assert_eq!(looks.came().await.unwrap(), None);
+    // Before.
+    assert!(friend.sees(&one).await.unwrap().is_none());
+    // While the table is read for the first time.
+    door.told.send_replace(offered);
+    *door.slow_table.lock().unwrap() = Duration::from_millis(500);
+    let goes = async {
+        sleep(Duration::from_millis(200)).await;
+        door.told.send_replace(told(vec![]));
+    };
+    let (looks, ()) = tokio::join!(friend.sees(&one), goes);
+    assert!(looks.unwrap().is_none());
+}
+
+/// That is no word of another offer: the launcher goes by what it knows then.
+#[tokio::test]
+async fn where_the_offer_cannot_be_read_nothing_is_said_of_it() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        from: Default::default(),
+    });
+    door.unread.store(true, Ordering::SeqCst);
+    assert!(friend.sees(&one).await.is_err());
+    door.unread.store(false, Ordering::SeqCst);
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    door.unread.store(true, Ordering::SeqCst);
+    assert!(looks.came().await.is_err());
+    door.unread.store(false, Ordering::SeqCst);
+
+    // Or not in time.
+    *door.slow_offer.lock().unwrap() = Duration::from_millis(3000);
+    let began = Instant::now();
+    assert!(friend.sees(&one).await.is_err());
+    assert!(began.elapsed() < Duration::from_millis(2500));
+}
+
+/// The server is started anew, or gets another port, while the offer is read.
+#[tokio::test]
+async fn the_run_is_looked_at_after_the_offer_was_read() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    let far = SocketAddr::from(([203, 0, 113, 9], 50000));
+    let comers = |from: &[SocketAddr]| Comers {
+        run: 1,
+        port: 25565,
+        from: from.iter().copied().collect(),
+    };
+    let becomes = |run, port| {
+        let reachable = Reachable::new(run, None, vec![tcp(port)]);
+        door.reach.lock().unwrap().insert("one".into(), reachable);
+    };
+    let after = async |ms, run, port| {
+        sleep(Duration::from_millis(ms)).await;
+        becomes(run, port);
+    };
+    let slow = |ms| *door.slow_offer.lock().unwrap() = Duration::from_millis(ms);
+    for (run, port) in [(2, 25565), (1, 25566)] {
+        becomes(1, 25565);
+        *door.came.lock().unwrap() = Some(comers(&[]));
+        // Right before it says that it is ready: the offer is read twice until then.
+        slow(400);
+        let (looks, ()) = tokio::join!(friend.sees(&one), after(600, run, port));
+        assert!(looks.unwrap().is_none(), "run {run}, port {port}");
+
+        becomes(1, 25565);
+        slow(0);
+        let looks = friend.sees(&one).await.unwrap().unwrap();
+        *door.came.lock().unwrap() = Some(comers(&[far]));
+        slow(400);
+        let (came, ()) = tokio::join!(looks.came(), after(200, run, port));
+        assert_eq!(came.unwrap(), None, "run {run}, port {port}");
+    }
+}
+
+#[tokio::test]
+async fn a_look_that_the_friend_has_given_up_is_over() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        from: Default::default(),
+    });
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    let slow = |ms| *door.slow_offer.lock().unwrap() = Duration::from_millis(ms);
+    slow(900);
+    let given_up = timeout(Duration::from_millis(200), looks.came()).await;
+    assert!(given_up.is_err());
+    slow(0);
+    sleep(Duration::from_millis(200)).await;
+    // One at a time: it would be refused.
+    assert!(friend.sees(&one).await.unwrap().is_some());
+}
+
+/// One that was begun before the end of the second has no more time than that.
+#[tokio::test]
+async fn only_the_last_look_may_take_longer_than_the_second() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    let comers = |from: &[SocketAddr]| Comers {
+        run: 1,
+        port: 25565,
+        from: from.iter().copied().collect(),
+    };
+    *door.came.lock().unwrap() = Some(comers(&[]));
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    *door.came.lock().unwrap() = Some(comers(&[([203, 0, 113, 9], 50000).into()]));
+    *door.slow_table.lock().unwrap() = Duration::from_millis(1150);
+    assert!(looks.came().await.is_err());
+}
+
+/// The whole second is looked at.
+#[tokio::test]
+async fn who_comes_at_the_end_of_the_second_is_seen() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    let comers = |from: &[SocketAddr]| Comers {
+        run: 1,
+        port: 25565,
+        from: from.iter().copied().collect(),
+    };
+    *door.came.lock().unwrap() = Some(comers(&[]));
+    let looks = friend.sees(&one).await.unwrap().unwrap();
+    let comes = async {
+        sleep(Duration::from_millis(920)).await;
+        *door.came.lock().unwrap() = Some(comers(&[([203, 0, 113, 9], 50000).into()]));
+    };
+    let (came, ()) = tokio::join!(looks.came(), comes);
+    assert_eq!(came.unwrap(), Some(true));
+}
+
+/// The next address of a name is asked about right after the first.
+#[tokio::test]
+async fn one_look_can_follow_the_other_at_once() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    let friend = join(2, &door, &host).await;
+    let one = card("one", vec![tcp(25565)]);
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        from: Default::default(),
+    });
+    for _ in 0..2 {
+        let looks = friend
+            .sees(&one)
+            .await
+            .expect("the one before is over")
+            .unwrap();
+        assert_eq!(looks.came().await.unwrap(), Some(false));
+    }
+}
+
+/// Any other byte than those that are agreed on is no word.
+#[tokio::test]
+async fn a_look_that_is_answered_with_anything_else_is_none() {
+    let door = TestDoor::with(vec![tcp(25565)]);
+    let host = open(&door).await;
+    *door.came.lock().unwrap() = Some(Comers {
+        run: 1,
+        port: 25565,
+        from: Default::default(),
+    });
+    let stranger = Stranger::inside(&host, &door).await;
+    let ask = Ask::Seen {
+        id: "one".into(),
+        offer: card("one", vec![tcp(25565)]).offer(),
+    };
+    let ask = ask.frame().unwrap();
+    for (said, hears) in [(1, true), (0, false), (7, false)] {
+        let (mut send, mut recv) = stranger.say(&ask).await;
+        recv.read_exact(&mut [0; 1]).await.unwrap();
+        send.write_all(&[said]).await.unwrap();
+        let heard = recv.read_exact(&mut [0; 1]).await;
+        assert_eq!(heard.is_ok(), hears, "{said}");
+    }
 }

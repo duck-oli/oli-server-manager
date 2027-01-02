@@ -45,6 +45,7 @@ impl Told {
             version,
             servers,
             left_out,
+            sees: wire.sees,
         };
         for card in &mut told.servers {
             let name = seen(&card.name).or_else(|| seen(&card.id));
@@ -146,6 +147,11 @@ impl Ask {
         #[derive(Deserialize)]
         struct Number(#[serde(deserialize_with = "hex::deserialize")] [u8; 16]);
         #[derive(Deserialize)]
+        struct Seen {
+            id: String,
+            offer: u64,
+        }
+        #[derive(Deserialize)]
         struct IdAndPort {
             id: String,
             port: u16,
@@ -158,6 +164,10 @@ impl Ask {
             "pack" => Ask::Pack {
                 id: entry::<Id>(raw)?.id,
             },
+            "seen" => {
+                let Seen { id, offer } = entry(raw)?;
+                Ask::Seen { id, offer }
+            }
             "bytes" => {
                 let Bytes { sha512, from } = entry(raw)?;
                 Ask::Bytes { sha512, from }
@@ -218,6 +228,8 @@ fn entry<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T> {
 struct WireTold<'a> {
     #[serde(borrow)]
     servers: Bounded<&'a RawValue, MAX_SERVERS>,
+    #[serde(default)]
+    sees: bool,
 }
 
 /// `None` for one whose kind, or whose loader's, this program does not know.
@@ -244,6 +256,8 @@ fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
         state: Word<State>,
         online: u32,
         address: Option<String>,
+        #[serde(default)]
+        forward: Option<String>,
         #[serde(borrow)]
         ports: Bounded<&'a RawValue, MAX_PORTS>,
         list: u64,
@@ -286,6 +300,7 @@ fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
         },
         online: parts.online,
         address: parts.address,
+        forward: parts.forward,
         ports,
         list: parts.list,
         let_in: parts.let_in,

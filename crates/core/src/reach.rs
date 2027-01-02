@@ -104,6 +104,24 @@ pub struct Kept {
     /// last told any more: the look at a start of the server notes it, and a
     /// check that learns the address takes it back.
     pub moved: Option<SystemTime>,
+    /// What the app found by itself since the user's last check. All the rest here is as if
+    /// it never had.
+    pub itself: Option<Itself>,
+}
+
+/// What the app found by itself: each means the same as in [`Kept`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Itself {
+    pub(crate) checked: Checked,
+    pub(crate) port: u16,
+    pub(crate) outside: Option<Ipv4Addr>,
+    pub(crate) inside: Option<Ipv4Addr>,
+    pub(crate) astray: Option<Astray>,
+    /// The domain was seen to lead to the home, by this check or one before.
+    pub(crate) leads_here: bool,
+    /// By this one.
+    pub(crate) seen_now: bool,
+    pub(crate) shut_here: bool,
 }
 
 impl Kept {
@@ -153,6 +171,7 @@ impl fmt::Debug for Kept {
             .field("astray", &self.astray)
             .field("shut_here", &self.shut_here)
             .field("moved", &self.moved)
+            .field("itself", &self.itself.as_ref().map(|one| &one.checked))
             .finish()
     }
 }

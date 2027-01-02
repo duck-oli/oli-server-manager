@@ -205,6 +205,7 @@ fn is_sound(servers: &[Known]) -> bool {
         state: State::Off,
         online: 0,
         address: None,
+        forward: None,
         ports: Vec::new(),
         list: 0,
         let_in: None,
@@ -214,6 +215,7 @@ fn is_sound(servers: &[Known]) -> bool {
         version: VERSION,
         servers: cards.collect(),
         left_out: 0,
+        sees: false,
     };
     told.frame().is_ok()
 }
@@ -260,6 +262,7 @@ pub(crate) mod tests {
             state: State::On,
             online: 3,
             address: None,
+            forward: None,
             ports: Vec::new(),
             list: 1,
             let_in: None,

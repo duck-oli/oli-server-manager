@@ -7,7 +7,10 @@ use std::{
     io,
     mem::{Discriminant, discriminant},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -27,10 +30,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     carry::Carried,
+    host::ANOTHER,
     invite::Invite,
     net::{ALPN, CLOSED, FILE_READ, Key, Net, NetError, NetResult, Side, Stream},
+    sight::{self, Road, Silence},
     udp::Datagrams,
-    words::{self, Ask, MAX_FRAME, Pack, Player, Told, Who},
+    words::{self, Ask, MAX_FRAME, Pack, Player, ServerCard, Told, Who},
 };
 
 /// How long an attempt may take, up to the first list of servers, where there was a
@@ -143,6 +148,8 @@ pub enum Linked {
 pub(crate) struct Line {
     pub connection: Connection,
     pub datagrams: Arc<Datagrams>,
+    /// How many games go over it.
+    pub games: Arc<AtomicUsize>,
 }
 
 impl Line {
@@ -177,6 +184,8 @@ struct Shared {
     key: Key,
     net: Net,
     end: Mutex<End>,
+    /// How many managers were dialled. The log tells them apart by this.
+    dialled: AtomicU64,
     /// How often an attempt has asked for the endpoint.
     #[cfg(test)]
     asked: std::sync::atomic::AtomicUsize,
@@ -185,7 +194,8 @@ struct Shared {
 enum End {
     /// Made by the first attempt that gets so far.
     Unmade,
-    Made(Endpoint),
+    /// With what writes of it to the log.
+    Made(Endpoint, JoinSet<()>),
     Closed,
 }
 
@@ -196,6 +206,7 @@ impl Way {
             key,
             net,
             end: Mutex::new(End::Unmade),
+            dialled: AtomicU64::new(0),
             #[cfg(test)]
             asked: std::sync::atomic::AtomicUsize::new(0),
         }))
@@ -210,6 +221,8 @@ impl Way {
         let hurry = watch::Sender::new(());
         let stop = CancellationToken::new();
         let dialer = Dialer {
+            number: self.0.dialled.fetch_add(1, Ordering::SeqCst) + 1,
+            road: std::sync::Mutex::default(),
             hurry: hurry.subscribe(),
             way: self.clone(),
             invite,
@@ -237,7 +250,8 @@ impl Way {
     /// its way then. Nothing is dialled over it any more.
     pub async fn close(&self) {
         let end = std::mem::replace(&mut *self.0.end.lock().await, End::Closed);
-        if let End::Made(endpoint) = end {
+        if let End::Made(endpoint, tells) = end {
+            drop(tells);
             endpoint.close().await;
         }
     }
@@ -250,10 +264,13 @@ impl Way {
         let mut end = self.0.end.lock().await;
         if let End::Unmade = *end {
             let made = self.0.net.endpoint(&self.0.key, Side::Friend).await;
-            *end = End::Made(made.ok()?);
+            let endpoint = made.ok()?;
+            let mut tells = JoinSet::new();
+            tells.spawn(sight::tell_of_relay(endpoint.clone()));
+            *end = End::Made(endpoint, tells);
         }
         match &*end {
-            End::Made(endpoint) => Some(endpoint.clone()),
+            End::Made(endpoint, _) => Some(endpoint.clone()),
             End::Unmade | End::Closed => None,
         }
     }
@@ -320,6 +337,26 @@ impl Friend {
         Carried::open(id, self.servers(), self.line.clone())
     }
 
+    /// Begins to look whether what connects to an address comes to this server, see
+    /// `Ask::Seen`: who is there by now is known to the manager when this returns. `None`
+    /// where friends are told of another way by now than `card` says.
+    pub async fn sees(&self, card: &ServerCard) -> NetResult<Option<Seeing>> {
+        let line = self.line()?;
+        let ask = Ask::Seen {
+            id: card.id.clone(),
+            offer: card.offer(),
+        };
+        let mut stream = line.ask(&ask).await?;
+        let mut ready = [0; 1];
+        let read = stream.recv.read_exact(&mut ready).await;
+        read.map_err(|_| line.broken())?;
+        match ready {
+            [1] => Ok(Some(Seeing { stream })),
+            [ANOTHER] => Ok(None),
+            _ => Err(NetError::NotThere),
+        }
+    }
+
     /// Says who plays here, or with `None` that nobody is signed in: now, if the
     /// manager is reached, and again on each link that is made anew. A name that
     /// is none of Minecraft's is not said.
@@ -351,8 +388,37 @@ impl Friend {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> watch::Receiver<Option<Line>> {
+        self.line.clone()
+    }
+
     fn line(&self) -> NetResult<Line> {
         self.line.borrow().clone().ok_or(NetError::Away)
+    }
+}
+
+/// A look at who comes to a server.
+pub struct Seeing {
+    stream: Stream,
+}
+
+impl Seeing {
+    /// Once it is connected, and as long as it stays so: whether anybody new has come to
+    /// the server. `None` as in `Friend::sees`, and an error where it cannot be told.
+    pub async fn came(mut self) -> NetResult<Option<bool>> {
+        let said = self.stream.send.write_all(&[1]).await;
+        said.map_err(|_| NetError::Away)?;
+        let mut came = [0; 1];
+        let read = self.stream.recv.read_exact(&mut came).await;
+        read.map_err(|_| NetError::NotThere)?;
+        self.stream.end();
+        match came {
+            [0] => Ok(Some(false)),
+            [1] => Ok(Some(true)),
+            [ANOTHER] => Ok(None),
+            _ => Err(NetError::NotThere),
+        }
     }
 }
 
@@ -386,6 +452,10 @@ impl AsyncRead for Coming {
 }
 
 struct Dialer {
+    /// Which manager it is, for the log.
+    number: u64,
+    /// By which way it was reached last.
+    road: std::sync::Mutex<Option<Road>>,
     way: Way,
     invite: Invite,
     state: watch::Sender<Linked>,
@@ -458,6 +528,7 @@ impl Dialer {
         let line = Line {
             datagrams: Datagrams::new(connection.clone()),
             connection,
+            games: Arc::default(),
         };
         let watch = Ask::Watch.frame().map_err(|_| Linked::Away)?;
         let first = [&self.invite.secret.bytes()[..], &watch].concat();
@@ -473,14 +544,34 @@ impl Dialer {
     /// As long as the connection holds. Returns how it stands then.
     async fn stay(&self, line: Line, mut told: Stream) -> Linked {
         self.line.send_replace(Some(line.clone()));
+        let is_silent = AtomicBool::new(false);
         let path = async {
             let mut paths = std::pin::pin!(line.connection.paths_stream());
             while paths.next().await.is_some() {
-                self.look_at(&line.connection);
+                if !is_silent.load(Ordering::SeqCst) {
+                    self.look_at(&line.connection);
+                }
             }
             line.connection.closed().await;
         };
         self.look_at(&line.connection);
+        // A game goes on if the manager is heard again in time. Without one the
+        // connection is made anew at once.
+        let falls_silent = async {
+            let mut silence = Silence::new();
+            loop {
+                let silent = silence.look(&line.connection).await;
+                if silent && line.games.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                if silent != is_silent.swap(silent, Ordering::SeqCst) {
+                    match silent {
+                        true => self.become_(Linked::Away),
+                        false => self.look_at(&line.connection),
+                    }
+                }
+            }
+        };
         let listen = async {
             loop {
                 match self.hear(&mut told).await {
@@ -494,6 +585,8 @@ impl Dialer {
             ended = listen => ended,
             _ = path => Linked::Away,
             () = line.datagrams.run() => Linked::Away,
+            () = falls_silent => Linked::Away,
+            () = sight::tell_of(self.number, &line.connection, &line.games) => Linked::Away,
             () = self.say_who(&line) => Linked::Away,
         };
         line.connection.close(CLOSED, b"");
@@ -521,8 +614,11 @@ impl Dialer {
         let id = EndpointId::from_bytes(&self.invite.host).ok()?;
         let address = EndpointAddr::new(id);
         Some(match &self.way.0.net {
-            Net::Real { relay: Some(url) } => address.with_relay_url(RelayUrl::from(url.clone())),
-            Net::Real { relay: None } => address,
+            Net::Real {
+                relay: Some(url), ..
+            }
+            | Net::Through { relay: url } => address.with_relay_url(RelayUrl::from(url.clone())),
+            Net::Real { relay: None, .. } => address,
             Net::Here { host } => address.with_ip_addr(([127, 0, 0, 1], *host).into()),
             Net::Among(ports) => {
                 let (_, port) = ports.iter().find(|(host, _)| *host == self.invite.host)?;
@@ -561,14 +657,18 @@ impl Dialer {
     }
 
     fn look_at(&self, connection: &Connection) {
-        let paths = connection.paths();
         // Between two paths none is chosen.
-        if let Some(path) = paths.iter().find(|path| path.is_selected()) {
-            self.become_(if path.is_relay() {
-                Linked::Relayed
-            } else {
-                Linked::Direct
-            });
+        if let Some(road) = Road::of(connection) {
+            let now = match road {
+                Road::Direct => Linked::Direct,
+                Road::Relay(_) => Linked::Relayed,
+            };
+            let changed = self.road.lock().unwrap().replace(road.clone()) != Some(road.clone());
+            if changed || *self.state.borrow() != now {
+                let (number, road) = (self.number, road.name());
+                tracing::info!(number, road, "the way to a manager");
+            }
+            self.become_(now);
         }
     }
 
@@ -579,7 +679,7 @@ impl Dialer {
             changed
         });
         if changed {
-            tracing::info!(?now, "the connection to a manager");
+            tracing::info!(number = self.number, ?now, "the connection to a manager");
         }
     }
 }

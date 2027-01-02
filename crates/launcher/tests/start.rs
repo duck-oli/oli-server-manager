@@ -1672,6 +1672,7 @@ fn card() -> ServerCard {
         max: 0,
         let_in: None,
         address: None,
+        forward: None,
         ports: Vec::new(),
         list: 1,
     }

@@ -77,7 +77,7 @@ use tokio::sync::broadcast::{
 use tokio::sync::watch;
 
 use crate::{
-    backend::{Backend, NoAddress, ServerChanges, ServerEntry},
+    backend::{Backend, BrokenWhy, NoAddress, ServerChanges, ServerEntry},
     command_line::CommandLine,
     messages::{
         Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
@@ -93,6 +93,8 @@ use crate::{
 
 /// How long the user's "keep waiting" lasts before the question comes again.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// How soon the list is read again where the drive of a server did not answer.
+const LIST_AGAIN: Duration = Duration::from_secs(5);
 /// How long after Windows says no to keeping the PC awake it is asked again.
 const AWAKE_AGAIN: Duration = Duration::from_secs(60);
 /// How long the end of the app waits for the last settings to be written.
@@ -296,6 +298,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         restart_after_crash,
         backups_limit_gb,
         asked_outside,
+        looks_itself,
         look_at_address,
         keep_awake,
     } = after;
@@ -325,6 +328,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *asked_outside != before.asked_outside {
         onto.asked_outside = *asked_outside;
+    }
+    if *looks_itself != before.looks_itself {
+        onto.looks_itself = *looks_itself;
     }
     if *look_at_address != before.look_at_address {
         onto.look_at_address = *look_at_address;
@@ -571,6 +577,8 @@ pub struct AppModel {
     loaded: bool,
     /// How many times the list was asked for: only the latest answer counts.
     lists_asked: u64,
+    /// Reads the list again where a drive did not answer.
+    lists_again: Option<Task<()>>,
     selected: Option<String>,
     page: Page,
     /// `None` until they are read.
@@ -716,6 +724,7 @@ impl AppModel {
                 servers: Vec::new(),
                 loaded: false,
                 lists_asked: 0,
+                lists_again: None,
                 selected: None,
                 page: Page::default(),
                 settings: None,
@@ -2307,6 +2316,18 @@ impl AppModel {
     }
 
     fn apply_servers(&mut self, entries: Vec<ServerEntry>, cx: &mut Context<Self>) {
+        let hangs = |entry: &ServerEntry| {
+            let why = BrokenWhy::Hangs;
+            matches!(entry, ServerEntry::Broken { why: of, .. } if *of == why)
+        };
+        // One that was read before is shown as it was then, and asked for again all the same.
+        let waits = self.backend.list_is_late() || entries.iter().any(hangs);
+        self.lists_again = waits.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(LIST_AGAIN).await;
+                let _ = this.update(cx, |model, cx| model.reload(cx));
+            })
+        });
         let mut before: HashMap<String, ServerItem> = std::mem::take(&mut self.servers)
             .into_iter()
             .map(|item| (item.id.clone(), item))

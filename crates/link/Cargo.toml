@@ -39,6 +39,7 @@ windows-sys = { workspace = true, optional = true }
 # Itself with the connection, so that every test and check of the workspace has it
 # while what is built for use does not.
 mcsm-link = { path = ".", features = ["net"] }
+iroh-relay.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true

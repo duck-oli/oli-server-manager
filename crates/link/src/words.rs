@@ -66,6 +66,9 @@ pub struct Told {
     /// A newer version says them; so the user is told to update.
     #[serde(skip_serializing)]
     pub left_out: usize,
+    /// Whether the manager answers `Ask::Seen`. One of before does not say it.
+    #[serde(skip_serializing_if = "is_not")]
+    pub sees: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,6 +83,10 @@ pub struct ServerCard {
     pub online: u32,
     /// Where the game can go without this connection, if that is confirmed.
     pub address: Option<String>,
+    /// The same where nobody but the manager itself has looked. An older launcher passes
+    /// over it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward: Option<String>,
     /// What the game and the mods connect to. The first for TCP is the game's.
     pub ports: Vec<Port>,
     /// The number of `Pack::list`, which is larger whenever that list changes.
@@ -89,6 +96,25 @@ pub struct ServerCard {
     pub let_in: Option<bool>,
     /// How many can be on the server at once. 0 where it is not said.
     pub max: u32,
+}
+
+impl ServerCard {
+    /// A number for the ways to the server that are told beside this connection: another one
+    /// where friends are told of another way. Both sides count it the same (FNV-1a).
+    pub fn offer(&self) -> u64 {
+        let mut number = 0xcbf2_9ce4_8422_2325_u64;
+        for way in [&self.address, &self.forward] {
+            // No text has such a byte, so it is seen where each begins and ends.
+            let (begins, text) = match way {
+                Some(way) => (0xfe, way.as_str()),
+                None => (0xff, ""),
+            };
+            for byte in std::iter::once(begins).chain(text.bytes()) {
+                number = (number ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        number
+    }
 }
 
 /// What a server is, as the manager names it.
@@ -257,6 +283,14 @@ pub enum Ask {
         id: String,
         port: u16,
     },
+    /// Whether the game's port of a server is connected to from outside of its PC, within a
+    /// moment that the launcher says: it tells a wrong address from the right one, and is no
+    /// proof of who is there. Only of a manager that `Told::sees`. `offer` is
+    /// `ServerCard::offer` as the launcher has it: of another one nothing is looked at.
+    Seen {
+        id: String,
+        offer: u64,
+    },
     /// Who plays on this launcher: the name and the number of their account. Said
     /// once on each link, and again when another logs in. What it says is nothing
     /// that is gone by: it only says how the friend is told of each server.
@@ -312,6 +346,8 @@ impl ServerCard {
         ensure(loader.is_none_or(is_version), "a version of a loader")?;
         let address = self.address.as_deref();
         ensure(address.is_none_or(is_address), "an address")?;
+        let forward = self.forward.as_deref();
+        ensure(forward.is_none_or(is_address), "an address")?;
         limit(self.ports.len(), MAX_PORTS)?;
         ensure(self.ports.iter().all(|port| port.number != 0), "a port")
     }
@@ -416,7 +452,7 @@ impl Ask {
                 who.as_ref().is_none_or(|who| is_player(&who.name)),
                 "a name of a player",
             ),
-            Ask::Pack { id } => ensure(is_id(id), "an id"),
+            Ask::Pack { id } | Ask::Seen { id, .. } => ensure(is_id(id), "an id"),
             Ask::Bytes { from, .. } => ensure(*from <= MAX_SIZE, "a place in a file"),
             Ask::Game { id, port } | Ask::Udp { id, port } => {
                 ensure(is_id(id), "an id")?;

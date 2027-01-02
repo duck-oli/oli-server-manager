@@ -291,6 +291,7 @@ fn server(id: &str, name: &str, kind: Kind, colour: u8, state: State, online: u3
         state,
         online,
         address: None,
+        forward: None,
         ports: Vec::new(),
         list: 1,
         let_in: Some(true),

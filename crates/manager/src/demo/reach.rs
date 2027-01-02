@@ -59,6 +59,8 @@ struct Known {
     ours: Vec<PortKey>,
     /// Those that the server listens at now.
     listens: Vec<PortKey>,
+    /// The port that friends come to.
+    friends: Option<u16>,
 }
 
 fn port(what: What, name: &str, number: u16, proto: Proto, open: bool) -> Port {
@@ -102,6 +104,7 @@ impl Default for Known {
             wall: Wall::Blocked { by_rule: false },
             ours: Vec::new(),
             listens: Vec::new(),
+            friends: None,
         }
     }
 }
@@ -181,6 +184,7 @@ impl Known {
             left_open: self.left_open(),
             left_in_use: self.left_in_use(),
             wall: (self.java && !open).then_some(self.wall),
+            friends: self.friends,
         }
     }
 
@@ -420,6 +424,11 @@ impl DemoBackend {
 
     pub fn set_lan(&self, id: &str, lan: Option<Ipv4Addr>) {
         self.change_known(id, |known| known.lan = lan);
+    }
+
+    /// The port of the manager that friends come to.
+    pub fn set_friends_port(&self, id: &str, port: Option<u16>) {
+        self.change_known(id, |known| known.friends = port);
     }
 
     /// The names of running servers that have the ports, one for each.

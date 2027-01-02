@@ -3,13 +3,13 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -19,11 +19,18 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
+use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use mcsm_link::{
-    Ask, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, Pack, Player, Port, Proto,
-    Reachable, Secret, ServerCard, State, Told, VERSION,
+    Ask, Comers, Door, Friend, Host, Invite, Key, Kind, Linked, ListWithin, Net, NetError,
+    NetResult, Pack, Player, Port, Proto, Reachable, Secret, ServerCard, State, Told, VERSION,
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
+    sync::watch,
+    task::JoinSet,
+    time::timeout,
+};
 
 /// Longer than anything here takes on a busy PC.
 pub const LONG: Duration = Duration::from_secs(20);
@@ -52,6 +59,7 @@ pub fn card(id: &str, ports: Vec<Port>) -> ServerCard {
         state: State::On,
         online: 0,
         address: None,
+        forward: None,
         ports,
         list: 1,
         let_in: None,
@@ -64,6 +72,7 @@ pub fn told(servers: Vec<ServerCard>) -> Told {
         version: VERSION,
         servers,
         left_out: 0,
+        sees: false,
     }
 }
 
@@ -108,6 +117,13 @@ pub struct TestDoor {
     /// How many look for a file, and how many did at most.
     pub looking: AtomicUsize,
     pub most: AtomicUsize,
+    /// Who is connected to the game's port of each server.
+    pub came: Mutex<Option<Comers>>,
+    /// How long Windows takes to tell it.
+    pub slow_table: Mutex<Duration>,
+    /// How long it takes to read what friends are told, and whether it cannot be.
+    pub slow_offer: Mutex<Duration>,
+    pub unread: AtomicBool,
 }
 
 impl TestDoor {
@@ -133,6 +149,10 @@ impl TestDoor {
             hold: Mutex::default(),
             looking: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
+            came: Mutex::default(),
+            slow_table: Mutex::default(),
+            slow_offer: Mutex::default(),
+            unread: AtomicBool::new(false),
         })
     }
 
@@ -144,6 +164,12 @@ impl TestDoor {
         let reachable = Reachable::new(1, None, ports);
         door.reach.lock().unwrap().insert("one".into(), reachable);
         door
+    }
+
+    /// How many connections friends have had, each with any number of asks.
+    pub fn connections(&self) -> usize {
+        let watched = self.watched.lock().unwrap();
+        watched.iter().collect::<HashSet<_>>().len()
     }
 
     pub fn list(&self, sha512: [u8; 64], path: PathBuf) {
@@ -227,6 +253,27 @@ impl Door for TestDoor {
             reach.remove(id);
         }
         reachable
+    }
+
+    async fn offer(&self, id: &str) -> NetResult<Option<u64>> {
+        let slow = *self.slow_offer.lock().unwrap();
+        if !slow.is_zero() {
+            tokio::time::sleep(slow).await;
+        }
+        if self.unread.load(Ordering::SeqCst) {
+            return Err(NetError::NotThere);
+        }
+        let told = self.told.borrow();
+        let card = told.servers.iter().find(|card| card.id == id);
+        Ok(card.map(ServerCard::offer))
+    }
+
+    async fn came(&self, _: &str) -> Option<Comers> {
+        let slow = *self.slow_table.lock().unwrap();
+        if !slow.is_zero() {
+            tokio::time::sleep(slow).await;
+        }
+        self.came.lock().unwrap().clone()
     }
 
     fn addresses(&self) -> HashMap<[u8; 32], Ipv4Addr> {
@@ -379,4 +426,174 @@ pub fn first(door: &TestDoor) -> Vec<u8> {
     let mut bytes = secret.bytes().to_vec();
     bytes.extend(Ask::Servers.frame().unwrap());
     bytes
+}
+
+/// A relay on this PC. The manager is at it, and a friend behind a wire that a test
+/// can make slow or hold.
+pub struct Relay {
+    server: Server,
+    pub wire: Arc<Wire>,
+    /// Where the friend goes.
+    at: u16,
+    _tasks: JoinSet<()>,
+}
+
+/// What goes over a wire, each way for itself.
+pub struct Wire {
+    /// How many bytes go in a second. 0 for as many as there are.
+    pub rate: AtomicU64,
+    /// Nothing goes while it is, and nothing is lost by that.
+    pub still: watch::Sender<bool>,
+}
+
+impl Wire {
+    fn new() -> Arc<Wire> {
+        Arc::new(Wire {
+            rate: AtomicU64::new(0),
+            still: watch::Sender::new(false),
+        })
+    }
+
+    async fn goes(&self) {
+        let mut still = self.still.subscribe();
+        still.wait_for(|still| !still).await.unwrap();
+    }
+
+    async fn carry(self: Arc<Wire>, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
+        let mut piece = vec![0; 2 << 10];
+        while let Ok(read @ 1..) = from.read(&mut piece).await {
+            let rate = self.rate.load(Ordering::SeqCst);
+            if rate > 0 {
+                tokio::time::sleep(Duration::from_secs_f64(read as f64 / rate as f64)).await;
+            }
+            self.goes().await;
+            if to.write_all(&piece[..read]).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Relay {
+    pub async fn open() -> Relay {
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await.unwrap();
+        let to = server.http_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap().port();
+        let wire = Wire::new();
+        let mut tasks = JoinSet::new();
+        let over = wire.clone();
+        tasks.spawn(async move {
+            let mut ways = JoinSet::new();
+            while let Ok((friend, _)) = listener.accept().await {
+                let Ok(relay) = TcpStream::connect(to).await else {
+                    continue;
+                };
+                let ((a, b), (c, d)) = (friend.into_split(), relay.into_split());
+                ways.spawn(over.clone().carry(a, d));
+                ways.spawn(over.clone().carry(c, b));
+            }
+        });
+        Relay {
+            server,
+            wire,
+            at,
+            _tasks: tasks,
+        }
+    }
+
+    pub async fn host(&self, door: &Arc<TestDoor>) -> Host {
+        let relay = format!("http://{}", self.server.http_addr().unwrap());
+        let relay = relay.parse().unwrap();
+        Host::open(host_key(), door.clone(), Net::Through { relay })
+            .await
+            .unwrap()
+    }
+
+    /// A friend who is in, and has no other way than this relay.
+    pub async fn join(&self, seed: u8, door: &TestDoor) -> Friend {
+        let relay = format!("http://127.0.0.1:{}", self.at).parse().unwrap();
+        let friend = Friend::dial(Key::new([seed; 32]), invite(door), Net::Through { relay });
+        until(&friend, Linked::Relayed).await;
+        friend
+    }
+}
+
+/// A direct way from a friend at ::1 to a manager at 127.0.0.1, which a test lays and
+/// cuts. Each sees the other at an address of this PC.
+pub struct Direct {
+    /// Where the friend would go.
+    pub at: SocketAddr,
+    pub wire: Arc<Wire>,
+    /// How many datagrams went.
+    pub went: Arc<AtomicUsize>,
+    _tasks: JoinSet<()>,
+}
+
+impl Direct {
+    pub async fn lay(host: u16) -> Direct {
+        let friends = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let managers = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        managers.connect(("127.0.0.1", host)).await.unwrap();
+        let (wire, went) = (Wire::new(), Arc::new(AtomicUsize::new(0)));
+        let friend = Arc::new(Mutex::new(None));
+        let at = friends.local_addr().unwrap();
+        let mut tasks = JoinSet::new();
+        let (cut, count) = (wire.clone(), went.clone());
+        let (from, to, who) = (friends.clone(), managers.clone(), friend.clone());
+        tasks.spawn(async move {
+            let mut room = vec![0; 65536];
+            loop {
+                let Ok((read, by)) = from.recv_from(&mut room).await else {
+                    continue;
+                };
+                *who.lock().unwrap() = Some(by);
+                // What is sent while it is cut is lost.
+                if !*cut.still.borrow() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    to.send(&room[..read]).await.ok();
+                }
+            }
+        });
+        let (cut, count) = (wire.clone(), went.clone());
+        tasks.spawn(async move {
+            let mut room = vec![0; 65536];
+            loop {
+                let Ok(read) = managers.recv(&mut room).await else {
+                    continue;
+                };
+                let to = *friend.lock().unwrap();
+                if let Some(to) = to.filter(|_| !*cut.still.borrow()) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    friends.send_to(&room[..read], to).await.ok();
+                }
+            }
+        });
+        Direct {
+            at,
+            wire,
+            went,
+            _tasks: tasks,
+        }
+    }
+}
+
+/// A server that sends back what comes to it, and its port.
+pub async fn echo() -> (u16, JoinSet<()>) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let mut friends = JoinSet::new();
+        while let Ok((mut tcp, _)) = server.accept().await {
+            tcp.set_nodelay(true).unwrap();
+            friends.spawn(async move {
+                let (mut from, mut to) = tcp.split();
+                tokio::io::copy(&mut from, &mut to).await.ok();
+            });
+        }
+    });
+    (port, tasks)
 }

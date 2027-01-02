@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::reach::outside::KEPT_THERE;
-use crate::reach::{Answer, Checked, Kept, News, OwnPort, PortKey};
+use crate::reach::{Answer, Checked, Itself, Kept, News, OwnPort, PortKey};
 
 /// The port of the game, which an address does not say.
 const GAME_PORT: u16 = 25565;
@@ -153,6 +153,10 @@ impl Kept {
         server_port: u16,
         now: SystemTime,
     ) -> Option<News> {
+        let of_before = |it: &Itself| it.outside.is_some_and(|outside| outside != home);
+        if self.itself.as_ref().is_some_and(of_before) {
+            self.itself = None;
+        }
         if self.outside? == home {
             // A domain that was found to lead elsewhere has followed meanwhile.
             if astray.is_none() && self.astray.is_some() {
@@ -194,6 +198,88 @@ impl Kept {
         there.then(|| self.address(server_port)).flatten()
     }
 
+    /// The address that friends were given and that still holds, by what the user has
+    /// checked. What the app finds by itself does not take it back, unless the home is at
+    /// another address. Nor does it bring one back that a start found to lead elsewhere:
+    /// only a domain can, once it was seen to lead home and friends get in by it.
+    pub fn confirmed_by_hand(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
+        let by_hand = self.confirmed(server_port, lan);
+        let Some(itself) = &self.itself else {
+            return by_hand;
+        };
+        if self.domain.is_some() {
+            let given = self.checked(server_port);
+            let given = given.is_some_and(|checked| checked.java == Answer::Open);
+            let again = || self.offered(server_port, lan);
+            return by_hand.or_else(|| given.then(again).flatten());
+        }
+        let is_there = itself.outside.is_none() || itself.outside == self.outside;
+        by_hand.filter(|_| is_there)
+    }
+
+    /// The address of [`newest`](Kept::newest) as friends may be told of it: a domain that
+    /// was found moved only where that check itself saw it lead home.
+    pub fn offered(&self, server_port: u16, lan: Option<Ipv4Addr>) -> Option<String> {
+        let unseen = self.itself.as_ref().is_some_and(|itself| !itself.seen_now);
+        if self.domain.is_some() && self.moved.is_some() && unseen {
+            return None;
+        }
+        self.newest().confirmed(server_port, lan)
+    }
+
+    /// Keeps what the app found by itself. It counts as no try of the user's.
+    pub fn note_by_itself(&mut self, found: &Found, inside: Option<Ipv4Addr>) {
+        if found.domain != self.domain {
+            return;
+        }
+        let before = self.itself.take();
+        let led_here = before.as_ref().is_some_and(|it| it.leads_here);
+        let (outside, was_inside) = before.map_or((None, None), |it| (it.outside, it.inside));
+        let seen_now = found.at_home.is_some() && found.domain.is_some() && found.astray.is_none();
+        self.itself = Some(Itself {
+            inside: match found.checked.java {
+                Answer::Open => inside.or(was_inside),
+                _ => was_inside,
+            },
+            checked: found.checked.clone(),
+            port: found.port,
+            outside: found.at_home.or(outside),
+            astray: found.astray,
+            // Without the address of the home it stays as it was seen last.
+            leads_here: seen_now || found.at_home.is_none() && led_here,
+            seen_now,
+            shut_here: found.shut_here,
+        });
+    }
+
+    /// This with what the app has found by itself since, as the page shows it. That the
+    /// address changed is told on: friends still have the one before, unless it is a domain
+    /// that leads here again. As long as it was not seen to, whoever answers there may be
+    /// somebody else: what the user has checked is shown then.
+    pub fn newest(&self) -> Kept {
+        let mut kept = self.clone();
+        let Some(itself) = kept.itself.take() else {
+            return kept;
+        };
+        let open = itself.checked.java == Answer::Open;
+        let is_back = itself.leads_here;
+        if open && kept.domain.is_some() && kept.moved.is_some() && !is_back {
+            return kept;
+        }
+        kept.last = Some(itself.checked);
+        kept.asked_port = Some(itself.port);
+        kept.outside = itself.outside.or(kept.outside);
+        kept.inside = itself.inside.or(kept.inside);
+        kept.astray = itself.astray;
+        kept.shut_here = itself.shut_here;
+        if open {
+            kept.fails = 0;
+            let since = |moved| kept.last.as_ref().is_some_and(|last| last.at >= moved);
+            kept.moved = kept.moved.filter(|at| !is_back || !since(*at));
+        }
+        kept
+    }
+
     /// Whether a "no" of the last check says nothing of the router: the firewall
     /// of this PC or a domain that does not lead here is reason enough for it.
     pub fn explained(&self) -> bool {
@@ -225,6 +311,7 @@ impl Kept {
                 let since = checked.at.duration_since(last.at);
                 since.unwrap_or_default() <= KEPT_THERE
             });
+        self.itself = None;
         self.outside = found.at_home.or(self.outside);
         self.last = Some(found.checked.clone());
         self.asked_port = Some(found.port);
@@ -254,6 +341,7 @@ impl Kept {
             Some((host, port)) => (Some(host), port),
             None => (None, None),
         };
+        self.itself = None;
         self.last = None;
         self.asked_port = None;
         self.astray = None;

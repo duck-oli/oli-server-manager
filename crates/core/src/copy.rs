@@ -244,7 +244,7 @@ impl Copy<'_> {
         let config = ServerConfig {
             id: Uuid::new_v4().to_string(),
             name: req.name.clone(),
-            color: (store.servers().len() % TILE_COLORS) as u8,
+            color: (store.ids().len() % TILE_COLORS) as u8,
             // A list this has made itself is not one the server has written.
             settings_ready: taken.config.settings_ready && req.pick.settings,
             ..taken.config.clone()

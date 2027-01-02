@@ -1,7 +1,11 @@
 //! What both ends of the connection have in common: the key of a PC, the way out,
 //! the limits, and a stream that does not end as if it were whole when it is not.
 
-use std::{fmt, io, net::Ipv4Addr, time::Duration};
+use std::{
+    fmt, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use iroh::{
     Endpoint, RelayMode, RelayUrl, SecretKey,
@@ -18,9 +22,12 @@ use crate::words;
 
 /// The name of what is spoken.
 pub(crate) const ALPN: &[u8] = b"oli/1";
-/// For how long one end hears nothing before it takes the other for gone. At 5
-/// seconds quiet connections broke, as iroh gives a sign of life every 5.
-const IDLE: Duration = Duration::from_secs(10);
+/// For how long one end hears nothing before the connection ends, and a game with it: as
+/// long as iroh holds a way over a relay. What no game goes over ends sooner, see
+/// `Silence`. Of two ends the shorter time holds, and it was 10 seconds before.
+const IDLE: Duration = Duration::from_secs(30);
+/// The game goes before the files within a connection.
+pub(crate) const GAME_FIRST: i32 = 1;
 /// How many streams a friend has at once.
 pub(crate) const MAX_STREAMS: u32 = 100;
 /// What is held of the other side for a connection until it is read.
@@ -109,6 +116,10 @@ pub enum Net {
     Real {
         /// `None` for the public ones of iroh. Both sides need the same.
         relay: Option<Url>,
+        /// The UDP port of the manager's end, which stays the same so that a router
+        /// can let it through. 0 for any, as at the friend's end, and any other is
+        /// taken where another program has this one.
+        port: u16,
     },
     /// Only within this PC, for tests: without relay and without looking anybody
     /// up. `host` is the port the manager listens on, and 0 there for a free one.
@@ -117,6 +128,10 @@ pub enum Net {
     /// its number. For tests.
     #[doc(hidden)]
     Among(std::sync::Arc<[([u8; 32], u16)]>),
+    /// Through a relay on this PC, for tests. The manager is at 127.0.0.1 and the
+    /// friend at ::1, so that there is no direct way but one that a test lays.
+    #[doc(hidden)]
+    Through { relay: Url },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,11 +148,15 @@ impl Net {
     }
 
     pub(crate) async fn endpoint(&self, key: &Key, side: Side) -> NetResult<Endpoint> {
-        let builder = self.builder(key, side)?;
-        builder.bind().await.map_err(|_| NetError::NoNet)
+        let port = match self {
+            Net::Real { port, .. } if side == Side::Host => *port,
+            _ => 0,
+        };
+        bound_at(port, |port| self.builder(key, side, port)).await
     }
 
-    fn builder(&self, key: &Key, side: Side) -> NetResult<Builder> {
+    /// `port` is that of a real one.
+    fn builder(&self, key: &Key, side: Side, port: u16) -> NetResult<Builder> {
         let builder = Endpoint::builder(presets::Minimal)
             .secret_key(key.0.clone())
             .transport_config(transport(side))
@@ -154,16 +173,42 @@ impl Net {
             Side::Host => builder.alpns(vec![ALPN.to_vec()]),
             Side::Friend => builder,
         };
-        let port = match self {
-            Net::Real { relay } => return Ok(real(builder, relay.as_ref(), side)),
-            Net::Here { host } if side == Side::Host => *host,
-            Net::Here { .. } | Net::Among(_) => 0,
+        let here = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let (builder, at) = match self {
+            Net::Real { relay, .. } => {
+                let builder = real(builder, relay.as_ref(), side);
+                // The other family goes without one that stays.
+                let builder = builder.bind_addr((Ipv4Addr::UNSPECIFIED, port));
+                return builder.map_err(|_| NetError::NoNet);
+            }
+            Net::Here { host } if side == Side::Host => (builder, (here, *host)),
+            Net::Here { .. } | Net::Among(_) => (builder, (here, 0)),
+            Net::Through { relay } => {
+                let at = match side {
+                    Side::Host => here,
+                    Side::Friend => Ipv6Addr::LOCALHOST.into(),
+                };
+                let relay = RelayMode::custom([RelayUrl::from(relay.clone())]);
+                (builder.relay_mode(relay), (at, 0))
+            }
         };
         builder
             .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, port))
+            .bind_addr(at)
             .map_err(|_| NetError::NoNet)
     }
+}
+
+/// At this port, or at any where that is not to be had.
+async fn bound_at(port: u16, builder: impl Fn(u16) -> NetResult<Builder>) -> NetResult<Endpoint> {
+    if port != 0 {
+        match builder(port)?.bind().await {
+            Ok(endpoint) => return Ok(endpoint),
+            Err(_) => tracing::warn!("the port of the connection is taken: any other is used"),
+        }
+    }
+    let any = builder(0)?.bind().await;
+    any.map_err(|_| NetError::NoNet)
 }
 
 /// The manager only says where it is, and the friend only asks: a friend's record
@@ -305,7 +350,7 @@ mod tests {
             (friend, 0, 16 << 20, 1 << 20),
         ] {
             for said in [
-                "max_idle_timeout: Some(10000)".to_string(),
+                "max_idle_timeout: Some(30000)".to_string(),
                 format!("max_concurrent_bidi_streams: {streams},"),
                 "max_concurrent_uni_streams: 0,".to_string(),
                 format!(" receive_window: {window},"),
@@ -324,12 +369,53 @@ mod tests {
     #[test]
     fn the_router_is_asked_for_nothing() {
         let key = Key::new([1; 32]);
-        for net in [Net::Real { relay: None }, Net::Here { host: 0 }] {
+        let real = Net::Real {
+            relay: None,
+            port: 0,
+        };
+        for net in [real, Net::Here { host: 0 }] {
             for side in [Side::Host, Side::Friend] {
-                let builder = format!("{:?}", net.builder(&key, side).ok().unwrap());
+                let builder = format!("{:?}", net.builder(&key, side, 0).ok().unwrap());
                 assert!(builder.contains("portmapper_config: Disabled"), "{builder}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_port_stays_unless_another_has_it() {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        let key = Key::new([1; 32]);
+        let open = || bound_at(port, |host| Net::Here { host }.builder(&key, Side::Host, 0));
+        let at = |endpoint: &Endpoint| endpoint.bound_sockets()[0].port();
+        let other = open().await.ok().unwrap();
+        assert!(at(&other) != port && at(&other) != 0);
+        drop(free);
+        for _ in 0..2 {
+            let endpoint = open().await.ok().unwrap();
+            assert_eq!(at(&endpoint), port);
+            endpoint.close().await;
+            drop(endpoint);
+            crate::common::wait("it is not let go", || {
+                std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn a_real_end_is_at_the_port_that_stays() {
+        let key = Key::new([1; 32]);
+        let net = Net::Real {
+            relay: None,
+            port: 23456,
+        };
+        let builder = net.builder(&key, Side::Host, 23456).ok().unwrap();
+        let builder = format!("{builder:?}");
+        assert!(
+            builder.contains("0.0.0.0/0, port: 23456, is_required: true, is_default: true"),
+            "{builder}"
+        );
     }
 
     #[tokio::test]

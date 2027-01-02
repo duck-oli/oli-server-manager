@@ -15,12 +15,14 @@ use mcsm_ui::{
     with_scrollbar,
 };
 
-use super::{ConnectionPage, ports::proto_name};
+use super::{
+    ConnectionPage,
+    ports::{FRIENDS, OPTIONAL, proto_name},
+};
 use crate::{backend::ConnectionChange, shell::line, win};
 
 const ASK_TITLE: &str = "밖에서 접속되는지 확인할까요?";
-const ASK_TEXT: &str =
-    "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다.";
+const ASK_TEXT: &str = "ipify.org에서 이 PC의 인터넷 주소를 알아내고, 그 주소와 포트를 mcstatus.io에 보냅니다. 그다음부터는 저절로도 확인합니다.";
 const WRONG_DOMAIN: &str = "mc.example.com 같은 주소를 적으세요";
 const ADDED: &str = "이미 있는 포트입니다";
 const WRONG_NUMBER: &str = "1~65535 사이 번호를 적으세요";
@@ -372,6 +374,10 @@ impl ConnectionPage {
                     proto_name(port.proto),
                 )
             })
+            .chain(connection.friends.map(|number| {
+                let name = format!("{FRIENDS} ({OPTIONAL})");
+                (name, number.to_string(), proto_name(Proto::Udp))
+            }))
             .collect();
         let server_port = connection.ports.first().map_or(25565, |port| port.number);
         // What that button is called by now.

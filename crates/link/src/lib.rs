@@ -33,6 +33,8 @@ mod owner;
 #[cfg(feature = "net")]
 mod pace;
 #[cfg(feature = "net")]
+mod sight;
+#[cfg(feature = "net")]
 mod udp;
 
 pub use invite::{Invite, Secret};
@@ -49,8 +51,8 @@ pub use words::{
 #[cfg(feature = "net")]
 pub use {
     carry::{Carried, Taken},
-    friend::{Coming, Friend, Linked, Way},
+    friend::{Coming, Friend, Linked, Seeing, Way},
     games::Games,
-    host::{Door, Host, ListWithin, MAX_FRIENDS, Reachable, Released, address_of},
+    host::{Comers, Door, Host, ListWithin, MAX_FRIENDS, Reachable, Released, address_of},
     net::{Key, Net, NetError, NetResult, may_log},
 };

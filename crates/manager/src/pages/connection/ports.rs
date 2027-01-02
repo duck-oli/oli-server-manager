@@ -16,6 +16,10 @@ use mcsm_ui::{
 use super::{ConnectionPage, address::ASKED, state::Now};
 use crate::{backend::ConnectionChange, shell::line, win};
 
+/// The manager's own port, which friends with the launcher come to. They also do
+/// where no router lets it through.
+pub(super) const FRIENDS: &str = "친구 연결";
+pub(super) const OPTIONAL: &str = "선택";
 const LEFT_OPEN: &str = "Windows 방화벽에는 열려 있습니다";
 
 pub(super) fn proto_name(proto: Proto) -> &'static str {
@@ -56,6 +60,59 @@ fn menu_name(ports: &[Port], port: &Port) -> String {
             proto_name(port.proto)
         ),
     }
+}
+
+/// The line of the port that friends come to. It is the manager's and of no server, so
+/// there is nothing to change of it.
+fn friends_row(number: u16) -> AnyElement {
+    let proto = proto_name(Proto::Udp);
+    div()
+        .id("reach-port-friends")
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(FRIENDS)
+        .aria_description(SharedString::from(format!("{number}, {proto}, {OPTIONAL}")))
+        .flex()
+        .items_center()
+        .gap(size::PORT_COLUMNS)
+        .min_h(size::PORT_ROW)
+        .pl(size::PORTS_HEAD_PAD)
+        .pr(size::PORTS_HEAD_PAD)
+        .rounded(radius::CONTROL)
+        .hover(|row| row.bg(color::RAIL))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text(text::LABEL)
+                .child(FRIENDS),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(size::PORT_NUMBER)
+                .tabular()
+                .child(number.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(size::PORT_PROTO)
+                .text(text::CAPTION)
+                .text_color(color::DIM)
+                .child(proto),
+        )
+        // Where the other lines have their state and their menu.
+        .child(
+            div()
+                .flex_none()
+                .w(size::PORT_STATE + size::PORT_COLUMNS + size::ICON_BUTTON_SMALL)
+                .text(text::CAPTION)
+                .text_color(color::DIM)
+                .child(OPTIONAL),
+        )
+        .into_any_element()
 }
 
 impl ConnectionPage {
@@ -126,6 +183,7 @@ impl ConnectionPage {
                     .flex()
                     .flex_col()
                     .children(rows)
+                    .children(now.connection.friends.map(friends_row))
                     .children(gone),
             )
             .into_any_element()
