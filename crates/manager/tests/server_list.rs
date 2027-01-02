@@ -668,6 +668,39 @@ fn home_lists_all_servers_in_the_order_of_the_layout(cx: &mut TestAppContext) {
     );
 }
 
+/// Nothing else happens by which the page would be drawn again.
+#[gpui_kit::test]
+fn a_row_at_home_lights_up_as_the_pointer_comes_and_goes(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new().with_server("b", "모드 실험실"));
+    run.model.update(cx, |model, cx| model.open(Page::Home, cx));
+    let window = run.open(cx);
+    let on = run.step(cx, |window, _| window.find("home-row-b").bounds().center());
+    // As it was drawn last: a frame that is asked for would be drawn with the colour.
+    let lit = |cx: &mut TestAppContext| {
+        let lit = cx.update_window(window, |_, window, _| {
+            let scale = window.scale_factor();
+            let rail: Background = mcsm_ui::tokens::color::RAIL.into();
+            window.painted_quads().iter().any(|quad| {
+                let bounds = quad.bounds.map(|part| px(part.0 / scale));
+                quad.background == rail && bounds.contains(&on)
+            })
+        });
+        lit.unwrap()
+    };
+    let point_at = |cx: &mut TestAppContext, at| {
+        let mut mouse = VisualTestContext::from_window(window, cx);
+        mouse.simulate_mouse_move(at, None, Modifiers::default());
+        cx.run_until_parked();
+    };
+    let away = point(on.x, px(2.));
+    point_at(cx, away);
+    assert!(!lit(cx));
+    point_at(cx, on);
+    assert!(lit(cx));
+    point_at(cx, away);
+    assert!(!lit(cx));
+}
+
 #[gpui_kit::test]
 fn home_finds_by_name_kind_and_version(cx: &mut TestAppContext) {
     let backend = DemoBackend::new()

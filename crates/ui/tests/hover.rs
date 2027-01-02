@@ -6,6 +6,8 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    fs,
+    path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -282,4 +284,112 @@ fn a_chip_that_was_left_is_dim() {
             })
             .into_any_element()
     });
+}
+
+// What keeps the pointer
+
+/// GPUI notes whether the pointer is on an element only for one with an id. Without one
+/// the look comes and goes only as something else has the page drawn again.
+#[test]
+fn what_looks_different_under_the_pointer_has_an_id() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let (mut seen, mut without) = (0, Vec::new());
+    for name in ["ui", "manager", "launcher"] {
+        let mut folders = vec![crates.join(name).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let code = code_of(&fs::read_to_string(&path).unwrap());
+                let calls = [".hover(", ".group_hover(", ".hover_unless("];
+                for (at, _) in calls.iter().flat_map(|call| code.match_indices(call)) {
+                    seen += 1;
+                    if !has_id(&code, at) {
+                        let line = code[..at].matches('\n').count() + 1;
+                        without.push(format!("{}:{line}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen > 30, "{seen}");
+    assert!(without.is_empty(), "{without:#?}");
+}
+
+/// Without the comments, line for line.
+fn code_of(source: &str) -> String {
+    let lines = source.lines().map(|line| match line.trim_start() {
+        text if text.starts_with("//") => "",
+        _ => line,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Whether the element at whose chain of calls `at` is has an id. That of `this`, as a
+/// closure has it, is the one of the chain around it.
+fn has_id(code: &str, mut at: usize) -> bool {
+    loop {
+        let (calls, begin) = chain(code, at);
+        // The choices of a list get theirs with their place in it, and what is done
+        // for any element, as `HoverUnless` does, is looked at where that is called.
+        let ids = [".id(", "Button::new(", ".radio(", ".choice("];
+        if calls == "self.hover()" || ids.iter().any(|id| calls.contains(id)) {
+            return true;
+        }
+        let first = calls.split('.').next().unwrap_or_default();
+        let is_name = first.chars().all(|one| one.is_alphanumeric() || one == '_');
+        match around(code, begin) {
+            Some(around) if is_name => at = around,
+            _ => return false,
+        }
+    }
+}
+
+/// The calls of a chain without what is in their brackets, and where it begins.
+fn chain(code: &str, at: usize) -> (String, usize) {
+    let (mut begin, mut depth) = (0, 0);
+    for (ix, one) in code[..at].char_indices().rev() {
+        match one {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' if depth > 0 => depth -= 1,
+            '(' | '[' | '{' | ';' | ',' | '=' | '|' if depth == 0 => {
+                begin = ix + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (mut calls, mut depth) = (String::new(), 0);
+    for one in code[begin..].chars() {
+        match one {
+            ')' | ']' | '}' if depth == 0 => break,
+            ')' | ']' | '}' => depth -= 1,
+            ';' | ',' if depth == 0 => break,
+            _ => {}
+        }
+        if depth == 0 && !one.is_whitespace() {
+            calls.push(one);
+        }
+        if matches!(one, '(' | '[' | '{') {
+            depth += 1;
+        }
+    }
+    (calls, begin)
+}
+
+/// The call in whose brackets this is.
+fn around(code: &str, at: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (ix, one) in code[..at].char_indices().rev() {
+        match one {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' if depth > 0 => depth -= 1,
+            '(' => return Some(ix),
+            _ => {}
+        }
+    }
+    None
 }

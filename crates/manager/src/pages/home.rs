@@ -746,6 +746,7 @@ impl HomePage {
         });
 
         let shown = div()
+            .id(SharedString::from(format!("home-line-{id}")))
             .w_full()
             .min_h(size::HOME_ROW)
             .px(size::HOME_ROW_PAD_X)

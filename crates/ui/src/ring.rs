@@ -215,6 +215,7 @@ impl RenderOnce for ProgressRing {
                     size::NAV_ICON,
                     if lit { color::TEXT } else { color::DIM },
                 )
+                .id("icon")
                 .group_hover(HOVER, |style| style.text_color(color::TEXT)),
             )
             .children(dot.map(|dot| {

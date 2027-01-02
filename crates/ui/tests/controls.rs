@@ -940,6 +940,35 @@ fn checkbox_is_pressed_as_a_whole_by_mouse_and_keyboard(cx: &mut TestAppContext)
     assert!(!on.get());
 }
 
+/// The pointer is on the words, and nothing else has the box drawn again.
+#[gpui_kit::test]
+fn a_checkbox_lights_up_as_the_pointer_comes_and_goes(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .pt(px(50.))
+            .child(checkbox("world", "월드", false).on_change(|_, _, _| {}))
+    });
+    let on = step(cx, window, |window, _| {
+        window.find_by_label("월드").bounds().center()
+    });
+    let lit = |cx: &mut TestAppContext| {
+        let lit = cx.update_window(window, |_, window, _| painted(window, color::OVER).len());
+        lit.unwrap() == 1
+    };
+    let point_at = |cx: &mut TestAppContext, at| {
+        let mut mouse = VisualTestContext::from_window(window, cx);
+        mouse.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let away = gpui_kit::point(on.x, px(10.));
+    point_at(cx, away);
+    assert!(!lit(cx));
+    point_at(cx, on);
+    assert!(lit(cx));
+    point_at(cx, away);
+    assert!(!lit(cx));
+}
+
 #[gpui_kit::test]
 fn invalid_input_says_why(cx: &mut TestAppContext) {
     cx.update(mcsm_ui::init);
