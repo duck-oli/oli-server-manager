@@ -130,14 +130,83 @@ async fn who_was_never_reached_is_not_taken_leave_of() {
     assert!(took < Duration::from_millis(500), "{took:?}");
 }
 
-/// One that is cut off in it lets go of its ports only after a while.
+/// Also where it has only just begun to look for its relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_manager_with_nobody_in_ends_whole() {
-    let relay = Relay::open().await;
-    let host = relay.host(&TestDoor::with(Vec::new())).await;
-    let endpoint = host.endpoint.clone();
-    host.close().await;
-    assert!(endpoint.is_closed());
+async fn a_manager_that_has_closed_has_let_go_of_its_port() {
+    for at_once in [false, true] {
+        let relay = Relay::open().await;
+        relay.hosts_wire.still.send_replace(at_once);
+        let host = relay.host(&TestDoor::with(Vec::new())).await;
+        if !at_once {
+            sleep(Duration::from_secs(1)).await;
+        }
+        let port = host.port();
+        assert_ne!(port, 0);
+        assert_eq!(host.close().await, Released::Free, "{at_once}");
+        let again = std::net::UdpSocket::bind(("0.0.0.0", port));
+        assert!(again.is_ok(), "{at_once}: {again:?}");
+    }
+}
+
+/// The way was fast until now, and what is said last takes long: the one who closes is
+/// there until it is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_is_waited_for_though_the_way_became_slow_just_then() {
+    const LATE: u64 = 500;
+    let mut play = Play::begin().await;
+    for number in 0..20 {
+        play.says(number).await;
+    }
+    play.relay.hosts_wire.late.store(LATE, Ordering::SeqCst);
+    let began = Instant::now();
+    play.host.close().await;
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(LATE), "{took:?}");
+    until(&play.friend, Linked::Away).await;
+    let heard = began.elapsed();
+    assert!(heard < Duration::from_secs(5), "{took:?}, {heard:?}");
+
+    let mut play = Play::begin().await;
+    for number in 0..20 {
+        play.says(number).await;
+    }
+    play.relay.wire.late.store(LATE, Ordering::SeqCst);
+    let began = Instant::now();
+    play.friend.close().await;
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(LATE), "{took:?}");
+    let mut friends = play.host.friends();
+    let gone = timeout(LONG, friends.wait_for(|friends| *friends == 0)).await;
+    gone.unwrap().unwrap();
+    let heard = began.elapsed();
+    assert!(heard < Duration::from_secs(5), "{took:?}, {heard:?}");
+}
+
+/// Where all answer nobody waits a time out, and one who never does is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_ends_as_it_is_answered_and_else_within_two_seconds() {
+    let (mut host, mut friend) = (Duration::MAX, Duration::MAX);
+    // The best of a few: a full PC holds up one now and then.
+    for _ in 0..3 {
+        let play = Play::begin().await;
+        let began = Instant::now();
+        play.host.close().await;
+        host = host.min(began.elapsed());
+        let play = Play::begin().await;
+        let began = Instant::now();
+        play.friend.close().await;
+        friend = friend.min(began.elapsed());
+    }
+    let soon = Duration::from_millis(1000);
+    assert!(host < soon && friend < soon, "{host:?}, {friend:?}");
+
+    let play = Play::begin().await;
+    play.relay.wire.still.send_replace(true);
+    let began = Instant::now();
+    play.friend.close().await;
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(1500), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 /// One who is in hears of it, also over a way that takes long, and nobody waits longer

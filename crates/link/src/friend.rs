@@ -255,7 +255,9 @@ impl Way {
         let end = std::mem::replace(&mut *self.0.end.lock().await, End::Closed);
         if let End::Made(endpoint, tells) = end {
             drop(tells);
-            self.0.farewell.heard(&endpoint, Duration::ZERO).await;
+            self.0.farewell.heard().await;
+            // It would wait for those that were only dialled.
+            let _ = timeout(Duration::ZERO, endpoint.close()).await;
         }
     }
 

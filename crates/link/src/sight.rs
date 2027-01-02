@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
     pin::pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,9 +15,9 @@ use std::{
 use futures_util::StreamExt;
 use iroh::{
     Endpoint, RelayUrl, TransportAddr, Watcher,
-    endpoint::{Connection, PathId},
+    endpoint::{Connection, PathId, WeakConnectionHandle},
 };
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep};
 
 use crate::net::CLOSED;
 
@@ -29,10 +29,10 @@ const LOOK: Duration = Duration::from_secs(1);
 /// How often it is written how the way is while somebody plays.
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// How long the other side may take to answer a leave, beside the way there and back.
-const ANSWERS: Duration = Duration::from_millis(50);
-/// For the way there and back where it is not known, between two ways.
-const UNSEEN: Duration = Duration::from_millis(300);
+/// How long the other side may take to answer a leave. Both apps give the whole of their
+/// leave two seconds, and the endpoint has to end in them too.
+const ANSWERS: Duration = Duration::from_millis(1800);
+const LOOK_FOR_ANSWERS: Duration = Duration::from_millis(5);
 
 /// What iroh tells of the way in use at one moment. The counts are of all there was.
 #[derive(Debug, Clone, Copy)]
@@ -90,34 +90,39 @@ impl Silence {
     }
 }
 
-/// The leave that is taken of those who are in, when this end closes: each answers once it
-/// has heard of it, and is waited for no longer than that can take. iroh by itself waits
-/// some seconds for who does not answer, also for one that was only dialled.
+/// The leave that is taken of those who are in: each answers once it has heard of it, and
+/// one who does not hear of it is left waiting for a long while. So they are waited for
+/// however fast the way was before. iroh by itself goes by that, and waits for those too
+/// who were only dialled.
 #[derive(Default)]
-pub(crate) struct Farewell(Mutex<Option<Instant>>);
+pub(crate) struct Farewell(Mutex<Vec<(Instant, WeakConnectionHandle)>>);
 
 impl Farewell {
     /// Closes the connection to one who was in.
     pub fn say(&self, connection: &Connection) {
-        let there_and_back = Seen::of(connection).map_or(UNSEEN, |seen| seen.there_and_back);
-        let is_closed = connection.close_reason().is_some();
-        connection.close(CLOSED, b"");
-        if is_closed {
+        if connection.close_reason().is_some() {
             return;
         }
-        let until = Instant::now() + there_and_back * 3 / 2 + ANSWERS;
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *last = (*last).max(Some(until));
+        connection.close(CLOSED, b"");
+        let until = Instant::now() + ANSWERS;
+        self.unheard().push((until, connection.weak_handle()));
     }
 
-    /// Ends the endpoint, once all have answered or could have. One that has dialled nobody
-    /// waits for nobody else, and is given `least` to end whole: cut off in it, it lets go
-    /// of its ports only after a while.
-    pub async fn heard(&self, endpoint: &Endpoint, least: Duration) {
-        let last = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let least = Instant::now() + least;
-        let until = last.map_or(least, |last| last.max(least));
-        let _ = timeout_at(until, endpoint.close()).await;
+    /// Until all have answered or had their time.
+    pub async fn heard(&self) {
+        while !self.unheard().is_empty() {
+            sleep(LOOK_FOR_ANSWERS).await;
+        }
+    }
+
+    fn unheard(&self) -> MutexGuard<'_, Vec<(Instant, WeakConnectionHandle)>> {
+        let mut said = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let answers = |of: &WeakConnectionHandle| {
+            of.upgrade()
+                .is_some_and(|of| of.stats().frame_rx.connection_close > 0)
+        };
+        said.retain(|(until, of)| Instant::now() < *until && !answers(of));
+        said
     }
 }
 
