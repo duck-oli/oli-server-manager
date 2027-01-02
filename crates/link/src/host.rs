@@ -57,6 +57,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const KNOCK: Duration = Duration::from_secs(5);
 /// How long the ports are waited for at the end.
 const RELEASE: Duration = Duration::from_secs(1);
+/// How long the endpoint may take to end whole, where nobody is waited for.
+const WHOLE: Duration = Duration::from_millis(300);
 /// How many friends' addresses are kept. Whoever has the link can make new keys
 /// without end.
 const MAX_KEPT: usize = 4096;
@@ -310,7 +312,7 @@ impl Host {
         self.house.disk.close();
         self.house.disk.wait().await;
         let sockets = self.endpoint.bound_sockets();
-        self.house.farewell.heard(&self.endpoint).await;
+        self.house.farewell.heard(&self.endpoint, WHOLE).await;
         drop(self.endpoint);
         let released = released(|| owner::has_any(&sockets)).await;
         if released != Released::Free {

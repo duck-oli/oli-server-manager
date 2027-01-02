@@ -130,6 +130,16 @@ async fn who_was_never_reached_is_not_taken_leave_of() {
     assert!(took < Duration::from_millis(500), "{took:?}");
 }
 
+/// One that is cut off in it lets go of its ports only after a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manager_with_nobody_in_ends_whole() {
+    let relay = Relay::open().await;
+    let host = relay.host(&TestDoor::with(Vec::new())).await;
+    let endpoint = host.endpoint.clone();
+    host.close().await;
+    assert!(endpoint.is_closed());
+}
+
 /// One who is in hears of it, also over a way that takes long, and nobody waits longer
 /// for the answer than it can take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -110,10 +110,13 @@ impl Farewell {
         *last = (*last).max(Some(until));
     }
 
-    /// Ends the endpoint, once all have answered or could have.
-    pub async fn heard(&self, endpoint: &Endpoint) {
+    /// Ends the endpoint, once all have answered or could have. One that has dialled nobody
+    /// waits for nobody else, and is given `least` to end whole: cut off in it, it lets go
+    /// of its ports only after a while.
+    pub async fn heard(&self, endpoint: &Endpoint, least: Duration) {
         let last = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let until = last.unwrap_or_else(Instant::now);
+        let least = Instant::now() + least;
+        let until = last.map_or(least, |last| last.max(least));
         let _ = timeout_at(until, endpoint.close()).await;
     }
 }
