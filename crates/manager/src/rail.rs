@@ -123,9 +123,9 @@ impl Shell {
         let to_settings = self.model.clone();
         let new_version = model.has_update();
         let app_settings = if new_version {
-            "구동기 설정, 새 버전 있음"
+            "매니저 설정, 새 버전 있음"
         } else {
-            "구동기 설정"
+            "매니저 설정"
         };
         let spill = row_spill();
         div()

@@ -24,7 +24,7 @@ use mcsm_manager::{
 const OAK: &str = "oak";
 /// By when an open question has looked again who plays.
 const LOOKS: Duration = Duration::from_millis(300);
-const TITLE: &str = "구동기를 끝낼까요?";
+const TITLE: &str = "매니저를 끝낼까요?";
 
 #[derive(Default)]
 struct FakeDesktop {
@@ -512,7 +512,7 @@ fn a_link_that_cannot_be_read_is_told_at_the_start(cx: &mut TestAppContext) {
     };
     assert_eq!(title, "초대 링크를 읽지 못했습니다");
     assert_eq!(notices.len(), 1);
-    assert!(run.has(cx, "구동기가 저장해 둔 정보 파일을 읽을 수 없습니다."));
+    assert!(run.has(cx, "매니저가 저장해 둔 정보 파일을 읽을 수 없습니다."));
 }
 
 /// A launcher that is open is no player: closing does what it does without friends.

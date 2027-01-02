@@ -580,7 +580,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
     pick(cx, r"D:\locked");
     assert!(run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
     pick(cx, r"D:\mc\.installing\a");
-    assert!(run.shows(cx, "구동기가 쓰는 폴더라 서버를 둘 수 없습니다"));
+    assert!(run.shows(cx, "매니저가 쓰는 폴더라 서버를 둘 수 없습니다"));
     pick(cx, r"D:\OneDrive\servers");
     assert!(run.shows(cx, "월드가 손상될 수 있어 다른 폴더를 권합니다"));
     assert!(!run.disabled(cx, "서버 만들기"));

@@ -64,7 +64,7 @@ impl Typing {
             Typing::Preparing => {
                 Some("서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다")
             }
-            Typing::Left => Some("구동기 밖에서 켜져 있어 명령어를 보낼 수 없습니다"),
+            Typing::Left => Some("매니저 밖에서 켜져 있어 명령어를 보낼 수 없습니다"),
             Typing::Checking => Some("서버가 켜져 있는지 확인하고 있습니다"),
             Typing::Off => Some("서버를 켜면 명령어를 보낼 수 있습니다"),
         }

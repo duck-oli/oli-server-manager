@@ -154,7 +154,7 @@ impl Gallery {
                     .id("done")
                     .dot(Some(Dot::New)),
             )
-            .child(icon_button("settings", IconName::Settings, "구동기 설정").large())
+            .child(icon_button("settings", IconName::Settings, "매니저 설정").large())
     }
 
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

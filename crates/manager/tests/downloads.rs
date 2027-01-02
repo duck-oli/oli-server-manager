@@ -190,7 +190,7 @@ fn the_ring_of_a_download_and_a_dot_are_never_there_together(cx: &mut TestAppCon
         cx.run_until_parked();
         let (button, dot) = dot_in(cx, window, "다운로드", colour);
         let dot = dot.expect("the dot says what became of it");
-        let (gear, news) = dot_in(cx, window, "구동기 설정", color::BAR);
+        let (gear, news) = dot_in(cx, window, "매니저 설정", color::BAR);
         let news = news.expect("there is a newer version");
         // Where that of the button of the settings stands, by its button.
         assert_eq!(

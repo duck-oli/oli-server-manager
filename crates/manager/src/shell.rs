@@ -155,12 +155,12 @@ pub(crate) fn state_word(state: Option<&RunState>) -> (&'static str, Dot) {
         Some(RunState::Running { .. }) => ("켜짐", Dot::Run),
         Some(RunState::Stopping { .. }) => ("끄는 중", Dot::Wait),
         Some(RunState::Crashed { .. }) => ("비정상 종료", Dot::Fail),
-        Some(RunState::Left { .. }) => ("구동기 밖에서 켜져 있음", Dot::Wait),
+        Some(RunState::Left { .. }) => ("매니저 밖에서 켜져 있음", Dot::Wait),
         Some(RunState::Unknown) => ("확인하는 중", Dot::Wait),
     }
 }
 
-const LEFT_NOTE: &str = "지난번에 켠 서버라 구동기가 명령을 보낼 수 없어 여기서는 저장하고 끌 수 없습니다. \
+const LEFT_NOTE: &str = "지난번에 켠 서버라 매니저가 명령을 보낼 수 없어 여기서는 저장하고 끌 수 없습니다. \
      게임에서 stop 명령어로 끄거나, 강제로 끄세요.";
 
 impl Shell {
@@ -384,7 +384,7 @@ impl Shell {
                 )
             }
             Question::Friends(_) => (
-                "구동기를 끝낼까요?".to_string(),
+                "매니저를 끝낼까요?".to_string(),
                 Vec::new(),
                 "취소",
                 Some(("끝내기", BtnStyle::Secondary)),
@@ -395,7 +395,7 @@ impl Shell {
                     "남아 있는 서버를 강제로 끌까요?".to_string(),
                     vec![
                         format!("지난번에 켠 {names} 아직 켜져 있습니다."),
-                        "그대로 두면 구동기에서 다룰 수 없습니다. 강제로 끄면 저장하지 못한 \
+                        "그대로 두면 매니저에서 다룰 수 없습니다. 강제로 끄면 저장하지 못한 \
                          내용이 사라지고 월드가 손상될 수 있습니다."
                             .to_string(),
                     ],
@@ -1050,7 +1050,7 @@ impl Shell {
                 Kind::Java => "Java 폴더를 옮기는 중",
                 Kind::Cache => "캐시 폴더를 옮기는 중",
             };
-            (title.to_string(), Some("다 옮기면 구동기가 다시 켜집니다."))
+            (title.to_string(), Some("다 옮기면 매니저가 다시 켜집니다."))
         } else if live > 0 {
             (format!("서버 {live}개를 저장하고 끄는 중"), None)
         } else if model.held_by_backups() {
@@ -1065,9 +1065,9 @@ impl Shell {
             };
             if model.updating() {
                 let title = "새 버전으로 바꾸는 중".to_string();
-                (title, Some("곧 구동기가 다시 켜집니다."))
+                (title, Some("곧 매니저가 다시 켜집니다."))
             } else if model.restarting() {
-                ("구동기를 다시 켜는 중".to_string(), None)
+                ("매니저를 다시 켜는 중".to_string(), None)
             } else {
                 (what.to_string(), None)
             }

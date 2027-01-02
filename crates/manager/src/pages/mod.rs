@@ -271,7 +271,7 @@ impl Pages {
 
 /// Of a folder that servers cannot be made in.
 pub(crate) const OWN_FOLDER: &str =
-    "구동기가 쓰는 폴더라 서버를 둘 수 없습니다. 다른 폴더를 고르세요";
+    "매니저가 쓰는 폴더라 서버를 둘 수 없습니다. 다른 폴더를 고르세요";
 
 /// What a folder for new servers says that cannot be written to: nothing where
 /// it takes rights, which are asked for at the press; why where it is never

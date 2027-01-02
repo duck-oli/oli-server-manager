@@ -28,7 +28,7 @@ use crate::{
 };
 
 const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
-const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
+const LEFT: &str = "매니저 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const BACKING_UP: &str = "백업 작업이 끝난 뒤에 삭제할 수 있습니다";
 const CHANGING_CORE: &str = "코어를 바꾼 뒤에 삭제할 수 있습니다";

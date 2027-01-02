@@ -22,7 +22,7 @@ use mcsm_manager::{
 };
 
 const OAK: &str = "oak";
-const DOT: &str = "구동기 설정, 새 버전 있음";
+const DOT: &str = "매니저 설정, 새 버전 있음";
 const NEW: &str = "0.2.0";
 const MB: u64 = 1024 * 1024;
 
@@ -160,19 +160,19 @@ fn a_new_version_is_shown_and_only_taken_when_the_user_says_so(cx: &mut TestAppC
     run.click(cx, "업데이트");
     assert_eq!(run.count(&Call::FetchUpdate(NEW.into())), 1);
     assert!(!run.left(), "it is looked at for a while first");
-    assert!(run.has(cx, "곧 구동기를 다시 켭니다"));
+    assert!(run.has(cx, "곧 매니저를 다시 켭니다"));
     assert!(!run.has(cx, DOT));
     run.pass(cx, LONG);
     assert!(run.left());
     assert!(run.has(cx, "새 버전으로 바꾸는 중"));
-    assert!(run.has(cx, "곧 구동기가 다시 켜집니다."));
+    assert!(run.has(cx, "곧 매니저가 다시 켜집니다."));
 }
 
 #[gpui_kit::test]
 fn without_a_new_version_nothing_is_said(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::new());
-    assert!(run.has(cx, "구동기 설정"));
-    run.click(cx, "구동기 설정");
+    assert!(run.has(cx, "매니저 설정"));
+    run.click(cx, "매니저 설정");
     run.about(cx);
     assert!(run.has(cx, "가장 새 버전입니다"));
     // One comes out while the app runs.
@@ -188,7 +188,7 @@ fn only_the_user_is_told_that_looking_did_not_work(cx: &mut TestAppContext) {
     backend.fail_next_look(Error::Offline);
     let run = launch(cx, backend);
     assert_eq!(run.state(cx), Update::Unknown);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.about(cx);
     run.backend.fail_next_look(Error::Offline);
     run.click(cx, "지금 확인");
@@ -390,7 +390,7 @@ fn a_version_that_cannot_be_fetched_can_be_tried_again(cx: &mut TestAppContext) 
     assert!(run.has(cx, "새 버전 0.2.0을 받지 못했습니다"));
     assert!(run.has(
         cx,
-        "구동기가 있는 폴더에 쓸 수 없습니다. 구동기 파일을 문서나 바탕 화면 같은 폴더로 옮긴 뒤 다시 켜서 해보세요."
+        "매니저가 있는 폴더에 쓸 수 없습니다. 매니저 파일을 문서나 바탕 화면 같은 폴더로 옮긴 뒤 다시 켜서 해보세요."
     ));
     run.pass(cx, LONG);
     assert!(!run.left());
@@ -442,7 +442,7 @@ fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     tell(cx, Origin::Updated(1));
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.about(cx);
     assert!(run.has(cx, "새 버전으로 바꿨습니다. 가장 새 버전입니다"));
     tell(cx, Origin::Failed);

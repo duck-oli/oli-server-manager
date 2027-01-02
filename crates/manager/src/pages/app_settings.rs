@@ -40,7 +40,7 @@ use crate::{
     shell::line,
 };
 
-pub const TITLE: &str = "구동기 설정";
+pub const TITLE: &str = "매니저 설정";
 
 const LOCKED: &str = "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요";
 pub(super) const ONE_DRIVE: &str =
@@ -66,7 +66,7 @@ const PACES: [&str; 4] = ["0.5초", "1초", "2초", "5초"];
 /// Where Java and the cache are if the user chose nothing. Not as it is on the disk,
 /// which can name the user.
 const OWN_PLACE: &str = r"%LOCALAPPDATA%\mc-server-manager";
-const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 켭니다";
+const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 매니저를 다시 켭니다";
 
 /// The parts of the page, as the list at its left names them.
 const PARTS: [(Part, &str); 5] = [

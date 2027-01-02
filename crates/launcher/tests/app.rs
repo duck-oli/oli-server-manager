@@ -1883,7 +1883,7 @@ fn each_row_of_the_table_is_shown_with_its_buttons(cx: &mut TestAppContext) {
 fn friends_read_nothing_of_the_manager_by_its_own_name(cx: &mut TestAppContext) {
     for variant in mcsm_launcher::demo::VARIANTS {
         let run = launch(cx, variant);
-        assert!(!run.shows(cx, "구동기"), "{variant}");
+        assert!(!run.shows(cx, "매니저"), "{variant}");
     }
 }
 

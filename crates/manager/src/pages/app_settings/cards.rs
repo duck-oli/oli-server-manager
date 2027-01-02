@@ -27,9 +27,9 @@ use crate::{
 
 const KEEP_AWAKE: &str = "서버가 켜져 있으면 절전 막기";
 const REVIVE: &str = "비정상 종료되면 다시 켜기";
-const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
+const WITH_WINDOWS: &str = "Windows를 켤 때 매니저도 켜기";
 const LOOK: &str = "켤 때 접속 주소 확인";
-const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작합니다";
+const WITH_WINDOWS_NOTE: &str = "예약은 매니저가 켜져 있어야 동작합니다";
 
 const LIMIT: &str = "모든 서버의 백업 용량 제한";
 const LIMIT_GB: &str = "모든 서버의 백업 용량 제한, GB";

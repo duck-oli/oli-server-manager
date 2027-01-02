@@ -76,7 +76,7 @@ impl AppModel {
         if origin == Origin::Failed {
             let notice = Notice {
                 what: "새 버전을 켜지 못해 쓰던 버전으로 돌아왔습니다.".into(),
-                fix: "서버와 설정은 그대로입니다. 구동기 설정에서 다시 해볼 수 있습니다.".into(),
+                fix: "서버와 설정은 그대로입니다. 매니저 설정에서 다시 해볼 수 있습니다.".into(),
             };
             self.fail("업데이트하지 못했습니다", vec![notice], cx);
         }
@@ -227,7 +227,7 @@ impl AppModel {
     /// What the new version waits for, as the user reads it.
     pub fn holds_update(&self, cx: &App) -> Option<&'static str> {
         if self.quitting() {
-            return Some("구동기를 끝내는 중입니다");
+            return Some("매니저를 끝내는 중입니다");
         }
         if self.moving().is_some() {
             return Some("폴더를 다 옮기면 바꿉니다");
@@ -318,8 +318,8 @@ fn explain_fetch(error: &Error) -> Notice {
     match error {
         Error::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied => {
             Notice {
-                what: "구동기가 있는 폴더에 쓸 수 없습니다.".into(),
-                fix: "구동기 파일을 문서나 바탕 화면 같은 폴더로 옮긴 뒤 다시 켜서 해보세요."
+                what: "매니저가 있는 폴더에 쓸 수 없습니다.".into(),
+                fix: "매니저 파일을 문서나 바탕 화면 같은 폴더로 옮긴 뒤 다시 켜서 해보세요."
                     .into(),
             }
         }

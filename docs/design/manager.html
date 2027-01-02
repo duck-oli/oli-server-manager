@@ -1,4 +1,4 @@
-<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>구동기 시안 2</title><style>@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>매니저 시안 2</title><style>@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
 @import url('https://cdn.jsdelivr.net/gh/joungkyun/font-d2coding/d2coding.css');
 body{margin:0;background:var(--background,#fff);color:var(--foreground,#171717)}
 .mk{color-scheme:dark;--rail:#27282c;--nav:#1b1c1f;--main:#101113;--card:#1e1f23;--raised:#313238;--over:#3d3e45;
@@ -177,7 +177,7 @@ h1{font-size:24px;font-weight:700;line-height:1.3;margin:0;letter-spacing:-.02em
   <button class="srv" style="background:#f3b8a5" title="건축 서버, 꺼짐">건<i class="dot"></i></button>
   <button class="rb" title="서버 추가" aria-label="서버 추가"><svg class="ic" aria-hidden="true"><use href="#plus"/></svg></button>
   <button class="rb end busy" id="dlb" title="받는 중, 62%" aria-label="다운로드" aria-expanded="false"><svg class="ring" viewBox="0 0 38 38"><circle class="t" cx="19" cy="19" r="17"/><circle class="p" id="ring" cx="19" cy="19" r="17" pathLength="100" stroke-dasharray="100" stroke-dashoffset="38"/></svg><svg class="ic" aria-hidden="true"><use href="#download"/></svg></button>
-  <button class="rb" id="gear" title="구동기 설정" aria-label="구동기 설정" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#settings"/></svg></button>
+  <button class="rb" id="gear" title="매니저 설정" aria-label="매니저 설정" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#settings"/></svg></button>
 </nav>
 <nav class="nav" aria-label="참나무 마을 메뉴">
   <div class="nh"><div><b>참나무 마을</b><small>Paper 26.4.1</small></div><button class="fb" id="fold" title="메뉴 접기" aria-label="메뉴 접기"><svg class="ic" aria-hidden="true"><use href="#panel-left"/></svg></button></div>
@@ -268,7 +268,7 @@ const wmax=()=>{const m=$('#desk').classList.toggle('max'),t=m?'이전 크기로
 $('#wmax').onclick=wmax;$('#tb').ondblclick=e=>{if(!e.target.closest('button'))wmax()};
 const hide=t=>{$('#app').hidden=true;$('#gone').hidden=false;$('#gone p').textContent=t};
 $('#wmin').onclick=()=>hide('작업 표시줄로 내렸습니다.');
-let stopOnClose=false;$('#wcl').onclick=()=>{if(on&&stopOnClose){off(()=>hide('서버를 저장하고 끈 뒤 구동기를 끝냈습니다.'));return}hide(on?'창만 닫혔습니다. 서버는 계속 켜져 있고, 알림 영역의 아이콘으로 다시 엽니다.':'켜진 서버가 없어 구동기를 끝냈습니다.')};
+let stopOnClose=false;$('#wcl').onclick=()=>{if(on&&stopOnClose){off(()=>hide('서버를 저장하고 끈 뒤 매니저를 끝냈습니다.'));return}hide(on?'창만 닫혔습니다. 서버는 계속 켜져 있고, 알림 영역의 아이콘으로 다시 엽니다.':'켜진 서버가 없어 매니저를 끝냈습니다.')};
 $('#gone button').onclick=()=>{$('#app').hidden=false;$('#gone').hidden=true};
 const N=60;let metric='cpu',on=true;
 const cpu=Array.from({length:N},(_,i)=>{let v=15+Math.sin(i/5)*5+((i*7)%5)*2.2;if(i>=8)v+=4;if(i>=20&&i<24)v+=20;if(i>=38&&i<43)v=[58,84,92,80,46][i-38];return v});cpu[59]=23;
@@ -316,7 +316,7 @@ area('#g1',[cpu],true);area('#g2',[mem]);area('#g4',[sd(38,9,7),sd(8,3,5)]);
 let pct=62;const dt=setInterval(()=>{pct=Math.min(100,pct+.5);$('#ring').style.strokeDashoffset=100-pct;$('#d1b').style.width=pct+'%';$('#d1t').textContent=pct<100?`Paper 26.4.1 받는 중, ${Math.round(pct*.53)} / 53 MB`:'다 만들었습니다';$('#dlb').title=pct<100?`받는 중, ${Math.round(pct)}%`:'다운로드';if(pct===100){clearInterval(dt);$('#dlb .ring').style.display='none';$('#dlb').classList.remove('busy');$('#dlb').classList.add('done')}},180);
 $('#dlb').onclick=e=>{e.stopPropagation();const h=$('#pop').hidden=!$('#pop').hidden;$('#dlb').setAttribute('aria-expanded',!h);$('#dlb').classList.remove('done')};
 $('#app').addEventListener('click',e=>{if(!e.target.closest('#pop')&&!$('#pop').hidden){$('#pop').hidden=true;$('#dlb').setAttribute('aria-expanded',false)}});
-$('#gear').onclick=()=>{['#now','#perf','#files','#set','#lau','#add','#later'].forEach(s=>$(s).hidden=true);$('#app-set').hidden=false;$('#h').textContent='구동기 설정';$('#app').classList.add('solo');$('#gear').setAttribute('aria-pressed',true);$('.chip').hidden=$('.acts').hidden=true};
+$('#gear').onclick=()=>{['#now','#perf','#files','#set','#lau','#add','#later'].forEach(s=>$(s).hidden=true);$('#app-set').hidden=false;$('#h').textContent='매니저 설정';$('#app').classList.add('solo');$('#gear').setAttribute('aria-pressed',true);$('.chip').hidden=$('.acts').hidden=true};
 $$('.srv').forEach((b,i)=>b.addEventListener('click',()=>{if(!i)$('[data-t=now]').click()}));
 $$('.opt').forEach(o=>o.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{o.querySelectorAll('button').forEach(x=>x.setAttribute('aria-checked',x===b));if(o.id==='cb')stopOnClose=i===1}));
 $$('#set .ftabs button').forEach(b=>b.onclick=()=>{$$('#set .ftabs button').forEach(o=>o.setAttribute('aria-selected',o===b));$$('[data-p]').forEach(p=>p.hidden=p.dataset.p!==b.dataset.f)});

@@ -169,7 +169,7 @@ impl Roster {
         match state {
             RunState::Stopped | RunState::Crashed { .. } => rows.push(note("서버를 켜면 보입니다")),
             RunState::Starting { .. } => rows.push(note("서버를 켜는 중입니다")),
-            RunState::Left { .. } => rows.push(note("구동기 밖에서 켜져 있어 알 수 없습니다")),
+            RunState::Left { .. } => rows.push(note("매니저 밖에서 켜져 있어 알 수 없습니다")),
             RunState::Unknown => rows.push(note("확인하고 있습니다")),
             _ if online == 0 => rows.push(note("아직 아무도 없습니다")),
             _ => {

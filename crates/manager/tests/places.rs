@@ -25,7 +25,7 @@ use mcsm_manager::{
 
 const OAK: &str = "oak";
 const CHANGE: &str = "Java 폴더 바꾸기";
-const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 켭니다";
+const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 매니저를 다시 켭니다";
 
 #[derive(Default)]
 struct Ended(Cell<u32>);
@@ -168,7 +168,7 @@ fn a_folder_is_moved_and_the_app_starts_again(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(run.moves(), [moved, Call::ArmRestart]);
     assert_eq!(run.desktop.0.get(), 1);
-    assert!(run.has(cx, "구동기를 다시 켜는 중"));
+    assert!(run.has(cx, "매니저를 다시 켜는 중"));
 }
 
 #[gpui_kit::test]

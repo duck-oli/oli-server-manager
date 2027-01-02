@@ -36,7 +36,7 @@
 | 1 짧은 실행을 함께 쓰기 | 4단계 8 | Opus medium | Sol high |
 | 2 폴더에 권한 주기 | 1 | Fable medium | Astra high |
 | 3 코어의 폴더마다 먼저 확인 | 2 | Sonnet high | Sol high |
-| 4 구동기의 화면 | 3, 3단계의 화면 | Sonnet high | Neon high |
+| 4 매니저의 화면 | 3, 3단계의 화면 | Sonnet high | Neon high |
 | 5 설치 파일 | 2 | Sonnet high | Sol high |
 | 6 사용자와 함께 확인 | 모두 | 진행자 | |
 
@@ -117,9 +117,9 @@ pub fn make_private(folder: &Path) -> Result<()>;                // 권한 없�
 - [ ] **Step 1: 실패하는 시험:** 자리마다 `…_says_that_rights_are_needed_before_anything_is_fetched`. 쓸 수 없는 폴더는 임시 폴더에서 이 사용자의 쓰기를 막는 권한으로 만들고 끝나면 되돌린다. 가짜 서버가 한 번도 불리지 않은 것을 본다.
 - [ ] **Step 2:** 만들고 통과시킨다. **Step 3: 커밋** — `feat(core): what needs rights says so before it begins`
 
-### Task 4: 구동기의 화면
+### Task 4: 매니저의 화면
 
-**Files:** Create `crates/manager/src/app/rights.rs`; Modify `backend.rs`, `demo.rs`, 서버 추가·복사·불러오기·백업·구동기 설정의 화면, 알림; Test `crates/manager/tests/rights.rs`
+**Files:** Create `crates/manager/src/app/rights.rs`; Modify `backend.rs`, `demo.rs`, 서버 추가·복사·불러오기·백업·매니저 설정의 화면, 알림; Test `crates/manager/tests/rights.rs`
 
 **Interfaces — Consumes:** `rights::allow`. **Produces:** `Backend::allow_folder(folder, Use)`과, `NeedsRights`가 오면 허용을 받고 같은 일을 한 번 다시 부르는 공통 길 하나.
 

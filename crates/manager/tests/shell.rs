@@ -1519,10 +1519,10 @@ fn a_server_that_is_left_running_stays_so_on_every_page(cx: &mut TestAppContext)
     backend.leave_running(OAK, SystemTime::now());
     let run = launch(cx, backend);
     run.click(cx, "그대로 두기");
-    assert!(run.has(cx, "참나무 마을, 구동기 밖에서 켜져 있음"));
+    assert!(run.has(cx, "참나무 마을, 매니저 밖에서 켜져 있음"));
     for page in ["현황", "성능", "파일", "설정"] {
         run.click(cx, page);
-        assert!(run.has(cx, "구동기 밖에서 켜져 있음"), "{page}");
+        assert!(run.has(cx, "매니저 밖에서 켜져 있음"), "{page}");
         assert!(run.shows(cx, "여기서는 저장하고 끌 수 없습니다"), "{page}");
         assert!(!run.has(cx, "켜기") && !run.has(cx, "끄기"), "{page}");
         assert!(run.disabled(cx, "다시 시작"), "{page}");
@@ -1547,7 +1547,7 @@ fn a_server_that_is_left_running_stays_so_on_every_page(cx: &mut TestAppContext)
     answer_yes(&run, cx);
     assert!(run.shows(cx, "남은 서버를 끄지 못했습니다"));
     run.click_id(cx, "dialog-cancel");
-    assert!(run.has(cx, "구동기 밖에서 켜져 있음"));
+    assert!(run.has(cx, "매니저 밖에서 켜져 있음"));
 
     run.click_id(cx, "power");
     answer_yes(&run, cx);
@@ -1645,7 +1645,7 @@ fn the_window_opens_before_the_list_has_loaded(cx: &mut TestAppContext) {
     let backend = three();
     backend.hold_list();
     let run = launch(cx, backend);
-    assert!(run.has(cx, "구동기 설정"), "the window is there");
+    assert!(run.has(cx, "매니저 설정"), "the window is there");
     assert!(
         !run.shows(cx, "아직 서버가 없습니다"),
         "it is not known yet"
@@ -1771,7 +1771,7 @@ fn the_keyboard_reaches_every_part(cx: &mut TestAppContext) {
         "건축 서버, 꺼짐",
         "서버 추가",
         "다운로드",
-        "구동기 설정",
+        "매니저 설정",
         "메뉴 접기",
         "현황",
         "성능",

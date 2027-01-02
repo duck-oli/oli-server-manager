@@ -34,8 +34,8 @@ use crate::{
 const TITLE: &str = "서버 복사";
 const REMOVING: &str = "서버를 삭제하고 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
-const LEFT: &str = "구동기 밖에서 켜져 있습니다";
-const UNFINISHED: &str = "하던 일이 중간에 멈췄습니다. 구동기를 다시 켜세요";
+const LEFT: &str = "매니저 밖에서 켜져 있습니다";
+const UNFINISHED: &str = "하던 일이 중간에 멈췄습니다. 매니저를 다시 켜세요";
 /// Why a server that is read for a copy is neither copied nor removed.
 pub(super) const COPYING: &str = "복사하는 중입니다";
 const BACKING_UP: &str = "백업 작업이 끝난 뒤에 복사할 수 있습니다";

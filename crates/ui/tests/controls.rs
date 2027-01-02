@@ -208,7 +208,7 @@ fn title_bar_height_and_buttons(cx: &mut TestAppContext) {
         let (maximized, kind) = (maximized.clone(), kind.clone());
         move |_, _| {
             title_bar_in(
-                "서버 구동기".into(),
+                "서버 매니저".into(),
                 kind.get(),
                 window_state(maximized.get()),
             )
@@ -241,7 +241,7 @@ fn title_bar_height_and_buttons(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn title_bar_reads_the_window(cx: &mut TestAppContext) {
     let window = open(cx, |window, _| {
-        title_bar("서버 구동기".into(), WindowButtons::All, window)
+        title_bar("서버 매니저".into(), WindowButtons::All, window)
     });
     step(cx, window, |window, _| {
         assert!(window.try_find_by_label("최대화").is_some());

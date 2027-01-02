@@ -1096,7 +1096,7 @@ fn another_pace_shows_at_once_what_there_is(cx: &mut TestAppContext) {
         ("2초", "10분"),
         ("1초", "5분"),
     ] {
-        run.click(cx, "구동기 설정");
+        run.click(cx, "매니저 설정");
         run.click(cx, pace);
         run.click(cx, "참나무 마을, 켜짐");
         run.to_performance(cx);

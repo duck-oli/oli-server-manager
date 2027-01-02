@@ -76,8 +76,8 @@ Compression=lzma2/max
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Messages]
-SetupAppRunningError=%1이(가) 켜져 있습니다.%n%n서버를 끄고 구동기를 끝낸 뒤 확인을 누르세요.
-UninstallAppRunningError=%1이(가) 켜져 있습니다.%n%n서버를 끄고 구동기를 끝낸 뒤 확인을 누르세요.
+SetupAppRunningError=%1이(가) 켜져 있습니다.%n%n서버를 끄고 매니저를 끝낸 뒤 확인을 누르세요.
+UninstallAppRunningError=%1이(가) 켜져 있습니다.%n%n서버를 끄고 매니저를 끝낸 뒤 확인을 누르세요.
 WizardSelectTasks=바로가기
 SelectTasksDesc=시작 메뉴에는 항상 만듭니다.
 SelectTasksLabel2=
@@ -113,7 +113,7 @@ Type: files; Name: "{app}\{#ExeName}.update-old"
 Type: files; Name: "{app}\{#ExeName}.update-undo"
 
 [Run]
-Filename: "{app}\{#ExeName}"; Description: "구동기 켜기"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#ExeName}"; Description: "매니저 켜기"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
@@ -161,7 +161,7 @@ begin
   for I := 0 to GetArrayLength(Said) - 1 do
     Result := Result + Said[I];
   if Result = '' then
-    Result := '구동기 파일을 실행하지 못했습니다. 백신이 막고 있으면 허용한 뒤 다시 하세요.';
+    Result := '매니저 파일을 실행하지 못했습니다. 백신이 막고 있으면 허용한 뒤 다시 하세요.';
 end;
 
 { The exit code of the exe asked about setup. }
@@ -230,7 +230,7 @@ begin
   if Occupied(Exe) or Occupied(Exe + '.update-new')
     or Occupied(Exe + '.update-new.part') or Occupied(Exe + '.update-old')
   then
-    Result := '이 폴더에 구동기 또는 업데이트 파일과 이름이 같은 파일이 있습니다. 다른 위치를 고르세요.';
+    Result := '이 폴더에 매니저 또는 업데이트 파일과 이름이 같은 파일이 있습니다. 다른 위치를 고르세요.';
 end;
 
 function ParamOrStored(Name, Stored: String): String;

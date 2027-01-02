@@ -319,7 +319,7 @@ pub fn gateway() -> Option<Ipv4Addr>;                            // 지금 쓰�
 
 ### Task 10: 켤 때 주소 확인
 
-**Files:** Modify `crates/manager/src/{backend,notices}.rs`, 구동기 설정 화면, `app/reach.rs`; Test `crates/manager/tests/connection.rs`
+**Files:** Modify `crates/manager/src/{backend,notices}.rs`, 매니저 설정 화면, `app/reach.rs`; Test `crates/manager/tests/connection.rs`
 
 - 설계의 "주소가 바뀌었을 때"를 그대로 한다. 서버가 켜진 뒤 따로 묻고 켜기는 기다리지 않는다. 예약으로 켜진 것도 같다. 여러 서버가 한꺼번에 켜지면 한 번만 묻는다. 답을 못 받으면 아무 말도 하지 않는다.
 - [ ] 테스트(확인한 적이 없는 서버는 묻지 않음, 스위치를 끄면 묻지 않음, `mcstatus`는 부르지 않음, 바뀜, 도메인이 맞음과 틀림, 안쪽 주소가 바뀜), 커밋

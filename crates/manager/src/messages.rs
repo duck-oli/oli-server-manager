@@ -96,12 +96,12 @@ pub fn explain(e: &Error) -> Notice {
     match e {
         Error::MissingEnv(_) => n(
             "Windows에서 사용자 폴더를 알 수 없습니다.",
-            "PC를 다시 시작한 뒤 구동기를 다시 켜세요.",
+            "PC를 다시 시작한 뒤 매니저를 다시 켜세요.",
         ),
         Error::Io { source, .. } => match source.kind() {
             std::io::ErrorKind::PermissionDenied => n(
                 "파일을 읽거나 쓸 권한이 없습니다.",
-                "폴더의 권한을 확인하고, 백신이 막고 있으면 이 구동기를 허용하세요.",
+                "폴더의 권한을 확인하고, 백신이 막고 있으면 이 매니저를 허용하세요.",
             ),
             std::io::ErrorKind::NotFound => n(
                 "필요한 파일이나 폴더를 찾을 수 없습니다.",
@@ -117,8 +117,8 @@ pub fn explain(e: &Error) -> Notice {
             ),
         },
         Error::Json { .. } => n(
-            "구동기가 저장해 둔 정보 파일을 읽을 수 없습니다.",
-            "파일이 손상되었을 수 있습니다. 구동기 기록 폴더를 확인하세요.",
+            "매니저가 저장해 둔 정보 파일을 읽을 수 없습니다.",
+            "파일이 손상되었을 수 있습니다. 매니저 기록 폴더를 확인하세요.",
         ),
         Error::ChangedOnDisk(_) => n(
             "저장하는 사이 다른 곳에서 파일이 바뀌었습니다.",
@@ -143,7 +143,7 @@ pub fn explain(e: &Error) -> Notice {
         Error::OtherServer(_) => explain_broken(BrokenWhy::OtherServer),
         Error::UnknownServer(_) => n(
             "서버를 목록에서 찾을 수 없습니다.",
-            "구동기를 다시 열어 목록을 확인하세요.",
+            "매니저를 다시 열어 목록을 확인하세요.",
         ),
         Error::AlreadyListed(_) => n(
             "이미 서버 목록에 있는 서버입니다.",
@@ -154,7 +154,7 @@ pub fn explain(e: &Error) -> Notice {
             "서버마다 따로 된 폴더를 고르세요.",
         ),
         Error::ConfigExists(_) => n(
-            "이 폴더에는 이미 구동기의 서버 정보가 있습니다.",
+            "이 폴더에는 이미 매니저의 서버 정보가 있습니다.",
             "\"서버 불러오기\"로 다시 넣으세요.",
         ),
         Error::Busy(_) => n(
@@ -216,7 +216,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::SchedulesHeld => n(
             "폴더를 옮기는 중입니다.",
-            "다 옮기면 구동기가 다시 켜집니다.",
+            "다 옮기면 매니저가 다시 켜집니다.",
         ),
         Error::UnknownVersion(version) => Notice::new(
             format!("버전 {version}을(를) 찾을 수 없습니다."),
@@ -232,11 +232,11 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::BadAnswer { .. } => n(
             "다운로드 서버의 답을 이해할 수 없습니다.",
-            "잠시 뒤 다시 시도하고, 계속되면 구동기를 최신 버전으로 바꾸세요.",
+            "잠시 뒤 다시 시도하고, 계속되면 매니저를 최신 버전으로 바꾸세요.",
         ),
         Error::BadBundle { .. } => n(
-            "구동기에 들어 있는 버전 목록이 잘못되었습니다.",
-            "구동기를 다시 설치하세요.",
+            "매니저에 들어 있는 버전 목록이 잘못되었습니다.",
+            "매니저를 다시 설치하세요.",
         ),
         Error::MissingLoader => n(
             "Arclight는 모드 로더를 골라야 합니다.",
@@ -333,7 +333,7 @@ pub fn explain(e: &Error) -> Notice {
                 ),
                 LockReason::RunsElsewhere => explain_elsewhere(),
                 LockReason::ManagerFile => Notice::new(
-                    format!("{name}은(는) 구동기가 쓰는 파일입니다."),
+                    format!("{name}은(는) 매니저가 쓰는 파일입니다."),
                     "그대로 두세요.",
                 ),
             }
@@ -406,7 +406,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::FolderNotWritable(_) => n(
             "새 서버를 만들 폴더에 쓸 수 없습니다.",
-            "구동기 설정에서 다른 폴더를 고르세요.",
+            "매니저 설정에서 다른 폴더를 고르세요.",
         ),
         Error::PathTooLong(_) => n(
             "서버 폴더의 경로가 너무 깁니다.",
@@ -422,7 +422,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::StillRunning => n(
             "설치에 쓴 프로그램이 아직 실행 중일 수 있어 폴더를 남겨 두었습니다.",
-            "구동기를 다시 켜면 정리됩니다.",
+            "매니저를 다시 켜면 정리됩니다.",
         ),
         Error::NothingToStart => n(
             "서버를 켤 파일을 찾지 못했습니다.",
@@ -453,20 +453,20 @@ pub fn explain(e: &Error) -> Notice {
             "백업 폴더가 없는 폴더를 고르세요.",
         ),
         Error::OwnFolder(_) => n(
-            "구동기가 쓰는 폴더라 서버를 둘 수 없습니다.",
+            "매니저가 쓰는 폴더라 서버를 둘 수 없습니다.",
             "다른 폴더를 고르세요.",
         ),
         Error::NotSigned => n(
-            "새 버전이 이 구동기를 만든 사람의 것인지 확인하지 못했습니다.",
+            "새 버전이 이 매니저를 만든 사람의 것인지 확인하지 못했습니다.",
             "받지 않았습니다. 나중에 다시 확인하세요.",
         ),
         Error::PlaceAway(Kind::Java) => n(
             "Java 폴더를 찾을 수 없습니다.",
-            "드라이브를 연결하거나 구동기 설정에서 다른 폴더를 고르세요.",
+            "드라이브를 연결하거나 매니저 설정에서 다른 폴더를 고르세요.",
         ),
         Error::PlaceAway(Kind::Cache) => n(
             "캐시 폴더를 찾을 수 없습니다.",
-            "드라이브를 연결하거나 구동기 설정에서 다른 폴더를 고르세요.",
+            "드라이브를 연결하거나 매니저 설정에서 다른 폴더를 고르세요.",
         ),
         Error::PlacesDamaged => n(
             "Java와 캐시 폴더의 위치를 적어 둔 파일이 손상되었습니다.",
@@ -474,11 +474,11 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::BadPlace(why) => explain_place(why),
         Error::HoldsServer(_) => n(
-            "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
+            "매니저가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
         ),
         Error::HoldsBackups(_) => n(
-            "구동기가 비우려던 폴더에 백업이 있어 그대로 두고 멈췄습니다.",
+            "매니저가 비우려던 폴더에 백업이 있어 그대로 두고 멈췄습니다.",
             "그 서버의 백업 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
         ),
         Error::BadSchedule(why) => explain_schedule(*why),
@@ -526,8 +526,8 @@ pub fn explain(e: &Error) -> Notice {
             "공간을 비우거나 백업 폴더를 다른 드라이브로 바꾸세요.",
         ),
         Error::CannotPauseSaving(_) => n(
-            "구동기가 켜지 않은 서버라 백업하지 못했습니다.",
-            "서버를 끄고 구동기에서 다시 켠 뒤 백업하세요.",
+            "매니저가 켜지 않은 서버라 백업하지 못했습니다.",
+            "서버를 끄고 매니저에서 다시 켠 뒤 백업하세요.",
         ),
         Error::NotSaved(_) => n(
             "서버가 월드를 저장했다고 알리지 않아 백업하지 못했습니다.",
@@ -549,7 +549,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::RestoreUnfinished(_) => n(
             "하던 일이 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
-            "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
+            "서버 폴더를 쓰는 프로그램을 닫고 매니저를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
         ),
         Error::CoreChangeRefused(why) => match why {
             Why::SpigotWorld => n(
@@ -579,7 +579,7 @@ pub fn explain(e: &Error) -> Notice {
         },
         Error::CoreUnsettled(_) => n(
             "지난 코어 바꾸기의 기록을 읽지 못해 마무리하지 못했습니다.",
-            "구동기를 다시 켜면 다시 시도합니다. 그때까지 이 서버의 코어는 바꾸거나 되돌릴 수 없습니다.",
+            "매니저를 다시 켜면 다시 시도합니다. 그때까지 이 서버의 코어는 바꾸거나 되돌릴 수 없습니다.",
         ),
         // The core is downloaded anew instead, so this is not seen.
         Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
@@ -702,7 +702,7 @@ fn explain_backup_place(why: BadPlace) -> Notice {
             "백업만 담을 폴더를 고르세요.",
         ),
         BadPlace::AppFolder => n(
-            "구동기가 쓰는 폴더에는 백업을 둘 수 없습니다.",
+            "매니저가 쓰는 폴더에는 백업을 둘 수 없습니다.",
             "다른 폴더를 고르세요.",
         ),
         BadPlace::DriveRoot => n(
@@ -730,11 +730,11 @@ fn explain_backup_place(why: BadPlace) -> Notice {
 
 fn spot(spot: Spot) -> &'static str {
     match spot {
-        Spot::Program => "구동기",
+        Spot::Program => "매니저",
         Spot::Servers => "서버",
         Spot::Java => "Java",
         Spot::Cache => "캐시 파일",
-        Spot::App => "구동기 정보",
+        Spot::App => "매니저 정보",
         Spot::Server => "등록된 서버",
         Spot::Backups => "백업",
     }
@@ -875,8 +875,8 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
 pub fn explain_copy(error: &Error) -> Notice {
     match error {
         Error::CannotPauseSaving(_) => Notice::new(
-            "구동기가 켜지 않은 서버라 복사하지 못했습니다.",
-            "서버를 끄고 구동기에서 다시 켠 뒤 복사하세요.",
+            "매니저가 켜지 않은 서버라 복사하지 못했습니다.",
+            "서버를 끄고 매니저에서 다시 켠 뒤 복사하세요.",
         ),
         Error::NotSaved(_) => Notice::new(
             "서버가 월드를 저장했다고 알리지 않아 복사하지 못했습니다.",

@@ -42,7 +42,7 @@ const CHANGE: &str = "서버의 코어 바꾸기";
 /// [코어 바꾸기] in the menu of a server.
 const ENTRY: &str = "menu-core";
 const UNDO: &str = "Vanilla 26.3으로 되돌리기";
-const LEFT: &str = "구동기 밖에서 켜져 있습니다";
+const LEFT: &str = "매니저 밖에서 켜져 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const NOT_CHANGED: &str = "'참나무 마을'의 코어를 바꾸지 못했습니다";
 const NOT_UNDONE: &str = "'참나무 마을'의 코어를 되돌리지 못했습니다";

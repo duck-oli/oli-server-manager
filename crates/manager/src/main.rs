@@ -189,25 +189,25 @@ impl Desktop for Windows {
             Notification::StillRunning => {
                 "서버는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
             }
-            Notification::DownloadFailed => "받지 못한 것이 있습니다. 구동기를 열어 확인해 주세요.",
+            Notification::DownloadFailed => "받지 못한 것이 있습니다. 매니저를 열어 확인해 주세요.",
             Notification::StaysForSchedules => {
-                "예약이 있어 구동기는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
+                "예약이 있어 매니저는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
             }
-            Notification::ScheduleFailed => "예약이 실패했습니다. 구동기를 열어 확인해 주세요.",
+            Notification::ScheduleFailed => "예약이 실패했습니다. 매니저를 열어 확인해 주세요.",
             Notification::CrashLoop => {
-                "서버가 계속 비정상 종료됩니다. 구동기를 열어 확인해 주세요."
+                "서버가 계속 비정상 종료됩니다. 매니저를 열어 확인해 주세요."
             }
             Notification::NotRevived => {
-                "꺼진 서버를 다시 켜지 못했습니다. 구동기를 열어 확인해 주세요."
+                "꺼진 서버를 다시 켜지 못했습니다. 매니저를 열어 확인해 주세요."
             }
-            Notification::BackupFailed => "백업에 문제가 생겼습니다. 구동기를 열어 확인해 주세요.",
+            Notification::BackupFailed => "백업에 문제가 생겼습니다. 매니저를 열어 확인해 주세요.",
             Notification::ContentLeft => {
-                "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
+                "콘텐츠 일부를 바꾸지 않았습니다. 매니저를 열어 확인해 주세요."
             }
-            Notification::World => "월드에 알릴 것이 있습니다. 구동기를 열어 확인해 주세요.",
+            Notification::World => "월드에 알릴 것이 있습니다. 매니저를 열어 확인해 주세요.",
             // No address: Windows keeps a notice after the app.
-            Notification::AddressMoved => "접속 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
-            Notification::HomeMoved => "이 PC의 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
+            Notification::AddressMoved => "접속 주소가 바뀌었습니다. 매니저를 열어 확인해 주세요.",
+            Notification::HomeMoved => "이 PC의 주소가 바뀌었습니다. 매니저를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -295,7 +295,7 @@ fn main() {
             Err(_) => {
                 win::message_box(
                     APP_NAME,
-                    "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
+                    "매니저를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
                 );
                 return;
             }
@@ -1336,7 +1336,7 @@ fn real(
         }
         win::message_box(
             APP_NAME,
-            "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
+            "매니저를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
         );
         return None;
     };

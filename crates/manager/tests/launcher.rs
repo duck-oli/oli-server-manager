@@ -1019,7 +1019,7 @@ fn the_question_at_the_end_waits_behind_a_new_link(cx: &mut TestAppContext) {
 
     run.model(cx, |model, cx| model.quit_from_tray(cx));
 
-    let end = "구동기를 끝낼까요?";
+    let end = "매니저를 끝낼까요?";
     assert!(!run.has(cx, end));
     run.backend.hold_friends_writes();
     run.click(cx, "새로 만들기");
@@ -1109,7 +1109,7 @@ fn the_end_asks_with_the_friends_there_are_when_it_asks(cx: &mut TestAppContext)
     run.backend.set_playing(1);
     run.let_writes_through(cx);
 
-    assert!(run.has(cx, "구동기를 끝낼까요?"));
+    assert!(run.has(cx, "매니저를 끝낼까요?"));
     assert!(run.has(cx, "1명의 접속이 끊깁니다."));
     assert!(!run.has(cx, "3명의 접속이 끊깁니다."));
 }

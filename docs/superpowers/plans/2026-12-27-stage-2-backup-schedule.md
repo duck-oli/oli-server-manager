@@ -82,7 +82,7 @@ crates/manager/src/
 | 6 예약 | 1 | Opus medium | Sol high |
 | 7 앱에 잇기 | 5, 6 | Opus medium | Sol high |
 | 8 백업 화면 | 7 | Sonnet high | Sol high |
-| 9 예약 화면과 구동기 설정 | 7 | Sonnet high | Sol high |
+| 9 예약 화면과 매니저 설정 | 7 | Sonnet high | Sol high |
 | 10 1단계 화면의 설명 줄이기 | 없음 | Sonnet high | 시안과 비교해 직접 확인 |
 | 11 진짜 서버로 확인 | 전부 | Opus medium | 전체 검토에 포함 |
 
@@ -547,7 +547,7 @@ pub enum Template { DailyRestart, Empty }
 **하는 일:**
 - 앱을 켤 때 서버 목록을 쓰기 전에 `recover()`를 부른다. 결과와 `maybe_not_saving()`을 창에 알린다.
 - 꺼진 서버를 백업하는 동안 [켜기]를 누르면 기다렸다가 켠다. 상태 글은 "백업이 끝나면 켭니다".
-- 서버가 정상으로 꺼지면 `on_stop`인 서버를 백업한다. 다시 시작과 되살리기 때문에 꺼진 것은 뺀다. 구동기를 끝낼 때는 백업이 끝난 뒤 끝난다. Windows가 끝날 때는 하지 않고 `state`에 적어 두었다가 다음에 켤 때 한 번 한다.
+- 서버가 정상으로 꺼지면 `on_stop`인 서버를 백업한다. 다시 시작과 되살리기 때문에 꺼진 것은 뺀다. 매니저를 끝낼 때는 백업이 끝난 뒤 끝난다. Windows가 끝날 때는 하지 않고 `state`에 적어 두었다가 다음에 켤 때 한 번 한다.
 - `on_close`에 `schedules_keep_app`을 더한다. 참이면 켜진 서버가 없어도 `HideToTray`다.
 - `holds_update`에 순서대로 더한다: 백업이나 되살리기 중이면 "백업이 끝나면 바꿉니다", 예약이 도는 중이거나 5분 안에 있으면 "예약이 끝나면 바꿉니다".
 - 예약 실패, 되풀이되는 비정상 종료, 백업 실패는 창이 닫혀 있으면 알림 영역에서, 열려 있으면 창 안에서 알린다.
@@ -610,7 +610,7 @@ pub enum Template { DailyRestart, Empty }
 - [ ] **Step 4: 통과하는지 보고, 창 1000×740과 가장 작은 크기에서 `--demo`의 네 상태를 찍어 시안과 견준다**
 - [ ] **Step 5: 커밋** — `feat(manager): the page of backups`
 
-### Task 9: 예약 화면과 구동기 설정
+### Task 9: 예약 화면과 매니저 설정
 
 **Files:**
 - Create: `crates/manager/src/pages/schedule.rs`
@@ -626,7 +626,7 @@ pub enum Template { DailyRestart, Empty }
 - 도는 중에는 "내일 06:00" 자리에 "기다리는 중 3:12", "다시 시작하는 중", "백업하는 중", 바로 실행 자리에 [멈추기]가 나온다.
 - 마지막 결과: "오늘 06:00 완료", "건너뜀, 서버가 꺼져 있음", "건너뜀, 접속한 사람 없음", "늦어서 하지 않음", "멈춤", "실패"와 까닭.
 - 메뉴의 숫자는 켜 둔 예약의 수이고 0이면 없다. 예약이 없으면 "예약이 없습니다"와 [예약 추가].
-- 구동기 설정에 카드 "서버"를 더한다: "비정상 종료되면 다시 켜기", "Windows를 켤 때 구동기도 켜기"(아래에 "예약은 구동기가 켜져 있어야 동작합니다").
+- 매니저 설정에 카드 "서버"를 더한다: "비정상 종료되면 다시 켜기", "Windows를 켤 때 매니저도 켜기"(아래에 "예약은 매니저가 켜져 있어야 동작합니다").
 
 - [ ] **Step 1: 실패하는 테스트를 쓴다**
 
@@ -644,7 +644,7 @@ pub enum Template { DailyRestart, Empty }
 
 - [ ] **Step 2: 돌려서 실패를 본다** — `cargo test -p mcsm-manager --test schedule`
 - [ ] **Step 3: 만든다**
-- [ ] **Step 4: 통과하는지 보고 `--demo`의 두 상태와 창 둘, 구동기 설정을 찍어 시안과 견준다**
+- [ ] **Step 4: 통과하는지 보고 `--demo`의 두 상태와 창 둘, 매니저 설정을 찍어 시안과 견준다**
 - [ ] **Step 5: 커밋** — `feat(manager): the page of schedules`
 
 ### Task 10: 1단계 화면의 설명 줄이기

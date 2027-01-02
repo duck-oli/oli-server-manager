@@ -367,7 +367,7 @@ fn resize(run: &Run, cx: &mut TestAppContext, width: f32, height: f32) {
 fn app_settings_are_saved(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::settings_mockup());
     let run = launch_with(cx, backend.clone());
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     assert!(run.checked(cx, "백그라운드에서 계속 실행"));
     run.click(cx, "서버도 함께 끄기");
     assert_eq!(run.backend.settings_now().close, CloseBehavior::StopServers);
@@ -388,7 +388,7 @@ fn app_settings_are_saved(cx: &mut TestAppContext) {
 
     // Opened anew.
     let again = launch_with(cx, backend);
-    again.click(cx, "구동기 설정");
+    again.click(cx, "매니저 설정");
     assert!(again.checked(cx, "서버도 함께 끄기"));
     again.part(cx, JAVA);
     assert!(again.checked(cx, "Adoptium"));
@@ -398,7 +398,7 @@ fn app_settings_are_saved(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn servers_dir_change_affects_new_only(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, JAVA);
     run.click(cx, "만들 폴더 바꾸기");
     cx.simulate_path_prompt_response(|_: &PathPromptOptions| {
@@ -420,7 +420,7 @@ fn servers_dir_change_affects_new_only(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_write_of_app_settings_that_fails_puts_the_control_back(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.backend.fail_next_settings_save(Error::Io {
         path: PathBuf::new(),
         source: std::io::ErrorKind::PermissionDenied.into(),
@@ -439,7 +439,7 @@ fn a_write_of_app_settings_that_fails_puts_the_control_back(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     assert_eq!(run.backend.settings_now().look_pace, Pace::Second);
     assert!(run.checked(cx, "1초"));
     // The title and the choices say it all.
@@ -488,7 +488,7 @@ fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn a_pace_that_cannot_be_written_is_put_back(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.backend.fail_next_settings_save(Error::Io {
         path: PathBuf::new(),
         source: std::io::ErrorKind::PermissionDenied.into(),
@@ -537,14 +537,14 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
         },
     );
     let run = launch(cx, backend);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, JAVA);
     let before = run.backend.settings_now().servers_dir;
     let refused = [
         (r"D:\locked", "이 폴더에는 쓸 수 없습니다"),
         (
             r"D:\mc\.installing\a",
-            "구동기가 쓰는 폴더라 서버를 둘 수 없습니다",
+            "매니저가 쓰는 폴더라 서버를 둘 수 없습니다",
         ),
     ];
     for dir in [refused[0].0, refused[1].0, r"D:\OneDrive\servers"] {
@@ -568,7 +568,7 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_folder_of_the_logs_opens(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, "정보");
     assert!(run.shows(cx, concat!("버전 ", env!("CARGO_PKG_VERSION"))));
     run.click(cx, "기록 폴더 열기");
@@ -578,7 +578,7 @@ fn the_folder_of_the_logs_opens(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_licenses_open(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, "정보");
     run.click(cx, "라이선스 보기");
     assert!(run.calls().contains(&Call::OpenNotices));
@@ -602,7 +602,7 @@ fn the_last_folder_chosen_wins(cx: &mut TestAppContext) {
         },
     );
     let run = launch(cx, backend);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, JAVA);
     for older in [r"D:\older", r"D:\locked"] {
         run.backend.hold_check(older);
@@ -625,7 +625,7 @@ fn the_last_folder_chosen_wins(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_write_that_fails_puts_back_only_its_own_field(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.backend.hold_saves();
     run.backend.fail_next_settings_save(Error::Io {
         path: PathBuf::new(),
@@ -652,7 +652,7 @@ fn a_folder_is_asked_about_once_while_the_answer_waits(cx: &mut TestAppContext) 
     let dir = backend.settings_now().servers_dir;
     backend.hold_check(dir.clone());
     let run = launch(cx, backend);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     for _ in 0..3 {
         run.set_state(cx, OAK, running());
         run.set_state(cx, OAK, RunState::Stopped);
@@ -671,7 +671,7 @@ fn an_answer_counts_only_for_the_newest_check_of_a_folder(cx: &mut TestAppContex
     backend.hold_check(first.clone());
     let run = launch(cx, backend);
     // The first check of the folder waits.
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     // By now it cannot be written to, and the next check of it waits too.
     run.backend.set_folder_check(
         &dir,
@@ -710,7 +710,7 @@ fn app_settings_longer_than_the_page_have_a_scroll_bar(cx: &mut TestAppContext) 
     let run = launch(cx, stopped_demo());
     // Lower than the app lets its window be: the longest part fits in that.
     resize(&run, cx, 940., 440.);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, JAVA);
     assert!(has_thumb(&run, cx, "app-settings-page"));
     resize(&run, cx, 1100., 1600.);
@@ -720,7 +720,7 @@ fn app_settings_longer_than_the_page_have_a_scroll_bar(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn the_choices_of_app_settings_have_names(cx: &mut TestAppContext) {
     let run = settings(cx);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     let of = |cx: &mut TestAppContext, role: Role| {
         run.step(cx, |window, _| {
             window
@@ -741,8 +741,8 @@ fn the_choices_of_app_settings_have_names(cx: &mut TestAppContext) {
 const REVIVE: &str = "비정상 종료되면 다시 켜기";
 const LOOK: &str = "켤 때 접속 주소 확인";
 const KEEP_AWAKE: &str = "서버가 켜져 있으면 절전 막기";
-const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
-const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작합니다";
+const WITH_WINDOWS: &str = "Windows를 켤 때 매니저도 켜기";
+const WITH_WINDOWS_NOTE: &str = "예약은 매니저가 켜져 있어야 동작합니다";
 const NOT_SAVED: &str = "설정을 저장하지 못했습니다";
 const NOT_READ: &str = "설정을 읽지 못했습니다";
 
@@ -756,7 +756,7 @@ fn refused() -> Error {
 /// The app's settings, on a backend that may have been told what to answer.
 fn app_settings(cx: &mut TestAppContext, backend: Rc<DemoBackend>) -> Run {
     let run = launch_with(cx, backend);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run
 }
 
@@ -775,7 +775,7 @@ fn open_again(run: &Run, cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
 }
 
 fn count_of(run: &Run, call: &Call) -> usize {
@@ -1183,7 +1183,7 @@ fn a_question_is_not_asked_on_another_page(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     assert_eq!(limit_of(&run), Some(100));
     // What was entered is kept, and asked about once the user is back at it.
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
     run.part(cx, "백업");
     assert_eq!(run.value(cx, LIMIT_GB), "10");
@@ -1288,7 +1288,7 @@ fn the_card_of_the_backups_works_with_the_keyboard(cx: &mut TestAppContext) {
 // The list at the left
 
 /// The name of the button of the rail while there is a newer version.
-const DOT: &str = "구동기 설정, 새 버전 있음";
+const DOT: &str = "매니저 설정, 새 버전 있음";
 
 #[gpui_kit::test]
 fn the_list_names_the_parts_and_general_is_open(cx: &mut TestAppContext) {
@@ -1579,7 +1579,7 @@ fn a_long_path_is_one_line_and_whole_under_the_mouse(cx: &mut TestAppContext) {
     settings.servers_dir = PathBuf::from(long);
     backend.set_settings(settings);
     let run = launch(cx, backend);
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     run.part(cx, JAVA);
     run.step(cx, |window, cx| {
         let line = window.find("servers-dir").bounds();

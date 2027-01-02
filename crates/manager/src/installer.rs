@@ -266,7 +266,7 @@ fn alone(app: &str) -> Result<Guard, Stop> {
 }
 
 fn runs() -> Stop {
-    Stop::Refused("구동기가 켜져 있습니다. 구동기를 끝낸 뒤 다시 하세요.".to_string())
+    Stop::Refused("매니저가 켜져 있습니다. 매니저를 끝낸 뒤 다시 하세요.".to_string())
 }
 
 fn unknown() -> Stop {
@@ -564,7 +564,7 @@ mod tests {
             panic!("the app is in the folder of the servers");
         };
         assert!(
-            why.starts_with("구동기 위치가 서버 위치와 겹칩니다."),
+            why.starts_with("매니저 위치가 서버 위치와 겹칩니다."),
             "{why}"
         );
         // Nothing was made or written by that.
@@ -616,7 +616,7 @@ mod tests {
     const NOT_TAKEN: &str = "이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요.";
 
     /// What is said of a folder of the program that was not asked about.
-    const LOCKED: &str = "구동기 위치에 쓸 수 없거나 관리자 권한이 필요합니다. \
+    const LOCKED: &str = "매니저 위치에 쓸 수 없거나 관리자 권한이 필요합니다. \
                           다른 폴더를 고르세요.";
 
     fn needs(folder: &str) -> mcsm_core::Result<()> {

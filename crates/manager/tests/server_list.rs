@@ -1456,7 +1456,7 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
     run.press(cx, "escape");
 
     run.right_click(cx, "home-row-left");
-    let left = said("구동기 밖에서 켜져 있습니다");
+    let left = said("매니저 밖에서 켜져 있습니다");
     assert_eq!(
         run.entry(cx, "menu-stop"),
         ("끄기".to_string(), left.clone())

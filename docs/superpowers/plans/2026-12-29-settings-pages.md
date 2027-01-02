@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 서버 설정과 구동기 설정을 왼쪽 분류로 나누고, 서버가 켜져 있는 동안 PC가 절전에 들어가지 않게 한다.
+**Goal:** 서버 설정과 매니저 설정을 왼쪽 분류로 나누고, 서버가 켜져 있는 동안 PC가 절전에 들어가지 않게 한다.
 
 **Architecture:** 분류는 `mcsm-core`의 `config::schema`에 표로 두고 화면은 그 표만 따른다. 왼쪽 목록은 `mcsm-ui`의 새 부품 하나를 두 화면이 함께 쓴다. 절전 막기는 `Desktop`이 맡고 `AppModel`이 켜고 끈다.
 
@@ -34,9 +34,9 @@
 |---|---|---|---|
 | 1 왼쪽 목록과 분류표 | 없음 | Sonnet high | Sol high |
 | 2 서버 설정 | 1 | Sonnet high | Sol high |
-| 3 절전 막기와 구동기 설정 | 1 | Sonnet high | Sol high |
+| 3 절전 막기와 매니저 설정 | 1 | Sonnet high | Sol high |
 
-2와 3은 함께 한다. 3은 구동기 설정의 시험을 `tests/settings.rs`에서 새 파일 `tests/app_settings.rs`로 옮기고, 2는 그 시험을 건드리지 않는다.
+2와 3은 함께 한다. 3은 매니저 설정의 시험을 `tests/settings.rs`에서 새 파일 `tests/app_settings.rs`로 옮기고, 2는 그 시험을 건드리지 않는다.
 
 ---
 
@@ -93,12 +93,12 @@
 - [ ] **Step 5: 그림.** `--demo`로 자주 쓰는 것, 고급, 찾기, 서버 실행, 잘못된 값, Paper 전체를 1100×720과 940×600에서 찍어 시안과 나란히 본다. 메뉴를 접었을 때도 한 장.
 - [ ] **Step 6: `DESIGN.md`의 "설정"과 설계서의 "설정 화면"을 새 모양으로 고친다. fmt, clippy, `cargo test --workspace`, 커밋.**
 
-### Task 3: 절전 막기와 구동기 설정
+### Task 3: 절전 막기와 매니저 설정
 
 **Files:**
 - Create: `crates/manager/src/awake.rs`, `crates/manager/tests/app_settings.rs`
 - Modify: `crates/core/src/store.rs`, `crates/manager/src/{app,main,lib,rail,demo}.rs`, `crates/manager/Cargo.toml`(`Win32_System_Power`), `crates/manager/src/pages/app_settings.rs`, `app_settings/cards.rs`, `DESIGN.md`
-- Test: `store.rs`, `awake.rs`, `tests/app_settings.rs`(지금 `tests/settings.rs`에 있는 구동기 설정의 시험을 옮긴다)
+- Test: `store.rs`, `awake.rs`, `tests/app_settings.rs`(지금 `tests/settings.rs`에 있는 매니저 설정의 시험을 옮긴다)
 
 **Interfaces:**
 - Consumes: Task 1의 `side_list`
@@ -110,11 +110,11 @@
 
 - [ ] **Step 1: 시험(먼저 실패).**
   - store: 이 항목이 없는 파일은 켜짐, 끈 것은 남는다.
-  - `the_pc_stays_awake_while_a_server_runs` (시험용 `Desktop`이 받은 값을 적는다): 서버가 없으면 부르지 않거나 꺼짐, 켜는 중부터 켜짐, 두 대 중 하나를 꺼도 켜짐, 마지막이 꺼지면 꺼짐, 구동기 밖에서 켜진 서버도 켜짐, 스위치를 끄면 바로 꺼짐이고 다시 켜면 켜짐. 같은 값을 거듭 알리지 않는다.
+  - `the_pc_stays_awake_while_a_server_runs` (시험용 `Desktop`이 받은 값을 적는다): 서버가 없으면 부르지 않거나 꺼짐, 켜는 중부터 켜짐, 두 대 중 하나를 꺼도 켜짐, 마지막이 꺼지면 꺼짐, 매니저 밖에서 켜진 서버도 켜짐, 스위치를 끄면 바로 꺼짐이고 다시 켜면 켜짐. 같은 값을 거듭 알리지 않는다.
   - `awake.rs`: 두 번 켜고 한 번 끄면 풀린다. Windows가 거절하면 로그 한 줄이고 멈추지 않는다.
   - 화면: 왼쪽 이름이 `["일반", "서버", "백업", "Java와 폴더", "정보"]`이고 "일반"이 열린다. 각 분류에 설계의 표에 있는 것이 있다. "서버가 켜져 있으면 절전 막기"를 끄면 바로 적히고, 적지 못하면 되돌아온다. 새 버전이 있으면 "정보"에 점이 있고 서버 줄의 버튼으로 들어오면 "정보"가 열린다.
 - [ ] **Step 2: `awake.rs`와 모델.** 셈은 `AppModel`의 `in_use`와 같다. `update_live`와 설정이 바뀌는 곳에서 본다.
-- [ ] **Step 3: 화면.** 시안의 구동기 설정대로. 카드의 내용과 동작(폴더 바꾸기, 권한, 백업 용량을 줄일 때 묻기, 코어 비우기)은 지금 것을 그대로 옮긴다. 왼쪽 200, 사이 16. 다시 들어오면 "일반"이다(점이 있어 "정보"로 들어온 때 말고는).
+- [ ] **Step 3: 화면.** 시안의 매니저 설정대로. 카드의 내용과 동작(폴더 바꾸기, 권한, 백업 용량을 줄일 때 묻기, 코어 비우기)은 지금 것을 그대로 옮긴다. 왼쪽 200, 사이 16. 다시 들어오면 "일반"이다(점이 있어 "정보"로 들어온 때 말고는).
 - [ ] **Step 4: 그림.** 다섯 분류를 1100×720에서, "Java와 폴더"를 940×600에서.
-- [ ] **Step 5: `DESIGN.md`의 구동기 설정, 카드들의 줄을 고친다. fmt, clippy, `cargo test --workspace`, 커밋.**
+- [ ] **Step 5: `DESIGN.md`의 매니저 설정, 카드들의 줄을 고친다. fmt, clippy, `cargo test --workspace`, 커밋.**
 - [ ] **Step 6: 진짜 앱을 데모가 아닌 채로 켜지 않는다.** `powercfg /requests`는 관리자 권한이 필요해 코디네이터가 나중에 본다.

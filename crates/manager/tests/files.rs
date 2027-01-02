@@ -577,7 +577,7 @@ fn leaving_the_page_asks(cx: &mut TestAppContext) {
     assert_eq!(run.selected_server(cx), OAK);
     run.answer(cx, "계속 고치기");
 
-    run.click(cx, "구동기 설정");
+    run.click(cx, "매니저 설정");
     assert_eq!(run.page(cx), Page::Files);
     run.answer(cx, "계속 고치기");
     assert!(run.editor(cx).starts_with("#1\n"));
@@ -808,7 +808,7 @@ fn locked_entries_explain(cx: &mut TestAppContext) {
     assert!(run.disabled(cx, "휴지통으로 보내기, world"));
     assert!(run.shows(cx, LOCKED_WORLD));
     assert!(run.shows(cx, "서버를 켜는 데 쓰는 파일입니다"));
-    assert!(run.shows(cx, "구동기가 쓰는 파일입니다"));
+    assert!(run.shows(cx, "매니저가 쓰는 파일입니다"));
     run.click_with(cx, "world", ctrl());
     run.press(cx, "delete");
     run.press(cx, "f2");
@@ -2166,7 +2166,7 @@ fn a_new_version_of_the_app_waits_for_a_change_of_files_on_any_page(cx: &mut Tes
 fn the_page_begins_at_the_server_folder_again_after_another_page(cx: &mut TestAppContext) {
     let run = files(cx);
     run.backend.put_file(OAK, "config/deeper/note.txt", "a");
-    for other in ["현황", "홈", "서버 추가", "구동기 설정"] {
+    for other in ["현황", "홈", "서버 추가", "매니저 설정"] {
         run.later(cx, 2000);
         run.click(cx, "config");
         run.click(cx, "deeper");

@@ -1,4 +1,4 @@
-# 1단계: 서버 구동기 Implementation Plan
+# 1단계: 서버 매니저 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -39,7 +39,7 @@
 - **메모리가 부족할 때만** "그래도 켜기"를 둔다. Windows가 알려주는 여유 메모리가 실제보다 적게 보일 때가 있기 때문이다.
 - **곡선 색**: GPUI 그라데이션은 색을 두 개까지만 받는다. 그래서 색이 섞이는 구간만 잘게 나눠 칠한다.
 - **옛 Vanilla 서버의 Log4j 취약점을 막는다.** 1.7~1.18 서버는 채팅 한 줄로 PC를 빼앗길 수 있는 문제가 있다. Mojang이 안내한 대로 1.7~1.11.2와 1.12~1.16.5는 Mojang의 설정 파일을, 1.17~1.18은 실행 옵션을 자동으로 붙인다. Paper, Forge 같은 다른 종류는 최신 빌드에서 고쳐져 있어 기본 빌드를 그대로 쓴다.
-- **구동기는 하나만 켜진다.** 두 번 켜면 먼저 켠 창이 앞으로 나온다. 같은 서버를 둘이 관리하면 월드가 손상될 수 있다.
+- **매니저는 하나만 켜진다.** 두 번 켜면 먼저 켠 창이 앞으로 나온다. 같은 서버를 둘이 관리하면 월드가 손상될 수 있다.
 
 ## Review Focus
 
@@ -612,7 +612,7 @@ pub fn split_args(s: &str) -> Result<Vec<String>>;
 - [ ] **Step 3: 실패 확인** — Run: `cargo test -p mcsm-core --test run` / Expected: FAIL
 - [ ] **Step 4: 구현**
 
-서버는 `CREATE_NO_WINDOW`로 직접 띄우고 Job에는 넣지 않는다(구동기가 죽어도 서버가 저장할 수 있게). 켤 때 `<state>/run.json`에 PID와 프로세스 시작 시각을 적고 끝나면 지운다. 포트는 `server.properties`의 `server-port`(없으면 25565)를 `0.0.0.0`에 잠깐 열어 확인한다. 끄기 한도는 60초, 지나면 `overdue`만 켠다. `java::resolve`로 고른 제공처의 Java가 없으면 `JavaStore::ensure`로 받고, 직접 고른 Java가 없을 때만 `JavaMissing`이다.
+서버는 `CREATE_NO_WINDOW`로 직접 띄우고 Job에는 넣지 않는다(매니저가 죽어도 서버가 저장할 수 있게). 켤 때 `<state>/run.json`에 PID와 프로세스 시작 시각을 적고 끝나면 지운다. 포트는 `server.properties`의 `server-port`(없으면 25565)를 `0.0.0.0`에 잠깐 열어 확인한다. 끄기 한도는 60초, 지나면 `overdue`만 켠다. `java::resolve`로 고른 제공처의 Java가 없으면 `JavaStore::ensure`로 받고, 직접 고른 Java가 없을 때만 `JavaMissing`이다.
 
 - [ ] **Step 5: 통과 확인** — Expected: PASS
 - [ ] **Step 6: Commit** — `git commit -m "feat(core): run, stop and supervise servers"`
@@ -971,14 +971,14 @@ impl Jobs { pub fn start_import(self: &Arc<Self>, ctx: CoreCtx, req: ImportReque
 - `each_kind_is_recognised`: 9종의 표지마다 종류, 게임 버전, 실행 방법이 맞다. Forge와 NeoForge는 `LaunchSpec::ArgFiles`, 옛 Forge와 나머지는 `Jar`.
 - `unknown_jar_is_offered_not_guessed`: 모르는 jar 두 개만 있으면 `kind: None`이고 `launch`에 둘 다 있다.
 - `folder_without_a_server`: jar도 `server.properties`도 없으면 `NotAServer`.
-- `unsuitable_folders_are_refused`: 드라이브 맨 위, 사용자 폴더, 바탕 화면, 문서, 다운로드, `servers_dir`, 구동기 상태 폴더 자체이거나 이를 품은 폴더면 `UnsuitableFolder`. 그 안의 하위 폴더는 된다. 이미 있는 서버의 안팎이면 `Nested`.
+- `unsuitable_folders_are_refused`: 드라이브 맨 위, 사용자 폴더, 바탕 화면, 문서, 다운로드, `servers_dir`, 매니저 상태 폴더 자체이거나 이를 품은 폴더면 `UnsuitableFolder`. 그 안의 하위 폴더는 된다. 이미 있는 서버의 안팎이면 `Nested`.
 - `inspect_changes_nothing`: 앞뒤로 폴더의 파일 목록, 크기, 수정 시각이 같다.
 - `import_keeps_every_file`: 추가 뒤 원래 파일이 모두 같은 내용이고 새 파일은 `server.json`(옛 Vanilla면 Log4j 설정 파일도)뿐이다.
 - `failed_import_leaves_the_folder_alone`: Java 받기 실패와 취소에서 새로 쓴 파일이 없고 원래 파일은 그대로다. 폴더를 지우지 않는다.
 - `eula_is_asked_only_when_missing`: `eula=true`가 이미 있으면 `eula_accepted: false`로도 되고 `eula.txt`는 그대로다. 없거나 `false`면 `Err(EulaNotAccepted)`이고 아무것도 쓰지 않는다.
 - `java_comes_from_the_jar_or_the_version`: jar의 `version.json`에 Java 버전이 있으면 그 값, 없으면 같은 게임 버전의 Vanilla 정보, 그것도 없으면 8.
 - `old_vanilla_gets_the_log4j_fix`: Vanilla 1.12.2를 추가하면 `log4j2_112-116.xml`이 생기고 켤 때 옵션이 붙는다.
-- `manager_memory_wins`: `user_jvm_args.txt`에 `-Xmx10G`가 있어도 구동기에서 정한 메모리가 적용된다(`command_line`에서 나중에 온다).
+- `manager_memory_wins`: `user_jvm_args.txt`에 `-Xmx10G`가 있어도 매니저에서 정한 메모리가 적용된다(`command_line`에서 나중에 온다).
 - `links_are_not_followed_out`: 폴더 안의 링크가 밖을 가리켜도 `inspect`가 밖의 파일을 읽지 않는다.
 
 - [ ] **Step 3: 실패 확인** — Run: `cargo test -p mcsm-core --test import` / Expected: FAIL
@@ -1176,10 +1176,10 @@ pub fn on_close(behavior: CloseBehavior, running: usize, active_jobs: usize, not
 - `stop_button_states`: 켜짐이면 "끄기", 꺼짐이면 주 버튼 "켜기", 끄는 중이면 두 버튼 모두 누를 수 없다. `overdue`면 "계속 기다리기"와 "강제로 끄기" 대화 상자가 나오고 "월드가 손상될 수 있습니다"가 들어 있다.
 - `low_memory_dialog_can_continue`: "그래도 켜기" → `ignore_low_memory: true`로 `start`.
 - `stop_then_quit_shows_progress`: "서버도 함께 끄기"로 닫으면 창이 남아 "서버 2개를 저장하고 끄는 중"이 보이고, 모두 꺼진 뒤 끝난다. 60초를 넘긴 서버가 있으면 그 이름과 함께 "계속 기다리기"와 "강제로 끄기"를 묻고, 답하기 전에는 끝나지 않는다.
-- `background_quits_after_last_download`: 서버 없이 받는 중에 닫으면 다 받은 뒤 구동기가 끝난다.
+- `background_quits_after_last_download`: 서버 없이 받는 중에 닫으면 다 받은 뒤 매니저가 끝난다.
 - `download_icon_reflects_jobs`: 받는 중이면 이름이 "다운로드, 받는 중 62%", 없으면 "다운로드". 실패가 있으면 `Fail` 점, 다 받았는데 아직 안 열어봤으면 `bar` 점.
 - `download_list_actions`: 취소, 실패한 항목의 다시 시도, 이유가 보이고, 끝난 서버를 누르면 그 서버의 현황으로 간다.
-- `app_settings_hides_nav`: 구동기 설정에서는 메뉴와 서버 줄의 흰 막대가 없고, 서버를 누르면 돌아온다.
+- `app_settings_hides_nav`: 매니저 설정에서는 메뉴와 서버 줄의 흰 막대가 없고, 서버를 누르면 돌아온다.
 - `quit_with_running_servers`: 알림 영역의 "완전히 끝내기" → 모두 `stop`한 뒤에만 앱이 끝난다. 앱 종료 중에 60초를 넘기면 묻는다.
 
 - [ ] **Step 2: 실패 확인** — Run: `cargo test -p mcsm-manager` / Expected: FAIL
@@ -1315,7 +1315,7 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 - `lists_are_instant`: 응답하지 않는 네트워크에서도 종류를 고른 바로 다음 프레임에 버전과 빌드가 있다. "불러오는 중"은 처음 보는 버전의 빌드(`None`)에서만 나온다.
 - `refresh_keeps_selection`: 고르는 중에 새 목록이 와도 고른 버전과 빌드, 스크롤 위치가 그대로다. 고른 빌드가 사라졌으면 최신으로 바꾸고 알린다.
 - `old_list_shows_time`: 받은 지 하루가 넘었으면 "12월 26일 20:19에 받은 목록입니다".
-- `folder_can_be_chosen`: "만들 폴더"의 기본은 구동기 설정이고, 바꾸면 이 서버에만 적용된다. 쓸 수 없는 폴더면 칸 아래에 알린다. OneDrive 안의 폴더면 "월드가 손상될 수 있어 다른 폴더를 권합니다"라고 알리되 막지는 않는다.
+- `folder_can_be_chosen`: "만들 폴더"의 기본은 매니저 설정이고, 바꾸면 이 서버에만 적용된다. 쓸 수 없는 폴더면 칸 아래에 알린다. OneDrive 안의 폴더면 "월드가 손상될 수 있어 다른 폴더를 권합니다"라고 알리되 막지는 않는다.
 - `java_8_uses_adoptium`: 1.16.5를 고르면 Java 칸이 "자동 (Adoptium, Java 8)", 26.4.1이면 "자동 (Mojang, Java 25)". 1.16.5에서 Mojang을 직접 고르면 "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다"가 보인다.
 - `eula_is_asked_when_making`: 화면에는 동의 칸이 없다. [서버 만들기]를 누르면 "Minecraft EULA에 동의하시겠어요?" 창이 뜨고, 링크는 `https://aka.ms/MinecraftEULA`다. [동의하고 만들기]를 눌러야 `eula_accepted: true`로 `install`을 부른다. [취소]나 Esc면 아무것도 부르지 않고 입력한 값이 그대로다. 다음 서버를 만들 때도 다시 묻는다. 창이 뜰 때 초점은 [취소]에 있어 Enter를 두 번 눌러도 동의가 되지 않는다.
 - `spigot_warns_about_time`: Spigot → "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다".
@@ -1365,9 +1365,9 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 - `servers_dir_change_affects_new_only`: 앱 설정에서 폴더를 바꿔도 이미 있는 서버는 그대로 보인다.
 
 - [ ] **Step 2: 실패 확인** — Run: `cargo test -p mcsm-manager --test settings` / Expected: FAIL
-- [ ] **Step 3: 구현** — 서버 이름, 메모리, Java, JVM 옵션, 서버 폴더, 삭제는 "서버 실행" 탭에 두고 `server.json`에 저장한다. 나머지 탭은 파일마다 하나다. "게임" 탭은 자주 쓰는 항목 다음에 모든 항목을 둔다. 항목이 수백 개인 파일이 있으므로 보이는 줄만 그린다. 서버 이름을 바꿔도 폴더 이름은 바꾸지 않는다. 구동기 설정에는 창을 닫을 때, Java, 새 서버를 만들 폴더, [기록 폴더 열기], 버전만 둔다.
+- [ ] **Step 3: 구현** — 서버 이름, 메모리, Java, JVM 옵션, 서버 폴더, 삭제는 "서버 실행" 탭에 두고 `server.json`에 저장한다. 나머지 탭은 파일마다 하나다. "게임" 탭은 자주 쓰는 항목 다음에 모든 항목을 둔다. 항목이 수백 개인 파일이 있으므로 보이는 줄만 그린다. 서버 이름을 바꿔도 폴더 이름은 바꾸지 않는다. 매니저 설정에는 창을 닫을 때, Java, 새 서버를 만들 폴더, [기록 폴더 열기], 버전만 둔다.
 - [ ] **Step 4: 통과 확인** — Expected: PASS
-- [ ] **Step 5: 눈으로 확인** — 게임 탭, Paper 전체 탭, 원문 보기, 잘못된 값, 삭제 확인, 구동기 설정을 찍어 시안과 비교한다.
+- [ ] **Step 5: 눈으로 확인** — 게임 탭, Paper 전체 탭, 원문 보기, 잘못된 값, 삭제 확인, 매니저 설정을 찍어 시안과 비교한다.
 - [ ] **Step 6: Commit** — `git commit -m "feat(manager): settings, deletion and app settings"`
 
 ---
@@ -1391,7 +1391,7 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 Run: `MCSM_ACCEPT_EULA=yes cargo test -p mcsm-core --release --test live -- --ignored --test-threads=2`
 Expected: 13개 PASS. 1.14 이상은 처음 켜기 전에 항목이 40개 이상이어야 한다. Spigot과 Arclight의 `SettingsSource`는 여기서 처음 확인하므로 결과를 설계 문서의 표에 더한다. 처음 켠 뒤 새로 생긴 설정 파일 이름도 적는다. Spigot 빌드는 따로 돌려도 된다. 실패한 종류는 이유를 적고 고친 뒤 그 종류만 다시 돌린다.
 
-- [ ] **Step 4: 앱으로 직접 확인** — release로 만든 앱에서 Paper 서버를 추가하고 켠다. 설치 취소, 포트 겹침, 두 가지 창 닫기 동작, 인터넷을 끊고 처음 켜기, 다른 드라이브에 서버 만들기, 목록에서 뺀 서버를 다시 추가하기, 구동기 없이 만든 서버 폴더 추가하기, CPU와 메모리를 작업 관리자와 비교, 실제로 접속해 네트워크 값 확인, 파일을 지우고 되돌리기, 켜진 서버의 월드 지우기 시도, 작업 관리자에서 Java 강제 종료, 창 닫기와 다시 열기, 절전 후 곡선, 한글 입력기로 명령어 입력을 해본다. 결과와 스크린샷을 `docs/verification/stage-1.md`에 남기고, 확인하지 못한 항목은 그렇게 적는다.
+- [ ] **Step 4: 앱으로 직접 확인** — release로 만든 앱에서 Paper 서버를 추가하고 켠다. 설치 취소, 포트 겹침, 두 가지 창 닫기 동작, 인터넷을 끊고 처음 켜기, 다른 드라이브에 서버 만들기, 목록에서 뺀 서버를 다시 추가하기, 매니저 없이 만든 서버 폴더 추가하기, CPU와 메모리를 작업 관리자와 비교, 실제로 접속해 네트워크 값 확인, 파일을 지우고 되돌리기, 켜진 서버의 월드 지우기 시도, 작업 관리자에서 Java 강제 종료, 창 닫기와 다시 열기, 절전 후 곡선, 한글 입력기로 명령어 입력을 해본다. 결과와 스크린샷을 `docs/verification/stage-1.md`에 남기고, 확인하지 못한 항목은 그렇게 적는다.
 
 - [ ] **Step 5: 문서** — `README.md`에 빌드 방법, 폴더 위치, 넣은 글꼴과 아이콘의 라이선스를 적는다. `docs/mojang-api-application.md`에는 5단계 런처의 로그인 승인 신청에 필요한 내용(앱 설명, 요청 권한, 신청 주소, Azure 앱 등록 순서)을 정리한다. 신청 자체는 사용자가 한다.
 

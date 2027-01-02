@@ -172,7 +172,7 @@ impl Held {
         match self {
             Held::Starting => "서버를 켜는 중입니다",
             Held::Stopping => "서버를 끄는 중입니다",
-            Held::Elsewhere => "구동기 밖에서 켜져 있습니다",
+            Held::Elsewhere => "매니저 밖에서 켜져 있습니다",
             Held::Unknown => "확인하고 있습니다",
         }
     }
