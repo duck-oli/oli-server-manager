@@ -940,7 +940,8 @@ fn checkbox_is_pressed_as_a_whole_by_mouse_and_keyboard(cx: &mut TestAppContext)
     assert!(!on.get());
 }
 
-/// The pointer is on the words, and nothing else has the box drawn again.
+/// The pointer is on the words, and nothing else has the box drawn again: a look that goes
+/// by the group needs no id for it.
 #[gpui_kit::test]
 fn a_checkbox_lights_up_as_the_pointer_comes_and_goes(cx: &mut TestAppContext) {
     let window = open(cx, |_, _| {

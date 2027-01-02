@@ -675,14 +675,15 @@ fn a_row_at_home_lights_up_as_the_pointer_comes_and_goes(cx: &mut TestAppContext
     run.model.update(cx, |model, cx| model.open(Page::Home, cx));
     let window = run.open(cx);
     let on = run.step(cx, |window, _| window.find("home-row-b").bounds().center());
-    // As it was drawn last: a frame that is asked for would be drawn with the colour.
+    // As it was drawn last: a frame that is asked for would be drawn with the colour. The
+    // whole window lies on the same colour.
     let lit = |cx: &mut TestAppContext| {
         let lit = cx.update_window(window, |_, window, _| {
             let scale = window.scale_factor();
             let rail: Background = mcsm_ui::tokens::color::RAIL.into();
             window.painted_quads().iter().any(|quad| {
                 let bounds = quad.bounds.map(|part| px(part.0 / scale));
-                quad.background == rail && bounds.contains(&on)
+                quad.background == rail && bounds.size.height < px(100.) && bounds.contains(&on)
             })
         });
         lit.unwrap()

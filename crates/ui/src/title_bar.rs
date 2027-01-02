@@ -154,7 +154,6 @@ fn bar(
                         color::FAINT
                     },
                 )
-                .id("icon")
                 .group_hover(GROUP, move |style| style.text_color(mark)),
             )
     };

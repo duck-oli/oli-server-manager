@@ -289,7 +289,8 @@ fn a_chip_that_was_left_is_dim() {
 // What keeps the pointer
 
 /// GPUI notes whether the pointer is on an element only for one with an id. Without one
-/// the look comes and goes only as something else has the page drawn again.
+/// the look comes and goes only as something else has the page drawn again. What goes by
+/// its group (`group_hover`) needs none.
 #[test]
 fn what_looks_different_under_the_pointer_has_an_id() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -304,7 +305,7 @@ fn what_looks_different_under_the_pointer_has_an_id() {
                     continue;
                 }
                 let code = code_of(&fs::read_to_string(&path).unwrap());
-                let calls = [".hover(", ".group_hover(", ".hover_unless("];
+                let calls = [".hover(", ".hover_unless("];
                 for (at, _) in calls.iter().flat_map(|call| code.match_indices(call)) {
                     seen += 1;
                     if !has_id(&code, at) {

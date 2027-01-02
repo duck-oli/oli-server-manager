@@ -39,9 +39,7 @@ pub(crate) type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub(crate) type SwitchHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub(crate) type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
-/// Group of a control whose icon changes with the control under the mouse. What changes
-/// needs an id, also for [`InteractiveElement::hover`]: only then GPUI draws it again as
-/// the mouse comes and goes.
+/// Group of a control whose icon changes with the control under the mouse.
 pub(crate) const HOVER: &str = "control";
 
 /// For a choice, which has a look of its own under the mouse only while it is
@@ -646,11 +644,9 @@ impl RenderOnce for IconBtn {
                 })
             })
             .child(
-                icon(self.icon, self.icon_size, front)
-                    .id("icon")
-                    .when(!self.disabled, |icon| {
-                        icon.group_hover(HOVER, |style| style.text_color(color::TEXT))
-                    }),
+                icon(self.icon, self.icon_size, front).when(!self.disabled, |icon| {
+                    icon.group_hover(HOVER, |style| style.text_color(color::TEXT))
+                }),
             )
             .map(|this| {
                 if self.disabled {
@@ -892,7 +888,6 @@ impl RenderOnce for NavItem {
             })
             .child(
                 icon(self.icon, size::NAV_ICON, front)
-                    .id("icon")
                     .group_hover(HOVER, |style| style.text_color(color::TEXT)),
             )
             .when(!self.folded, |this| {
@@ -2534,7 +2529,6 @@ impl RenderOnce for Check {
         let on = self.on;
         let lit = turn(self.id.clone(), on, window, cx);
         let square = div()
-            .id("square")
             .size(size::CHECKBOX)
             .mt(size::CHECK_TOP)
             .flex_none()
