@@ -77,3 +77,45 @@ pub fn init(cx: &mut App) {
     theme::apply(cx);
     overlay::init(cx);
 }
+
+/// Ends the app. Its windows go first, while there is still somebody to take them off
+/// the screen: after the end of the app's loop one stays there, dead, until the process
+/// is gone, which may still have to take leave of others or to write.
+pub fn quit(cx: &mut App) {
+    after_windows(cx, |cx| cx.quit());
+}
+
+fn after_windows(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    // Later, as this may be asked from within a window that Windows wants to close.
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        cx.update(then);
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui_kit::{Empty, TestAppContext};
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn the_windows_are_gone_before_the_app_ends(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let left = Rc::new(Cell::new(None));
+        let seen = left.clone();
+        let asked = window.update(cx, |_, _, cx| {
+            after_windows(cx, move |cx| seen.set(Some(cx.windows().len())));
+        });
+        asked.unwrap();
+        cx.run_until_parked();
+        assert_eq!(left.get(), Some(0));
+    }
+}

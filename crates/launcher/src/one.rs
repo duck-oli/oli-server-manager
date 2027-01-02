@@ -125,7 +125,14 @@ pub struct First {
     /// Ends the pipe, and tells when it is closed.
     stop: CancellationToken,
     closed: mpsc::Receiver<()>,
-    _guard: single::Guard,
+    guard: single::Guard,
+}
+
+impl First {
+    /// See [`single::Guard::ending`].
+    pub fn ending(&self) {
+        self.guard.ending();
+    }
 }
 
 impl Drop for First {
@@ -177,7 +184,7 @@ pub fn acquire(
     Ok(Instance::First(First {
         stop,
         closed,
-        _guard: guard,
+        guard,
     }))
 }
 

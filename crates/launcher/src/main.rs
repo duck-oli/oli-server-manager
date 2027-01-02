@@ -194,6 +194,11 @@ fn real(link: Option<Invite>, came: Came) {
                 updater.close();
                 leaving = updater.leaving();
             }
+            // A start from now on finds nobody to wake, and takes the place of this one
+            // once it is over. A new version is started by this one.
+            if leaving.is_none() {
+                first.ending();
+            }
             // What is still owed to the disk comes before the managers, who may take
             // their time: Windows can end the launcher meanwhile.
             account.close();

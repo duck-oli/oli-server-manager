@@ -937,7 +937,7 @@ impl Launcher {
     pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {
         self.quits = true;
         self.desktop.leave();
-        cx.quit();
+        mcsm_ui::quit(cx);
     }
 }
 

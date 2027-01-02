@@ -2820,6 +2820,8 @@ fn closing_the_window_ends_the_launcher_when_nothing_goes_on(cx: &mut TestAppCon
     assert!(!VisualTestContext::from_window(window, cx).simulate_close());
     cx.run_until_parked();
     assert!(run.quits(cx));
+    // Not only with the process, which still takes leave of the managers then.
+    assert!(cx.read(|cx| cx.windows().is_empty()));
 }
 
 #[gpui_kit::test]

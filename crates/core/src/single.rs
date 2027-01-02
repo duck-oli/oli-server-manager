@@ -1,8 +1,14 @@
 //! Only one of the app runs for a user's session: two of them would manage the
 //! same servers, which damages worlds. A second start wakes the window of the
-//! first and ends, and touches no file.
+//! first and ends, and touches no file. Where the first has no window any more and only
+//! ends, the second waits for that and takes its place.
 
-use std::{io, thread::JoinHandle};
+use std::{
+    io,
+    sync::{Mutex, PoisonError},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
@@ -15,6 +21,11 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
 };
+
+/// How long a start waits for one that is ending, which may still write to a slow disk.
+const ENDING: Duration = Duration::from_secs(30);
+/// Between two looks at it.
+const LOOK: Duration = Duration::from_millis(20);
 
 /// `text` as Windows wants it, with its closing zero.
 fn wide(text: &str) -> Vec<u16> {
@@ -63,6 +74,11 @@ pub fn session() -> u32 {
     session
 }
 
+/// The name of a mutex that is there while the first only ends.
+fn ending_name(app: &str) -> String {
+    format!(r"Local\{app}-{}-ending", session())
+}
+
 pub enum Instance {
     /// Kept as long as the app runs.
     First(Guard),
@@ -79,10 +95,13 @@ fn plain_name(app: &str) -> String {
 /// Owns all handles. The thread that waits only borrows two of them, so that
 /// none is closed twice, also when the thread cannot be made.
 pub struct Guard {
+    app: String,
     stop: Handle,
     waiting: Option<JoinHandle<()>>,
     _wake: Handle,
-    _mutex: Handle,
+    mutex: Option<Handle>,
+    /// Says to later starts that this one ends.
+    ending: Mutex<Option<Handle>>,
     /// Tells the installer that the app runs.
     _plain: Option<Handle>,
 }
@@ -104,20 +123,47 @@ impl Drop for Guard {
         if let Some(waiting) = self.waiting.take() {
             let _ = waiting.join();
         }
+        // In this order: who sees that none is ending finds the place free.
+        self.mutex.take();
+        self.ending
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
-/// Whether one runs, which hears nothing of being asked.
-pub fn runs(app: &str) -> bool {
-    let name = wide(&names(app, session()).0);
+impl Guard {
+    /// From now on a second start waits until this is dropped and is the first then:
+    /// nothing is left here that it could wake.
+    pub fn ending(&self) {
+        let name = wide(&ending_name(&self.app));
+        // SAFETY: the name ends in a zero and outlives the call.
+        let made = made(unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) });
+        let mut ending = self.ending.lock().unwrap_or_else(PoisonError::into_inner);
+        *ending = made.ok();
+    }
+}
+
+fn is_there(name: &str) -> bool {
+    let name = wide(name);
     // SAFETY: the name ends in a zero and outlives the call.
     made(unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }).is_ok()
 }
 
+/// Whether one runs, which hears nothing of being asked.
+pub fn runs(app: &str) -> bool {
+    is_there(&names(app, session()).0)
+}
+
 /// `on_wake` is called, on a thread of its own, each time a second start asks
 /// for the window of this one. A second start that does not `wake` only ends:
-/// one that the user did not ask for brings no window forward.
+/// one that the user did not ask for brings no window forward. Waits for one that is
+/// [ending](Guard::ending), and so is not for a thread that draws.
 pub fn acquire(app: &str, wake: bool, on_wake: impl Fn() + Send + 'static) -> io::Result<Instance> {
+    let (ending, until) = (ending_name(app), Instant::now() + ENDING);
+    while is_there(&ending) && Instant::now() < until {
+        std::thread::sleep(LOOK);
+    }
     let (mutex_name, event_name) = names(app, session());
     let (mutex_name, event_name) = (wide(&mutex_name), wide(&event_name));
     // The event first: whoever finds the mutex finds it too.
@@ -162,10 +208,12 @@ pub fn acquire(app: &str, wake: bool, on_wake: impl Fn() + Send + 'static) -> io
             }
         })?;
     Ok(Instance::First(Guard {
+        app: app.to_string(),
         stop,
         waiting: Some(waiting),
         _wake: woken,
-        _mutex: mutex,
+        mutex: Some(mutex),
+        ending: Mutex::new(None),
         _plain: plain,
     }))
 }
@@ -204,6 +252,33 @@ mod tests {
         // The next start is the first again.
         let next = acquire(&app, false, || ()).unwrap();
         assert!(matches!(next, Instance::First(_)));
+    }
+
+    /// Its window is gone and nobody would hear that it is woken.
+    #[test]
+    fn a_start_while_the_first_ends_waits_and_takes_its_place() {
+        let app = format!("mcsm-test-ending-{}", std::process::id());
+        let first = acquire(&app, true, || panic!("one that ends is not woken")).unwrap();
+        let Instance::First(first) = first else {
+            panic!("there is another");
+        };
+        first.ending();
+        let (came, comes) = mpsc::channel();
+        let name = app.clone();
+        let second = std::thread::spawn(move || {
+            let second = acquire(&name, true, || ()).unwrap();
+            came.send(matches!(second, Instance::First(_))).unwrap();
+            second
+        });
+        let early = comes.recv_timeout(Duration::from_millis(300));
+        assert!(early.is_err(), "it did not wait");
+        drop(first);
+        assert!(comes.recv_timeout(Duration::from_secs(10)).unwrap());
+        // That one is not ending: the next only wakes it.
+        let third = acquire(&app, true, || ()).unwrap();
+        assert!(matches!(third, Instance::Second));
+        drop(second.join().unwrap());
+        assert!(!runs(&app));
     }
 
     #[test]

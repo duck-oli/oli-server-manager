@@ -181,7 +181,7 @@ struct Windows {
 
 impl Desktop for Windows {
     fn quit(&self, cx: &mut App) {
-        cx.quit();
+        mcsm_ui::quit(cx);
     }
 
     fn notify(&self, notice: Notification) {
@@ -323,7 +323,13 @@ fn main() {
             try_out(variant, events, heard);
         }
         None => {
-            let after = real(origin, in_tray, with_rights, before.clone(), events, heard);
+            let ending = || {
+                if let Some(guard) = &instance {
+                    guard.ending();
+                }
+            };
+            let before = before.clone();
+            let after = real(origin, in_tray, with_rights, before, events, heard, ending);
             if let (Some(after), Some(guard)) = (after, instance) {
                 after.go(guard);
             }
@@ -1313,6 +1319,8 @@ fn real(
     before: Option<Rc<Before>>,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
+    // Says to later starts that nothing is left here to be woken.
+    ending: impl FnOnce(),
 ) -> Option<After> {
     let failed = |error: &mcsm_core::Error| {
         if matches!(origin, Origin::Updated(_)) {
@@ -1382,6 +1390,10 @@ fn real(
             let log = written.clone();
             run(backend, in_tray, events, heard, log, first, stands);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
+            // What takes the place of this one is started by it.
+            if armed.is_none() {
+                ending();
+            }
             // So that friends who are on know at once.
             runtime.block_on(leave);
         }
