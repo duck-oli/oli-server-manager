@@ -1199,6 +1199,35 @@ fn the_address_stays_while_the_list_is_read_by_itself(cx: &mut TestAppContext) {
     assert!(run.backend.addresses_asked() > asked);
 }
 
+/// However often the page changes: what hangs is asked once more after it.
+#[gpui_kit::test]
+fn an_address_that_is_not_answered_is_not_asked_for_beside_it(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.set_address(Ok("10.0.0.2:1".to_string()));
+    run.backend.hold_address();
+    run.set_state(cx, OAK, RunState::Stopped);
+    let asked = run.backend.addresses_asked();
+    run.backend.set_address(Ok("10.0.0.3:1".to_string()));
+    for _ in 0..2 {
+        run.open_page(cx, Page::Performance);
+        run.open_page(cx, Page::Overview);
+    }
+    assert_eq!(run.backend.addresses_asked(), asked);
+    assert_eq!(run.copied(cx), "-");
+    // Another server does not wait for it.
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select(BUILD, cx)));
+    cx.run_until_parked();
+    assert_eq!(run.backend.addresses_asked(), asked + 1);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select(OAK, cx)));
+    cx.run_until_parked();
+    assert_eq!(run.backend.addresses_asked(), asked + 1);
+
+    run.backend.release_address();
+    cx.run_until_parked();
+    assert_eq!(run.backend.addresses_asked(), asked + 2);
+    assert_eq!(run.copied(cx), "10.0.0.3:1");
+}
+
 /// What makes an address one of before does so also while the list is read by itself.
 #[gpui_kit::test]
 fn no_old_address_stays_while_the_list_is_read_by_itself(cx: &mut TestAppContext) {

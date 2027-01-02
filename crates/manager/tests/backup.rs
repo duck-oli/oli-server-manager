@@ -14,8 +14,9 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    backup::{BackupJob, MayStop, Stage, Tab, What, Work},
+    backup::{BackupJob, MayStop, Overview, Stage, Tab, What, Work},
     jobs::JobState,
+    plans::BackupPlan,
     run::RunState,
 };
 use mcsm_manager::{
@@ -544,6 +545,43 @@ fn backups_that_are_not_read_yet_are_not_asked_for_beside_it(cx: &mut TestAppCon
     assert_eq!(read(), asked + 1);
     again(cx);
     assert!(read() > asked + 1, "it is read by itself again");
+}
+
+/// The drive of the folder before hangs, and that is why there is another.
+#[gpui_kit::test]
+fn a_new_folder_of_the_backups_does_not_wait_for_the_one_before(cx: &mut TestAppContext) {
+    let with = |free: u64| Overview {
+        free: Some(free),
+        ..Overview::default()
+    };
+    let run = launch(cx, one_server(), true);
+    run.backend.set_backups(OAK, with(1));
+    run.model(cx, |model, cx| model.open(Page::Backup, cx));
+    let free = |cx: &mut TestAppContext| {
+        cx.read(|cx| run.model.read(cx).backups_of(OAK).and_then(|of| of.free))
+    };
+    assert_eq!(free(cx), Some(1));
+
+    run.backend.hold_backup_listing();
+    run.model(cx, |model, cx| model.load_backups(OAK, cx));
+    let before = run.backend.keep_held_backup_listings();
+    run.backend.hold_backup_listing();
+    let plan = BackupPlan {
+        dir: Some("E:/backups".into()),
+        ..BackupPlan::default()
+    };
+    run.model(cx, |model, cx| model.set_backup_plan(OAK, plan, false, cx));
+    assert_eq!(free(cx), None, "what was in the folder before");
+
+    run.backend.set_backups(OAK, with(2));
+    run.backend.release_backup_listing();
+    cx.run_until_parked();
+    assert_eq!(free(cx), Some(2));
+    let read = run.backend.backups_read(OAK);
+    before.send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(free(cx), Some(2), "the folder before is answered");
+    assert_eq!(run.backend.backups_read(OAK), read);
 }
 
 #[gpui_kit::test]

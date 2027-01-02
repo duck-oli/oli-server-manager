@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{AppModel, Notification, Wanted, is_of_rights, rights::Press};
+use super::{AppModel, Notification, Wanted, is_of_rights, out::Out, rights::Press};
 use crate::{
     backend::{ScheduleChange, Template, apply_schedule_change},
     messages::{Notice, explain, explain_run_failure, kind_of},
@@ -206,6 +206,8 @@ pub(super) struct ScheduleState {
     next: HashMap<String, HashMap<String, SystemTime>>,
     /// Schedules currently running across all servers.
     running: Vec<Running>,
+    /// The servers whose plans are being read.
+    out: Out<String>,
     /// Request counter per server so stale reads do not overwrite newer state.
     asked: HashMap<String, u64>,
     /// The latest schedule added, with a sequence number so the page opens it once.
@@ -356,9 +358,16 @@ impl AppModel {
 
     /// Reads the schedules of `id` from the backend.
     pub fn load_schedules(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.read_schedules(id, true, cx);
+    }
+
+    fn read_schedules(&mut self, id: &str, changed: bool, cx: &mut Context<Self>) {
         if self.has_pending_saves(id) {
             // What is being saved would be lost: once that is over.
             self.schedules.stale.insert(id.to_string());
+            return;
+        }
+        if !self.schedules.out.begins(id.to_string(), changed) {
             return;
         }
         let asked = {
@@ -373,9 +382,13 @@ impl AppModel {
         cx.spawn(async move |this, cx| {
             let plans = plans.await;
             let _ = this.update(cx, |model, cx| {
+                let again = model.schedules.out.is_over(&of);
                 if model.has_pending_saves(&of) {
                     model.schedules.stale.insert(of);
                     return;
+                }
+                if again {
+                    return model.load_schedules(&of, cx);
                 }
                 if model.schedules.asked.get(&of).copied() != Some(asked) {
                     return;
@@ -419,14 +432,15 @@ impl AppModel {
         !self.schedules.plan_writes.is_empty() || pending.any(|queue| !queue.is_empty())
     }
 
-    /// Loads the schedules of the currently selected server, if it can be read.
-    pub(super) fn load_selected_schedules(&mut self, cx: &mut Context<Self>) {
+    /// Loads the schedules of the currently selected server, if it can be read. `by_itself`:
+    /// nothing says that they are others than before.
+    pub(super) fn load_selected_schedules(&mut self, by_itself: bool, cx: &mut Context<Self>) {
         let id = self
             .selected()
             .filter(|item| item.view().is_some())
             .map(|item| item.id.clone());
         if let Some(id) = id {
-            self.load_schedules(&id, cx);
+            self.read_schedules(&id, !by_itself, cx);
         }
     }
 
@@ -549,6 +563,7 @@ impl AppModel {
         }
         self.refresh_displayed_plans(of);
         if chosen {
+            self.backups_moved(of, cx);
             self.make_owed_backup(of, cx);
         }
         // The interval of the backups is a schedule, and the plan is read with

@@ -11,8 +11,10 @@ mod content;
 mod copy;
 pub(crate) mod friends;
 use copy::Waited;
+use out::Out;
 mod core_change;
 mod layout;
+mod out;
 mod pack_form;
 mod packs;
 mod people;
@@ -666,8 +668,9 @@ pub struct AppModel {
     address: Option<(String, Result<String, NoAddress>)>,
     /// How many times it was asked for: only the latest answer counts.
     addresses_asked: u64,
-    /// The server whose address is asked for and not answered yet.
-    address_awaited: Option<String>,
+    /// The servers whose address is asked for and not answered yet, whatever of it may
+    /// still be shown.
+    addresses_out: Out<String>,
     /// The list is read for something that may have changed the address or the backups,
     /// and not only again by itself.
     list_doubted: bool,
@@ -775,7 +778,7 @@ impl AppModel {
                 removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
-                address_awaited: None,
+                addresses_out: Out::default(),
                 list_doubted: false,
                 command_lines: HashMap::new(),
                 edited: false,
@@ -1126,7 +1129,7 @@ impl AppModel {
         let Some(id) = self.addressed() else {
             return self.read_address(cx);
         };
-        if self.address_awaited.as_ref() == Some(&id) {
+        if self.addresses_out.has(&id) {
             return;
         }
         match self.address.as_ref().is_some_and(|(of, _)| *of == id) {
@@ -1138,7 +1141,6 @@ impl AppModel {
     /// What is asked already does not count any more either.
     fn forget_address(&mut self) {
         self.address = None;
-        self.address_awaited = None;
         self.addresses_asked += 1;
     }
 
@@ -1149,15 +1151,19 @@ impl AppModel {
     }
 
     fn ask_address(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.addresses_out.begins(id.clone(), true) {
+            return;
+        }
         self.addresses_asked += 1;
-        self.address_awaited = Some(id.clone());
         let asked = self.addresses_asked;
         let address = self.backend.address(&id);
         cx.spawn(async move |this, cx| {
             let address = address.await;
             let _ = this.update(cx, |model, cx| {
-                if asked == model.addresses_asked {
-                    model.address_awaited = None;
+                let again = model.addresses_out.is_over(&id);
+                if again && model.addressed().as_ref() == Some(&id) {
+                    model.ask_address(id, cx);
+                } else if asked == model.addresses_asked {
                     model.address = Some((id, address));
                     cx.notify();
                 }
@@ -1345,7 +1351,7 @@ impl AppModel {
         }
         self.watch_overview(cx);
         self.read_address(cx);
-        self.load_selected_schedules(cx);
+        self.load_selected_schedules(false, cx);
         if self.page == Page::Backup {
             self.load_selected_backups(false, cx);
         }
@@ -1433,10 +1439,10 @@ impl AppModel {
         self.watch_overview(cx);
         self.read_address(cx);
         if page == Page::Schedule {
-            self.load_selected_schedules(cx);
+            self.load_selected_schedules(false, cx);
         }
         if page == Page::Backup {
-            self.load_selected_schedules(cx);
+            self.load_selected_schedules(false, cx);
             self.load_selected_backups(false, cx);
         }
         if page == Page::Users {
@@ -2444,7 +2450,7 @@ impl AppModel {
             false => self.read_address(cx),
         }
         if self.page.of_a_server() {
-            self.load_selected_schedules(cx);
+            self.load_selected_schedules(by_itself, cx);
         }
         if self.page == Page::Backup {
             self.load_selected_backups(by_itself, cx);

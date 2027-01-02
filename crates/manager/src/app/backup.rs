@@ -22,7 +22,9 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{AppModel, Notification, Page, Question, Waited, Wanted, is_of_rights, packs::GivesUp};
+use super::{
+    AppModel, Notification, Page, Question, Waited, Wanted, is_of_rights, out::Out, packs::GivesUp,
+};
 use crate::stops::{Refused, Stands, is_answered, to_its_end};
 use crate::{
     backend::Fut,
@@ -48,9 +50,11 @@ pub(super) struct BackupState {
     overviews: HashMap<String, Overview>,
     /// Why those of a server could not be read.
     errors: HashMap<String, Notice>,
-    /// The servers whose backups are being read, and whether something has changed since
-    /// that began, so that they are read once more.
-    awaited: HashMap<String, bool>,
+    /// The backups that are being read: of a server, and of which of its folders, see
+    /// `folders`.
+    out: Out<(String, u64)>,
+    /// How often the folder of the backups of a server was another one.
+    folders: HashMap<String, u64>,
     /// The servers of which it was said that they may not be saving.
     not_saving: HashSet<String>,
     /// The automatic backups that wait for another folder, as theirs is never
@@ -550,27 +554,47 @@ impl AppModel {
             .selected()
             .filter(|item| item.view().is_some())
             .map(|item| item.id.clone());
-        if let Some(id) = id
-            && !(by_itself && self.backups.awaited.contains_key(&id))
-        {
-            self.load_backups(&id, cx);
+        if let Some(id) = id {
+            self.read_backups(&id, !by_itself, cx);
         }
     }
 
-    /// Reads the backups of a server, now and whenever they change from now on. Where that
-    /// is under way they are read once more after it, so that a drive that hangs has one
-    /// question however often this comes.
+    /// Another folder is the one of the backups from now on: what is read of the one before
+    /// is waited for no more, and what was read there is not shown for this.
+    pub(super) fn backups_moved(&mut self, id: &str, cx: &mut Context<Self>) {
+        *self.backups.folders.entry(id.to_string()).or_default() += 1;
+        self.backups.overviews.remove(id);
+        self.backups.errors.remove(id);
+        let is_shown = self.window.is_some() && self.page == Page::Backup;
+        if is_shown && self.selected.as_deref() == Some(id) {
+            self.load_selected_backups(false, cx);
+        }
+    }
+
+    fn backup_folder(&self, id: &str) -> u64 {
+        self.backups.folders.get(id).copied().unwrap_or_default()
+    }
+
+    /// Reads the backups of a server, now and whenever they change from now on.
     pub fn load_backups(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(changed) = self.backups.awaited.get_mut(id) {
-            *changed = true;
+        self.read_backups(id, true, cx);
+    }
+
+    fn read_backups(&mut self, id: &str, changed: bool, cx: &mut Context<Self>) {
+        let of = (id.to_string(), self.backup_folder(id));
+        if !self.backups.out.begins(of.clone(), changed) {
             return;
         }
-        self.backups.awaited.insert(id.to_string(), false);
-        let (read, of) = (self.backend.backups(id), id.to_string());
+        let read = self.backend.backups(id);
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |model, cx| {
-                if model.backups.awaited.remove(&of) == Some(true) {
+                let again = model.backups.out.is_over(&of);
+                let (of, folder) = of;
+                if model.backup_folder(&of) != folder {
+                    return;
+                }
+                if again {
                     return model.load_backups(&of, cx);
                 }
                 match read {

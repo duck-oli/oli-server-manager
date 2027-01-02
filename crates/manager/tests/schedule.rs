@@ -23,7 +23,7 @@ use mcsm_core::{
     schedule::{Clock as _, Local, Running, WindowsClock},
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page, ScheduleChange, Template,
+    AppModel, BrokenWhy, Desktop, Notification, Page, ScheduleChange, Template,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -1808,6 +1808,55 @@ fn a_list_that_cannot_be_read_is_asked_for_again_where_that_is_said(cx: &mut Tes
     assert!(!run.has(cx, FIRST));
     run.click(cx, "다시 확인");
     assert!(run.has(cx, FIRST));
+}
+
+/// While the drive of a server hangs the list of the servers is read again and again.
+#[gpui_kit::test]
+fn schedules_that_are_not_read_yet_are_not_asked_for_beside_it(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.backend.break_server(LAB, BrokenWhy::Hangs);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    run.open_schedules(cx);
+    let again = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    let read = || run.backend.plans_read();
+    let held = run.backend.hold_plans();
+    again(cx);
+    let asked = read();
+    again(cx);
+    again(cx);
+    assert_eq!(read(), asked, "one is under way");
+    // Its answer is not one of before only because time has gone by.
+    let on = |cx: &mut TestAppContext| {
+        let count = cx.read(|cx| run.model.read(cx).active_schedule_count(OAK));
+        count > 0
+    };
+    assert!(on(cx));
+    let plans = run.backend.plans_now(OAK);
+    run.backend.set_plans(OAK, Plans::default());
+    held.send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(read(), asked);
+
+    // A change is asked for once it is answered, and that is what is shown.
+    let held = run.backend.hold_plans();
+    again(cx);
+    let asked = read();
+    run.backend.set_plans(OAK, plans);
+    for _ in 0..3 {
+        cx.update(|cx| {
+            run.model
+                .update(cx, |model, cx| model.load_schedules(OAK, cx))
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(read(), asked);
+    held.send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(read(), asked + 1);
+    assert!(on(cx));
 }
 
 #[gpui_kit::test]

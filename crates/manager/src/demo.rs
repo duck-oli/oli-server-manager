@@ -322,6 +322,7 @@ struct DemoSchedules {
     next: HashMap<String, HashMap<String, SystemTime>>,
     plans_error: Option<Error>,
     held_plans: Option<watch::Sender<bool>>,
+    plans_read: usize,
     change_error: Option<Error>,
     run_error: Option<Error>,
     hold_changes: bool,
@@ -1612,6 +1613,11 @@ impl DemoBackend {
         gate
     }
 
+    /// How often the plans of any server were read.
+    pub fn plans_read(&self) -> usize {
+        self.lock().schedules.plans_read
+    }
+
     pub fn fail_next_plans(&self, error: Error) {
         self.lock().schedules.plans_error = Some(error);
     }
@@ -1856,6 +1862,12 @@ impl DemoBackend {
     /// From now on the list of the backups is not given until it is let go.
     pub fn hold_backup_listing(&self) {
         self.lock().backups.held_listing = Some(watch::Sender::new(true));
+    }
+
+    /// Those that are held now stay so as long as this is kept and says `true`, and the
+    /// next ones are not held.
+    pub fn keep_held_backup_listings(&self) -> watch::Sender<bool> {
+        self.lock().backups.held_listing.take().unwrap()
     }
 
     pub fn release_backup_listing(&self) {
@@ -3333,6 +3345,7 @@ impl Backend for DemoBackend {
 
     fn plans(&self, id: &str) -> Fut<Result<Plans>> {
         let mut inner = self.lock();
+        inner.schedules.plans_read += 1;
         if let Some(error) = inner.schedules.plans_error.take() {
             return ready(Err(error));
         }
