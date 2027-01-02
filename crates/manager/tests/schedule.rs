@@ -1822,6 +1822,14 @@ fn schedules_that_are_not_read_yet_are_not_asked_for_beside_it(cx: &mut TestAppC
         cx.run_until_parked();
     };
     let read = || run.backend.plans_read();
+    let plans = run.backend.plans_now(OAK);
+    let on = |cx: &mut TestAppContext| {
+        let count = cx.read(|cx| run.model.read(cx).active_schedule_count(OAK));
+        count > 0
+    };
+    assert!(on(cx));
+    // What is held is another answer than the one that is shown.
+    run.backend.set_plans(OAK, Plans::default());
     let held = run.backend.hold_plans();
     again(cx);
     let asked = read();
@@ -1829,16 +1837,11 @@ fn schedules_that_are_not_read_yet_are_not_asked_for_beside_it(cx: &mut TestAppC
     again(cx);
     assert_eq!(read(), asked, "one is under way");
     // Its answer is not one of before only because time has gone by.
-    let on = |cx: &mut TestAppContext| {
-        let count = cx.read(|cx| run.model.read(cx).active_schedule_count(OAK));
-        count > 0
-    };
     assert!(on(cx));
-    let plans = run.backend.plans_now(OAK);
-    run.backend.set_plans(OAK, Plans::default());
     held.send_replace(false);
     cx.run_until_parked();
     assert_eq!(read(), asked);
+    assert!(!on(cx), "what was held is shown");
 
     // A change is asked for once it is answered, and that is what is shown.
     let held = run.backend.hold_plans();
