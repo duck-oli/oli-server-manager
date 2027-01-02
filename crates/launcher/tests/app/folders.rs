@@ -283,10 +283,8 @@ fn a_drag_that_is_given_up_changes_nothing(cx: &mut TestAppContext) {
     VisualTestContext::from_window(window, cx).deactivate_window();
     let_go(&run, cx, to);
     run.activate(cx);
-    // A window that asks.
+    // A window that asks, as somebody plays.
     hold(&run, cx, &tile("c"), to);
-    run.launcher
-        .update(cx, |launcher, cx| launcher.quit_requested(cx));
     run.change(cx, |shown| {
         shown.playing = Demo::new("relayed").shown().borrow().playing.clone();
     });
