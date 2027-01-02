@@ -159,16 +159,27 @@ async fn those_who_show_no_secret_take_no_place_from_one_who_does() {
 
 #[tokio::test]
 async fn one_who_knocks_without_end_puts_out_only_their_own() {
-    let door = TestDoor::new();
-    let host = open(&door).await;
-    // A friend whose line is slow: they have not shown the secret yet.
-    let friend = Stranger::connect(&host).await;
-    let mut knocks = vec![];
-    for _ in 0..40 {
-        knocks.push(Stranger::from(2, &host).await);
-    }
-    // All but the last few of that one are out.
-    knocks[35].thrown_out().await;
+    // The friend may say nothing for five seconds, which pass on a busy PC while the others
+    // knock: it is done again until there was time left, as above.
+    let mut tries = 0;
+    let (door, host, friend, knocks) = loop {
+        let door = TestDoor::new();
+        let host = open(&door).await;
+        let began = Instant::now();
+        // A friend whose line is slow: they have not shown the secret yet.
+        let friend = Stranger::connect(&host).await;
+        let mut knocks = vec![];
+        for _ in 0..40 {
+            knocks.push(Stranger::from(2, &host).await);
+        }
+        // All but the last few of that one are out.
+        knocks[35].thrown_out().await;
+        if began.elapsed() < Duration::from_secs(3) {
+            break (door, host, friend, knocks);
+        }
+        tries += 1;
+        assert!(tries < 30, "the PC is too busy to tell");
+    };
     assert!(knocks[36].connection.close_reason().is_none());
     assert!(friend.connection.close_reason().is_none());
     let (_, mut recv) = friend.say(&first(&door)).await;
