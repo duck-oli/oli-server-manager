@@ -20,6 +20,7 @@ use mcsm_core::{
     metrics::{Overview, Reading, Usage},
     net_agent::NetState,
     ping::Players,
+    reach::News,
     run::{Level, RunState},
 };
 use mcsm_manager::{
@@ -1226,6 +1227,29 @@ fn an_address_that_is_not_answered_is_not_asked_for_beside_it(cx: &mut TestAppCo
     cx.run_until_parked();
     assert_eq!(run.backend.addresses_asked(), asked + 2);
     assert_eq!(run.copied(cx), "10.0.0.3:1");
+}
+
+#[gpui_kit::test]
+fn news_of_the_address_of_another_server_leaves_the_one_that_is_shown(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let old = "192.168.0.12:25565";
+    assert_eq!(run.copied(cx), old);
+    run.backend.hold_address();
+    let asked = run.backend.addresses_asked();
+    let news = || News::Moved {
+        home: [203, 0, 113, 7].into(),
+        address: "203.0.113.7:25565".to_string(),
+        astray: None,
+        again: true,
+    };
+    run.backend.tell_address(BUILD, news());
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), old);
+    assert_eq!(run.backend.addresses_asked(), asked);
+    run.backend.tell_address(OAK, news());
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "-");
+    assert_eq!(run.backend.addresses_asked(), asked + 1);
 }
 
 /// What makes an address one of before does so also while the list is read by itself.

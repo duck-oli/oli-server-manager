@@ -166,7 +166,11 @@ impl AppModel {
     fn address_news(&mut self, AddressNews { server, news }: AddressNews, cx: &mut Context<Self>) {
         // What is kept has changed: the page and the header read anew.
         self.reach.changes += 1;
-        self.read_address(cx);
+        // That of another server is none of what the header shows.
+        if self.addressed().as_ref() == Some(&server) {
+            self.read_address(cx);
+        }
+        cx.notify();
         if self.quitting() {
             return;
         }
