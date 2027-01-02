@@ -5288,8 +5288,8 @@ mod tests {
         run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
-    use std::time::Instant;
-    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    use std::{sync::mpsc, time::Instant};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
         let temp = tempfile::tempdir().unwrap();
@@ -7769,8 +7769,6 @@ mod tests {
     /// that look began: then one more is for all of them.
     #[test]
     fn a_look_that_is_under_way_is_for_those_who_come_meanwhile() {
-        use std::sync::mpsc;
-
         /// Stands still once each time it is told to.
         struct Gate(Mutex<mpsc::Receiver<()>>, AtomicBool);
         impl mcsm_core::schedule::Clock for Gate {
@@ -8507,32 +8505,81 @@ mod tests {
     }
 
     /// Both services on this computer. They find the home at a new address, and the
-    /// server at `port` open. Each takes so long.
-    fn finds_open(
+    /// server at `port` open.
+    fn finds_open(runtime: &tokio::runtime::Runtime, port: u16) -> MockServer {
+        outside_that(runtime, port, [None, None])
+    }
+
+    /// The same, but the answer to one of the two questions, for the address or how it is
+    /// with the server, is held back until it is let go.
+    fn finds_open_late(
         runtime: &tokio::runtime::Runtime,
         port: u16,
-        [address, status]: [Duration; 2],
+        question: usize,
+    ) -> (MockServer, Late) {
+        let (is_asked, asked) = mpsc::channel();
+        let (go_on, waits) = mpsc::channel();
+        let mut held = [None, None];
+        held[question] = Some((is_asked, Mutex::new(waits)));
+        let server = outside_that(runtime, port, held);
+        let late = Late {
+            asked,
+            _go_on: go_on,
+        };
+        (server, late)
+    }
+
+    /// One who does not answer yet. Dropping it lets the answer go, also where a test fails.
+    struct Late {
+        asked: mpsc::Receiver<()>,
+        _go_on: mpsc::Sender<()>,
+    }
+
+    impl Late {
+        /// Nobody is ever waited for this long: only against hanging.
+        const HANGS: Duration = Duration::from_secs(120);
+
+        /// Does this between the question and the answer.
+        fn meanwhile(self, happens: impl FnOnce()) {
+            let asked = self.asked.recv_timeout(Late::HANGS);
+            asked.expect("it is never asked");
+            happens();
+        }
+    }
+
+    type Holds = Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>;
+
+    fn outside_that(
+        runtime: &tokio::runtime::Runtime,
+        port: u16,
+        [address, status]: [Holds; 2],
     ) -> MockServer {
+        let answer = |what: ResponseTemplate, holds: Holds| {
+            move |_: &Request| {
+                if let Some((is_asked, waits)) = &holds {
+                    let _ = is_asked.send(());
+                    let _ = locked(waits).recv_timeout(Late::HANGS);
+                }
+                what.clone()
+            }
+        };
         let server = runtime.block_on(MockServer::start());
         let open = serde_json::json!({
             "online": true, "port": port, "retrieved_at": 1, "expires_at": 60001,
         });
-        let status = ResponseTemplate::new(200)
+        let open = ResponseTemplate::new(200)
             .insert_header("x-cache-hit", "false")
-            .set_body_json(open)
-            .set_delay(status);
+            .set_body_json(open);
         let about = wiremock::matchers::path_regex("^/v2/status/java/");
-        let status = Mock::given(about).respond_with(status).with_priority(1);
+        let status = Mock::given(about)
+            .respond_with(answer(open, status))
+            .with_priority(1);
         runtime.block_on(status.mount(&server));
-        let address = ResponseTemplate::new(200)
-            .set_body_string("93.184.216.34")
-            .set_delay(address);
-        let address = Mock::given(method("GET")).respond_with(address);
+        let home = ResponseTemplate::new(200).set_body_string("93.184.216.34");
+        let address = Mock::given(method("GET")).respond_with(answer(home, address));
         runtime.block_on(address.mount(&server));
         server
     }
-
-    const AT_ONCE: [Duration; 2] = [Duration::ZERO; 2];
 
     /// The looks that the app makes by itself, which ask there. `moves` is how often this
     /// PC came from another address.
@@ -8580,7 +8627,7 @@ mod tests {
             backend.joined.stand_in(id, state.subscribe());
             states.push(state);
         }
-        let outside = finds_open(&runtime, 25570, AT_ONCE);
+        let outside = finds_open(&runtime, 25570);
         let (mut looks, _) = looks_at(&backend, &outside, &Arc::default());
         // Nor is it enough to have agreed to the button, as before there was this.
         for (button, itself) in [(false, false), (true, false)] {
@@ -8661,8 +8708,7 @@ mod tests {
                 change(&|kept| kept.last = Some(checked.clone()));
             }),
         ];
-        let slow = Duration::from_millis(1000);
-        for (delays, asked) in [([slow, Duration::ZERO], 1), ([Duration::ZERO, slow], 2)] {
+        for asked in [1, 2] {
             for (what, happens) in &changes {
                 runs(1);
                 port(25570);
@@ -8671,12 +8717,11 @@ mod tests {
                     settings.look_at_address = true;
                     settings.looks_itself = true;
                 });
-                let outside = finds_open(&runtime, 25570, delays);
+                let (outside, late) = finds_open_late(&runtime, 25570, asked - 1);
                 let (mut looks, _) = looks_at(&backend, &outside, &moves);
                 std::thread::scope(|scope| {
                     scope.spawn(|| runtime.block_on(looks.pass()));
-                    until("it is asked", || requests(&runtime, &outside) == asked);
-                    happens();
+                    late.meanwhile(happens);
                 });
                 assert_eq!(requests(&runtime, &outside), asked, "{what}");
                 let kept = backend.ctx.reach.get("a");
@@ -8715,16 +8760,14 @@ mod tests {
                 settings.look_at_address = true;
                 settings.looks_itself = !start;
             });
-            let slow = [Duration::from_millis(1000), Duration::ZERO];
-            let outside = finds_open(&runtime, 25570, slow);
+            let (outside, late) = finds_open_late(&runtime, 25570, 0);
             let (mut looks, starts) = looks_at(&backend, &outside, &Arc::default());
             if start {
                 starts.add("a", 1);
             }
             std::thread::scope(|scope| {
                 scope.spawn(|| runtime.block_on(looks.pass()));
-                until("it is asked", || requests(&runtime, &outside) == 1);
-                set(&backend, |settings| settings.look_at_address = false);
+                late.meanwhile(|| set(&backend, |settings| settings.look_at_address = false));
             });
             assert_eq!(requests(&runtime, &outside), 1);
             assert_eq!(LOOKED_UP.load(Ordering::SeqCst), 0, "{start}");
@@ -8750,7 +8793,7 @@ mod tests {
             let old = |kept: &mut Kept| kept.outside = Some(OLD_HOME);
             reach.change(store, id, old).unwrap();
         };
-        let outside = finds_open(&runtime, 25570, AT_ONCE);
+        let outside = finds_open(&runtime, 25570);
         let moves = Arc::<AtomicU64>::default();
         let (mut looks, starts) = looks_at(&backend, &outside, &moves);
         let mut news = backend.address_news();
