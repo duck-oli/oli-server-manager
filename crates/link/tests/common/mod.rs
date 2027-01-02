@@ -29,7 +29,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
     sync::watch,
     task::JoinSet,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 /// Longer than anything here takes on a busy PC.
@@ -428,14 +428,17 @@ pub fn first(door: &TestDoor) -> Vec<u8> {
     bytes
 }
 
-/// A relay on this PC. The manager is at it, and a friend behind a wire that a test
-/// can make slow or hold.
+/// A relay on this PC. The manager and the friends are behind wires that a test can make
+/// slow or hold.
 pub struct Relay {
     server: Server,
     pub wire: Arc<Wire>,
-    /// Where the friend goes.
+    /// The one wire of the manager, which all friends at the relay share.
+    pub hosts_wire: Arc<Wire>,
+    /// Where the friend goes, and the manager.
     at: u16,
-    _tasks: JoinSet<()>,
+    hosts_at: u16,
+    _tasks: [JoinSet<()>; 2],
 }
 
 /// What goes over a wire, each way for itself.
@@ -444,6 +447,8 @@ pub struct Wire {
     pub rate: AtomicU64,
     /// Nothing goes while it is, and nothing is lost by that.
     pub still: watch::Sender<bool>,
+    /// How many ms it takes each way. What waits is as much as there is, and not lost.
+    pub late: AtomicU64,
 }
 
 impl Wire {
@@ -451,6 +456,7 @@ impl Wire {
         Arc::new(Wire {
             rate: AtomicU64::new(0),
             still: watch::Sender::new(false),
+            late: AtomicU64::new(0),
         })
     }
 
@@ -460,18 +466,55 @@ impl Wire {
     }
 
     async fn carry(self: Arc<Wire>, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
-        let mut piece = vec![0; 2 << 10];
-        while let Ok(read @ 1..) = from.read(&mut piece).await {
-            let rate = self.rate.load(Ordering::SeqCst);
-            if rate > 0 {
-                tokio::time::sleep(Duration::from_secs_f64(read as f64 / rate as f64)).await;
+        let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<(_, Vec<u8>)>();
+        let takes = async {
+            let mut piece = vec![0; 2 << 10];
+            while let Ok(read @ 1..) = from.read(&mut piece).await {
+                queue.send((Instant::now(), piece[..read].to_vec())).ok();
             }
-            self.goes().await;
-            if to.write_all(&piece[..read]).await.is_err() {
-                break;
+            drop(queue);
+        };
+        let gives = async {
+            let mut free = Instant::now();
+            while let Some((came, piece)) = queued.recv().await {
+                let rate = self.rate.load(Ordering::SeqCst);
+                free = free.max(came);
+                if rate > 0 {
+                    free += Duration::from_secs_f64(piece.len() as f64 / rate as f64);
+                }
+                let late = Duration::from_millis(self.late.load(Ordering::SeqCst));
+                tokio::time::sleep_until(free + late).await;
+                self.goes().await;
+                if to.write_all(&piece).await.is_err() {
+                    return;
+                }
             }
-        }
+        };
+        tokio::join!(takes, gives);
     }
+}
+
+/// A wire to the relay, and the port where it begins.
+async fn wire_to(to: SocketAddr) -> (Arc<Wire>, u16, JoinSet<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wire = Wire::new();
+    let mut tasks = JoinSet::new();
+    let over = wire.clone();
+    tasks.spawn(async move {
+        let mut ways = JoinSet::new();
+        while let Ok((end, _)) = listener.accept().await {
+            let Ok(relay) = TcpStream::connect(to).await else {
+                continue;
+            };
+            end.set_nodelay(true).unwrap();
+            relay.set_nodelay(true).unwrap();
+            let ((a, b), (c, d)) = (end.into_split(), relay.into_split());
+            ways.spawn(over.clone().carry(a, d));
+            ways.spawn(over.clone().carry(c, b));
+        }
+    });
+    (wire, port, tasks)
 }
 
 impl Relay {
@@ -480,32 +523,20 @@ impl Relay {
         config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
         let server = Server::spawn(config).await.unwrap();
         let to = server.http_addr().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = listener.local_addr().unwrap().port();
-        let wire = Wire::new();
-        let mut tasks = JoinSet::new();
-        let over = wire.clone();
-        tasks.spawn(async move {
-            let mut ways = JoinSet::new();
-            while let Ok((friend, _)) = listener.accept().await {
-                let Ok(relay) = TcpStream::connect(to).await else {
-                    continue;
-                };
-                let ((a, b), (c, d)) = (friend.into_split(), relay.into_split());
-                ways.spawn(over.clone().carry(a, d));
-                ways.spawn(over.clone().carry(c, b));
-            }
-        });
+        let (wire, at, friends) = wire_to(to).await;
+        let (hosts_wire, hosts_at, hosts) = wire_to(to).await;
         Relay {
             server,
             wire,
+            hosts_wire,
             at,
-            _tasks: tasks,
+            hosts_at,
+            _tasks: [friends, hosts],
         }
     }
 
     pub async fn host(&self, door: &Arc<TestDoor>) -> Host {
-        let relay = format!("http://{}", self.server.http_addr().unwrap());
+        let relay = format!("http://127.0.0.1:{}", self.hosts_at);
         let relay = relay.parse().unwrap();
         Host::open(host_key(), door.clone(), Net::Through { relay })
             .await
@@ -514,16 +545,30 @@ impl Relay {
 
     /// A friend who looks for a manager, and has no other way than this relay.
     pub fn dial(&self, seed: u8, door: &TestDoor) -> Friend {
-        let relay = format!("http://127.0.0.1:{}", self.at).parse().unwrap();
-        Friend::dial(Key::new([seed; 32]), invite(door), Net::Through { relay })
+        dial_at(self.at, seed, door)
     }
 
     /// The same, and who is in.
     pub async fn join(&self, seed: u8, door: &TestDoor) -> Friend {
-        let friend = self.dial(seed, door);
+        self.join_at(self.at, seed, door).await
+    }
+
+    /// And one who has a wire of their own, as long as what comes with them is kept.
+    pub async fn join_alone(&self, seed: u8, door: &TestDoor) -> (Friend, Arc<Wire>, JoinSet<()>) {
+        let (wire, at, tasks) = wire_to(self.server.http_addr().unwrap()).await;
+        (self.join_at(at, seed, door).await, wire, tasks)
+    }
+
+    async fn join_at(&self, at: u16, seed: u8, door: &TestDoor) -> Friend {
+        let friend = dial_at(at, seed, door);
         until(&friend, Linked::Relayed).await;
         friend
     }
+}
+
+fn dial_at(at: u16, seed: u8, door: &TestDoor) -> Friend {
+    let relay = format!("http://127.0.0.1:{at}").parse().unwrap();
+    Friend::dial(Key::new([seed; 32]), invite(door), Net::Through { relay })
 }
 
 /// A direct way from a friend at ::1 to a manager at 127.0.0.1, which a test lays and

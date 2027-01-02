@@ -12,6 +12,7 @@ net = [
     "dep:bytes",
     "dep:futures-util",
     "dep:iroh",
+    "dep:noq-proto",
     "dep:socket2",
     "dep:tokio",
     "dep:tokio-util",
@@ -25,6 +26,7 @@ async-trait = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 iroh = { workspace = true, optional = true }
+noq-proto = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 socket2 = { workspace = true, optional = true }

@@ -15,7 +15,10 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::sight::Seen;
+use crate::{
+    relayed::{File, Takes},
+    sight::Seen,
+};
 
 /// Until the line has been measured, in bytes in a second.
 const FIRST: f64 = 1_000_000.0;
@@ -52,6 +55,11 @@ struct Line {
 impl Line {
     fn time_of(&self, bytes: usize) -> Duration {
         Duration::from_secs_f64(bytes as f64 / self.rate)
+    }
+
+    fn charge(&mut self, now: Instant, bytes: usize) {
+        let start = now.checked_sub(LATE).map_or(now, |at| self.free.max(at));
+        self.free = start + self.time_of(bytes);
     }
 
     /// How much goes in one piece: no more than holds up the game for a moment.
@@ -122,8 +130,7 @@ impl Pace {
                     let wrote = wrote.map(|bytes| Written { bytes, paced });
                     if let Ok(Written { bytes, paced: true }) = wrote {
                         for line in &mut lines {
-                            let start = now.checked_sub(LATE).map_or(now, |at| line.free.max(at));
-                            line.free = start + line.time_of(bytes);
+                            line.charge(now, bytes);
                         }
                     }
                     Some(wrote)
@@ -264,6 +271,52 @@ impl OnWay<'_> {
             behind.bytes += written.bytes;
         }
         Ok(written.bytes)
+    }
+
+    /// Writes some of `bytes` where there is room for it beside the games at a relay, and
+    /// says how many. `None` where that does not hold. The `line` holds besides, if it is
+    /// given.
+    pub async fn write_in_room(
+        &mut self,
+        file: &File<'_>,
+        line: Option<&Pace>,
+        to: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+    ) -> io::Result<Option<usize>> {
+        loop {
+            if let Some(line) = line {
+                let _turn = line.turn.lock().await;
+                if let Some(wait) = line.wait() {
+                    sleep(wait).await;
+                    // It may be that nobody plays any more.
+                    return Ok(Some(0));
+                }
+            }
+            let takes = poll_fn(|cx| {
+                let mut line = line.map(|line| line.line.lock().unwrap());
+                let now = Instant::now();
+                if line.as_ref().is_some_and(|line| line.free > now) {
+                    return Poll::Ready(Takes::Full);
+                }
+                file.takes(|room| {
+                    let some = &bytes[..room.min(bytes.len())];
+                    let wrote = Pin::new(&mut *to).poll_write(cx, some);
+                    if let (Poll::Ready(Ok(bytes)), Some(line)) = (&wrote, &mut line) {
+                        line.charge(now, *bytes);
+                    }
+                    wrote
+                })
+            });
+            match takes.await {
+                Takes::Free => return Ok(None),
+                Takes::Full => file.waits().await,
+                Takes::Wrote(wrote) => {
+                    let bytes = wrote?;
+                    self.bytes += bytes;
+                    return Ok(Some(bytes));
+                }
+            }
+        }
     }
 
     /// The friend says so. One who says it too early fills the way of their own game

@@ -391,6 +391,14 @@ impl Friend {
         }
     }
 
+    /// Has iroh look for a direct way now, as it does once a minute where there is none:
+    /// it does so too when this end is at one more address.
+    #[cfg(test)]
+    pub(crate) async fn looks_for_a_direct_way(&self, other: std::net::SocketAddr) {
+        let endpoint = self.own.as_ref().unwrap().endpoint().await.unwrap();
+        endpoint.add_external_addr(other).await;
+    }
+
     #[cfg(test)]
     pub(crate) fn lines(&self) -> watch::Receiver<Option<Line>> {
         self.line.clone()
