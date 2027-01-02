@@ -48,8 +48,9 @@ pub(super) struct BackupState {
     overviews: HashMap<String, Overview>,
     /// Why those of a server could not be read.
     errors: HashMap<String, Notice>,
-    /// How often each was asked for: only the latest answer counts.
-    asked: HashMap<String, u64>,
+    /// The servers whose backups are being read, and whether something has changed since
+    /// that began, so that they are read once more.
+    awaited: HashMap<String, bool>,
     /// The servers of which it was said that they may not be saving.
     not_saving: HashSet<String>,
     /// The automatic backups that wait for another folder, as theirs is never
@@ -219,7 +220,7 @@ impl AppModel {
         self.backups.overviews.retain(|id, _| of_selected(id));
         self.backups.errors.retain(|id, _| of_selected(id));
         if self.window.is_some() && self.page == Page::Backup {
-            self.load_selected_backups(cx);
+            self.load_selected_backups(false, cx);
         }
         let not_saving = self.backend.maybe_not_saving();
         cx.spawn(async move |this, cx| {
@@ -542,28 +543,35 @@ impl AppModel {
         self.backups.total_demo
     }
 
-    /// Loads the backups of the currently selected server, if it can be read.
-    pub(super) fn load_selected_backups(&mut self, cx: &mut Context<Self>) {
+    /// Loads the backups of the currently selected server, if it can be read. `by_itself`:
+    /// nothing says that they are others than before.
+    pub(super) fn load_selected_backups(&mut self, by_itself: bool, cx: &mut Context<Self>) {
         let id = self
             .selected()
             .filter(|item| item.view().is_some())
             .map(|item| item.id.clone());
-        if let Some(id) = id {
+        if let Some(id) = id
+            && !(by_itself && self.backups.awaited.contains_key(&id))
+        {
             self.load_backups(&id, cx);
         }
     }
 
-    /// Reads the backups of a server, now and whenever they change from now on.
+    /// Reads the backups of a server, now and whenever they change from now on. Where that
+    /// is under way they are read once more after it, so that a drive that hangs has one
+    /// question however often this comes.
     pub fn load_backups(&mut self, id: &str, cx: &mut Context<Self>) {
-        let asked = self.backups.asked.entry(id.to_string()).or_default();
-        *asked += 1;
-        let asked = *asked;
+        if let Some(changed) = self.backups.awaited.get_mut(id) {
+            *changed = true;
+            return;
+        }
+        self.backups.awaited.insert(id.to_string(), false);
         let (read, of) = (self.backend.backups(id), id.to_string());
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |model, cx| {
-                if model.backups.asked.get(&of) != Some(&asked) {
-                    return;
+                if model.backups.awaited.remove(&of) == Some(true) {
+                    return model.load_backups(&of, cx);
                 }
                 match read {
                     Ok(overview) => {

@@ -668,9 +668,9 @@ pub struct AppModel {
     addresses_asked: u64,
     /// The server whose address is asked for and not answered yet.
     address_awaited: Option<String>,
-    /// The list is read for something that may have changed the address, and not only
-    /// again by itself.
-    address_doubted: bool,
+    /// The list is read for something that may have changed the address or the backups,
+    /// and not only again by itself.
+    list_doubted: bool,
     /// What is typed into the console of each server. Nowhere but here, so it
     /// goes with the app.
     command_lines: HashMap<String, CommandLine>,
@@ -776,7 +776,7 @@ impl AppModel {
                 address: None,
                 addresses_asked: 0,
                 address_awaited: None,
-                address_doubted: false,
+                list_doubted: false,
                 command_lines: HashMap::new(),
                 edited: false,
                 leaving: None,
@@ -1347,7 +1347,7 @@ impl AppModel {
         self.read_address(cx);
         self.load_selected_schedules(cx);
         if self.page == Page::Backup {
-            self.load_selected_backups(cx);
+            self.load_selected_backups(false, cx);
         }
         self.refresh_asked(cx);
         cx.notify();
@@ -1437,7 +1437,7 @@ impl AppModel {
         }
         if page == Page::Backup {
             self.load_selected_schedules(cx);
-            self.load_selected_backups(cx);
+            self.load_selected_backups(false, cx);
         }
         if page == Page::Users {
             self.refresh_asked(cx);
@@ -2337,7 +2337,7 @@ impl AppModel {
 
     /// As [`Self::reload`], for who goes on once the list is read.
     pub(crate) fn reread(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        self.address_doubted = true;
+        self.list_doubted = true;
         self.read_list(cx)
     }
 
@@ -2438,15 +2438,16 @@ impl AppModel {
             self.selected = self.servers.first().map(|item| item.id.clone());
         }
         self.watch_overview(cx);
-        match std::mem::take(&mut self.address_doubted) {
-            true => self.read_address(cx),
-            false => self.read_address_again(cx),
+        let by_itself = !std::mem::take(&mut self.list_doubted);
+        match by_itself {
+            true => self.read_address_again(cx),
+            false => self.read_address(cx),
         }
         if self.page.of_a_server() {
             self.load_selected_schedules(cx);
         }
         if self.page == Page::Backup {
-            self.load_selected_backups(cx);
+            self.load_selected_backups(by_itself, cx);
         }
         self.update_live(cx);
         self.refresh_asked(cx);

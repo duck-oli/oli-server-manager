@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use gpui_kit::{
@@ -18,7 +19,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, BrokenWhy, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -508,6 +509,41 @@ fn a_change_reads_only_the_backups_on_the_screen_again(cx: &mut TestAppContext) 
     assert_eq!((read(OAK), read(BIRCH)), (2, 2));
     run.model(cx, |model, cx| model.open(Page::Backup, cx));
     assert_eq!((read(OAK), read(BIRCH)), (2, 3));
+}
+
+/// While a drive hangs the list of the servers is read again and again, and the one of
+/// the backups may be on that drive.
+#[gpui_kit::test]
+fn backups_that_are_not_read_yet_are_not_asked_for_beside_it(cx: &mut TestAppContext) {
+    const BIRCH: &str = "birch";
+    let run = launch(cx, one_server().with_server(BIRCH, "자작나무 숲"), true);
+    run.backend.break_server(BIRCH, BrokenWhy::Hangs);
+    run.model(cx, |model, cx| {
+        model.reload(cx);
+        model.open(Page::Backup, cx);
+    });
+    let again = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    let read = || run.backend.backups_read(OAK);
+    run.backend.hold_backup_listing();
+    again(cx);
+    let asked = read();
+    again(cx);
+    again(cx);
+    assert_eq!(read(), asked, "one is under way");
+    // Nor for a change, however many there are. What was read before them is not the last.
+    for bytes in [1, 2] {
+        run.backend.set_total_backup_bytes(bytes);
+        cx.run_until_parked();
+    }
+    assert_eq!(read(), asked);
+    run.backend.release_backup_listing();
+    cx.run_until_parked();
+    assert_eq!(read(), asked + 1);
+    again(cx);
+    assert!(read() > asked + 1, "it is read by itself again");
 }
 
 #[gpui_kit::test]
