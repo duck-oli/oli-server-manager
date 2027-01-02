@@ -165,6 +165,9 @@ struct Core {
     /// What a test holds while each look at the servers is to be slow.
     #[cfg(test)]
     slow_look: Arc<Mutex<Slow>>,
+    /// What a test has in place of [`UNREAD`].
+    #[cfg(test)]
+    unread: Arc<Mutex<Option<Duration>>>,
     /// The server whose drive does not answer as long as a test holds this.
     #[cfg(test)]
     slow_server: Arc<Mutex<Option<SlowServer>>>,
@@ -377,6 +380,8 @@ impl Link {
                 slow_scan: Default::default(),
                 #[cfg(test)]
                 slow_look: Default::default(),
+                #[cfg(test)]
+                unread: Default::default(),
                 #[cfg(test)]
                 slow_server: Default::default(),
                 #[cfg(test)]
@@ -631,6 +636,12 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn slow_look(&self, slow: Arc<Mutex<()>>) {
         *locked(&self.core.slow_look) = Some(slow);
+    }
+
+    /// How long friends are told no list while a server cannot be read.
+    #[cfg(test)]
+    pub(crate) fn unread_for(&self, long: Duration) {
+        *locked(&self.core.unread) = Some(long);
     }
 
     /// This server cannot be read as long as the test holds `slow`.
@@ -1225,7 +1236,11 @@ impl ServerDoor {
             }
             seen.guests = guests;
         }
-        if all_known || self.began.elapsed() >= UNREAD {
+        #[cfg(not(test))]
+        let unread = UNREAD;
+        #[cfg(test)]
+        let unread = locked(&self.core.unread).unwrap_or(UNREAD);
+        if all_known || self.began.elapsed() >= unread {
             let before = self.looked.send_replace(true);
             if !before && !all_known {
                 tracing::warn!("friends are told a list without what cannot be read");

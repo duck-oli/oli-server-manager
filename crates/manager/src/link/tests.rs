@@ -738,6 +738,8 @@ fn a_friend_is_told_no_list_while_a_server_cannot_be_read() {
         world.add("a", "vanilla", "");
         let dir = world.add("b", "vanilla", "");
         Friends::open(&world.paths).show("b", true).unwrap();
+        // It is about what cannot be read, not about the end of the wait for it.
+        world.backend.link().unread_for(Duration::from_secs(120));
         let held = hold_file(&match of_settings {
             true => dir.join("server.json"),
             false => world.paths.state.join("friends").join("b.json"),
