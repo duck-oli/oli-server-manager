@@ -666,6 +666,11 @@ pub struct AppModel {
     address: Option<(String, Result<String, NoAddress>)>,
     /// How many times it was asked for: only the latest answer counts.
     addresses_asked: u64,
+    /// The server whose address is asked for and not answered yet.
+    address_awaited: Option<String>,
+    /// The list is read for something that may have changed the address, and not only
+    /// again by itself.
+    address_doubted: bool,
     /// What is typed into the console of each server. Nowhere but here, so it
     /// goes with the app.
     command_lines: HashMap<String, CommandLine>,
@@ -770,6 +775,8 @@ impl AppModel {
                 removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
+                address_awaited: None,
+                address_doubted: false,
                 command_lines: HashMap::new(),
                 edited: false,
                 leaving: None,
@@ -1105,22 +1112,52 @@ impl AppModel {
     /// unknown, so that no old one is given out. Nothing is asked for a page that
     /// is about no server: going to one that is asks.
     fn read_address(&mut self, cx: &mut Context<Self>) {
-        self.address = None;
-        self.addresses_asked += 1;
+        self.forget_address();
         cx.notify();
-        let Some(id) = self
-            .selected()
-            .filter(|item| self.page.of_a_server() && item.view().is_some())
-            .map(|item| item.id.clone())
-        else {
-            return;
+        if let Some(id) = self.addressed() {
+            self.ask_address(id, cx);
+        }
+    }
+
+    /// Reads it again where nothing says that it is another one: what is known of the
+    /// server stays until there is an answer. One whose drive hangs has one question
+    /// under way, however often this comes.
+    fn read_address_again(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.addressed() else {
+            return self.read_address(cx);
         };
+        if self.address_awaited.as_ref() == Some(&id) {
+            return;
+        }
+        match self.address.as_ref().is_some_and(|(of, _)| *of == id) {
+            true => self.ask_address(id, cx),
+            false => self.read_address(cx),
+        }
+    }
+
+    /// What is asked already does not count any more either.
+    fn forget_address(&mut self) {
+        self.address = None;
+        self.address_awaited = None;
+        self.addresses_asked += 1;
+    }
+
+    /// The server in front, if it can have an address.
+    fn addressed(&self) -> Option<String> {
+        let item = self.selected().filter(|item| item.view().is_some())?;
+        self.page.of_a_server().then(|| item.id.clone())
+    }
+
+    fn ask_address(&mut self, id: String, cx: &mut Context<Self>) {
+        self.addresses_asked += 1;
+        self.address_awaited = Some(id.clone());
         let asked = self.addresses_asked;
         let address = self.backend.address(&id);
         cx.spawn(async move |this, cx| {
             let address = address.await;
             let _ = this.update(cx, |model, cx| {
                 if asked == model.addresses_asked {
+                    model.address_awaited = None;
                     model.address = Some((id, address));
                     cx.notify();
                 }
@@ -2000,8 +2037,7 @@ impl AppModel {
         let reopen = self.window.is_none();
         if reopen {
             // What was read before the window closed is not to be given out.
-            self.address = None;
-            self.addresses_asked += 1;
+            self.forget_address();
             // A folder can have been moved back, or one added elsewhere.
             self.reload(cx);
         }
@@ -2301,6 +2337,11 @@ impl AppModel {
 
     /// As [`Self::reload`], for who goes on once the list is read.
     pub(crate) fn reread(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.address_doubted = true;
+        self.read_list(cx)
+    }
+
+    fn read_list(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.lists_asked += 1;
         let asked = self.lists_asked;
         let servers = self.backend.servers();
@@ -2325,7 +2366,7 @@ impl AppModel {
         self.lists_again = waits.then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(LIST_AGAIN).await;
-                let _ = this.update(cx, |model, cx| model.reload(cx));
+                let _ = this.update(cx, |model, cx| model.read_list(cx).detach());
             })
         });
         let mut before: HashMap<String, ServerItem> = std::mem::take(&mut self.servers)
@@ -2397,7 +2438,10 @@ impl AppModel {
             self.selected = self.servers.first().map(|item| item.id.clone());
         }
         self.watch_overview(cx);
-        self.read_address(cx);
+        match std::mem::take(&mut self.address_doubted) {
+            true => self.read_address(cx),
+            false => self.read_address_again(cx),
+        }
         if self.page.of_a_server() {
             self.load_selected_schedules(cx);
         }

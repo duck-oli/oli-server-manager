@@ -257,6 +257,8 @@ struct Inner {
     held_sends: Option<Vec<(String, oneshot::Sender<Result<()>>)>>,
     /// Holds what is asked of the address back until it says `false`.
     held_address: Option<watch::Sender<bool>>,
+    /// How often an address was asked for.
+    addresses_asked: u64,
     /// Holds what is asked to watch back in the same way.
     held_overview: Option<watch::Sender<bool>>,
     /// What the settings files were asked for, by server.
@@ -1230,6 +1232,10 @@ impl DemoBackend {
         if let Some(waiting) = waiting {
             let _ = waiting.send(answer);
         }
+    }
+
+    pub fn addresses_asked(&self) -> u64 {
+        self.lock().addresses_asked
     }
 
     /// Makes `address`, asked from now on, wait for [`DemoBackend::release_address`].
@@ -3165,7 +3171,8 @@ impl Backend for DemoBackend {
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
         // As from the core: what was found to work outside goes before.
         let outside = self.confirmed_outside(id);
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.addresses_asked += 1;
         let address = inner.address.clone();
         let gate = inner.held_address.as_ref().map(watch::Sender::subscribe);
         let address = address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string()));

@@ -23,7 +23,7 @@ use mcsm_core::{
     run::{Level, RunState},
 };
 use mcsm_manager::{
-    AppModel, Desktop, NoAddress, Notification, OpenError, Page, Place,
+    AppModel, BrokenWhy, Desktop, NoAddress, Notification, OpenError, Page, Place,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -31,6 +31,7 @@ use serde_json::Value;
 
 const OAK: &str = "oak";
 const LAB: &str = "lab";
+const BUILD: &str = "build";
 const INPUT: &str = "서버 명령어";
 /// Said while an answer takes long.
 const WAITING: &str = "서버의 답을 기다리는 중입니다";
@@ -1164,6 +1165,92 @@ fn no_old_address_can_be_copied(cx: &mut TestAppContext) {
     run.backend.release_address();
     cx.run_until_parked();
     assert_eq!(run.copied(cx), "10.0.0.4:1");
+}
+
+/// While the drive of a server hangs the list is read again and again, with no reason to
+/// doubt the address of the one in front.
+#[gpui_kit::test]
+fn the_address_stays_while_the_list_is_read_by_itself(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.break_server(LAB, BrokenWhy::Hangs);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    let again = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    let old = "192.168.0.12:25565";
+    assert_eq!(run.copied(cx), old);
+
+    run.backend.set_address(Ok("10.0.0.2:1".to_string()));
+    run.backend.hold_address();
+    again(cx);
+    assert_eq!(run.copied(cx), old);
+    // One that is not answered yet is not asked for again beside it.
+    let asked = run.backend.addresses_asked();
+    again(cx);
+    again(cx);
+    assert_eq!(run.backend.addresses_asked(), asked);
+    assert_eq!(run.copied(cx), old);
+    run.backend.release_address();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "10.0.0.2:1");
+    again(cx);
+    assert!(run.backend.addresses_asked() > asked);
+}
+
+/// What makes an address one of before does so also while the list is read by itself.
+#[gpui_kit::test]
+fn no_old_address_stays_while_the_list_is_read_by_itself(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.break_server(LAB, BrokenWhy::Hangs);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    let again = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    };
+    let answers = |cx: &mut TestAppContext, address: &str| {
+        run.backend.release_address();
+        cx.run_until_parked();
+        assert_eq!(run.copied(cx), address);
+    };
+
+    // The settings were changed, and with them the port: the list is read for that, and
+    // by itself before that is answered.
+    run.backend.set_address(Ok("10.0.0.2:1".to_string()));
+    run.backend.hold_address();
+    run.backend.hold_list();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    again(cx);
+    run.backend.release_list();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "-");
+    again(cx);
+    assert_eq!(run.copied(cx), "-");
+    answers(cx, "10.0.0.2:1");
+
+    // The run ends.
+    run.backend.set_address(Ok("10.0.0.3:1".to_string()));
+    run.backend.hold_address();
+    run.set_state(cx, OAK, RunState::Stopped);
+    again(cx);
+    assert_eq!(run.copied(cx), "-");
+    answers(cx, "10.0.0.3:1");
+
+    // Another server comes to the front, and then the first one is gone.
+    run.backend.set_address(Ok("10.0.0.4:1".to_string()));
+    run.backend.hold_address();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select(BUILD, cx)));
+    again(cx);
+    assert_eq!(run.copied(cx), "-");
+    answers(cx, "10.0.0.4:1");
+    run.backend.hold_address();
+    run.backend.forget_quietly(BUILD);
+    run.backend.set_address(Ok("10.0.0.5:1".to_string()));
+    again(cx);
+    assert_eq!(run.copied(cx), "-");
+    answers(cx, "10.0.0.5:1");
 }
 
 #[gpui_kit::test]
